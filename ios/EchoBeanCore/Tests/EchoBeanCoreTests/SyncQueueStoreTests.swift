@@ -1,0 +1,146 @@
+import Foundation
+import Testing
+@testable import EchoBeanCore
+
+@Suite("SyncQueueStore Tests")
+struct SyncQueueStoreTests {
+    private func makeTempPaths() -> (tempDir: URL, storeURL: URL, audioDir: URL) {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EchoBeanCoreTests-\(UUID().uuidString)", isDirectory: true)
+        let storeURL = tempDir.appendingPathComponent("sync_queue.json")
+        let audioDir = tempDir.appendingPathComponent("audio_chunks", isDirectory: true)
+        return (tempDir, storeURL, audioDir)
+    }
+
+    @Test("Idempotent enqueue and JSON persistence across reloads")
+    func idempotentEnqueueAndPersistenceAcrossReloads() throws {
+        let paths = makeTempPaths()
+        defer { try? FileManager.default.removeItem(at: paths.tempDir) }
+
+        let now = Date()
+        let store = try SyncQueueStore(storeFileURL: paths.storeURL, audioDirectoryURL: paths.audioDir, now: now)
+
+        let chunkId = UUID()
+        let audioFile = paths.audioDir.appendingPathComponent("\(chunkId.uuidString).m4a")
+        try Data("fake-m4a".utf8).write(to: audioFile)
+
+        let item = ChunkQueueItem(
+            chunkId: chunkId,
+            fileName: audioFile.lastPathComponent,
+            recordedAt: now,
+            durationSec: 18.5,
+            savedSilenceSec: 42.0,
+            isHighlight: true,
+            highlightNote: "架构讨论"
+        )
+
+        #expect(try store.enqueueAudio(item, now: now))
+        #expect(try !store.enqueueAudio(item, now: now))
+
+        let clip = ClipQueueItem(url: "https://youtu.be/abc", sourceApp: "youtube", note: "演讲")
+        #expect(try store.enqueueClip(clip, now: now))
+        #expect(try !store.enqueueClip(clip, now: now))
+
+        let reloaded = try SyncQueueStore(storeFileURL: paths.storeURL, audioDirectoryURL: paths.audioDir, now: now)
+        let snapshot = reloaded.currentSnapshot(now: now)
+        #expect(snapshot.audioChunks.count == 1)
+        #expect(snapshot.clips.count == 1)
+        #expect(abs(snapshot.dailyStats.recordedSpeechSec - 18.5) < 0.001)
+        #expect(abs(snapshot.dailyStats.savedSilenceSec - 42.0) < 0.001)
+        #expect(snapshot.dailyStats.chunksCount == 1)
+        #expect(snapshot.dailyStats.clipsCount == 1)
+        #expect(snapshot.dailyStats.highlightsCount == 1)
+    }
+
+    @Test("Mark audio uploaded deletes local file only after confirmation")
+    func markAudioUploadedDeletesLocalFileOnlyAfterConfirmation() throws {
+        let paths = makeTempPaths()
+        defer { try? FileManager.default.removeItem(at: paths.tempDir) }
+
+        let now = Date()
+        let store = try SyncQueueStore(storeFileURL: paths.storeURL, audioDirectoryURL: paths.audioDir, now: now)
+
+        let chunkId = UUID()
+        let audioFile = paths.audioDir.appendingPathComponent("\(chunkId.uuidString).m4a")
+        try Data("fake-m4a-bytes".utf8).write(to: audioFile)
+
+        try store.enqueueAudio(ChunkQueueItem(
+            chunkId: chunkId,
+            fileName: audioFile.lastPathComponent,
+            recordedAt: now,
+            durationSec: 10,
+            savedSilenceSec: 20
+        ), now: now)
+
+        try store.markAudioUploading(chunkId: chunkId)
+        try store.markAudioFailed(chunkId: chunkId, error: "Connection refused")
+        #expect(FileManager.default.fileExists(atPath: audioFile.path))
+        #expect(store.pendingAudioChunks().first?.retryCount == 1)
+
+        let deleted = try store.markAudioUploaded(chunkId: chunkId)
+        #expect(deleted)
+        #expect(!FileManager.default.fileExists(atPath: audioFile.path))
+        #expect(store.pendingAudioChunks().isEmpty)
+    }
+
+    @Test("Prune uploaded records and orphan files keeps pending items intact")
+    func pruneUploadedAndOrphanFilesKeepsPendingIntact() throws {
+        let paths = makeTempPaths()
+        defer { try? FileManager.default.removeItem(at: paths.tempDir) }
+
+        let now = Date()
+        let store = try SyncQueueStore(storeFileURL: paths.storeURL, audioDirectoryURL: paths.audioDir, now: now)
+
+        let uploadedId = UUID()
+        let pendingId = UUID()
+        let pendingFile = paths.audioDir.appendingPathComponent("\(pendingId.uuidString).m4a")
+        let orphanFile = paths.audioDir.appendingPathComponent("orphan.m4a")
+        try Data("pending".utf8).write(to: pendingFile)
+        try Data("orphan".utf8).write(to: orphanFile)
+
+        try store.enqueueAudio(ChunkQueueItem(
+            chunkId: uploadedId,
+            fileName: "\(uploadedId.uuidString).m4a",
+            recordedAt: now,
+            durationSec: 5,
+            savedSilenceSec: 5
+        ), now: now)
+        try store.markAudioUploaded(chunkId: uploadedId)
+
+        try store.enqueueAudio(ChunkQueueItem(
+            chunkId: pendingId,
+            fileName: pendingFile.lastPathComponent,
+            recordedAt: now,
+            durationSec: 8,
+            savedSilenceSec: 12
+        ), now: now)
+
+        let removedOrphans = try store.pruneUploadedAndOrphanFiles()
+        #expect(removedOrphans == 1)
+        #expect(!FileManager.default.fileExists(atPath: orphanFile.path))
+        #expect(FileManager.default.fileExists(atPath: pendingFile.path))
+        #expect(store.currentSnapshot(now: now).audioChunks.count == 1)
+    }
+
+    @Test("Uploading items recover to pending on restart")
+    func uploadingItemsRecoverToPendingOnRestart() throws {
+        let paths = makeTempPaths()
+        defer { try? FileManager.default.removeItem(at: paths.tempDir) }
+
+        let now = Date()
+        let store = try SyncQueueStore(storeFileURL: paths.storeURL, audioDirectoryURL: paths.audioDir, now: now)
+        let chunkId = UUID()
+        try store.enqueueAudio(ChunkQueueItem(
+            chunkId: chunkId,
+            fileName: "\(chunkId.uuidString).m4a",
+            recordedAt: now,
+            durationSec: 12,
+            savedSilenceSec: 30
+        ), now: now)
+        try store.markAudioUploading(chunkId: chunkId)
+
+        let restarted = try SyncQueueStore(storeFileURL: paths.storeURL, audioDirectoryURL: paths.audioDir, now: now)
+        #expect(restarted.pendingAudioChunks().count == 1)
+        #expect(restarted.pendingAudioChunks().first?.status == .pending)
+    }
+}
