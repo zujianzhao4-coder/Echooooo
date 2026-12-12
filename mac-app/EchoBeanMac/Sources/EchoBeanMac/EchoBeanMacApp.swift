@@ -1,0 +1,52 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var appState: AppState?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        appState?.startUp()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        appState?.shutdown()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            for window in sender.windows where window.canBecomeMain {
+                window.makeKeyAndOrderFront(nil)
+                break
+            }
+        }
+        sender.activate(ignoringOtherApps: true)
+        return true
+    }
+}
+
+@main
+struct EchoBeanMacApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var appState: AppState
+
+    init() {
+        let state = AppState()
+        _appState = StateObject(wrappedValue: state)
+        appDelegate.appState = state
+    }
+
+    var body: some Scene {
+        Window("录音豆", id: "main") {
+            MainWindowView(appState: appState)
+        }
+        .defaultSize(width: 1080, height: 740)
+
+        MenuBarExtra("录音豆", systemImage: "waveform.circle.fill") {
+            MenuBarPopoverView(appState: appState)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
