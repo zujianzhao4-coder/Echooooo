@@ -1,0 +1,31 @@
+# Python / Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local runtime data & test media
+data/
+logs/
+*.m4a
+*.wav
+*.mp3
+*.mp4
+*.tmp
+work/
+
+# Xcode / SwiftPM
+.build/
+DerivedData/
+*.xcuserstate
+*.xcuserdatad/
+.swiftpm/
+
+# macOS
+.DS_Store
+
+# Secrets
+.env
+.env.*
+config.local.json
