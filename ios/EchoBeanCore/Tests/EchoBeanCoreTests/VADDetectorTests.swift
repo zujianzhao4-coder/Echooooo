@@ -1,0 +1,139 @@
+import Foundation
+import Testing
+@testable import EchoBeanCore
+
+@Suite("VADDetector Tests")
+struct VADDetectorTests {
+    private func makeSineBuffer(
+        frequency: Double,
+        amplitude: Float,
+        duration: TimeInterval,
+        sampleRate: Double = 16_000
+    ) -> [Float] {
+        let count = Int(duration * sampleRate)
+        return (0..<count).map { i in
+            let t = Double(i) / sampleRate
+            return amplitude * Float(sin(2.0 * .pi * frequency * t))
+        }
+    }
+
+    private func makeSilenceBuffer(duration: TimeInterval, sampleRate: Double = 16_000) -> [Float] {
+        Array(repeating: 0, count: Int(duration * sampleRate))
+    }
+
+    @Test("Silence increments saved silence without triggering speech")
+    func silenceIncrementsSavedSilenceWithoutTriggeringSpeech() {
+        let vad = VADDetector(config: VADConfig(sampleRate: 16_000, rmsThresholdDBFS: -40, hangoverDuration: 2.5))
+        let silence = makeSilenceBuffer(duration: 1.0)
+
+        for _ in 0..<5 {
+            let res = vad.process(samples: silence, duration: 1.0)
+            #expect(!res.isSpeechFrame)
+            #expect(!res.isRecordingActive)
+            #expect(res.event == .none)
+        }
+
+        #expect(abs(vad.totalSavedSilenceSeconds - 5.0) < 0.001)
+        #expect(abs(vad.totalRecordedSeconds - 0.0) < 0.001)
+    }
+
+    @Test("Speech starts and ends after hangover timeout")
+    func speechStartsAndEndsAfterHangoverTimeout() {
+        let vad = VADDetector(config: VADConfig(
+            sampleRate: 16_000,
+            rmsThresholdDBFS: -40,
+            minZCR: 0.01,
+            maxZCR: 0.50,
+            hangoverDuration: 2.5,
+            maxChunkDuration: 300,
+            minChunkDuration: 0.25
+        ))
+
+        let silence1s = makeSilenceBuffer(duration: 1.0)
+        let speech1s = makeSineBuffer(frequency: 300, amplitude: 0.2, duration: 1.0)
+
+        for _ in 0..<4 {
+            vad.process(samples: silence1s, duration: 1.0)
+        }
+
+        let startRes = vad.process(samples: speech1s, duration: 1.0)
+        #expect(startRes.isSpeechFrame)
+        #expect(startRes.isRecordingActive)
+        #expect(startRes.event == .speechStarted)
+
+        vad.process(samples: speech1s, duration: 1.0)
+        vad.process(samples: speech1s, duration: 1.0)
+
+        let pause1 = vad.process(samples: silence1s, duration: 1.0)
+        #expect(pause1.isRecordingActive)
+        #expect(pause1.event == .none)
+
+        let pause2 = vad.process(samples: silence1s, duration: 1.0)
+        #expect(pause2.isRecordingActive)
+        #expect(pause2.event == .none)
+
+        let pause3 = vad.process(samples: silence1s, duration: 1.0)
+        #expect(!pause3.isRecordingActive)
+        guard case .speechEnded(let chunk) = pause3.event else {
+            Issue.record("Expected .speechEnded event, got \(pause3.event)")
+            return
+        }
+        #expect(chunk.reason == .hangoverTimeout)
+        #expect(abs(chunk.pureSpeechSec - 3.0) < 0.001)
+        #expect(abs(chunk.durationSec - 6.0) < 0.001)
+        #expect(abs(chunk.savedSilenceSec - 4.0) < 0.001)
+        #expect(chunk.meetsMinimumDuration)
+    }
+
+    @Test("Five-minute max chunk duration splits seamlessly")
+    func fiveMinuteMaxChunkDurationSplitsSeamlessly() {
+        let vad = VADDetector(config: VADConfig(
+            sampleRate: 16_000,
+            rmsThresholdDBFS: -40,
+            hangoverDuration: 2.5,
+            maxChunkDuration: 300.0
+        ))
+
+        let speech1s = makeSineBuffer(frequency: 350, amplitude: 0.25, duration: 1.0)
+        var splits: [VADCompletedChunk] = []
+
+        for _ in 0..<305 {
+            let res = vad.process(samples: speech1s, duration: 1.0)
+            if case .chunkSplit(let chunk) = res.event {
+                splits.append(chunk)
+            }
+        }
+
+        #expect(splits.count == 1)
+        #expect(splits[0].reason == .maxDurationReached)
+        #expect(abs(splits[0].durationSec - 300.0) < 0.001)
+        #expect(vad.isSpeechActive)
+
+        let flushed = vad.flush()
+        #expect(flushed != nil)
+        #expect(flushed?.reason == .manualFlush)
+        #expect(abs((flushed?.durationSec ?? 0) - 5.0) < 0.001)
+        #expect(!vad.isSpeechActive)
+    }
+
+    @Test("ZCR rejects DC offset and ultrahigh-frequency hiss")
+    func zcrRejectsDCAndUltrahighFrequencyHiss() {
+        let vad = VADDetector(config: VADConfig(
+            sampleRate: 16_000,
+            rmsThresholdDBFS: -40,
+            minZCR: 0.01,
+            maxZCR: 0.50
+        ))
+
+        let dcBuffer = Array(repeating: Float(0.5), count: 16_000)
+        let dcResult = vad.process(samples: dcBuffer, duration: 1.0)
+        #expect(dcResult.rmsDBFS > -20)
+        #expect(abs(dcResult.zeroCrossingRate - 0) < 0.0001)
+        #expect(!dcResult.isSpeechFrame)
+
+        let nyquist = (0..<16_000).map { $0.isMultiple(of: 2) ? Float(0.5) : Float(-0.5) }
+        let hissResult = vad.process(samples: nyquist, duration: 1.0)
+        #expect(abs(hissResult.zeroCrossingRate - 1.0) < 0.0001)
+        #expect(!hissResult.isSpeechFrame)
+    }
+}

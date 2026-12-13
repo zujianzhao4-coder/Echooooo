@@ -1,0 +1,671 @@
+import Combine
+import EchoBeanCore
+import Foundation
+import Network
+import UIKit
+
+/// Discovered Mac backend on the local network via `_echobean._tcp`.
+struct DiscoveredMacService: Identifiable, Equatable {
+    let id: String
+    let serviceName: String
+    let displayName: String
+    let endpoint: NWEndpoint
+    let tokenRequired: Bool
+    var resolvedHost: String?
+    var resolvedPort: Int?
+}
+
+/// Server readiness snapshot returned by `GET /api/health`.
+struct ServerHealthInfo: Decodable, Equatable {
+    let ok: Bool
+    let service: String?
+    let version: String?
+    let port: Int?
+    let lanIp: String?
+    let hostname: String?
+    let asrEngine: String?
+    let asrReady: Bool?
+    let asrModel: String?
+    let ytDlpReady: Bool?
+    let ffmpegReady: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case service
+        case version
+        case port
+        case lanIp = "lan_ip"
+        case hostname
+        case asrEngine = "asr_engine"
+        case asrReady = "asr_ready"
+        case asrModel = "asr_model"
+        case ytDlpReady = "yt_dlp_ready"
+        case ffmpegReady = "ffmpeg_ready"
+    }
+}
+
+/// Manages Bonjour (`_echobean._tcp`) discovery, QR/manual pairing, and silent HTTP sync to the Mac backend.
+@MainActor
+final class BonjourSyncManager: NSObject, ObservableObject {
+    enum ConnectionState: Equatable {
+        case unconfigured
+        case discovering
+        case connecting
+        case connected(macName: String, host: String, port: Int)
+        case offline(macName: String, host: String, port: Int, reason: String)
+
+        var isConnected: Bool {
+            if case .connected = self { return true }
+            return false
+        }
+    }
+
+    @Published private(set) var connectionState: ConnectionState = .unconfigured
+    @Published private(set) var discoveredServices: [DiscoveredMacService] = []
+    @Published private(set) var serverHealth: ServerHealthInfo?
+    @Published private(set) var isSyncing: Bool = false
+    @Published private(set) var pendingAudioCount: Int = 0
+    @Published private(set) var pendingClipCount: Int = 0
+    @Published private(set) var pendingHighlightCount: Int = 0
+    @Published private(set) var recentAudioChunks: [ChunkQueueItem] = []
+    @Published private(set) var recentClips: [ClipQueueItem] = []
+    @Published private(set) var lastSyncMessage: String?
+
+    @Published var configuredHost: String {
+        didSet { UserDefaults.standard.set(configuredHost, forKey: Self.hostKey) }
+    }
+    @Published var configuredPort: Int {
+        didSet { UserDefaults.standard.set(configuredPort, forKey: Self.portKey) }
+    }
+    @Published var configuredToken: String {
+        didSet { UserDefaults.standard.set(configuredToken, forKey: Self.tokenKey) }
+    }
+    @Published var configuredName: String {
+        didSet { UserDefaults.standard.set(configuredName, forKey: Self.nameKey) }
+    }
+
+    var totalPendingCount: Int {
+        pendingAudioCount + pendingClipCount + pendingHighlightCount
+    }
+
+    private static let hostKey = "echobean.server.host"
+    private static let portKey = "echobean.server.port"
+    private static let tokenKey = "echobean.server.token"
+    private static let nameKey = "echobean.server.name"
+
+    private let queueStore: SyncQueueStore
+    private let session: URLSession
+    private var browser: NWBrowser?
+    private var activeResolutions: [String: NWConnection] = [:]
+    private var netServiceResolver: NetService?
+    private var netServiceContinuation: CheckedContinuation<(String, Int)?, Never>?
+    private var syncTask: Task<Void, Never>?
+    private var periodicSyncTimer: Timer?
+
+    private let isoFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    init(queueStore: SyncQueueStore) {
+        self.queueStore = queueStore
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 120
+        config.waitsForConnectivity = false
+        self.session = URLSession(configuration: config)
+
+        self.configuredHost = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
+        let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
+        self.configuredPort = savedPort > 0 ? savedPort : URLSchemeParser.defaultPort
+        self.configuredToken = UserDefaults.standard.string(forKey: Self.tokenKey) ?? ""
+        self.configuredName = UserDefaults.standard.string(forKey: Self.nameKey) ?? ""
+
+        super.init()
+
+        reloadQueueState()
+        startBonjourBrowsing()
+        startPeriodicSyncLoop()
+
+        if !configuredHost.isEmpty {
+            Task {
+                await checkHealthAndSyncIfReady()
+            }
+        }
+    }
+
+    deinit {
+        browser?.cancel()
+        periodicSyncTimer?.invalidate()
+        for connection in activeResolutions.values {
+            connection.cancel()
+        }
+    }
+
+    // MARK: - Queue Refresh & Enqueue Helpers
+
+    func reloadQueueState() {
+        let snap = queueStore.currentSnapshot()
+        recentAudioChunks = snap.audioChunks.sorted { $0.recordedAt > $1.recordedAt }
+        recentClips = snap.clips.sorted { $0.clippedAt > $1.clippedAt }
+        pendingAudioCount = snap.audioChunks.filter { $0.status != .uploaded }.count
+        pendingClipCount = snap.clips.filter { $0.status != .uploaded }.count
+        pendingHighlightCount = snap.highlights.filter { $0.status != .uploaded }.count
+    }
+
+    func enqueueClip(url: String, sourceApp: String, note: String) {
+        let item = ClipQueueItem(
+            url: url,
+            sourceApp: sourceApp,
+            note: note,
+            clippedAt: Date()
+        )
+        do {
+            try queueStore.enqueueClip(item)
+            reloadQueueState()
+            triggerSync()
+        } catch {
+            lastSyncMessage = "加入视频链接队列失败：\(error.localizedDescription)"
+        }
+    }
+
+    func enqueueHighlight(note: String) {
+        let item = HighlightQueueItem(timestamp: Date(), note: note)
+        do {
+            try queueStore.enqueueHighlight(item)
+            reloadQueueState()
+            triggerSync()
+        } catch {
+            lastSyncMessage = "记录高光打标失败：\(error.localizedDescription)"
+        }
+    }
+
+    func removeAudioChunk(_ chunkId: UUID) {
+        try? queueStore.removeAudio(chunkId: chunkId)
+        reloadQueueState()
+    }
+
+    func removeClip(_ clipId: UUID) {
+        try? queueStore.removeClip(clipId: clipId)
+        reloadQueueState()
+    }
+
+    func pruneUploadedHistory() {
+        _ = try? queueStore.pruneUploadedAndOrphanFiles()
+        reloadQueueState()
+    }
+
+    // MARK: - Pairing & Configuration
+
+    func applyPairing(_ payload: PairURLPayload) {
+        configuredHost = payload.host
+        configuredPort = payload.port
+        configuredToken = payload.token
+        configuredName = payload.name
+        Task {
+            await checkHealthAndSyncIfReady()
+        }
+    }
+
+    func updateManualEndpoint(host: String, port: Int, token: String, name: String) {
+        configuredHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        configuredPort = (1...65_535).contains(port) ? port : URLSchemeParser.defaultPort
+        configuredToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        configuredName = trimmedName.isEmpty ? configuredHost : trimmedName
+        Task {
+            await checkHealthAndSyncIfReady()
+        }
+    }
+
+    func selectDiscoveredService(_ service: DiscoveredMacService) {
+        Task {
+            connectionState = .connecting
+            if let resolved = await resolveEndpoint(service) {
+                configuredHost = resolved.host
+                configuredPort = resolved.port
+                configuredName = service.displayName
+                await checkHealthAndSyncIfReady()
+            } else {
+                connectionState = .offline(
+                    macName: service.displayName,
+                    host: service.serviceName,
+                    port: URLSchemeParser.defaultPort,
+                    reason: "无法解析局域网地址"
+                )
+            }
+        }
+    }
+
+    // MARK: - Bonjour Discovery
+
+    func startBonjourBrowsing() {
+        browser?.cancel()
+        discoveredServices.removeAll()
+
+        if configuredHost.isEmpty {
+            connectionState = .discovering
+        }
+
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(
+            type: "_echobean._tcp",
+            domain: "local."
+        )
+        let newBrowser = NWBrowser(for: descriptor, using: params)
+
+        newBrowser.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .failed(let error) = state, self.configuredHost.isEmpty {
+                    self.lastSyncMessage = "Bonjour 扫描中断：\(error.localizedDescription)"
+                }
+            }
+        }
+
+        newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
+            Task { @MainActor [weak self] in
+                self?.handleBrowseResults(results)
+            }
+        }
+
+        newBrowser.start(queue: .main)
+        self.browser = newBrowser
+    }
+
+    private func handleBrowseResults(_ results: Set<NWBrowser.Result>) {
+        var services: [DiscoveredMacService] = []
+        for result in results {
+            guard case .service(let name, _, _, _) = result.endpoint else { continue }
+            var displayName = name
+            var tokenRequired = false
+
+            if case .bonjour(let txtRecord) = result.metadata {
+                if case .string(let txtName) = txtRecord.getEntry(for: "name"), !txtName.isEmpty {
+                    displayName = txtName
+                }
+                if case .string(let tokenFlag) = txtRecord.getEntry(for: "token_required") {
+                    tokenRequired = (tokenFlag == "1" || tokenFlag.lowercased() == "true")
+                }
+            }
+
+            let id = "\(name)|\(displayName)"
+            let existing = discoveredServices.first(where: { $0.id == id })
+            services.append(DiscoveredMacService(
+                id: id,
+                serviceName: name,
+                displayName: displayName,
+                endpoint: result.endpoint,
+                tokenRequired: tokenRequired,
+                resolvedHost: existing?.resolvedHost,
+                resolvedPort: existing?.resolvedPort
+            ))
+        }
+
+        discoveredServices = services.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+
+        // If user hasn't manually paired yet and a token-free local Mac appears, auto-connect to it.
+        if configuredHost.isEmpty, let autoTarget = discoveredServices.first(where: { !$0.tokenRequired }) {
+            selectDiscoveredService(autoTarget)
+        }
+    }
+
+    private func resolveEndpoint(_ service: DiscoveredMacService) async -> (host: String, port: Int)? {
+        if let host = service.resolvedHost, let port = service.resolvedPort {
+            return (host, port)
+        }
+
+        if let resolved = await resolveViaNWConnection(service) {
+            updateResolvedService(id: service.id, host: resolved.host, port: resolved.port)
+            return resolved
+        }
+
+        if let fallback = await resolveViaNetService(serviceName: service.serviceName) {
+            updateResolvedService(id: service.id, host: fallback.host, port: fallback.port)
+            return fallback
+        }
+
+        return nil
+    }
+
+    private func updateResolvedService(id: String, host: String, port: Int) {
+        if let idx = discoveredServices.firstIndex(where: { $0.id == id }) {
+            discoveredServices[idx].resolvedHost = host
+            discoveredServices[idx].resolvedPort = port
+        }
+    }
+
+    private func resolveViaNWConnection(_ service: DiscoveredMacService) async -> (host: String, port: Int)? {
+        await withCheckedContinuation { continuation in
+            let connection = NWConnection(to: service.endpoint, using: .tcp)
+            let key = service.id
+            var finished = false
+
+            let finish: ((host: String, port: Int)?) -> Void = { result in
+                guard !finished else { return }
+                finished = true
+                connection.cancel()
+                Task { @MainActor [weak self] in
+                    self?.activeResolutions.removeValue(forKey: key)
+                }
+                continuation.resume(returning: result)
+            }
+
+            activeResolutions[key] = connection
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if case .hostPort(let host, let port) = connection.currentPath?.remoteEndpoint {
+                        let rawHost = Self.cleanHostString(host)
+                        finish((rawHost, Int(port.rawValue)))
+                    } else {
+                        finish(nil)
+                    }
+                case .failed, .cancelled:
+                    finish(nil)
+                default:
+                    break
+                }
+            }
+            connection.start(queue: .global(qos: .userInitiated))
+
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3.0) {
+                finish(nil)
+            }
+        }
+    }
+
+    private func resolveViaNetService(serviceName: String) async -> (host: String, port: Int)? {
+        await withCheckedContinuation { continuation in
+            netServiceResolver?.stop()
+            let resolver = NetService(domain: "local.", type: "_echobean._tcp.", name: serviceName)
+            resolver.delegate = self
+            self.netServiceResolver = resolver
+            self.netServiceContinuation = continuation
+            resolver.resolve(withTimeout: 3.0)
+        }
+    }
+
+    private nonisolated static func cleanHostString(_ host: NWEndpoint.Host) -> String {
+        switch host {
+        case .ipv4(let addr):
+            return "\(addr)".split(separator: "%").first.map(String.init) ?? "\(addr)"
+        case .ipv6(let addr):
+            let raw = "\(addr)".split(separator: "%").first.map(String.init) ?? "\(addr)"
+            return "[\(raw)]"
+        case .name(let name, _):
+            return name
+        @unknown default:
+            return "\(host)"
+        }
+    }
+
+    // MARK: - Health & Sync Engine
+
+    func triggerSync() {
+        guard syncTask == nil else { return }
+        syncTask = Task {
+            await checkHealthAndSyncIfReady()
+            syncTask = nil
+        }
+    }
+
+    @discardableResult
+    func checkHealthAndSyncIfReady() async -> Bool {
+        guard !configuredHost.isEmpty else {
+            connectionState = discoveredServices.isEmpty ? .unconfigured : .discovering
+            return false
+        }
+
+        let displayName = configuredName.isEmpty ? configuredHost : configuredName
+        if !connectionState.isConnected {
+            connectionState = .connecting
+        }
+
+        guard let healthURL = buildURL(path: "/api/health") else {
+            connectionState = .offline(macName: displayName, host: configuredHost, port: configuredPort, reason: "无效主机地址")
+            return false
+        }
+
+        var request = URLRequest(url: healthURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 5
+        applyAuthHeader(&request)
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                connectionState = .offline(macName: displayName, host: configuredHost, port: configuredPort, reason: "无 HTTP 响应")
+                return false
+            }
+            guard httpResponse.statusCode == 200 else {
+                let reason = httpResponse.statusCode == 401 ? "配对 Token 无效" : "HTTP \(httpResponse.statusCode)"
+                connectionState = .offline(macName: displayName, host: configuredHost, port: configuredPort, reason: reason)
+                return false
+            }
+
+            let decoded = try? JSONDecoder().decode(ServerHealthInfo.self, from: data)
+            serverHealth = decoded
+            let resolvedMacName = decoded?.hostname ?? displayName
+            configuredName = resolvedMacName
+            connectionState = .connected(macName: resolvedMacName, host: configuredHost, port: configuredPort)
+
+            await syncPendingQueue()
+            return true
+        } catch {
+            connectionState = .offline(
+                macName: displayName,
+                host: configuredHost,
+                port: configuredPort,
+                reason: error.localizedDescription
+            )
+            return false
+        }
+    }
+
+    func syncPendingQueue() async {
+        guard connectionState.isConnected, !isSyncing else { return }
+        isSyncing = true
+        defer {
+            isSyncing = false
+            reloadQueueState()
+        }
+
+        let pendingChunks = queueStore.pendingAudioChunks()
+        for chunk in pendingChunks {
+            await uploadAudioChunk(chunk)
+        }
+
+        let pendingClips = queueStore.pendingClips()
+        for clip in pendingClips {
+            await uploadClip(clip)
+        }
+
+        let pendingHighlights = queueStore.pendingHighlights()
+        for highlight in pendingHighlights {
+            await uploadHighlight(highlight)
+        }
+    }
+
+    private func uploadAudioChunk(_ chunk: ChunkQueueItem) async {
+        guard let url = buildURL(path: "/api/audio/upload") else { return }
+        let fileURL = chunk.fileURL(in: queueStore.audioDirectoryURL)
+        guard FileManager.default.fileExists(atPath: fileURL.path),
+              let audioData = try? Data(contentsOf: fileURL) else {
+            // If file vanished from sandbox, do not loop forever.
+            try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "本地音频文件不存在")
+            return
+        }
+
+        try? queueStore.markAudioUploading(chunkId: chunk.chunkId)
+
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
+
+        let fields: [(String, String)] = [
+            ("chunk_id", chunk.chunkId.uuidString),
+            ("recorded_at", isoFormatter.string(from: chunk.recordedAt)),
+            ("duration_sec", String(format: "%.2f", chunk.durationSec)),
+            ("saved_silence_sec", String(format: "%.2f", chunk.savedSilenceSec)),
+            ("is_highlight", chunk.isHighlight ? "true" : "false"),
+            ("highlight_note", chunk.highlightNote),
+            ("device_name", chunk.deviceName)
+        ]
+
+        var body = Data()
+        for (name, value) in fields {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(chunk.fileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: audio/mp4\r\n\r\n".data(using: .utf8)!)
+        body.append(audioData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        request.httpBody = body
+
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "无效响应")
+                return
+            }
+            if httpResponse.statusCode == 200 {
+                // Only delete local .m4a file after confirmed HTTP 200.
+                try? queueStore.markAudioUploaded(chunkId: chunk.chunkId)
+                lastSyncMessage = "已同步语音切片（\(String(format: "%.1f", chunk.durationSec))s）"
+            } else {
+                try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "HTTP \(httpResponse.statusCode)")
+            }
+        } catch {
+            try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: error.localizedDescription)
+        }
+    }
+
+    private func uploadClip(_ clip: ClipQueueItem) async {
+        guard let url = buildURL(path: "/api/clip") else { return }
+        try? queueStore.markClipUploading(clipId: clip.clipId)
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
+
+        let payload: [String: Any] = [
+            "url": clip.url,
+            "source_app": clip.sourceApp,
+            "note": clip.note,
+            "clipped_at": isoFormatter.string(from: clip.clippedAt),
+            "sync": false
+        ]
+
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            try? queueStore.markClipFailed(clipId: clip.clipId, error: "JSON 编码失败")
+            return
+        }
+        request.httpBody = body
+
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                try? queueStore.markClipFailed(clipId: clip.clipId, error: "无效响应")
+                return
+            }
+            if httpResponse.statusCode == 200 {
+                try? queueStore.markClipUploaded(clipId: clip.clipId)
+                lastSyncMessage = "已同步视频链接（\(clip.sourceApp)）"
+            } else {
+                try? queueStore.markClipFailed(clipId: clip.clipId, error: "HTTP \(httpResponse.statusCode)")
+            }
+        } catch {
+            try? queueStore.markClipFailed(clipId: clip.clipId, error: error.localizedDescription)
+        }
+    }
+
+    private func uploadHighlight(_ highlight: HighlightQueueItem) async {
+        guard let url = buildURL(path: "/api/highlight") else { return }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
+
+        let payload: [String: Any] = [
+            "timestamp": isoFormatter.string(from: highlight.timestamp),
+            "note": highlight.note
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        request.httpBody = body
+
+        do {
+            let (_, response) = try await session.data(for: request)
+            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
+                try? queueStore.markHighlightUploaded(id: highlight.id)
+                lastSyncMessage = "已同步高光标记"
+            } else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                try? queueStore.markHighlightFailed(id: highlight.id, error: "HTTP \(code)")
+            }
+        } catch {
+            try? queueStore.markHighlightFailed(id: highlight.id, error: error.localizedDescription)
+        }
+    }
+
+    private func buildURL(path: String) -> URL? {
+        guard !configuredHost.isEmpty else { return nil }
+        return URL(string: "http://\(configuredHost):\(configuredPort)\(path)")
+    }
+
+    private func applyAuthHeader(_ request: inout URLRequest) {
+        if !configuredToken.isEmpty {
+            request.setValue(configuredToken, forHTTPHeaderField: "X-EchoBean-Token")
+        }
+    }
+
+    private func startPeriodicSyncLoop() {
+        periodicSyncTimer?.invalidate()
+        periodicSyncTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.configuredHost.isEmpty && (self.totalPendingCount > 0 || !self.connectionState.isConnected) {
+                    await self.checkHealthAndSyncIfReady()
+                }
+            }
+        }
+    }
+}
+
+// MARK: - NetServiceDelegate Fallback
+
+extension BonjourSyncManager: NetServiceDelegate {
+    nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
+        let hostName = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let port = sender.port
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let hostName, !hostName.isEmpty, port > 0 {
+                self.netServiceContinuation?.resume(returning: (hostName, port))
+            } else {
+                self.netServiceContinuation?.resume(returning: nil)
+            }
+            self.netServiceContinuation = nil
+            self.netServiceResolver = nil
+        }
+    }
+
+    nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        Task { @MainActor [weak self] in
+            self?.netServiceContinuation?.resume(returning: nil)
+            self?.netServiceContinuation = nil
+            self?.netServiceResolver = nil
+        }
+    }
+}
