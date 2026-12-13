@@ -27,7 +27,7 @@ final class EchoBeanAPIClient: Sendable {
     init(port: Int = 8765) {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForResource = 240
         self.session = URLSession(configuration: config)
         self.baseURL = URL(string: "http://127.0.0.1:\(port)")!
     }
@@ -103,7 +103,7 @@ final class EchoBeanAPIClient: Sendable {
 
     func syncGDriveNow(date: String? = nil, mode: String? = nil, token: String = "") async throws -> GDriveSyncResponse {
         let payload = GDriveSyncRequest(date: date, mode: mode)
-        return try await request(path: "/api/gdrive/sync", method: "POST", token: token, body: payload, timeout: 60)
+        return try await request(path: "/api/gdrive/sync", method: "POST", token: token, body: payload, timeout: 180)
     }
 
     func exportNotebookLM(date: String, days: Int = 7, token: String = "") async throws -> NotebookLMExportResponse {

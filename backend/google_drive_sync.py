@@ -287,11 +287,11 @@ def _sync_rclone(
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=90,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            errors.append(f"rclone copy {subdir} timed out after 30s")
+            errors.append(f"rclone copy {subdir} timed out after 90s")
             continue
         except OSError as exc:
             errors.append(f"rclone copy {subdir} failed: {exc}")
