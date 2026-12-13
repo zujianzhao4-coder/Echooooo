@@ -228,7 +228,10 @@ def test_real_chinese_audio_upload_asr_idempotency_and_exports(isolated_env: dic
         assert "产品评审重点" in daily_text
         assert "记得跟进录音豆真机配对" in daily_text
 
-        # Mirrored into sync_dirs
+        # Mirrored into sync_dirs & Obsidian Sources/
+        obsidian_source = isolated_env["obsidian"] / "Sources" / f"{test_date}_Sources.md"
+        assert obsidian_source.is_file()
+        assert "[[Daily/2026-12-12|2026-12-12 日报]]" in obsidian_source.read_text(encoding="utf-8")
         mirrored_daily = isolated_env["sync"] / "EchoBean" / "Daily" / f"{test_date}.md"
         assert mirrored_daily.is_file()
 

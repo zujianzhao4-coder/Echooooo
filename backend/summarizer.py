@@ -235,11 +235,11 @@ def _call_dsh_headless(prompt: str) -> str:
     if not dsh_bin:
         raise FileNotFoundError("dsh CLI not found")
     proc = subprocess.run(
-        [dsh_bin, "headless", "--permission-mode", "read-only", "-"],
-        input=prompt,
+        [dsh_bin, "headless", "--permission-mode", "read-only", prompt],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=45,
+        timeout=25,
         check=False,
     )
     if proc.returncode != 0:
