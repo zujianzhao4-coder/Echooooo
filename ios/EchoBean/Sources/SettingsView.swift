@@ -117,7 +117,7 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }
-                        Slider(value: $recorder.vadThresholdDBFS, in: -55 ... -20, step: 1)
+                        Slider(value: $recorder.vadThresholdDBFS, in: -60 ... -20, step: 1)
                             .tint(EchoBeanTheme.teal)
                     }
 
@@ -147,7 +147,7 @@ struct SettingsView: View {
                 } header: {
                     Text("VAD 语音检测与音质")
                 } footer: {
-                    Text("默认 -38 dBFS 可有效过滤室内底噪；内置 0.4s 句首预录缓存防吞字，且仅提交 ≥0.6s 的有效人声切片（16kHz · 48kbps AAC）。")
+                    Text("默认 -48 dBFS 适配手持/桌面自然说话（已启用硬件 AGC）；后台自动过滤无效静音，而手动「切一片送转」与「结束本场」会强制保留 ≥0.4s 录音并送转（16kHz · 48kbps AAC）。")
                 }
 
                 Section {

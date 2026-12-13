@@ -55,6 +55,28 @@ public struct ExtractedClipLink: Equatable, Sendable {
     }
 }
 
+/// Structured share-copy payload extracted from Douyin / Xiaohongshu / Bilibili / YouTube copy-paste text.
+public struct ShareTextPayload: Equatable, Sendable {
+    public let url: String
+    public let sourceApp: String
+    public let captionTitle: String
+    public let author: String
+
+    public init(url: String, sourceApp: String, captionTitle: String = "", author: String = "") {
+        self.url = url
+        self.sourceApp = sourceApp
+        self.captionTitle = captionTitle
+        self.author = author
+    }
+
+    public var formattedNote: String {
+        if !author.isEmpty && !captionTitle.isEmpty {
+            return "\(author)：\(captionTitle)"
+        }
+        return captionTitle.isEmpty ? author : captionTitle
+    }
+}
+
 public enum URLParseError: Error, Equatable, LocalizedError {
     case invalidURL
     case unsupportedScheme(String)
@@ -160,6 +182,12 @@ public enum URLSchemeParser {
     /// Extracts the first `http://` or `https://` URL from mixed share text (e.g., Douyin / Xiaohongshu copy text)
     /// and classifies its platform (`douyin`, `youtube`, `bilibili`, `xiaohongshu`, or `web`).
     public static func extractVideoLink(from text: String) -> ExtractedClipLink? {
+        guard let payload = extractSharePayload(from: text) else { return nil }
+        return ExtractedClipLink(url: payload.url, sourceApp: payload.sourceApp)
+    }
+
+    /// Extracts URL, platform, readable caption title, and optional author from arbitrary share copy-paste text.
+    public static func extractSharePayload(from text: String) -> ShareTextPayload? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -178,7 +206,111 @@ public enum URLSchemeParser {
             candidate.removeLast()
         }
         guard isValidWebURL(candidate) else { return nil }
-        return ExtractedClipLink(url: candidate, sourceApp: inferSourceApp(for: candidate))
+
+        let sourceApp = inferSourceApp(for: candidate)
+        let beforeURL = String(trimmed[..<matchRange.lowerBound])
+        let afterURL = String(trimmed[matchRange.upperBound...])
+        let (captionTitle, author) = extractTitleAndAuthor(
+            beforeURL: beforeURL,
+            afterURL: afterURL,
+            sourceApp: sourceApp
+        )
+
+        return ShareTextPayload(
+            url: candidate,
+            sourceApp: sourceApp,
+            captionTitle: captionTitle,
+            author: author
+        )
+    }
+
+    private static func extractTitleAndAuthor(
+        beforeURL: String,
+        afterURL: String,
+        sourceApp: String
+    ) -> (captionTitle: String, author: String) {
+        var combined = "\(beforeURL) \(afterURL)"
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        var author = ""
+
+        // Douyin author marker: 【某博主的作品】
+        if let authorMatch = firstCapture(
+            pattern: #"【([^】]{1,40}?)的作品】"#,
+            in: combined
+        ) {
+            author = authorMatch.trimmingCharacters(in: .whitespacesAndNewlines)
+            combined = replacingRegex(#"【[^】]{1,40}?的作品】"#, in: combined, with: " ")
+        }
+
+        // Bilibili / general UP主 or 作者 marker
+        if author.isEmpty, let upMatch = firstCapture(
+            pattern: #"(?:UP主|作者)\s*[:：]\s*([^\s,，。！!；;]+)"#,
+            in: combined
+        ) {
+            author = upMatch.trimmingCharacters(in: .whitespacesAndNewlines)
+            combined = replacingRegex(#"(?:UP主|作者)\s*[:：]\s*[^\s,，。！!；;]+"#, in: combined, with: " ")
+        }
+
+        // Xiaohongshu author marker: "<Author> 发布了一篇小红书笔记"
+        if author.isEmpty, sourceApp == "xiaohongshu",
+           let xhsAuthor = firstCapture(
+               pattern: #"^\s*([^\s,，。！!]{1,30}?)\s*发布了一篇小红书笔记"#,
+               in: combined
+           ) {
+            author = xhsAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
+            combined = replacingRegex(#"发布了一篇小红书笔记[，,\s]*(?:快来看吧[！!]*)?"#, in: combined, with: " ")
+            combined = replacingRegex("^\(NSRegularExpression.escapedPattern(for: author))", in: combined, with: " ")
+        }
+
+        // Strip common platform share boilerplate
+        let cleanupPatterns = [
+            #"^\s*\d+(?:\.\d+)?\s*(?:[A-Za-z0-9@._/:+-]{3,24}\s+\d{2}/\d{2}\s+[A-Za-z:/]{2,10}\s+)?"#,
+            #"复制打开抖音[，,\s]*(?:看看)?\s*"#,
+            #"复制此链接[，,\s]*打开(?:Dou|抖)音.*$"#,
+            #"^\s*(?:\d+\s*)?小红书App[，,\s]*"#,
+            #"复制本条信息[，,\s]*打开【?小红书】?.*$"#,
+            #"打开【?小红书】?App查看精彩内容[！!]*"#,
+            #"[，,\s]*快来看看[！!]*$"#
+        ]
+        for pattern in cleanupPatterns {
+            combined = replacingRegex(pattern, in: combined, with: " ")
+        }
+
+        // Collapse whitespace and trim surrounding boilerplate punctuation.
+        var cleaned = replacingRegex(#"\s+"#, in: combined, with: " ")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，;；。.!！")))
+
+        if cleaned.hasPrefix("【") && cleaned.hasSuffix("】") && cleaned.count >= 2 {
+            let inner = String(cleaned.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.contains("】") {
+                cleaned = inner
+            }
+        }
+
+        if cleaned.count > 200 {
+            cleaned = String(cleaned.prefix(200)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return (cleaned, author)
+    }
+
+    private static func firstCapture(pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range),
+              match.numberOfRanges > 1,
+              let captureRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[captureRange])
+    }
+
+    private static func replacingRegex(_ pattern: String, in text: String, with replacement: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return text
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
     }
 
     /// Infers `source_app` identifier matching backend expectations from URL host.

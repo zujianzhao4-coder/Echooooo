@@ -21,13 +21,13 @@ public struct VADConfig: Equatable, Codable, Sendable {
 
     public init(
         sampleRate: Double = 16_000,
-        rmsThresholdDBFS: Float = -38.0,
+        rmsThresholdDBFS: Float = -48.0,
         minZCR: Float = 0.015,
         maxZCR: Float = 0.50,
         hangoverDuration: TimeInterval = 2.5,
         maxChunkDuration: TimeInterval = 300.0,
-        minChunkDuration: TimeInterval = 0.6,
-        minVoicedFrames: Int = 1
+        minChunkDuration: TimeInterval = 0.4,
+        minVoicedFrames: Int = 2
     ) {
         self.sampleRate = max(8_000, sampleRate)
         self.rmsThresholdDBFS = rmsThresholdDBFS
