@@ -185,6 +185,9 @@ def task_to_api_dict(task: dict[str, Any]) -> dict[str, Any]:
         "has_audio": has_audio,
         "audio_url": f"/api/segments/{task['id']}/audio" if has_audio else None,
         "asr_engine": meta.get("asr_engine"),
+        "session_id": meta.get("session_id") or "",
+        "session_label": meta.get("session_label") or "",
+        "device_type": meta.get("device_type") or (task.get("device_name") or ""),
         "created_at": _normalize_local_iso(task.get("created_at")),
         "error": task["error"],
     }
@@ -255,6 +258,10 @@ def create_clip_task(
     source_app: str,
     note: str,
     clipped_at: str | None,
+    title: str = "",
+    author: str = "",
+    platform: str = "",
+    metadata_extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a queued video/web clip task."""
     init_db()
@@ -264,7 +271,12 @@ def create_clip_task(
         task_id = f"clip_{uuid.uuid4().hex[:12]}"
         clip_id = uuid.uuid4().hex[:12]
         now = now_iso()
-        meta = {"clip_id": clip_id, "note": note or ""}
+        meta: dict[str, Any] = {"clip_id": clip_id, "note": note or ""}
+        if metadata_extra:
+            meta.update({k: v for k, v in metadata_extra.items() if v is not None})
+        eff_title = (title or "").strip() or f"视频剪藏 {format_hhmm(ts)}"
+        eff_author = (author or "").strip() or None
+        eff_platform = (platform or "").strip() or source_app or "web"
         with _connect() as conn:
             conn.execute(
                 """
@@ -273,14 +285,15 @@ def create_clip_task(
                     author, platform, transcript, audio_path, duration_sec,
                     saved_silence_sec, is_highlight, highlight_note, device_name,
                     date_str, created_at, updated_at, metadata_json, error
-                ) VALUES (?, 'clip', 'queued', NULL, ?, ?, ?, NULL, ?, '', NULL, 0.0, 0.0, 0, ?, '', ?, ?, ?, ?, NULL)
+                ) VALUES (?, 'clip', 'queued', NULL, ?, ?, ?, ?, ?, '', NULL, 0.0, 0.0, 0, ?, '', ?, ?, ?, ?, NULL)
                 """,
                 (
                     task_id,
-                    f"视频剪藏 {format_hhmm(ts)}",
+                    eff_title,
                     url,
                     source_app or "",
-                    source_app or "web",
+                    eff_author,
+                    eff_platform,
                     note or "",
                     date_str,
                     ts,

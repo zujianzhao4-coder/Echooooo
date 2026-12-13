@@ -764,6 +764,7 @@ def transcribe_audio(
     cfg: EchoBeanConfig | None = None,
     duration_sec: float = 0.0,
     engine_override: str | None = None,
+    force_transcribe: bool = False,
 ) -> dict[str, Any]:
     """Run 3-layer anti-hallucination + voice enhancement + pluggable ASR provider."""
     cfg = cfg or load_config()
@@ -786,19 +787,20 @@ def transcribe_audio(
         if measured_duration <= 0:
             measured_duration = energy["duration_sec"] or probe_duration_sec(raw_wav)
 
-        # Step A: Pre-enhancement silence / energy gate
-        is_low_energy = (
-            energy["active_speech_sec"] < 0.55
-            or (energy["p95_frame_dbfs"] < -38.0 and energy["peak_amp"] < 0.012)
-        )
-        if is_low_energy:
-            return {
-                "text": "",
-                "engine": engine,
-                "model": selected_model,
-                "duration_sec": round(float(measured_duration or 0.0), 2),
-                "skipped_reason": "low_energy_silence",
-            }
+        # Step A: Pre-enhancement silence / energy gate (bypassed for manual/forced retranscribe)
+        if not force_transcribe:
+            is_low_energy = (
+                energy["active_speech_sec"] < 0.55
+                or (energy["p95_frame_dbfs"] < -38.0 and energy["peak_amp"] < 0.012)
+            )
+            if is_low_energy:
+                return {
+                    "text": "",
+                    "engine": engine,
+                    "model": selected_model,
+                    "duration_sec": round(float(measured_duration or 0.0), 2),
+                    "skipped_reason": "low_energy_silence",
+                }
 
         # Step B: Voice enhancement before ASR
         enhanced_wav = Path(tmpdir) / "enhanced_16k.wav"
