@@ -172,10 +172,22 @@ final class BackendProcessManager: ObservableObject {
         await probeEchoBeanHealth(at: port)
     }
 
+    private var preferredPort: Int {
+        if let envPort = Int(ProcessInfo.processInfo.environment["ECHOBEAN_PORT"] ?? ""), envPort > 0 {
+            return envPort
+        }
+        return 8765
+    }
+
     private func canBindPort(_ candidatePort: Int) -> Bool {
+        if isPortActivelyListening(candidatePort) {
+            return false
+        }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
+        var yes: Int32 = 1
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
@@ -197,20 +209,16 @@ final class BackendProcessManager: ObservableObject {
     }
 
     func ensureStartedOnLaunch() async {
-        // Prefer configured/default port if EchoBean is already running there; otherwise scan 8765..8775
-        let basePort = Int(ProcessInfo.processInfo.environment["ECHOBEAN_PORT"] ?? "") ?? 8765
-        let scanOrder = Array(Set([port, basePort] + Array(8765...8775))).sorted()
-        for candidate in scanOrder {
-            if await probeEchoBeanHealth(at: candidate) {
-                setActivePort(candidate)
-                if childProcess?.isRunning == true {
-                    runState = .runningManaged
-                } else {
-                    runState = .runningExternal
-                    appendLog(stream: "SYS", text: "检测到本地 127.0.0.1:\(candidate) 已有 EchoBean 后端运行，已自动连接。")
-                }
-                return
+        let fixedPort = preferredPort
+        if await probeEchoBeanHealth(at: fixedPort) {
+            setActivePort(fixedPort)
+            if childProcess?.isRunning == true {
+                runState = .runningManaged
+            } else {
+                runState = .runningExternal
+                appendLog(stream: "SYS", text: "检测到本地 127.0.0.1:\(fixedPort) 已有 EchoBean 后端运行，已自动连接。")
             }
+            return
         }
         await startBackend()
     }
@@ -220,22 +228,31 @@ final class BackendProcessManager: ObservableObject {
             runState = .runningManaged
             return
         }
-        if await probeHealthOnce() {
+
+        let fixedPort = preferredPort
+        if await probeEchoBeanHealth(at: fixedPort) {
+            setActivePort(fixedPort)
             runState = .runningExternal
-            appendLog(stream: "SYS", text: "端口 \(port) 已有 EchoBean 后端服务在运行。")
+            appendLog(stream: "SYS", text: "端口 \(fixedPort) 已有 EchoBean 后端服务在运行，已自动连接。")
             return
         }
 
-        // If configured port is occupied by another app (e.g., robotera-mujoco-console), pick next free port
-        if !canBindPort(port) {
-            let candidates = Array(8765...8785)
-            if let freePort = candidates.first(where: { canBindPort($0) }) {
-                appendLog(stream: "SYS", text: "端口 \(port) 已被其他进程占用，自动切换至空闲端口 \(freePort)。")
-                setActivePort(freePort)
+        refreshResolvedRepoPath()
+
+        // Clean up any stale leftover EchoBean `python -m backend` processes squatting on 8765..8775
+        await cleanupStaleEchoBeanProcesses(ports: 8765...8775)
+
+        // Re-check fixed port; only fall back to 8766...8785 if held by an unrelated third-party app
+        var targetPort = fixedPort
+        if !canBindPort(fixedPort) {
+            let fallbackCandidates = Array(8766...8785).filter { $0 != fixedPort }
+            if let freePort = fallbackCandidates.first(where: { canBindPort($0) }) {
+                appendLog(stream: "SYS", text: "端口 \(fixedPort) 已被其他第三方进程占用，自动切换至空闲端口 \(freePort)。")
+                targetPort = freePort
             }
         }
+        setActivePort(targetPort)
 
-        refreshResolvedRepoPath()
         guard let repoRoot = resolvedRepoPath else {
             let msg = "未找到 EchoBean backend 目录，请在「设置」中选择仓库路径"
             runState = .error(msg)
@@ -390,6 +407,135 @@ final class BackendProcessManager: ObservableObject {
 
     func clearLogs() {
         logs.removeAll()
+    }
+
+    // MARK: - Stale EchoBean Process Inspection & Cleanup
+
+    private func isPortActivelyListening(_ candidatePort: Int) -> Bool {
+        !listeningPIDs(portSpec: "\(candidatePort)").isEmpty
+    }
+
+    private func cleanupStaleEchoBeanProcesses(ports: ClosedRange<Int>) async {
+        let portSpec = "\(ports.lowerBound)-\(ports.upperBound)"
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let knownRepo = resolvedRepoPath?.lowercased()
+
+        let candidates: [(pid: pid_t, cmd: String, cwd: String)] = await Task.detached(priority: .utility) {
+            let pids = Self.queryListeningPIDs(portSpec: portSpec)
+            var matched: [(pid_t, String, String)] = []
+            for pid in pids where pid > 0 && pid != currentPID {
+                let cmd = Self.queryProcessCommand(pid: pid)
+                let cwd = Self.queryProcessCwd(pid: pid)
+                if Self.isStaleEchoBeanProcess(command: cmd, cwd: cwd, knownRepoLowercased: knownRepo) {
+                    matched.append((pid, cmd, cwd))
+                }
+            }
+            return matched
+        }.value
+
+        guard !candidates.isEmpty else { return }
+
+        for item in candidates {
+            appendLog(stream: "SYS", text: "清理残留 EchoBean 后端进程 PID \(item.pid) (cwd: \(item.cwd.isEmpty ? "unknown" : item.cwd))")
+            Darwin.kill(item.pid, SIGTERM)
+        }
+
+        // Wait briefly for clean SIGTERM exit and port release
+        let pidsToWait = candidates.map(\.pid)
+        for _ in 0..<20 {
+            let anyAlive = pidsToWait.contains { Darwin.kill($0, 0) == 0 }
+            if !anyAlive { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        // Allow kernel socket teardown a short moment
+        try? await Task.sleep(nanoseconds: 100_000_000)
+    }
+
+    private func listeningPIDs(portSpec: String) -> [pid_t] {
+        Self.queryListeningPIDs(portSpec: portSpec)
+    }
+
+    nonisolated private static func resolveExecutable(_ candidates: [String]) -> String? {
+        let fm = FileManager.default
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    nonisolated private static func runUtilityOutput(executable: String, arguments: [String]) -> String {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return String(data: data, encoding: .utf8) ?? ""
+        } catch {
+            return ""
+        }
+    }
+
+    nonisolated private static func queryListeningPIDs(portSpec: String) -> [pid_t] {
+        guard let lsof = resolveExecutable(["/usr/sbin/lsof", "/usr/bin/lsof"]) else { return [] }
+        let out = runUtilityOutput(
+            executable: lsof,
+            arguments: ["-nP", "-iTCP:\(portSpec)", "-sTCP:LISTEN", "-t"]
+        )
+        var seen = Set<pid_t>()
+        var result: [pid_t] = []
+        for line in out.split(whereSeparator: \.isNewline) {
+            if let val = Int32(line.trimmingCharacters(in: .whitespaces)), val > 0, !seen.contains(val) {
+                seen.insert(val)
+                result.append(val)
+            }
+        }
+        return result
+    }
+
+    nonisolated private static func queryProcessCommand(pid: pid_t) -> String {
+        guard let ps = resolveExecutable(["/bin/ps", "/usr/bin/ps"]) else { return "" }
+        return runUtilityOutput(
+            executable: ps,
+            arguments: ["-p", "\(pid)", "-ww", "-o", "command="]
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated private static func queryProcessCwd(pid: pid_t) -> String {
+        guard let lsof = resolveExecutable(["/usr/sbin/lsof", "/usr/bin/lsof"]) else { return "" }
+        let out = runUtilityOutput(
+            executable: lsof,
+            arguments: ["-a", "-p", "\(pid)", "-d", "cwd", "-Fn"]
+        )
+        for line in out.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("n") {
+                return String(line.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return ""
+    }
+
+    nonisolated private static func isStaleEchoBeanProcess(
+        command: String,
+        cwd: String,
+        knownRepoLowercased: String?
+    ) -> Bool {
+        let trimmedCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCmd.isEmpty else { return false }
+
+        // Require `-m backend` as a distinct module invocation
+        let hasModuleBackend = trimmedCmd.range(
+            of: #"(?:^|\s)-m\s+backend(?:\s|$)"#,
+            options: .regularExpression
+        ) != nil
+        guard hasModuleBackend else { return false }
+
+        let lowerCmd = trimmedCmd.lowercased()
+        let lowerCwd = cwd.lowercased()
+        let matchesEchoBeanPath = lowerCwd.contains("echo-bean") || lowerCmd.contains("echo-bean")
+        let matchesKnownRepo = knownRepoLowercased.map { !$0.isEmpty && (lowerCwd == $0 || lowerCmd.contains($0)) } ?? false
+        return matchesEchoBeanPath || matchesKnownRepo
     }
 
     // MARK: - Private Pipe Helpers
