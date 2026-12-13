@@ -1,0 +1,607 @@
+import EchoBeanCore
+import SwiftUI
+
+/// Tab 2 ("记录"): Apple Notes-clean searchable, filterable, date-grouped timeline of recordings & clips.
+struct RecordsHistoryView: View {
+    enum FilterKind: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case audio = "录音"
+        case clips = "视频剪藏"
+
+        var id: String { rawValue }
+    }
+
+    enum DateBucket: String, CaseIterable, Identifiable {
+        case today = "今天"
+        case yesterday = "昨天"
+        case earlier = "更早"
+
+        var id: String { rawValue }
+    }
+
+    @ObservedObject var syncManager: BonjourSyncManager
+    @ObservedObject var playbackController: AudioPlaybackController
+    let onGoToRecordTab: () -> Void
+    let onShowToast: (String) -> Void
+
+    @State private var searchText = ""
+    @State private var selectedFilter: FilterKind = .all
+    @State private var showSummaryExpanded = false
+
+    private var allEntries: [RecordEntry] {
+        let localAudio = syncManager.recentAudioChunks
+            .filter { $0.status != .uploaded }
+            .map { RecordEntry.localAudio($0) }
+
+        let localClips = syncManager.recentClips
+            .filter { $0.status != .uploaded }
+            .map { RecordEntry.localClip($0) }
+
+        let remoteSource = syncManager.remoteHistoryTasks.isEmpty
+            ? syncManager.remoteTasks
+            : syncManager.remoteHistoryTasks
+        let remoteItems = remoteSource.map { RecordEntry.remote($0) }
+
+        return (localAudio + localClips + remoteItems).sorted { $0.date > $1.date }
+    }
+
+    private var filteredEntries: [RecordEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        return allEntries.filter { entry in
+            switch selectedFilter {
+            case .all:
+                break
+            case .audio:
+                if !entry.isAudio { return false }
+            case .clips:
+                if !entry.isClip { return false }
+            }
+
+            if query.isEmpty { return true }
+            return searchableText(for: entry).contains(query)
+        }
+    }
+
+    private var groupedEntries: [(bucket: DateBucket, items: [RecordEntry])] {
+        let calendar = Calendar.current
+        var todayItems: [RecordEntry] = []
+        var yesterdayItems: [RecordEntry] = []
+        var earlierItems: [RecordEntry] = []
+
+        for item in filteredEntries {
+            if calendar.isDateInToday(item.date) {
+                todayItems.append(item)
+            } else if calendar.isDateInYesterday(item.date) {
+                yesterdayItems.append(item)
+            } else {
+                earlierItems.append(item)
+            }
+        }
+
+        var sections: [(bucket: DateBucket, items: [RecordEntry])] = []
+        if !todayItems.isEmpty { sections.append((.today, todayItems)) }
+        if !yesterdayItems.isEmpty { sections.append((.yesterday, yesterdayItems)) }
+        if !earlierItems.isEmpty { sections.append((.earlier, earlierItems)) }
+        return sections
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    searchBar
+                    filterPillsRow
+
+                    if allEntries.isEmpty {
+                        OnboardingCardView(onStartRecordingCTA: onGoToRecordTab)
+                            .padding(.top, 6)
+                    } else {
+                        if selectedFilter == .all && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            dailySummarySection
+                        }
+
+                        if groupedEntries.isEmpty {
+                            noMatchCard
+                        } else {
+                            ForEach(groupedEntries, id: \.bucket.id) { section in
+                                dateSectionView(bucket: section.bucket, items: section.items)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+            }
+            .background(EchoBeanTheme.canvasBackground.ignoresSafeArea())
+            .navigationTitle("记录")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                if syncManager.connectionState.isConnected {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            Task {
+                                await syncManager.fetchRemoteDailyAndTasks(includePastDays: true)
+                            }
+                        } label: {
+                            if syncManager.isFetchingDaily {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                        }
+                        .accessibilityLabel("刷新记录")
+                    }
+                }
+            }
+            .refreshable {
+                await syncManager.checkHealthAndSyncIfReady()
+                await syncManager.fetchRemoteDailyAndTasks(includePastDays: true)
+            }
+        }
+    }
+
+    // MARK: - Search & Filter Controls
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            TextField("搜索录音文字、视频标题或重点备注", text: $searchText)
+                .font(.subheadline)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private var filterPillsRow: some View {
+        HStack(spacing: 8) {
+            ForEach(FilterKind.allCases) { filter in
+                let isSelected = selectedFilter == filter
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        selectedFilter = filter
+                    }
+                } label: {
+                    Text(filter.rawValue)
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(
+                            isSelected ? EchoBeanTheme.teal : EchoBeanTheme.cardBackground,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                isSelected ? EchoBeanTheme.teal : EchoBeanTheme.cardBorder,
+                                lineWidth: 1
+                            )
+                        )
+                        .foregroundStyle(isSelected ? .white : .primary)
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+    }
+
+    // MARK: - Compact Daily Summary Banner
+
+    @ViewBuilder
+    private var dailySummarySection: some View {
+        let structured = syncManager.remoteSummaryStructured
+        let hasSummary = hasStructuredSummary(structured) || !syncManager.remoteSummaryMarkdown.isEmpty
+
+        if hasSummary || (syncManager.connectionState.isConnected && !syncManager.remoteTasks.isEmpty) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showSummaryExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "sparkles")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(EchoBeanTheme.teal)
+                            Text("今日要点与待办")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+
+                            if let todoCount = structured?.todos?.count, todoCount > 0 {
+                                Text("\(todoCount) 项待办")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(EchoBeanTheme.teal.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(EchoBeanTheme.teal)
+                            }
+
+                            Spacer()
+
+                            if hasSummary {
+                                Image(systemName: showSummaryExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if syncManager.connectionState.isConnected {
+                        Button {
+                            Task {
+                                await syncManager.requestRemoteSummarize()
+                                showSummaryExpanded = true
+                            }
+                        } label: {
+                            Group {
+                                if syncManager.isGeneratingSummary {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Text(hasSummary ? "刷新" : "生成要点")
+                                        .font(.caption.weight(.semibold))
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(EchoBeanTheme.teal.opacity(0.12), in: Capsule())
+                            .foregroundStyle(EchoBeanTheme.teal)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(syncManager.isGeneratingSummary)
+                    }
+                }
+
+                if showSummaryExpanded && hasSummary {
+                    if let structured, hasStructuredSummary(structured) {
+                        if let overview = structured.overview, !overview.isEmpty {
+                            Text(overview)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                                .lineSpacing(4)
+                        }
+
+                        if let points = structured.keyPoints, !points.isEmpty {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("核心要点")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(EchoBeanTheme.amber)
+                                ForEach(points, id: \.self) { point in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text("•")
+                                            .fontWeight(.bold)
+                                            .foregroundStyle(EchoBeanTheme.teal)
+                                        Text(point)
+                                            .font(.subheadline)
+                                            .lineSpacing(3)
+                                    }
+                                }
+                            }
+                        }
+
+                        if let todos = structured.todos, !todos.isEmpty {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("待办事项")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(EchoBeanTheme.teal)
+                                ForEach(todos) { todo in
+                                    HStack(alignment: .top, spacing: 7) {
+                                        Image(systemName: (todo.done ?? false) ? "checkmark.circle.fill" : "circle")
+                                            .font(.subheadline)
+                                            .foregroundStyle((todo.done ?? false) ? .green : .secondary)
+                                        Text(todo.text)
+                                            .font(.subheadline)
+                                    }
+                                }
+                            }
+                        }
+                    } else if !syncManager.remoteSummaryMarkdown.isEmpty {
+                        Text(syncManager.remoteSummaryMarkdown)
+                            .font(.subheadline)
+                            .lineSpacing(4)
+                    }
+                }
+            }
+            .padding(14)
+            .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+            )
+        }
+    }
+
+    // MARK: - Date Sections & Cards
+
+    private func dateSectionView(bucket: DateBucket, items: [RecordEntry]) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(bucket.rawValue)
+                .font(.footnote.weight(.bold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 4)
+                .padding(.top, 4)
+
+            ForEach(items) { entry in
+                NavigationLink {
+                    RecordDetailView(
+                        initialEntry: entry,
+                        syncManager: syncManager,
+                        playbackController: playbackController,
+                        onShowToast: onShowToast
+                    )
+                } label: {
+                    RecordRowCard(entry: entry)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var noMatchCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+            Text("没有找到匹配的记录")
+                .font(.subheadline.weight(.semibold))
+            Button("清除筛选") {
+                searchText = ""
+                selectedFilter = .all
+            }
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(EchoBeanTheme.subtleSurface, in: Capsule())
+            .foregroundStyle(EchoBeanTheme.teal)
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    // MARK: - Helpers
+
+    private func hasStructuredSummary(_ s: RemoteDailySummaryStructured?) -> Bool {
+        guard let s else { return false }
+        return !(s.overview ?? "").isEmpty
+            || !(s.keyPoints ?? []).isEmpty
+            || !(s.todos ?? []).isEmpty
+    }
+
+    private func searchableText(for entry: RecordEntry) -> String {
+        switch entry {
+        case .remote(let item):
+            return [
+                EchoBeanTheme.humanTitle(for: item),
+                item.transcript ?? "",
+                item.highlightNote ?? "",
+                item.author ?? "",
+                EchoBeanTheme.sourceDisplayName(item.platform ?? "")
+            ]
+            .joined(separator: " ")
+            .lowercased()
+
+        case .localAudio(let chunk):
+            return [
+                "录音",
+                EchoBeanTheme.formatLocalHHMM(chunk.recordedAt),
+                chunk.highlightNote
+            ]
+            .joined(separator: " ")
+            .lowercased()
+
+        case .localClip(let clip):
+            return [
+                EchoBeanTheme.sourceDisplayName(clip.sourceApp),
+                clip.note,
+                clip.url
+            ]
+            .joined(separator: " ")
+            .lowercased()
+        }
+    }
+}
+
+private struct RecordRowCard: View {
+    let entry: RecordEntry
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            leadingIcon
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(titleText)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    Text(statusInfo.label)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(statusInfo.color.opacity(0.14), in: Capsule())
+                        .foregroundStyle(statusInfo.color)
+                }
+
+                HStack(spacing: 6) {
+                    Text(EchoBeanTheme.formatLocalHHMM(entry.date))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                    if let metaPill = secondaryMetaText {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                        Text(metaPill)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if isHighlighted {
+                        Label("重点", systemImage: "star.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(EchoBeanTheme.amber)
+                    }
+                }
+
+                Text(previewText)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(3)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(14)
+        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private var leadingIcon: some View {
+        let (symbol, tint): (String, Color) = {
+            switch entry {
+            case .remote(let item):
+                switch item.kind.lowercased() {
+                case "clip":
+                    return (EchoBeanTheme.sourceSymbolName(item.platform ?? "web"), EchoBeanTheme.teal)
+                case "highlight":
+                    return ("star.fill", EchoBeanTheme.amber)
+                default:
+                    return ("waveform", EchoBeanTheme.teal)
+                }
+            case .localAudio:
+                return ("waveform", EchoBeanTheme.amber)
+            case .localClip(let clip):
+                return (EchoBeanTheme.sourceSymbolName(clip.sourceApp), EchoBeanTheme.teal)
+            }
+        }()
+
+        return Image(systemName: symbol)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(tint)
+            .frame(width: 36, height: 36)
+            .background(tint.opacity(0.12), in: Circle())
+    }
+
+    private var titleText: String {
+        switch entry {
+        case .remote(let item):
+            return EchoBeanTheme.humanTitle(for: item)
+        case .localAudio(let chunk):
+            return "录音 · \(EchoBeanTheme.formatLocalHHMM(chunk.recordedAt))"
+        case .localClip(let clip):
+            let note = clip.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !note.isEmpty { return note }
+            return "\(EchoBeanTheme.sourceDisplayName(clip.sourceApp))收藏 · \(EchoBeanTheme.formatLocalHHMM(clip.clippedAt))"
+        }
+    }
+
+    private var secondaryMetaText: String? {
+        switch entry {
+        case .remote(let item):
+            if item.kind.lowercased() == "clip" {
+                let platform = EchoBeanTheme.sourceDisplayName(item.platform ?? "web")
+                if let dur = item.durationSec, dur > 0 {
+                    return "\(platform) · \(EchoBeanTheme.formatChineseDuration(dur))"
+                }
+                return platform
+            }
+            if let dur = item.durationSec, dur > 0 {
+                return EchoBeanTheme.formatChineseDuration(dur)
+            }
+            return nil
+        case .localAudio(let chunk):
+            return EchoBeanTheme.formatChineseDuration(chunk.durationSec)
+        case .localClip(let clip):
+            return EchoBeanTheme.sourceDisplayName(clip.sourceApp)
+        }
+    }
+
+    private var statusInfo: (label: String, color: Color) {
+        switch entry {
+        case .remote(let item):
+            return EchoBeanTheme.plainRemoteStatus(item.status)
+        case .localAudio(let chunk):
+            return EchoBeanTheme.plainLocalStatus(chunk.status)
+        case .localClip(let clip):
+            return EchoBeanTheme.plainLocalStatus(clip.status)
+        }
+    }
+
+    private var isHighlighted: Bool {
+        switch entry {
+        case .remote(let item):
+            return item.isHighlight == true || item.kind.lowercased() == "highlight"
+        case .localAudio(let chunk):
+            return chunk.isHighlight
+        case .localClip:
+            return false
+        }
+    }
+
+    private var previewText: String {
+        switch entry {
+        case .remote(let item):
+            let transcript = (item.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !transcript.isEmpty { return transcript }
+            let note = (item.highlightNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !note.isEmpty { return note }
+            switch item.status.lowercased() {
+            case "queued", "processing":
+                return "正在整理文字内容…"
+            case "error", "failed":
+                return "点击查看并可重新整理文字"
+            default:
+                return "点击查看详情"
+            }
+
+        case .localAudio(let chunk):
+            let note = chunk.highlightNote.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !note.isEmpty { return note }
+            return chunk.status == .failed
+                ? "暂未传到电脑，点击可重试同步"
+                : "连上电脑后自动转为文字"
+
+        case .localClip(let clip):
+            return clip.status == .failed
+                ? "暂未传到电脑，点击可重试同步"
+                : "连上电脑后自动整理内容"
+        }
+    }
+}
