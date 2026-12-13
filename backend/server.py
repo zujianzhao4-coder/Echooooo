@@ -14,10 +14,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 
-from backend import __version__, asr, exporter, storage, summarizer, video_clip
+from backend import __version__, asr, exporter, google_drive_sync, storage, summarizer, video_clip
 from backend.config import (
     EchoBeanConfig,
     detect_cloud_dirs,
@@ -276,6 +276,18 @@ class SummarizeRequest(BaseModel):
     provider: str | None = None
 
 
+class LLMTestRequest(BaseModel):
+    provider: str | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+
+
+class GDriveSyncRequest(BaseModel):
+    date: str = ""
+    mode: str | None = None
+
+
 class NotebookLMExportRequest(BaseModel):
     date: str = ""
     days: int = Field(default=7, ge=1, le=31)
@@ -285,6 +297,11 @@ class ConfigPatchRequest(BaseModel):
     obsidian_vault_dir: str | None = None
     notebooklm_dir: str | None = None
     sync_dirs: list[str] | None = None
+    gdrive_enabled: bool | None = None
+    gdrive_mode: str | None = None
+    gdrive_desktop_dir: str | None = None
+    gdrive_rclone_remote: str | None = None
+    gdrive_remote_folder: str | None = None
     asr_engine: str | None = None
     asr_model: str | None = None
     llm_provider: str | None = None
@@ -508,6 +525,17 @@ def api_daily(date: str = Query("")) -> dict[str, Any]:
     }
 
 
+def _maybe_auto_sync_desktop(cfg: EchoBeanConfig, date_str: str) -> list[str]:
+    mode = (cfg.gdrive_mode or "auto").strip().lower()
+    if not cfg.gdrive_enabled or mode not in ("auto", "desktop"):
+        return []
+    status = google_drive_sync.get_gdrive_status(cfg)
+    if not status["desktop_available"]:
+        return []
+    res = google_drive_sync.sync_to_google_drive(cfg, date_str=date_str, mode_override="desktop")
+    return res.get("synced_files") or []
+
+
 @app.post("/api/summarize", dependencies=[Depends(require_token)])
 def api_summarize(body: SummarizeRequest) -> dict[str, Any]:
     date_str = storage.parse_date_str(body.date or None)
@@ -528,6 +556,8 @@ def api_summarize(body: SummarizeRequest) -> dict[str, Any]:
         result["summary_markdown"],
         cfg=cfg,
     )
+    written_paths.extend(_maybe_auto_sync_desktop(cfg, date_str))
+    written_paths = list(dict.fromkeys(written_paths))
     storage.save_daily_summary(
         date_str=date_str,
         summary_markdown=result["summary_markdown"],
@@ -540,9 +570,41 @@ def api_summarize(body: SummarizeRequest) -> dict[str, Any]:
         "date": date_str,
         "used_llm": result["used_llm"],
         "llm_backend": result["llm_backend"],
+        "llm_error": result.get("llm_error", ""),
         "summary_markdown": result["summary_markdown"],
         "written_paths": written_paths,
     }
+
+
+@app.post("/api/llm/test", dependencies=[Depends(require_token)])
+def api_llm_test(body: LLMTestRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or LLMTestRequest()
+    return summarizer.test_llm_connection(
+        cfg,
+        provider_override=req.provider,
+        base_url_override=req.base_url,
+        model_override=req.model,
+        api_key_override=req.api_key,
+    )
+
+
+@app.get("/api/gdrive/status", dependencies=[Depends(require_token)])
+def api_gdrive_status() -> dict[str, Any]:
+    cfg = load_config()
+    return google_drive_sync.get_gdrive_status(cfg)
+
+
+@app.post("/api/gdrive/sync", dependencies=[Depends(require_token)])
+def api_gdrive_sync(body: GDriveSyncRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or GDriveSyncRequest()
+    date_str = storage.parse_date_str(req.date) if req.date.strip() else None
+    return google_drive_sync.sync_to_google_drive(
+        cfg,
+        date_str=date_str,
+        mode_override=req.mode,
+    )
 
 
 @app.post("/api/notebooklm/export", dependencies=[Depends(require_token)])
@@ -550,6 +612,8 @@ def api_notebooklm_export(body: NotebookLMExportRequest) -> dict[str, Any]:
     date_str = storage.parse_date_str(body.date or None)
     cfg = load_config()
     export_dir, files = exporter.export_notebooklm(date_str, days=body.days, cfg=cfg)
+    files.extend(_maybe_auto_sync_desktop(cfg, date_str))
+    files = list(dict.fromkeys(files))
     return {
         "ok": True,
         "export_dir": export_dir,

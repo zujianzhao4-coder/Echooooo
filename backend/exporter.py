@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from datetime import datetime, timedelta
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from backend import storage
-from backend.config import EchoBeanConfig, load_config, resolve_path
+from backend.config import EchoBeanConfig, load_config, resolve_gdrive_writable_dirs, resolve_path
 
 MAX_OBSIDIAN_BYTES = 95 * 1024  # Enforce < 100KB rule for Obsidian Markdown files
 
@@ -59,6 +60,12 @@ def _mirror_to_sync_dirs(src_path: Path, rel_subpath: str, cfg: EchoBeanConfig) 
         if not raw_dir.strip():
             continue
         base = resolve_path(raw_dir)
+        # Resolve read-only GoogleDrive-* root to its writable Drive subfolder if needed
+        if base.name.startswith("GoogleDrive-") and not os.access(base, os.W_OK):
+            writable = resolve_gdrive_writable_dirs(base)
+            if not writable:
+                continue
+            base = writable[0]
         try:
             dest = base / "EchoBean" / rel_subpath
             dest.parent.mkdir(parents=True, exist_ok=True)
