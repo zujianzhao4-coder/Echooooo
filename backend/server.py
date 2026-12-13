@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -42,22 +43,69 @@ def get_server_port() -> int:
         return 8765
 
 
+def _is_usable_lan_ipv4(ip: str) -> bool:
+    """Return True for usable LAN IPv4 addresses, excluding loopback, link-local, and Clash fake-IP ranges."""
+    if not ip:
+        return False
+    parts = ip.strip().split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return False
+    if any(n < 0 or n > 255 for n in nums):
+        return False
+    first, second = nums[0], nums[1]
+    if first == 127:
+        return False
+    if first == 169 and second == 254:
+        return False
+    # Clash/Mihomo TUN fake-IP pool (198.18.0.0/15) must not be advertised for phone LAN pairing.
+    if first == 198 and second in (18, 19):
+        return False
+    return True
+
+
 def detect_lan_ip() -> str:
-    """Detect active LAN IPv4 address via UDP socket probe, falling back to 127.0.0.1."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    """Detect active physical/LAN IPv4 address, avoiding Clash TUN fake-IP interfaces."""
+    # 1. Prefer physical macOS LAN interfaces (Wi-Fi en0, Ethernet en1..en3)
+    if sys.platform == "darwin":
+        for iface in ("en0", "en1", "en2", "en3", "bridge0"):
+            try:
+                proc = subprocess.run(
+                    ["ipconfig", "getifaddr", iface],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                    check=False,
+                )
+                candidate = (proc.stdout or "").strip()
+                if _is_usable_lan_ipv4(candidate):
+                    return candidate
+            except Exception:
+                continue
+
+    # 2. Check UDP routing to private LAN target first, then public DNS (skipping Clash fake-IP)
+    for target in ("192.168.0.1", "10.0.0.1", "8.8.8.8"):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect((target, 80))
+            ip = sock.getsockname()[0]
+            if _is_usable_lan_ipv4(ip):
+                return ip
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    # 3. Hostname resolution fallback
     try:
-        sock.connect(("8.8.8.8", 80))
-        ip = sock.getsockname()[0]
-        if ip and not ip.startswith("127."):
-            return ip
-    except OSError:
-        pass
-    finally:
-        sock.close()
-    try:
-        ip = socket.gethostbyname(socket.gethostname())
-        if ip:
-            return ip
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        for info in infos:
+            ip = info[4][0]
+            if _is_usable_lan_ipv4(ip):
+                return ip
     except OSError:
         pass
     return "127.0.0.1"

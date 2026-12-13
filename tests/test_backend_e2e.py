@@ -963,3 +963,48 @@ def test_segment_audio_retranscribe_delete_and_structured_summary(isolated_env: 
         assert audio_files_left == []
         daily_md = (isolated_env["obsidian"] / "Daily" / f"{test_date}.md").read_text(encoding="utf-8")
         assert "接口联调重点" not in daily_md
+
+
+def test_detect_lan_ip_skips_clash_fake_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify detect_lan_ip rejects Clash TUN 198.18.0.1 and prefers physical LAN IP."""
+    assert server._is_usable_lan_ipv4("198.18.0.1") is False
+    assert server._is_usable_lan_ipv4("198.19.12.34") is False
+    assert server._is_usable_lan_ipv4("127.0.0.1") is False
+    assert server._is_usable_lan_ipv4("169.254.1.2") is False
+    assert server._is_usable_lan_ipv4("192.168.31.91") is True
+
+    class _FakeSocket:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self._ip = "198.18.0.1"
+
+        def connect(self, addr: tuple[str, int]) -> None:
+            self._ip = "198.18.0.1" if addr[0] == "8.8.8.8" else "198.18.0.2"
+
+        def getsockname(self) -> tuple[str, int]:
+            return (self._ip, 12345)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(server.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        server.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="192.168.31.91\n" if cmd[-1] == "en0" else "",
+            stderr="",
+        ),
+    )
+    monkeypatch.setattr(server.socket, "socket", _FakeSocket)
+    assert server.detect_lan_ip() == "192.168.31.91"
+
+    # Non-darwin fallback skips 198.18.0.1 even if UDP probe hits Clash TUN first
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    monkeypatch.setattr(
+        server.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("192.168.50.10", 0))],
+    )
+    assert server.detect_lan_ip() == "192.168.50.10"

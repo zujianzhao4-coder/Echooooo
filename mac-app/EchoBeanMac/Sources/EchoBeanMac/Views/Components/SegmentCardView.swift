@@ -145,145 +145,173 @@ struct SegmentCardView: View {
         }
     }
 
+    private var hasSecondaryMeta: Bool {
+        let savedOk = (task.savedSilenceSec ?? 0) >= 1
+        let engineOk = task.displayASREngine != nil
+        return savedOk || engineOk || !isDone || showDoneStatusPill
+    }
+
     private var topMetadataRow: some View {
-        HStack(spacing: 7) {
-            // Local time badge
-            Text(task.displayLocalTime)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(EchoTheme.indigoAccent)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                // Local time badge
+                Text(task.displayLocalTime)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(EchoTheme.indigoAccent)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(EchoTheme.indigoAccent.opacity(0.11))
+                    .clipShape(Capsule(style: .continuous))
+
+                // Kind / Platform pill
+                HStack(spacing: 4) {
+                    Image(systemName: task.kind == "clip" ? "play.rectangle.fill" : (task.kind == "highlight" ? "star.fill" : "waveform"))
+                        .font(.caption2)
+                    Text(task.kind == "clip" ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "语音"))
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(platformColor)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(EchoTheme.indigoAccent.opacity(0.11))
+                .background(platformColor.opacity(0.10))
                 .clipShape(Capsule(style: .continuous))
 
-            // Kind / Platform pill
-            HStack(spacing: 4) {
-                Image(systemName: task.kind == "clip" ? "play.rectangle.fill" : (task.kind == "highlight" ? "star.fill" : "waveform"))
-                    .font(.caption2)
-                Text(task.kind == "clip" ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "语音"))
-                    .font(.caption.weight(.medium))
-            }
-            .foregroundStyle(platformColor)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(platformColor.opacity(0.10))
-            .clipShape(Capsule(style: .continuous))
+                // Duration capsule
+                if let dur = task.durationSec, dur > 0 {
+                    Text(EchoTheme.formatCompactDuration(dur))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.05))
+                        .clipShape(Capsule(style: .continuous))
+                }
 
-            // Duration capsule
-            if let dur = task.durationSec, dur > 0 {
-                Text(EchoTheme.formatCompactDuration(dur))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                // Highlight star badge
+                if task.isHighlight {
+                    HStack(spacing: 3) {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 9))
+                        Text("高光")
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(EchoTheme.amberHighlight)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.05))
+                    .background(EchoTheme.amberHighlight.opacity(0.14))
                     .clipShape(Capsule(style: .continuous))
-            }
-
-            // Saved silence micro-badge
-            if let saved = task.savedSilenceSec, saved >= 1 {
-                Text("省静音 \(EchoTheme.formatCompactDuration(saved))")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(EchoTheme.tealAccent)
-            }
-
-            // Highlight star badge
-            if task.isHighlight {
-                HStack(spacing: 3) {
-                    Image(systemName: "star.fill")
-                        .font(.system(size: 9))
-                    Text("高光")
-                        .font(.caption2.weight(.semibold))
                 }
-                .foregroundStyle(EchoTheme.amberHighlight)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(EchoTheme.amberHighlight.opacity(0.14))
-                .clipShape(Capsule(style: .continuous))
-            }
 
-            // Subtle ASR engine tag
-            if let engineTag = task.displayASREngine {
-                Text(engineTag)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.045))
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            }
+                Spacer(minLength: 4)
 
-            Spacer(minLength: 4)
-
-            if !isDone || showDoneStatusPill {
-                StatusPill(text: statusLabel, color: statusColor)
-            }
-
-            // Subtle hover/inline actions
-            HStack(spacing: 4) {
-                if !cleanTranscript.isEmpty {
-                    Button {
-                        onCopyText(cleanTranscript, "转录文本")
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+                // Subtle hover/inline actions
+                HStack(spacing: 4) {
+                    if !cleanTranscript.isEmpty {
+                        Button {
+                            onCopyText(cleanTranscript, "转录文本")
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("复制文本")
                     }
-                    .buttonStyle(.plain)
-                    .help("复制文本")
-                }
 
-                if task.kind == "audio" || task.hasAudio {
-                    if isRetranscribing {
+                    if task.kind == "audio" || task.hasAudio {
+                        if isRetranscribing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.75)
+                                .frame(width: 24, height: 24)
+                        } else {
+                            Menu {
+                                Button("智能重转（自动推荐）") { onRetranscribe(nil) }
+                                Divider()
+                                Button("SenseVoiceSmall（阿里 · 极速高精度）") { onRetranscribe("sensevoice") }
+                                Button("MLX Large-v3-Turbo（Apple Silicon）") { onRetranscribe("mlx-whisper") }
+                                Button("Whisper Metal C++（whisper-cli）") { onRetranscribe("whisper-cli") }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .font(.caption2)
+                                    Text("重转")
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.05))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("使用指定 ASR 引擎重新转录")
+                        }
+                    }
+
+                    if isDeleting {
                         ProgressView()
                             .controlSize(.small)
                             .scaleEffect(0.75)
                             .frame(width: 24, height: 24)
                     } else {
-                        Menu {
-                            Button("智能重转（自动推荐）") { onRetranscribe(nil) }
-                            Divider()
-                            Button("SenseVoiceSmall（阿里 · 极速高精度）") { onRetranscribe("sensevoice") }
-                            Button("MLX Large-v3-Turbo（Apple Silicon）") { onRetranscribe("mlx-whisper") }
-                            Button("Whisper Metal C++（whisper-cli）") { onRetranscribe("whisper-cli") }
+                        Button {
+                            showDeleteConfirm = true
                         } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.caption2)
-                                Text("重转")
-                                    .font(.caption2.weight(.medium))
-                            }
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.05))
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(isHovered ? .red.opacity(0.85) : .secondary.opacity(0.7))
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .help("使用指定 ASR 引擎重新转录")
+                        .buttonStyle(.plain)
+                        .help("删除此记录")
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
+            }
 
-                if isDeleting {
-                    ProgressView()
-                        .controlSize(.small)
-                        .scaleEffect(0.75)
-                        .frame(width: 24, height: 24)
-                } else {
-                    Button {
-                        showDeleteConfirm = true
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.caption)
-                            .foregroundStyle(isHovered ? .red.opacity(0.85) : .secondary.opacity(0.7))
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+            if hasSecondaryMeta {
+                HStack(spacing: 6) {
+                    if let engineTag = task.displayASREngine {
+                        Text(engineTag)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.045))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
-                    .buttonStyle(.plain)
-                    .help("删除此记录")
+
+                    if let saved = task.savedSilenceSec, saved >= 1 {
+                        Text("省静音 \(EchoTheme.formatCompactDuration(saved))")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(EchoTheme.tealAccent)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    if !isDone || showDoneStatusPill {
+                        StatusPill(text: statusLabel, color: statusColor)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    Spacer(minLength: 0)
                 }
             }
         }
