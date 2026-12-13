@@ -9,9 +9,23 @@ struct EchoBeanApp: App {
     @State private var toastMessage: String?
 
     init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let rootDir = appSupport.appendingPathComponent("EchoBean", isDirectory: true)
+        let isUITestSeed: Bool
+        #if DEBUG
+        isUITestSeed = ProcessInfo.processInfo.arguments.contains("-UITestSeed")
+        #else
+        isUITestSeed = false
+        #endif
+
+        let rootDir: URL
+        if isUITestSeed {
+            rootDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("EchoBeanUITest-\(UUID().uuidString)", isDirectory: true)
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            rootDir = appSupport.appendingPathComponent("EchoBean", isDirectory: true)
+        }
+
         let storeURL = rootDir.appendingPathComponent("sync_queue.json")
         let audioDir = rootDir.appendingPathComponent("audio_chunks", isDirectory: true)
 
@@ -62,7 +76,7 @@ struct EchoBeanApp: App {
             switch route {
             case .pair(let payload):
                 syncManager.applyPairing(payload)
-                presentToast("已扫码配对 Mac：\(payload.name)")
+                presentToast("已配对电脑：\(payload.name)")
 
             case .clip(let payload):
                 syncManager.enqueueClip(
@@ -70,17 +84,17 @@ struct EchoBeanApp: App {
                     sourceApp: payload.sourceApp,
                     note: payload.note
                 )
-                presentToast("已收到\(EchoBeanTheme.sourceDisplayName(payload.sourceApp))链接，正在同步")
+                presentToast("已收藏\(EchoBeanTheme.sourceDisplayName(payload.sourceApp))内容，正在整理")
 
             case .highlight(let payload):
                 if recorder.state == .recording {
                     recorder.markCurrentChunkHighlight(note: payload.note)
                 }
                 syncManager.enqueueHighlight(note: payload.note)
-                presentToast(payload.note.isEmpty ? "已添加高光打标" : "已添加高光：\(payload.note)")
+                presentToast(payload.note.isEmpty ? "已标重点" : "已标重点：\(payload.note)")
             }
         } catch {
-            presentToast("无法处理链接：\(error.localizedDescription)")
+            presentToast("暂不支持该链接格式")
         }
     }
 
