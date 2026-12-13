@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from backend import __version__, asr, exporter, google_drive_sync, storage, summarizer, video_clip
@@ -180,7 +181,7 @@ def _refresh_daily_obsidian(date_str: str) -> None:
     exporter.export_daily_obsidian(date_str, tasks, stats, summary_md, cfg=cfg)
 
 
-def _process_audio_task(task_id: str) -> dict[str, Any]:
+def _process_audio_task(task_id: str, *, engine_override: str | None = None) -> dict[str, Any]:
     task = storage.get_task(task_id)
     if task is None:
         raise RuntimeError(f"Audio task not found: {task_id}")
@@ -191,13 +192,20 @@ def _process_audio_task(task_id: str) -> dict[str, Any]:
             task["audio_path"],
             cfg=cfg,
             duration_sec=float(task.get("duration_sec") or 0.0),
+            engine_override=engine_override,
         )
+        meta_patch: dict[str, Any] = {
+            "asr_engine": res["engine"],
+            "asr_model": res["model"],
+        }
+        if res.get("skipped_reason"):
+            meta_patch["skipped_reason"] = res["skipped_reason"]
         updated = storage.update_task(
             task_id,
             status="done",
             transcript=res["text"],
             duration_sec=res["duration_sec"],
-            metadata={"asr_engine": res["engine"], "asr_model": res["model"]},
+            metadata=meta_patch,
             error=None,
         )
         assert updated is not None
@@ -269,6 +277,10 @@ class ClipRequest(BaseModel):
 class HighlightRequest(BaseModel):
     timestamp: str = ""
     note: str = ""
+
+
+class RetranscribeRequest(BaseModel):
+    engine: str | None = None
 
 
 class SummarizeRequest(BaseModel):
@@ -503,6 +515,101 @@ def api_tasks(
     }
 
 
+_AUDIO_MEDIA_TYPES = {
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".caf": "audio/x-caf",
+    ".aiff": "audio/aiff",
+}
+
+
+def _resolve_segment_audio_path(task: dict[str, Any]) -> Path | None:
+    raw = task.get("audio_path")
+    if not raw:
+        return None
+    audio_root = (get_data_dir() / "audio").resolve()
+    candidate = Path(raw).resolve()
+    try:
+        candidate.relative_to(audio_root)
+    except ValueError:
+        return None
+    if not candidate.is_file():
+        return None
+    return candidate
+
+
+@app.get("/api/segments/{segment_id}/audio", dependencies=[Depends(require_token)])
+def api_segment_audio(segment_id: str) -> FileResponse:
+    task = storage.get_task(segment_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    audio_path = _resolve_segment_audio_path(task)
+    if audio_path is None:
+        raise HTTPException(status_code=404, detail="Audio file not found")
+    media_type = _AUDIO_MEDIA_TYPES.get(audio_path.suffix.lower(), "application/octet-stream")
+    return FileResponse(path=str(audio_path), media_type=media_type, filename=audio_path.name)
+
+
+@app.post("/api/segments/{segment_id}/retranscribe", dependencies=[Depends(require_token)])
+def api_segment_retranscribe(
+    segment_id: str,
+    body: RetranscribeRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    task = storage.get_task(segment_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    if task["kind"] != "audio":
+        raise HTTPException(status_code=400, detail="Only audio segments can be retranscribed")
+    if _resolve_segment_audio_path(task) is None:
+        raise HTTPException(status_code=404, detail="Audio file not found")
+    engine_override = (body.engine or "").strip() if body and body.engine else None
+    updated = _process_audio_task(segment_id, engine_override=engine_override)
+    return {
+        "ok": updated["status"] == "done",
+        "task": storage.task_to_api_dict(updated),
+    }
+
+
+@app.delete("/api/segments/{segment_id}", dependencies=[Depends(require_token)])
+def api_segment_delete(segment_id: str) -> dict[str, Any]:
+    task = storage.get_task(segment_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    audio_path = _resolve_segment_audio_path(task)
+    deleted = storage.delete_task(segment_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    if audio_path is not None:
+        try:
+            audio_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    date_str = deleted["date_str"]
+    summary_rec = storage.get_daily_summary(date_str)
+    if summary_rec is not None:
+        remaining = storage.list_tasks(date_str=date_str, limit=5000)
+        if not remaining:
+            storage.delete_daily_summary(date_str)
+        elif not summary_rec.get("used_llm"):
+            stats = storage.get_daily_stats(date_str)
+            new_md = summarizer.offline_structured_summary(date_str, remaining, stats)
+            new_struct = summarizer.parse_summary_structured(new_md, remaining, stats)
+            storage.save_daily_summary(
+                date_str=date_str,
+                summary_markdown=new_md,
+                used_llm=False,
+                llm_backend=summary_rec.get("llm_backend") or "offline-structured",
+                written_paths=summary_rec.get("written_paths") or [],
+                summary_structured=new_struct,
+            )
+    _refresh_daily_obsidian(date_str)
+    return {"ok": True, "deleted_id": segment_id}
+
+
 @app.get("/api/daily", dependencies=[Depends(require_token)])
 def api_daily(date: str = Query("")) -> dict[str, Any]:
     date_str = storage.parse_date_str(date or None)
@@ -512,14 +619,17 @@ def api_daily(date: str = Query("")) -> dict[str, Any]:
     transcript_md = exporter.build_transcript_markdown(date_str, tasks)
     summary_rec = storage.get_daily_summary(date_str)
     summary_md = summary_rec["summary_markdown"] if summary_rec else ""
+    summary_structured = summarizer.parse_summary_structured(summary_md, tasks, stats)
 
     obsidian_daily_path = str(resolve_path(cfg.obsidian_vault_dir) / "Daily" / f"{date_str}.md")
     notebooklm_daily_path = str(resolve_path(cfg.notebooklm_dir) / f"EchoBean_{date_str}.md")
     return {
         "date": date_str,
         "stats": stats,
+        "tasks": [storage.task_to_api_dict(t) for t in tasks],
         "transcript_markdown": transcript_md,
         "summary_markdown": summary_md,
+        "summary_structured": summary_structured,
         "obsidian_daily_path": obsidian_daily_path,
         "notebooklm_daily_path": notebooklm_daily_path,
     }
@@ -558,12 +668,16 @@ def api_summarize(body: SummarizeRequest) -> dict[str, Any]:
     )
     written_paths.extend(_maybe_auto_sync_desktop(cfg, date_str))
     written_paths = list(dict.fromkeys(written_paths))
+    summary_structured = summarizer.parse_summary_structured(
+        result["summary_markdown"], tasks, stats
+    )
     storage.save_daily_summary(
         date_str=date_str,
         summary_markdown=result["summary_markdown"],
         used_llm=result["used_llm"],
         llm_backend=result["llm_backend"],
         written_paths=written_paths,
+        summary_structured=summary_structured,
     )
     return {
         "ok": True,
@@ -572,6 +686,7 @@ def api_summarize(body: SummarizeRequest) -> dict[str, Any]:
         "llm_backend": result["llm_backend"],
         "llm_error": result.get("llm_error", ""),
         "summary_markdown": result["summary_markdown"],
+        "summary_structured": summary_structured,
         "written_paths": written_paths,
     }
 
