@@ -64,6 +64,8 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
     let asrEngine: String?
     let createdAt: String?
     let error: String?
+    let sessionId: String?
+    let sessionLabel: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -84,6 +86,8 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
         case asrEngine = "asr_engine"
         case createdAt = "created_at"
         case error
+        case sessionId = "session_id"
+        case sessionLabel = "session_label"
     }
 }
 
@@ -216,6 +220,18 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         pendingAudioCount + pendingClipCount + pendingHighlightCount
     }
 
+    var resolvedEndpointLabel: String {
+        switch connectionState {
+        case .connected(_, let host, let port), .offline(_, let host, let port, _):
+            return "\(host):\(port)"
+        default:
+            if !configuredHost.isEmpty {
+                return "\(configuredHost):\(configuredPort)"
+            }
+            return "未配对"
+        }
+    }
+
     private static let hostKey = "echobean.server.host"
     private static let portKey = "echobean.server.port"
     private static let tokenKey = "echobean.server.token"
@@ -228,6 +244,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     private var netServiceResolver: NetService?
     private var netServiceContinuation: CheckedContinuation<(host: String, port: Int)?, Never>?
     private var syncTask: Task<Void, Never>?
+    private var bonjourRefreshTask: Task<Void, Never>?
     private var periodicSyncTimer: Timer?
 
     private let isoFormatter: ISO8601DateFormatter = {
@@ -280,6 +297,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     deinit {
         browser?.cancel()
+        bonjourRefreshTask?.cancel()
         periodicSyncTimer?.invalidate()
         for connection in activeResolutions.values {
             connection.cancel()
@@ -297,11 +315,29 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         pendingHighlightCount = snap.highlights.filter { $0.status != .uploaded }.count
     }
 
-    func enqueueClip(url: String, sourceApp: String, note: String) {
+    func enqueueClip(url: String, sourceApp: String = "", note: String = "") {
+        let extracted = URLSchemeParser.extractSharePayload(from: url)
+        let resolvedURL = extracted?.url ?? url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !resolvedURL.isEmpty else {
+            lastSyncMessage = "未检测到有效的视频或网页链接"
+            return
+        }
+
+        let explicitSource = sourceApp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedSource: String
+        if !explicitSource.isEmpty && explicitSource != "web" {
+            resolvedSource = explicitSource
+        } else {
+            resolvedSource = extracted?.sourceApp ?? URLSchemeParser.inferSourceApp(for: resolvedURL)
+        }
+
+        let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedNote = trimmedNote.isEmpty ? (extracted?.formattedNote ?? "") : trimmedNote
+
         let item = ClipQueueItem(
-            url: url,
-            sourceApp: sourceApp,
-            note: note,
+            url: resolvedURL,
+            sourceApp: resolvedSource,
+            note: resolvedNote,
             clippedAt: Date()
         )
         do {
@@ -311,6 +347,15 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         } catch {
             lastSyncMessage = "加入视频链接队列失败：\(error.localizedDescription)"
         }
+    }
+
+    @discardableResult
+    func enqueueShareText(_ rawText: String, note: String = "") -> ShareTextPayload? {
+        guard let payload = URLSchemeParser.extractSharePayload(from: rawText) else {
+            return nil
+        }
+        enqueueClip(url: payload.url, sourceApp: payload.sourceApp, note: note.isEmpty ? payload.formattedNote : note)
+        return payload
     }
 
     func enqueueHighlight(note: String) {
@@ -365,7 +410,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     func selectDiscoveredService(_ service: DiscoveredMacService) {
         Task {
             connectionState = .connecting
-            if let resolved = await resolveEndpoint(service) {
+            if let resolved = await resolveEndpoint(service, forceRefresh: true) {
                 configuredHost = resolved.host
                 configuredPort = resolved.port
                 configuredName = service.displayName
@@ -449,14 +494,58 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
         discoveredServices = services.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
 
-        // If user hasn't manually paired yet and a token-free local Mac appears, auto-connect to it.
-        if configuredHost.isEmpty, let autoTarget = discoveredServices.first(where: { !$0.tokenRequired }) {
-            selectDiscoveredService(autoTarget)
+        // Auto-connect if unconfigured, or refresh live host/port when Bonjour resolves a matching/offline Mac.
+        if configuredHost.isEmpty {
+            if let autoTarget = discoveredServices.first(where: { !$0.tokenRequired }) {
+                selectDiscoveredService(autoTarget)
+            }
+        } else if let candidate = matchingDiscoveredService(in: discoveredServices) {
+            refreshConfiguredEndpointFromBonjour(candidate)
         }
     }
 
-    private func resolveEndpoint(_ service: DiscoveredMacService) async -> (host: String, port: Int)? {
-        if let host = service.resolvedHost, let port = service.resolvedPort {
+    private func matchingDiscoveredService(in services: [DiscoveredMacService]) -> DiscoveredMacService? {
+        let lowerConfiguredName = configuredName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lowerConfiguredName.isEmpty,
+           let matchedByName = services.first(where: {
+               $0.displayName.lowercased() == lowerConfiguredName ||
+               $0.serviceName.lowercased() == lowerConfiguredName
+           }) {
+            return matchedByName
+        }
+
+        if let matchedByHost = services.first(where: { $0.resolvedHost == configuredHost }) {
+            return matchedByHost
+        }
+
+        if !connectionState.isConnected {
+            return services.first(where: { !$0.tokenRequired || !configuredToken.isEmpty })
+        }
+
+        return nil
+    }
+
+    private func refreshConfiguredEndpointFromBonjour(_ service: DiscoveredMacService) {
+        bonjourRefreshTask?.cancel()
+        bonjourRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            guard let resolved = await self.resolveEndpoint(service, forceRefresh: true) else { return }
+            if Task.isCancelled { return }
+
+            let endpointChanged = (resolved.host != self.configuredHost) || (resolved.port != self.configuredPort)
+            if endpointChanged || !self.connectionState.isConnected {
+                self.configuredHost = resolved.host
+                self.configuredPort = resolved.port
+                if self.configuredName.isEmpty {
+                    self.configuredName = service.displayName
+                }
+                await self.checkHealthAndSyncIfReady()
+            }
+        }
+    }
+
+    private func resolveEndpoint(_ service: DiscoveredMacService, forceRefresh: Bool = false) async -> (host: String, port: Int)? {
+        if !forceRefresh, let host = service.resolvedHost, let port = service.resolvedPort {
             return (host, port)
         }
 
@@ -636,8 +725,15 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         }
     }
 
+    private struct UploadSyncResponse: Decodable {
+        let ok: Bool?
+        let status: String?
+        let transcript: String?
+        let error: String?
+    }
+
     private func uploadAudioChunk(_ chunk: ChunkQueueItem) async {
-        guard let url = buildURL(path: "/api/audio/upload") else { return }
+        guard let url = buildURL(path: "/api/audio/upload?sync=1") else { return }
         let fileURL = chunk.fileURL(in: queueStore.audioDirectoryURL)
         guard FileManager.default.fileExists(atPath: fileURL.path),
               let audioData = try? Data(contentsOf: fileURL) else {
@@ -651,6 +747,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         let boundary = "Boundary-\(UUID().uuidString)"
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 60
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         applyAuthHeader(&request)
 
@@ -661,7 +758,10 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             ("saved_silence_sec", String(format: "%.2f", chunk.savedSilenceSec)),
             ("is_highlight", chunk.isHighlight ? "true" : "false"),
             ("highlight_note", chunk.highlightNote),
-            ("device_name", chunk.deviceName)
+            ("device_name", chunk.deviceName),
+            ("force_transcribe", (chunk.forceTranscribe ?? false) ? "true" : "false"),
+            ("session_id", chunk.sessionId ?? ""),
+            ("session_label", chunk.sessionLabel ?? "")
         ]
 
         var body = Data()
@@ -680,7 +780,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         request.httpBody = body
 
         do {
-            let (_, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "无效响应")
                 return
@@ -688,7 +788,17 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             if httpResponse.statusCode == 200 {
                 // Only delete local .m4a file after confirmed HTTP 200.
                 _ = try? queueStore.markAudioUploaded(chunkId: chunk.chunkId)
-                lastSyncMessage = "已同步语音切片（\(String(format: "%.1f", chunk.durationSec))s）"
+                let decoded = try? JSONDecoder().decode(UploadSyncResponse.self, from: data)
+                if let err = decoded?.error, !err.isEmpty {
+                    lastSyncMessage = "已上传，但转写异常：\(err)"
+                } else if let text = decoded?.transcript?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !text.isEmpty {
+                    let preview = text.count > 24 ? "\(text.prefix(24))…" : text
+                    lastSyncMessage = "已转写：\(preview)"
+                } else {
+                    lastSyncMessage = "已同步语音切片（\(String(format: "%.1f", chunk.durationSec))s）"
+                }
+                await fetchRemoteDailyAndTasks()
             } else {
                 try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "HTTP \(httpResponse.statusCode)")
             }
@@ -830,6 +940,31 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             }
         } catch {
             lastSyncMessage = "生成总结失败：\(error.localizedDescription)"
+        }
+    }
+
+    func retranscribeSegment(_ segmentId: String) async {
+        guard connectionState.isConnected else { return }
+        guard let url = buildURL(path: "/api/segments/\(segmentId)/retranscribe") else { return }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
+        request.httpBody = Data("{}".utf8)
+
+        do {
+            let (_, response) = try await session.data(for: request)
+            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
+                lastSyncMessage = "已重新提交转写"
+                await fetchRemoteDailyAndTasks()
+            } else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                lastSyncMessage = "重新转写失败 (HTTP \(code))"
+            }
+        } catch {
+            lastSyncMessage = "重新转写失败：\(error.localizedDescription)"
         }
     }
 

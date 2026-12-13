@@ -10,6 +10,7 @@ struct AddClipSheet: View {
 
     @State private var rawInput: String = ""
     @State private var note: String = ""
+    @State private var autoFilledNote: String = ""
     @State private var detectedSource: String = "web"
     @State private var extractedURL: String?
     @State private var clipboardBanner: String?
@@ -119,11 +120,12 @@ struct AddClipSheet: View {
             return
         }
 
-        if let link = URLSchemeParser.extractVideoLink(from: pasteText) {
+        if let payload = URLSchemeParser.extractSharePayload(from: pasteText) {
             rawInput = pasteText
-            extractedURL = link.url
-            detectedSource = link.sourceApp
-            clipboardBanner = "已自动识别剪贴板中的\(EchoBeanTheme.sourceDisplayName(link.sourceApp))链接"
+            extractedURL = payload.url
+            detectedSource = payload.sourceApp
+            applyExtractedNote(payload.formattedNote)
+            clipboardBanner = "已自动识别剪贴板中的\(EchoBeanTheme.sourceDisplayName(payload.sourceApp))链接"
         } else if force {
             rawInput = pasteText
             analyzeInput(pasteText)
@@ -131,12 +133,21 @@ struct AddClipSheet: View {
     }
 
     private func analyzeInput(_ value: String) {
-        if let link = URLSchemeParser.extractVideoLink(from: value) {
-            extractedURL = link.url
-            detectedSource = link.sourceApp
+        if let payload = URLSchemeParser.extractSharePayload(from: value) {
+            extractedURL = payload.url
+            detectedSource = payload.sourceApp
+            applyExtractedNote(payload.formattedNote)
         } else {
             extractedURL = nil
             detectedSource = URLSchemeParser.inferSourceApp(for: value)
+        }
+    }
+
+    private func applyExtractedNote(_ extracted: String) {
+        let trimmedCurrent = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !extracted.isEmpty && (trimmedCurrent.isEmpty || trimmedCurrent == autoFilledNote) {
+            note = extracted
+            autoFilledNote = extracted
         }
     }
 
