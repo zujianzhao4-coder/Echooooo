@@ -62,16 +62,16 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     private let vadQueue = DispatchQueue(label: "com.echobean.audio.vad", qos: .userInitiated)
 
     // Accessed exclusively on `vadQueue`.
-    private let vadDetector: VADDetector
-    private var audioConverter: AVAudioConverter?
-    private var targetPCMFormat: AVAudioFormat
-    private var activeChunkId: UUID?
-    private var activeChunkFileName: String?
-    private var activeChunkStartDate: Date?
-    private var activeAudioFile: AVAudioFile?
-    private var activeChunkHighlightFlag = false
-    private var activeChunkHighlightNote = ""
-    private var pendingSilenceFlushCounter: TimeInterval = 0
+    nonisolated(unsafe) private let vadDetector: VADDetector
+    nonisolated(unsafe) private var audioConverter: AVAudioConverter?
+    nonisolated(unsafe) private var targetPCMFormat: AVAudioFormat
+    nonisolated(unsafe) private var activeChunkId: UUID?
+    nonisolated(unsafe) private var activeChunkFileName: String?
+    nonisolated(unsafe) private var activeChunkStartDate: Date?
+    nonisolated(unsafe) private var activeAudioFile: AVAudioFile?
+    nonisolated(unsafe) private var activeChunkHighlightFlag = false
+    nonisolated(unsafe) private var activeChunkHighlightNote = ""
+    nonisolated(unsafe) private var pendingSilenceFlushCounter: TimeInterval = 0
 
     private var wasRecordingBeforeInterruption = false
     private var isTapInstalled = false
@@ -302,7 +302,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
     // MARK: - Audio Processing (vadQueue)
 
-    private func processIncomingAudioBuffer(_ inputBuffer: AVAudioPCMBuffer) {
+    nonisolated private func processIncomingAudioBuffer(_ inputBuffer: AVAudioPCMBuffer) {
         guard let convertedBuffer = convertTo16kMono(inputBuffer),
               let channelData = convertedBuffer.floatChannelData?[0] else {
             return
@@ -361,7 +361,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
     }
 
-    private func convertTo16kMono(_ inputBuffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    nonisolated private func convertTo16kMono(_ inputBuffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         if inputBuffer.format.sampleRate == targetPCMFormat.sampleRate &&
             inputBuffer.format.channelCount == 1 &&
             inputBuffer.format.commonFormat == .pcmFormatFloat32 {
@@ -393,7 +393,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         return outputBuffer
     }
 
-    private func openNewAudioFileLocked() {
+    nonisolated private func openNewAudioFileLocked() {
         let chunkId = UUID()
         let fileName = "\(chunkId.uuidString).m4a"
         let fileURL = queueStore.audioDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
@@ -430,7 +430,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
     }
 
-    private func writeBufferToActiveFileLocked(_ buffer: AVAudioPCMBuffer) {
+    nonisolated private func writeBufferToActiveFileLocked(_ buffer: AVAudioPCMBuffer) {
         guard let activeAudioFile, buffer.frameLength > 0 else { return }
         do {
             try activeAudioFile.write(from: buffer)
@@ -441,7 +441,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
     }
 
-    private func finalizeActiveFileLocked(completed: VADCompletedChunk) {
+    nonisolated private func finalizeActiveFileLocked(completed: VADCompletedChunk) {
         let chunkId = activeChunkId
         let fileName = activeChunkFileName
         let recordedAt = activeChunkStartDate ?? Date()
@@ -503,14 +503,14 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
     }
 
-    private func flushPendingSilenceLocked() {
+    nonisolated private func flushPendingSilenceLocked() {
         guard pendingSilenceFlushCounter > 0 else { return }
         let delta = pendingSilenceFlushCounter
         pendingSilenceFlushCounter = 0
         try? queueStore.recordSavedSilenceOnly(delta)
     }
 
-    private func discardActiveFileLocked() {
+    nonisolated private func discardActiveFileLocked() {
         if let fileName = activeChunkFileName {
             let fileURL = queueStore.audioDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
             try? FileManager.default.removeItem(at: fileURL)
