@@ -1214,6 +1214,27 @@ def test_share_payload_parser_and_4level_clip_fallbacks(
     assert video_clip.detect_platform("https://www.xiaohongshu.com/explore/6b1275c9000000001600a08b", source_app="mac_app") == "xiaohongshu"
     assert video_clip.detect_platform("https://www.bilibili.com/video/BV1GJ411x7h7", source_app="ios") == "bilibili"
 
+    # Douyin aweme/detail JSON & modal_id normalization (covers MSE blob:<url> videos)
+    assert (
+        video_clipper._normalize_douyin_url("https://www.douyin.com/discover?modal_id=7718467414081843648")
+        == "https://www.douyin.com/video/7718467414081843648"
+    )
+    aw_fields = video_clipper._extract_douyin_aweme_fields(
+        {
+            "aweme_detail": {
+                "desc": "不到2MB重做Blender #开源",
+                "author": {"nickname": "AI指挥官Felix"},
+                "video": {
+                    "duration": 170030,
+                    "play_addr": {"url_list": ["https://v26-web.douyinvod.com/test/video.mp4"]},
+                },
+            }
+        }
+    )
+    assert aw_fields["author"] == "AI指挥官Felix"
+    assert aw_fields["stream_urls"] == ["https://v26-web.douyinvod.com/test/video.mp4"]
+    assert aw_fields["duration_sec"] == 170.03
+
     # 2. Xiaohongshu image-text note HTML / __INITIAL_STATE__ extraction (track="note-text", 0 video formats error)
     xhs_state = {
         "note": {
