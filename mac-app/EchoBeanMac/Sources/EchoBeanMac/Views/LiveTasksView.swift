@@ -11,11 +11,17 @@ enum TaskFilter: String, CaseIterable, Identifiable {
 
 struct LiveTasksView: View {
     @ObservedObject var appState: AppState
+    @ObservedObject var audioPlayer: AudioPlayerManager
 
     @State private var clipURL: String = ""
     @State private var clipNote: String = ""
     @State private var highlightNote: String = ""
     @State private var filter: TaskFilter = .all
+
+    init(appState: AppState) {
+        self.appState = appState
+        self.audioPlayer = appState.audioPlayer
+    }
 
     private var filteredTasks: [TaskItem] {
         appState.tasks.filter { item in
@@ -23,7 +29,7 @@ struct LiveTasksView: View {
             case .all: return true
             case .audio: return item.kind == "audio"
             case .clip: return item.kind == "clip"
-            case .highlight: return item.isHighlight
+            case .highlight: return item.isHighlight || item.kind == "highlight"
             }
         }
     }
@@ -47,7 +53,23 @@ struct LiveTasksView: View {
                 ScrollView {
                     LazyVStack(spacing: 12) {
                         ForEach(filteredTasks) { task in
-                            TaskRowCard(task: task, onOpenURL: { appState.openURL($0) })
+                            SegmentCardView(
+                                task: task,
+                                audioPlayer: audioPlayer,
+                                isRetranscribing: appState.retranscribingIds.contains(task.id),
+                                isDeleting: appState.deletingIds.contains(task.id),
+                                showDoneStatusPill: true,
+                                onTogglePlay: { appState.toggleAudioPlayback(for: task) },
+                                onSeek: { time in audioPlayer.seek(segmentId: task.id, to: time) },
+                                onRetranscribe: { engine in
+                                    Task { await appState.retranscribeSegment(task.id, engine: engine) }
+                                },
+                                onDelete: {
+                                    Task { await appState.deleteSegment(task.id) }
+                                },
+                                onOpenURL: { appState.openURL($0) },
+                                onCopyText: { text, label in appState.copyToClipboard(text, label: label) }
+                            )
                         }
                     }
                     .padding(24)
@@ -166,136 +188,6 @@ struct LiveTasksView: View {
             if ok {
                 clipURL = ""
                 clipNote = ""
-            }
-        }
-    }
-}
-
-private struct TaskRowCard: View {
-    let task: TaskItem
-    let onOpenURL: (String) -> Void
-
-    private var statusColor: Color {
-        switch task.status.lowercased() {
-        case "done", "completed": return .green
-        case "processing", "running": return .blue
-        case "queued", "pending": return .orange
-        case "error", "failed": return .red
-        default: return .secondary
-        }
-    }
-
-    private var statusLabel: String {
-        switch task.status.lowercased() {
-        case "done", "completed": return "已完成"
-        case "processing", "running": return "处理中"
-        case "queued", "pending": return "排队中"
-        case "error", "failed": return "失败"
-        default: return task.status
-        }
-    }
-
-    var body: some View {
-        EchoCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 10) {
-                    Image(systemName: task.kind == "clip" ? "play.rectangle.fill" : "waveform")
-                        .font(.title3)
-                        .foregroundStyle(task.kind == "clip" ? .purple : EchoTheme.tealAccent)
-                        .frame(width: 28)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text(task.title)
-                                .font(.headline)
-                                .lineLimit(1)
-
-                            if task.isHighlight {
-                                StatusPill(text: "高光", color: EchoTheme.amberHighlight, icon: "star.fill")
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            Text(task.kind == "clip" ? task.inferredPlatform : "语音切片")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-
-                            if let author = task.author, !author.isEmpty {
-                                Text("· \(author)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let dur = task.durationSec {
-                                Text("· 时长 \(EchoTheme.formatSeconds(dur))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let saved = task.savedSilenceSec, saved > 0 {
-                                Text("· 省去静音 \(EchoTheme.formatSeconds(saved))")
-                                    .font(.caption)
-                                    .foregroundStyle(EchoTheme.tealAccent)
-                            }
-                            if let created = task.createdAt, !created.isEmpty {
-                                Text("· \(created)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                    }
-
-                    Spacer()
-
-                    StatusPill(text: statusLabel, color: statusColor)
-                }
-
-                if let note = task.highlightNote, !note.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "highlighter")
-                            .font(.caption)
-                            .foregroundStyle(EchoTheme.amberHighlight)
-                        Text("备注：\(note)")
-                            .font(.callout)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(EchoTheme.amberHighlight.opacity(0.10))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-
-                if let urlStr = task.sourceURL, !urlStr.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "link")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button {
-                            onOpenURL(urlStr)
-                        } label: {
-                            Text(urlStr)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        .buttonStyle(.link)
-                    }
-                }
-
-                if let transcript = task.transcript, !transcript.isEmpty {
-                    Text(transcript)
-                        .font(.callout)
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .lineLimit(5)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.035))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-
-                if let error = task.error, !error.isEmpty {
-                    Text("错误信息：\(error)")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
             }
         }
     }
