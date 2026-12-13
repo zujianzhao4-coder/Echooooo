@@ -98,32 +98,48 @@ Response (`200`): `{"ok": true, "task_id": "..."}`
 Response (`200`):
 ```json
 {
-  "date": "2026-12-12",
+  "date": "2026-12-14",
   "tasks": [
     {
-      "id": "...",
+      "id": "audio_abc123",
       "kind": "audio",
       "status": "done",
-      "title": "语音切片 14:30",
+      "title": "语音切片 00:13",
+      "local_hhmm": "00:13",
       "source_url": null,
       "author": null,
+      "platform": null,
       "transcript": "...",
       "duration_sec": 18.5,
       "saved_silence_sec": 42.0,
       "is_highlight": false,
       "highlight_note": "",
-      "created_at": "2026-12-12T14:30:00+08:00",
+      "has_audio": true,
+      "audio_url": "/api/segments/audio_abc123/audio",
+      "asr_engine": "sensevoice",
+      "created_at": "2026-12-14T00:13:00+08:00",
       "error": null
     }
   ]
 }
 ```
 
+### `GET /api/segments/{segment_id}/audio`
+Streams the recorded `.m4a`/`.wav` audio file (`200`, `audio/mp4` or `audio/wav`) for native playback in Mac and iOS apps.
+
+### `POST /api/segments/{segment_id}/retranscribe` (`application/json`, optional)
+Request: `{"engine": "auto|sensevoice|mlx-whisper|whisper-cli"}` (optional)
+Response (`200`): `{"ok": true, "task": { ... }}`
+
+### `DELETE /api/segments/{segment_id}`
+Deletes segment record and local audio file, refreshes Obsidian export.
+Response (`200`): `{"ok": true, "deleted_id": "..."}`
+
 ### `GET /api/daily?date=YYYY-MM-DD`
 Response (`200`):
 ```json
 {
-  "date": "2026-12-12",
+  "date": "2026-12-14",
   "stats": {
     "audio_chunks": 3,
     "speech_sec": 54.0,
@@ -131,8 +147,17 @@ Response (`200`):
     "clips_count": 1,
     "highlights_count": 1
   },
+  "tasks": [],
   "transcript_markdown": "...",
   "summary_markdown": "...",
+  "summary_structured": {
+    "overview": "...",
+    "key_points": ["..."],
+    "todos": [{"text": "...", "done": false}],
+    "video_cards": [{"title": "...", "author": "...", "platform": "...", "url": "...", "takeaway": "..."}],
+    "highlights": [{"time": "00:13", "note": "...", "transcript": "..."}],
+    "tags": ["#echobean"]
+  },
   "obsidian_daily_path": "...",
   "notebooklm_daily_path": "..."
 }
@@ -144,11 +169,19 @@ Response (`200`):
 ```json
 {
   "ok": true,
-  "date": "2026-12-13",
+  "date": "2026-12-14",
   "used_llm": true,
   "llm_backend": "dsh",
   "llm_error": "",
   "summary_markdown": "...",
+  "summary_structured": {
+    "overview": "...",
+    "key_points": ["..."],
+    "todos": [{"text": "...", "done": false}],
+    "video_cards": [],
+    "highlights": [],
+    "tags": []
+  },
   "written_paths": ["..."]
 }
 ```
@@ -214,7 +247,7 @@ Fields:
 - `gdrive_desktop_dir` (string, auto-detected or custom writable Drive folder)
 - `gdrive_rclone_remote` (string, e.g. `"gdrive-main:"`)
 - `gdrive_remote_folder` (string, default `"EchoBean"`)
-- `asr_engine` (`auto` | `whisper-cli` | `mlx-whisper` | `faster-whisper`)
+- `asr_engine` (`auto` | `sensevoice` | `mlx-whisper` | `whisper-cli` | `faster-whisper`)
 - `asr_model` (path or model name)
 - `llm_provider` (`auto` | `dsh` | `openai_compat` | `offline`)
 - `llm_base_url`, `llm_model`, `llm_api_key` (masked as `"***"` on GET if set)
