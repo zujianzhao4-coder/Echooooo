@@ -98,7 +98,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     private var browser: NWBrowser?
     private var activeResolutions: [String: NWConnection] = [:]
     private var netServiceResolver: NetService?
-    private var netServiceContinuation: CheckedContinuation<(String, Int)?, Never>?
+    private var netServiceContinuation: CheckedContinuation<(host: String, port: Int)?, Never>?
     private var syncTask: Task<Void, Never>?
     private var periodicSyncTimer: Timer?
 
@@ -343,7 +343,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             let key = service.id
             var finished = false
 
-            let finish: ((host: String, port: Int)?) -> Void = { result in
+            let finish: ((host: String, port: Int)?) -> Void = { [weak self] result in
                 guard !finished else { return }
                 finished = true
                 connection.cancel()
@@ -540,7 +540,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             }
             if httpResponse.statusCode == 200 {
                 // Only delete local .m4a file after confirmed HTTP 200.
-                try? queueStore.markAudioUploaded(chunkId: chunk.chunkId)
+                _ = try? queueStore.markAudioUploaded(chunkId: chunk.chunkId)
                 lastSyncMessage = "已同步语音切片（\(String(format: "%.1f", chunk.durationSec))s）"
             } else {
                 try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "HTTP \(httpResponse.statusCode)")
@@ -652,7 +652,7 @@ extension BonjourSyncManager: NetServiceDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             if let hostName, !hostName.isEmpty, port > 0 {
-                self.netServiceContinuation?.resume(returning: (hostName, port))
+                self.netServiceContinuation?.resume(returning: (host: hostName, port: port))
             } else {
                 self.netServiceContinuation?.resume(returning: nil)
             }
