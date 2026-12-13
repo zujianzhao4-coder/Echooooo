@@ -1,0 +1,317 @@
+"""Daily AI summarizer supporting DeepSeek (dsh / openai_compat) and deterministic offline fallback."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from backend.asr import find_binary
+from backend.config import EchoBeanConfig, load_config
+
+_TODO_KEYWORDS = (
+    "记得",
+    "需要",
+    "待办",
+    "安排",
+    "评审",
+    "开会",
+    "会议",
+    "导出",
+    "跟进",
+    "确认",
+    "完成",
+    "提交",
+    "准备",
+    "汇报",
+    "周报",
+    "todo",
+    "action",
+)
+
+_TOPIC_KEYWORDS = [
+    ("产品评审", ("产品", "评审", "需求", "上线", "迭代")),
+    ("知识库", ("知识库", "obsidian", "notebooklm", "笔记", "整理", "周报")),
+    ("AI工程", ("ai", "大模型", "deepseek", "whisper", "语音", "转写", "模型")),
+    ("会议纪要", ("开会", "会议", "讨论", "同步", "对齐")),
+    ("视频剪藏", ("视频", "youtube", "bilibili", "抖音", "小红书", "播客")),
+    ("灵感记录", ("灵感", "想法", "高光", "思考", "创意")),
+]
+
+
+def _extract_time_label(created_at: str) -> str:
+    if "T" in created_at:
+        return created_at.split("T", 1)[1][:5]
+    return created_at[:5] or "--:--"
+
+
+def _extract_todos(audio_tasks: list[dict[str, Any]], highlights: list[dict[str, Any]]) -> list[str]:
+    todos: list[str] = []
+    seen: set[str] = set()
+    sources = [t.get("transcript", "") for t in audio_tasks] + [
+        h.get("highlight_note", "") for h in highlights
+    ]
+    for raw in sources:
+        if not raw:
+            continue
+        for sent in re.split(r"[。！？!\?\n；;]+", raw):
+            s = sent.strip()
+            if len(s) < 4:
+                continue
+            low = s.lower()
+            if any(k in low for k in _TODO_KEYWORDS):
+                if s not in seen:
+                    seen.add(s)
+                    todos.append(s)
+    return todos[:10]
+
+
+def _extract_tags(tasks: list[dict[str, Any]]) -> list[str]:
+    combined = " ".join(
+        f"{t.get('title', '')} {t.get('transcript', '')} {t.get('highlight_note', '')} {t.get('platform', '')}"
+        for t in tasks
+    ).lower()
+    tags = ["#echobean"]
+    for label, keywords in _TOPIC_KEYWORDS:
+        if any(k in combined for k in keywords):
+            tags.append(f"#{label}")
+    return tags
+
+
+def offline_structured_summary(
+    date_str: str,
+    tasks: list[dict[str, Any]],
+    stats: dict[str, Any],
+) -> str:
+    """Deterministically generate a clean, readable Markdown daily summary."""
+    audio_tasks = [t for t in tasks if t["kind"] == "audio"]
+    clip_tasks = [t for t in tasks if t["kind"] == "clip"]
+    highlight_tasks = [t for t in tasks if t["is_highlight"] or t["kind"] == "highlight"]
+
+    lines: list[str] = [f"## {date_str} 录音豆每日总结", ""]
+    lines.append(
+        f"- **今日统计**：语音切片 {stats.get('audio_chunks', 0)} 条（有效语音 {stats.get('speech_sec', 0)}s，"
+        f"VAD 节省静音 {stats.get('saved_silence_sec', 0)}s）｜视频剪藏 {stats.get('clips_count', 0)} 条｜"
+        f"高光标记 {stats.get('highlights_count', 0)} 条"
+    )
+    lines.append("")
+
+    # 1. 核心对话与待办
+    lines.append("### 核心对话与待办")
+    todos = _extract_todos(audio_tasks, highlight_tasks)
+    if todos:
+        lines.append("**待办与行动项：**")
+        for item in todos:
+            lines.append(f"- [ ] {item}")
+        lines.append("")
+    if audio_tasks:
+        lines.append("**对话要点：**")
+        for t in audio_tasks:
+            hhmm = _extract_time_label(t.get("created_at", ""))
+            text = (t.get("transcript") or "").strip() or "（暂无转写文本）"
+            snippet = text if len(text) <= 220 else text[:217] + "..."
+            prefix = "⭐ " if t.get("is_highlight") else ""
+            lines.append(f"- `{hhmm}` {prefix}{snippet}")
+    elif not todos:
+        lines.append("- 今日暂无语音对话记录。")
+    lines.append("")
+
+    # 2. 视频知识卡片
+    lines.append("### 视频知识卡片")
+    if clip_tasks:
+        for c in clip_tasks:
+            title = c.get("title") or "未命名视频"
+            url = c.get("source_url") or ""
+            author = c.get("author") or "未知作者"
+            platform = c.get("platform") or "web"
+            transcript = (c.get("transcript") or "").strip()
+            excerpt = transcript.replace("\n", " ")
+            if len(excerpt) > 180:
+                excerpt = excerpt[:177] + "..."
+            link_md = f"[{title}]({url})" if url else title
+            lines.append(f"- **{link_md}**（{platform} · {author}）")
+            if excerpt:
+                lines.append(f"  - 摘要：{excerpt}")
+            if c.get("highlight_note"):
+                lines.append(f"  - 备注：{c['highlight_note']}")
+    else:
+        lines.append("- 今日暂无视频剪藏。")
+    lines.append("")
+
+    # 3. 个人灵感与高光打标
+    lines.append("### 个人灵感与高光打标")
+    if highlight_tasks:
+        for h in highlight_tasks:
+            hhmm = _extract_time_label(h.get("created_at", ""))
+            note = (h.get("highlight_note") or "").strip()
+            transcript = (h.get("transcript") or "").strip()
+            content = note if note and note == transcript else (
+                f"{note} — {transcript}".strip(" —") if note and transcript else (note or transcript or "高光打标")
+            )
+            lines.append(f"- `{hhmm}` {content}")
+    else:
+        lines.append("- 今日暂无高光打标。")
+    lines.append("")
+
+    # 4. 知识主题标签
+    lines.append("### 知识主题标签")
+    lines.append(" ".join(_extract_tags(tasks)))
+    lines.append("")
+    return "\n".join(lines).strip() + "\n"
+
+
+def _build_llm_prompt(date_str: str, tasks: list[dict[str, Any]], stats: dict[str, Any]) -> str:
+    sections: list[str] = [
+        f"请为 {date_str} 的 EchoBean（录音豆）记录生成一份结构化中文每日知识总结（Markdown 格式）。",
+        f"今日统计：语音切片 {stats.get('audio_chunks', 0)} 条，有效语音 {stats.get('speech_sec', 0)}s，"
+        f"节省静音 {stats.get('saved_silence_sec', 0)}s，视频剪藏 {stats.get('clips_count', 0)} 条，高光 {stats.get('highlights_count', 0)} 条。",
+        "",
+        "请严格包含以下 4 个小节标题（使用 ###）：",
+        "1. ### 核心对话与待办（提炼关键讨论结论与可执行待办 `- [ ] ...`）",
+        "2. ### 视频知识卡片（保留视频标题、作者和原始 URL 链接）",
+        "3. ### 个人灵感与高光打标",
+        "4. ### 知识主题标签（如 `#标签1 #标签2`）",
+        "",
+        "原始记录如下：",
+    ]
+    for t in tasks:
+        hhmm = _extract_time_label(t.get("created_at", ""))
+        kind = t.get("kind")
+        if kind == "audio":
+            hl = " [高光]" if t.get("is_highlight") else ""
+            note = f" (备注: {t['highlight_note']})" if t.get("highlight_note") else ""
+            sections.append(f"- [语音 {hhmm}{hl}{note}] {t.get('transcript', '')}")
+        elif kind == "clip":
+            sections.append(
+                f"- [视频 {hhmm}] 标题: {t.get('title', '')} | 作者: {t.get('author', '')} | "
+                f"链接: {t.get('source_url', '')} | 备注: {t.get('highlight_note', '')}\n"
+                f"  内容: {(t.get('transcript') or '')[:1500]}"
+            )
+        elif kind == "highlight":
+            sections.append(f"- [高光 {hhmm}] {t.get('highlight_note', '')}")
+    return "\n".join(sections)
+
+
+def _call_openai_compat(prompt: str, cfg: EchoBeanConfig) -> str:
+    api_key = (cfg.llm_api_key or "").strip()
+    if not api_key:
+        raise ValueError("llm_api_key is empty")
+    base_url = (cfg.llm_base_url or "https://api.deepseek.com/v1").rstrip("/")
+    model = (cfg.llm_model or "deepseek-chat").strip()
+    url = f"{base_url}/chat/completions"
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "你是 EchoBean（录音豆）的个人知识库整理助手，擅长把语音转写和视频剪藏提炼为清晰、准确的中文 Markdown 笔记。",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.3,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    resp = httpx.post(url, json=payload, headers=headers, timeout=45.0)
+    resp.raise_for_status()
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise ValueError("Empty choices from OpenAI-compatible API")
+    content = choices[0].get("message", {}).get("content", "").strip()
+    if not content:
+        raise ValueError("Empty content from OpenAI-compatible API")
+    return content + "\n"
+
+
+def _call_dsh_headless(prompt: str) -> str:
+    dsh_bin = find_binary("dsh", (str(Path.home() / ".local" / "bin" / "dsh"),))
+    if not dsh_bin:
+        raise FileNotFoundError("dsh CLI not found")
+    proc = subprocess.run(
+        [dsh_bin, "headless", "--permission-mode", "read-only", "-"],
+        input=prompt,
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()[-300:]
+        raise RuntimeError(f"dsh headless failed (code {proc.returncode}): {err}")
+    out = (proc.stdout or "").strip()
+    if not out:
+        raise ValueError("dsh headless returned empty output")
+    return out + "\n"
+
+
+def summarize_day(
+    date_str: str,
+    tasks: list[dict[str, Any]],
+    stats: dict[str, Any],
+    *,
+    cfg: EchoBeanConfig | None = None,
+    provider_override: str | None = None,
+) -> dict[str, Any]:
+    """Generate daily summary via configured LLM or resilient offline structured fallback."""
+    cfg = cfg or load_config()
+    provider = (provider_override or cfg.llm_provider or "auto").strip().lower()
+    prompt = _build_llm_prompt(date_str, tasks, stats)
+
+    if provider == "offline":
+        return {
+            "used_llm": False,
+            "llm_backend": "offline-structured",
+            "summary_markdown": offline_structured_summary(date_str, tasks, stats),
+        }
+
+    if provider == "openai_compat":
+        try:
+            md = _call_openai_compat(prompt, cfg)
+            return {"used_llm": True, "llm_backend": f"openai_compat:{cfg.llm_model}", "summary_markdown": md}
+        except Exception:
+            return {
+                "used_llm": False,
+                "llm_backend": "offline-structured",
+                "summary_markdown": offline_structured_summary(date_str, tasks, stats),
+            }
+
+    if provider == "dsh":
+        try:
+            md = _call_dsh_headless(prompt)
+            return {"used_llm": True, "llm_backend": "dsh", "summary_markdown": md}
+        except Exception:
+            return {
+                "used_llm": False,
+                "llm_backend": "offline-structured",
+                "summary_markdown": offline_structured_summary(date_str, tasks, stats),
+            }
+
+    # auto mode: openai_compat (if api_key configured) -> dsh (if installed & not disabled) -> offline-structured
+    if (cfg.llm_api_key or "").strip():
+        try:
+            md = _call_openai_compat(prompt, cfg)
+            return {"used_llm": True, "llm_backend": f"openai_compat:{cfg.llm_model}", "summary_markdown": md}
+        except Exception:
+            pass
+
+    if os.environ.get("ECHOBEAN_DISABLE_DSH", "") != "1":
+        dsh_bin = find_binary("dsh", (str(Path.home() / ".local" / "bin" / "dsh"),))
+        if dsh_bin:
+            try:
+                md = _call_dsh_headless(prompt)
+                return {"used_llm": True, "llm_backend": "dsh", "summary_markdown": md}
+            except Exception:
+                pass
+
+    return {
+        "used_llm": False,
+        "llm_backend": "offline-structured",
+        "summary_markdown": offline_structured_summary(date_str, tasks, stats),
+    }
