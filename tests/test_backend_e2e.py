@@ -1210,6 +1210,10 @@ def test_share_payload_parser_and_4level_clip_fallbacks(
     assert bili["url"] == "https://b23.tv/abc123"
     assert "本地语音助手实战" in bili["caption_title"]
 
+    assert video_clip.detect_platform("https://v.douyin.com/N3aHdQk5yzA/", source_app="mac_app") == "douyin"
+    assert video_clip.detect_platform("https://www.xiaohongshu.com/explore/6b1275c9000000001600a08b", source_app="mac_app") == "xiaohongshu"
+    assert video_clip.detect_platform("https://www.bilibili.com/video/BV1GJ411x7h7", source_app="ios") == "bilibili"
+
     # 2. Xiaohongshu image-text note HTML / __INITIAL_STATE__ extraction (track="note-text", 0 video formats error)
     xhs_state = {
         "note": {

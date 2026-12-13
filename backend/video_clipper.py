@@ -67,9 +67,24 @@ def is_yt_dlp_ready() -> bool:
     return asr.find_binary("yt-dlp", ("/opt/homebrew/bin/yt-dlp",)) is not None
 
 
+_CLIENT_APP_NAMES = (
+    "",
+    "unknown",
+    "web",
+    "safari",
+    "shortcuts",
+    "mac_app",
+    "mac",
+    "ios",
+    "iphone",
+    "ipad",
+    "android",
+    "echobean",
+    "clipboard",
+)
+
+
 def detect_platform(url: str, source_app: str = "") -> str:
-    if source_app and source_app.strip().lower() not in ("", "unknown", "web", "safari", "shortcuts"):
-        return source_app.strip().lower()
     host = (urlparse(url).hostname or "").lower()
     if "youtube.com" in host or "youtu.be" in host:
         return "youtube"
@@ -79,6 +94,9 @@ def detect_platform(url: str, source_app: str = "") -> str:
         return "douyin"
     if "xiaohongshu.com" in host or "xhslink.com" in host:
         return "xiaohongshu"
+    cleaned_source = (source_app or "").strip().lower()
+    if cleaned_source and cleaned_source not in _CLIENT_APP_NAMES:
+        return cleaned_source
     return "web"
 
 
@@ -1066,8 +1084,11 @@ def parse_web_article_html(html_text: str, url: str = "") -> dict[str, str]:
     parser.feed(html_text)
     raw_blocks = parser.main_blocks if parser.main_blocks else parser.body_blocks
 
+    _CHROME_FOOTER_NOISE = ("行吟信息科技", "沪ICP备", "公网安备", "增值电信业务经营许可证", "违法不良信息举报")
     deduped: list[str] = []
     for block in raw_blocks:
+        if any(noise in block for noise in _CHROME_FOOTER_NOISE):
+            continue
         if not deduped or deduped[-1] != block:
             deduped.append(block)
 
