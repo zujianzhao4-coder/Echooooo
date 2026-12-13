@@ -31,12 +31,13 @@ echo-bean/
    bash mac-app/build_app.sh
    ```
 3. **本地 ¥0 转录引擎**：
-   - 自动探测 Apple Silicon 与本机 `whisper-cli`（Metal 加速）+ `$HOME/Desktop/whisper/models/ggml-small.bin`；亦支持 `mlx-whisper`、`faster-whisper`。
-4. **每日 AI 总结**：
-   - 默认支持 DeepSeek V4.1 Flash（通过 `dsh` CLI 或设置中填入 OpenAI 兼容 API Key + Base URL）；未配置 Key 时自动降级为离线结构化汇总，不报错、不阻塞落盘。
+   - 自动探测 Apple Silicon 与本机 `whisper-cli`（Metal 加速），优先读取 `~/.cache/echobean/models/ggml-small.bin`（避开 macOS 桌面目录 TCC 弹窗）及 `$HOME/Desktop/whisper/models/`；亦支持 `mlx-whisper`、`faster-whisper`。
+4. **每日 AI 总结（三级链路 + 测试连接）**：
+   - 优先级：`dsh`（DeepSeek Harness `deepseek-v4.1-flash`）→ OpenAI 兼容 DeepSeek API（`~/.config/echobean/config.json` 或环境变量 `DEEPSEEK_API_KEY`）→ `offline-structured` 离线结构化兜底。
+   - 设置页提供「测试 DeepSeek 连接」按钮与实时延迟/引擎诊断，日报页面明确标注实际生成引擎。
 5. **多端知识库 & 云盘打通**：
    - **Obsidian**：自动写入 `$HOME/Documents/Obsidian Vault/EchoBean/` 下的 `Daily/YYYY-MM-DD.md`、`Clips/`、`Sources/`（含 YAML Frontmatter、标签与 `[[Clips/...]]` 双向链接，单文件严格控制在 100KB 以内）。
-   - **Google Drive / 云盘**：自动扫描 `~/Library/CloudStorage/GoogleDrive-*` 等云盘挂载目录，也支持在界面中通过 Finder 选择任意自定义同步文件夹镜像写入；若未安装 Google Drive 桌面端，可在「知识库与同步」页按提示安装后点击刷新。
+   - **Google Drive 双模同步**：自动识别桌面同步盘可写子目录（`~/Library/CloudStorage/GoogleDrive-*/我的云端硬盘` 或 `My Drive`）以及本机 `rclone` 远端（如 `gdrive-main:`），支持在「知识库与同步」面板切换自动双通道 / 桌面盘 / `rclone` 并一键同步到云端 `EchoBean/`；同时支持选择任意自定义本地目录镜像写入。
    - **NotebookLM**：每日/每周高信噪比单文件导出至 `$HOME/Documents/EchoBean/NotebookLM_Sources/`（可自定义），支持一键在 Finder 打开目录并跳转 NotebookLM 网页端导入。
 
 ---
