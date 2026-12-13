@@ -156,10 +156,10 @@ struct WorkbenchView: View {
 
             HSplitView {
                 timelinePane
-                    .frame(minWidth: 380, idealWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 420, idealWidth: 490, maxWidth: .infinity, maxHeight: .infinity)
 
                 summaryCanvasPane
-                    .frame(minWidth: 400, idealWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 420, idealWidth: 530, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
