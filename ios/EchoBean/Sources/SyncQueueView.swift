@@ -1,9 +1,10 @@
 import EchoBeanCore
 import SwiftUI
 
-/// Full offline sync queue view showing pending/uploaded audio chunks and video clips.
+/// Full offline sync queue view showing pending/uploaded audio chunks (with local playback) and video clips.
 struct SyncQueueView: View {
     @ObservedObject var syncManager: BonjourSyncManager
+    @ObservedObject var playbackController: AudioPlaybackController
 
     var body: some View {
         List {
@@ -15,6 +16,7 @@ struct SyncQueueView: View {
                             .foregroundStyle(.secondary)
                         Text("\(syncManager.totalPendingCount) 项")
                             .font(.title2.weight(.bold))
+                            .monospacedDigit()
                     }
                     Spacer()
                     Button {
@@ -45,6 +47,11 @@ struct SyncQueueView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if let playError = playbackController.errorMessage {
+                    Text(playError)
+                        .font(.caption)
+                        .foregroundStyle(EchoBeanTheme.coral)
+                }
             }
 
             Section("语音切片（\(syncManager.recentAudioChunks.count)）") {
@@ -56,6 +63,9 @@ struct SyncQueueView: View {
                         audioRow(chunk)
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
+                                    if playbackController.isActiveLocal(chunk.chunkId) {
+                                        playbackController.stop()
+                                    }
                                     syncManager.removeAudioChunk(chunk.chunkId)
                                 } label: {
                                     Label("删除", systemImage: "trash")
@@ -95,10 +105,26 @@ struct SyncQueueView: View {
     }
 
     private func audioRow(_ chunk: ChunkQueueItem) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: chunk.isHighlight ? "star.fill" : "waveform")
-                .foregroundStyle(chunk.isHighlight ? EchoBeanTheme.amber : EchoBeanTheme.teal)
-                .frame(width: 24)
+        let localFileExists = FileManager.default.fileExists(
+            atPath: chunk.fileURL(in: syncManager.audioDirectoryURL).path
+        )
+        let isPlaying = playbackController.isPlayingLocal(chunk.chunkId)
+
+        return HStack(spacing: 12) {
+            if localFileExists {
+                Button {
+                    playbackController.toggleLocalChunk(chunk, audioDirectory: syncManager.audioDirectoryURL)
+                } label: {
+                    Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(isPlaying ? EchoBeanTheme.coral : EchoBeanTheme.teal)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Image(systemName: chunk.isHighlight ? "star.fill" : "waveform")
+                    .foregroundStyle(chunk.isHighlight ? EchoBeanTheme.amber : .secondary)
+                    .frame(width: 28)
+            }
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -114,9 +140,15 @@ struct SyncQueueView: View {
                     }
                 }
 
-                Text("省去静音 \(EchoBeanTheme.formatChineseDuration(chunk.savedSilenceSec)) · \(formattedTime(chunk.recordedAt))")
+                Text("省去静音 \(EchoBeanTheme.formatChineseDuration(chunk.savedSilenceSec)) · \(EchoBeanTheme.formatLocalHHMMSS(chunk.recordedAt))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
+
+                if playbackController.isActiveLocal(chunk.chunkId) && playbackController.duration > 0 {
+                    ProgressView(value: playbackController.progress(for: .localChunk(chunk.chunkId)))
+                        .tint(EchoBeanTheme.teal)
+                }
 
                 if !chunk.highlightNote.isEmpty {
                     Text("笔记：\(chunk.highlightNote)")
@@ -133,14 +165,14 @@ struct SyncQueueView: View {
             Spacer()
             statusBadge(chunk.status)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 
     private func clipRow(_ clip: ClipQueueItem) -> some View {
         HStack(spacing: 12) {
             Image(systemName: EchoBeanTheme.sourceSymbolName(clip.sourceApp))
                 .foregroundStyle(EchoBeanTheme.teal)
-                .frame(width: 24)
+                .frame(width: 28)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(EchoBeanTheme.sourceDisplayName(clip.sourceApp))
@@ -164,7 +196,7 @@ struct SyncQueueView: View {
             Spacer()
             statusBadge(clip.status)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 
     private func statusBadge(_ status: SyncItemStatus) -> some View {
@@ -183,11 +215,5 @@ struct SyncQueueView: View {
             .padding(.vertical, 4)
             .background(color.opacity(0.14), in: Capsule())
             .foregroundStyle(color)
-    }
-
-    private func formattedTime(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter.string(from: date)
     }
 }
