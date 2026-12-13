@@ -5,9 +5,11 @@ struct SetupSettingsView: View {
 
     @State private var draftConfig: BackendConfig = .default
     @State private var apiKeyInput: String = ""
+    @State private var asrAPIKeyInput: String = ""
     @State private var didSyncDraft = false
 
     private let asrOptions = ASREngineCatalog.options
+    private let cloudASRPresets = ASREngineCatalog.cloudPresets
     private let llmProviders = ["auto", "dsh", "openai_compat", "offline"]
     private let presetLLMModels = ["deepseek-chat", "deepseek-v4.1-flash"]
 
@@ -18,6 +20,7 @@ struct SetupSettingsView: View {
                     .font(.title2.bold())
 
                 iphoneInstallGuideCard
+                asrConfigCard
                 deepSeekConfigCard
                 settingsFormCard
                 liveLogDrawerCard
@@ -93,6 +96,179 @@ struct SetupSettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(0.035))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: - ASR Provider Switching (Local Zero-Cost / Low-Cost Cloud API)
+
+    private var asrConfigCard: some View {
+        EchoCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Label("语音转录引擎切换（本地 ¥0 / 低价云端 API）", systemImage: "waveform.and.mic")
+                        .font(.headline)
+                    Spacer()
+                    StatusPill(
+                        text: draftConfig.asrMode == "cloud" ? "云端零发热模式" : "本地 ¥0 推荐模式",
+                        color: draftConfig.asrMode == "cloud" ? EchoTheme.indigoAccent : EchoTheme.tealAccent,
+                        icon: draftConfig.asrMode == "cloud" ? "cloud.fill" : "cpu.fill"
+                    )
+                }
+
+                Divider()
+
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
+                    GridRow {
+                        Text("运行模式").foregroundStyle(.secondary)
+                        Picker("", selection: $draftConfig.asrMode) {
+                            Text("本地零成本 ¥0（默认 SenseVoiceSmall）").tag("local")
+                            Text("云端低价 API（SiliconFlow / Groq / OpenAI）").tag("cloud")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .onChange(of: draftConfig.asrMode) { _, mode in
+                            if mode == "cloud" && draftConfig.asrEngine != "cloud" {
+                                draftConfig.asrEngine = "cloud"
+                            } else if mode == "local" && draftConfig.asrEngine == "cloud" {
+                                draftConfig.asrEngine = "auto"
+                            }
+                        }
+                    }
+
+                    if draftConfig.asrMode == "local" {
+                        GridRow {
+                            Text("本地引擎").foregroundStyle(.secondary)
+                            HStack(spacing: 12) {
+                                Picker("", selection: $draftConfig.asrEngine) {
+                                    ForEach(asrOptions.filter { $0.id != "cloud" }) { option in
+                                        Text(option.title).tag(option.id)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 295)
+
+                                TextField("本地模型名/路径 (留空按优先级自动选择)", text: $draftConfig.asrModel)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                        }
+                    } else {
+                        GridRow {
+                            Text("云端预设").foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Picker("", selection: $draftConfig.asrCloudPreset) {
+                                    ForEach(cloudASRPresets) { preset in
+                                        Text(preset.title).tag(preset.id)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 295)
+                                .onChange(of: draftConfig.asrCloudPreset) { _, newPreset in
+                                    if let matched = cloudASRPresets.first(where: { $0.id == newPreset }), newPreset != "custom" {
+                                        draftConfig.asrCloudBaseURL = matched.baseURL
+                                        draftConfig.asrCloudModel = matched.model
+                                    }
+                                }
+
+                                Spacer()
+                            }
+                        }
+
+                        GridRow {
+                            Text("云端 Base URL").foregroundStyle(.secondary)
+                            TextField("https://api.siliconflow.cn/v1", text: $draftConfig.asrCloudBaseURL)
+                                .textFieldStyle(.roundedBorder)
+                        }
+
+                        GridRow {
+                            Text("云端 ASR 模型").foregroundStyle(.secondary)
+                            TextField("FunAudioLLM/SenseVoiceSmall 或 whisper-large-v3-turbo", text: $draftConfig.asrCloudModel)
+                                .textFieldStyle(.roundedBorder)
+                        }
+
+                        GridRow {
+                            Text("云端 ASR Key").foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                SecureField(
+                                    draftConfig.asrCloudAPIKey == "***"
+                                        ? "已保存云端 ASR Key（留空保持不变，输入可更新）"
+                                        : "输入 SiliconFlow / Groq / OpenAI API Key (不硬编码入库)",
+                                    text: $asrAPIKeyInput
+                                )
+                                .textFieldStyle(.roundedBorder)
+
+                                if draftConfig.asrCloudAPIKey == "***" {
+                                    StatusPill(text: "已保存", color: .green, icon: "key.fill")
+                                }
+                            }
+                        }
+                    }
+                }
+                .font(.callout)
+
+                HStack(spacing: 12) {
+                    Button {
+                        Task {
+                            await appState.testASRConnection(
+                                mode: draftConfig.asrMode,
+                                engine: draftConfig.asrMode == "cloud" ? "cloud" : draftConfig.asrEngine,
+                                preset: draftConfig.asrCloudPreset,
+                                baseURL: draftConfig.asrCloudBaseURL,
+                                model: draftConfig.asrCloudModel,
+                                apiKey: asrAPIKeyInput
+                            )
+                        }
+                    } label: {
+                        if appState.isTestingASR {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("正在测试 ASR...")
+                            }
+                        } else {
+                            Label("测试 ASR 引擎", systemImage: "waveform.badge.magnifyingglass")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(EchoTheme.indigoAccent)
+                    .disabled(appState.isTestingASR)
+
+                    Button {
+                        Task {
+                            await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput, newASRAPIKey: asrAPIKeyInput)
+                            apiKeyInput = ""
+                            asrAPIKeyInput = ""
+                        }
+                    } label: {
+                        Label("保存 ASR 配置", systemImage: "checkmark.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(appState.isSavingConfig)
+
+                    Spacer()
+                }
+
+                if let asrTest = appState.lastASRTestResult {
+                    HStack(spacing: 10) {
+                        StatusPill(
+                            text: asrTest.ok ? "ASR 就绪" : "不可用",
+                            color: asrTest.ok ? .green : .red,
+                            icon: asrTest.ok ? "checkmark.circle.fill" : "xmark.octagon.fill"
+                        )
+                        Text(asrTest.ok ? asrTest.message : asrTest.error)
+                            .font(.caption)
+                            .foregroundStyle(asrTest.ok ? Color.primary : Color.red)
+                            .textSelection(.enabled)
+                        Spacer()
+                        if asrTest.latencyMs > 0 {
+                            Text("\(asrTest.latencyMs) ms")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(10)
+                    .background((asrTest.ok ? Color.green : Color.red).opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+            }
+        }
     }
 
     // MARK: - DeepSeek AI Summary Config & Connectivity Test
@@ -192,8 +368,9 @@ struct SetupSettingsView: View {
 
                     Button {
                         Task {
-                            await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput)
+                            await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput, newASRAPIKey: asrAPIKeyInput)
                             apiKeyInput = ""
+                            asrAPIKeyInput = ""
                         }
                     } label: {
                         Label("保存 AI 配置", systemImage: "checkmark.circle")
@@ -263,6 +440,7 @@ struct SetupSettingsView: View {
                             await appState.refreshAll(loadConfig: true)
                             draftConfig = appState.config
                             apiKeyInput = ""
+                            asrAPIKeyInput = ""
                         }
                     }
                     .buttonStyle(.bordered)
@@ -285,25 +463,6 @@ struct SetupSettingsView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                        }
-                    }
-
-                    GridRow {
-                        Text("ASR 语音引擎").foregroundStyle(.secondary)
-                        HStack(spacing: 12) {
-                            Picker("", selection: $draftConfig.asrEngine) {
-                                ForEach(asrOptions) { option in
-                                    Text(option.title).tag(option.id)
-                                }
-                                if !asrOptions.contains(where: { $0.id == draftConfig.asrEngine }) {
-                                    Text(draftConfig.asrEngine).tag(draftConfig.asrEngine)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 285)
-
-                            TextField("模型名称或路径 (留空按引擎自动选择)", text: $draftConfig.asrModel)
-                                .textFieldStyle(.roundedBorder)
                         }
                     }
 
@@ -338,8 +497,9 @@ struct SetupSettingsView: View {
                     Spacer()
                     Button {
                         Task {
-                            await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput)
+                            await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput, newASRAPIKey: asrAPIKeyInput)
                             apiKeyInput = ""
+                            asrAPIKeyInput = ""
                         }
                     } label: {
                         if appState.isSavingConfig {

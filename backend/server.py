@@ -3,23 +3,26 @@
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from backend import __version__, asr, exporter, google_drive_sync, storage, summarizer, video_clip
+from backend import __version__, asr, exporter, google_drive_sync, storage, summarizer, transcriber, video_clip
 from backend.config import (
     EchoBeanConfig,
     detect_cloud_dirs,
@@ -202,11 +205,21 @@ def _shutdown_executor() -> None:
             _EXECUTOR = None
 
 
+def _extract_token_from_headers_and_query(headers: Any, query_params: Any) -> str:
+    for hdr in ("X-EchoBean-Token", "X-Device-Token"):
+        val = (headers.get(hdr, "") or "").strip()
+        if val:
+            return val
+    auth = (headers.get("Authorization", "") or "").strip()
+    if auth.lower().startswith("bearer "):
+        bearer_tok = auth[7:].strip()
+        if bearer_tok:
+            return bearer_tok
+    return (query_params.get("token", "") or "").strip()
+
+
 def _extract_request_token(request: Request) -> str:
-    header_token = request.headers.get("X-EchoBean-Token", "").strip()
-    if header_token:
-        return header_token
-    return request.query_params.get("token", "").strip()
+    return _extract_token_from_headers_and_query(request.headers, request.query_params)
 
 
 def require_token(request: Request) -> None:
@@ -331,6 +344,15 @@ class RetranscribeRequest(BaseModel):
     engine: str | None = None
 
 
+class ASRTestRequest(BaseModel):
+    mode: str | None = None
+    engine: str | None = None
+    preset: str | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+
+
 class SummarizeRequest(BaseModel):
     date: str = ""
     provider: str | None = None
@@ -364,6 +386,11 @@ class ConfigPatchRequest(BaseModel):
     gdrive_remote_folder: str | None = None
     asr_engine: str | None = None
     asr_model: str | None = None
+    asr_mode: str | None = None
+    asr_cloud_preset: str | None = None
+    asr_cloud_base_url: str | None = None
+    asr_cloud_model: str | None = None
+    asr_cloud_api_key: str | None = None
     llm_provider: str | None = None
     llm_base_url: str | None = None
     llm_model: str | None = None
@@ -417,15 +444,157 @@ def api_health(request: Request) -> dict[str, Any]:
         "lan_ip": lan_ip,
         "hostname": hostname,
         "pairing_url": pairing_url,
+        "asr_mode": asr_status.get("asr_mode", cfg.asr_mode),
         "asr_engine": asr_status["asr_engine"],
         "asr_ready": asr_status["asr_ready"],
         "asr_model": asr_status["asr_model"],
+        "asr_cloud_preset": asr_status.get("asr_cloud_preset", cfg.asr_cloud_preset),
         "yt_dlp_ready": video_clip.is_yt_dlp_ready(),
         "ffmpeg_ready": asr_status["ffmpeg_ready"],
         "obsidian_dir": cfg.obsidian_vault_dir,
         "notebooklm_dir": cfg.notebooklm_dir,
         "cloud_dirs_detected": detect_cloud_dirs(),
         "sync_dirs": cfg.sync_dirs,
+    }
+
+
+_SUPPORTED_CODECS = ("m4a", "wav", "opus", "pcm16", "aac", "mp3", "ogg", "flac", "caf", "aiff")
+
+
+def _ingest_audio_bytes(
+    *,
+    raw_bytes: bytes,
+    chunk_id: str,
+    filename: str = "audio.m4a",
+    codec: str = "",
+    sample_rate: int = 16000,
+    channels: int = 1,
+    recorded_at: str = "",
+    duration_sec: float = 0.0,
+    saved_silence_sec: float = 0.0,
+    is_highlight: bool = False,
+    highlight_note: str = "",
+    device_type: str = "ios",
+    device_id: str = "",
+    device_name: str = "",
+    session_id: str = "",
+    seq: int | None = None,
+    sync: bool = False,
+) -> dict[str, Any]:
+    """Shared ingestion pipeline for iOS /api/audio/upload, ESP32 /api/ingest/audio, and WS stream."""
+    clean_chunk_id = chunk_id.strip()
+    if not clean_chunk_id:
+        raise HTTPException(status_code=400, detail="chunk_id is required")
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded audio payload is empty")
+
+    clean_codec = codec.strip().lower()
+    if not clean_codec:
+        ext = Path(filename or "audio.m4a").suffix.lower().lstrip(".")
+        clean_codec = ext if ext in _SUPPORTED_CODECS else "m4a"
+    if clean_codec == "pcm":
+        clean_codec = "pcm16"
+    if clean_codec not in _SUPPORTED_CODECS:
+        raise HTTPException(status_code=400, detail=f"Unsupported audio codec: {clean_codec}")
+
+    audio_dir = get_data_dir() / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    stem = _safe_filename_stem(clean_chunk_id)
+
+    if clean_codec in ("pcm16", "opus"):
+        dest_path = audio_dir / f"{stem}.wav"
+        if not dest_path.exists():
+            with tempfile.TemporaryDirectory(prefix="echobean_ingest_") as tmpdir:
+                tmp_in = Path(tmpdir) / f"in.{clean_codec if clean_codec != 'pcm16' else 'pcm'}"
+                tmp_in.write_bytes(raw_bytes)
+                if clean_codec == "pcm16":
+                    transcriber.convert_pcm16_to_wav16k(
+                        tmp_in,
+                        dest_path,
+                        sample_rate=sample_rate,
+                        channels=channels,
+                    )
+                else:
+                    transcriber.convert_to_wav16k(tmp_in, dest_path)
+    else:
+        orig_suffix = Path(filename or f"audio.{clean_codec}").suffix.lower() or f".{clean_codec}"
+        if orig_suffix not in (".m4a", ".wav", ".aac", ".mp3", ".ogg", ".flac", ".caf", ".aiff"):
+            orig_suffix = f".{clean_codec}"
+        dest_path = audio_dir / f"{stem}{orig_suffix}"
+        if not dest_path.exists():
+            dest_path.write_bytes(raw_bytes)
+
+    effective_device_name = device_name.strip() or (
+        f"{device_type}:{device_id}" if device_id.strip() else device_type
+    )
+    meta_extra: dict[str, Any] = {
+        "device_type": device_type,
+        "device_id": device_id or None,
+        "session_id": session_id or None,
+        "seq": seq,
+        "codec": clean_codec,
+        "sample_rate": sample_rate,
+        "channels": channels,
+    }
+    task, duplicate = storage.create_audio_task(
+        chunk_id=clean_chunk_id,
+        recorded_at=recorded_at or None,
+        audio_path=str(dest_path),
+        duration_sec=duration_sec,
+        saved_silence_sec=saved_silence_sec,
+        is_highlight=is_highlight,
+        highlight_note=highlight_note,
+        device_name=effective_device_name,
+        metadata_extra=meta_extra,
+    )
+
+    if duplicate:
+        if sync and task["status"] in ("queued", "processing"):
+            task = _process_audio_task(task["id"])
+        return {
+            "ok": True,
+            "chunk_id": clean_chunk_id,
+            "task_id": task["id"],
+            "status": task["status"],
+            "duplicate": True,
+            "transcript": task["transcript"],
+            "device_type": device_type,
+            "device_id": device_id,
+            "session_id": session_id,
+            "seq": seq,
+            "codec": clean_codec,
+        }
+
+    if sync:
+        updated = _process_audio_task(task["id"])
+        return {
+            "ok": updated["status"] == "done",
+            "chunk_id": clean_chunk_id,
+            "task_id": updated["id"],
+            "status": updated["status"],
+            "duplicate": False,
+            "transcript": updated["transcript"],
+            "device_type": device_type,
+            "device_id": device_id,
+            "session_id": session_id,
+            "seq": seq,
+            "codec": clean_codec,
+            "error": updated.get("error"),
+        }
+
+    _get_executor().submit(_process_audio_task, task["id"])
+    return {
+        "ok": True,
+        "chunk_id": clean_chunk_id,
+        "task_id": task["id"],
+        "status": "queued",
+        "duplicate": False,
+        "transcript": "",
+        "device_type": device_type,
+        "device_id": device_id,
+        "session_id": session_id,
+        "seq": seq,
+        "codec": clean_codec,
     }
 
 
@@ -441,67 +610,182 @@ async def api_audio_upload(
     device_name: str = Form(""),
     sync: int = Query(0),
 ) -> dict[str, Any]:
-    clean_chunk_id = chunk_id.strip()
-    if not clean_chunk_id:
-        raise HTTPException(status_code=400, detail="chunk_id is required")
-
-    audio_dir = get_data_dir() / "audio"
-    audio_dir.mkdir(parents=True, exist_ok=True)
-    orig_suffix = Path(file.filename or "audio.m4a").suffix.lower() or ".m4a"
-    if orig_suffix not in (".m4a", ".wav", ".aac", ".mp3", ".ogg", ".flac", ".caf", ".aiff"):
-        orig_suffix = ".m4a"
-    dest_path = audio_dir / f"{_safe_filename_stem(clean_chunk_id)}{orig_suffix}"
-
     raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
-    if not dest_path.exists():
-        dest_path.write_bytes(raw_bytes)
-
-    task, duplicate = storage.create_audio_task(
-        chunk_id=clean_chunk_id,
-        recorded_at=recorded_at or None,
-        audio_path=str(dest_path),
+    return _ingest_audio_bytes(
+        raw_bytes=raw_bytes,
+        chunk_id=chunk_id,
+        filename=file.filename or "audio.m4a",
+        recorded_at=recorded_at,
         duration_sec=_parse_float(duration_sec),
         saved_silence_sec=_parse_float(saved_silence_sec),
         is_highlight=_parse_bool(is_highlight),
         highlight_note=highlight_note,
+        device_type="ios",
         device_name=device_name,
+        sync=(sync == 1),
     )
 
-    if duplicate:
-        if sync == 1 and task["status"] in ("queued", "processing"):
-            task = _process_audio_task(task["id"])
-        return {
-            "ok": True,
-            "chunk_id": clean_chunk_id,
-            "task_id": task["id"],
-            "status": task["status"],
-            "duplicate": True,
-            "transcript": task["transcript"],
-        }
 
-    if sync == 1:
-        updated = _process_audio_task(task["id"])
-        return {
-            "ok": updated["status"] == "done",
-            "chunk_id": clean_chunk_id,
-            "task_id": updated["id"],
-            "status": updated["status"],
-            "duplicate": False,
-            "transcript": updated["transcript"],
-            "error": updated.get("error"),
-        }
+@app.post("/api/ingest/audio", dependencies=[Depends(require_token)])
+async def api_ingest_audio(
+    file: UploadFile = File(...),
+    device_type: str = Form("esp32"),
+    device_id: str = Form(""),
+    session_id: str = Form(""),
+    seq: str = Form(""),
+    chunk_id: str = Form(""),
+    codec: str = Form("m4a"),
+    sample_rate: str = Form("16000"),
+    channels: str = Form("1"),
+    recorded_at: str = Form(""),
+    duration_sec: str = Form("0.0"),
+    saved_silence_sec: str = Form("0.0"),
+    is_highlight: str = Form("false"),
+    highlight_note: str = Form(""),
+    device_name: str = Form(""),
+    sync: int = Query(0),
+) -> dict[str, Any]:
+    raw_bytes = await file.read()
+    clean_type = re.sub(r"[^a-z0-9_-]+", "", device_type.strip().lower()) or "custom"
+    clean_dev = device_id.strip()
+    clean_sess = session_id.strip()
+    parsed_seq: int | None = None
+    if seq.strip():
+        try:
+            parsed_seq = int(seq.strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="seq must be an integer")
 
-    _get_executor().submit(_process_audio_task, task["id"])
-    return {
-        "ok": True,
-        "chunk_id": clean_chunk_id,
-        "task_id": task["id"],
-        "status": "queued",
-        "duplicate": False,
-        "transcript": "",
-    }
+    effective_chunk_id = chunk_id.strip()
+    if not effective_chunk_id:
+        if clean_sess and parsed_seq is not None:
+            effective_chunk_id = f"{clean_type}_{clean_dev or 'node'}_{clean_sess}_seq{parsed_seq}"
+        else:
+            effective_chunk_id = f"{clean_type}_{clean_dev or 'node'}_{uuid.uuid4().hex[:12]}"
+
+    try:
+        sr = max(8000, min(48000, int(sample_rate.strip() or "16000")))
+    except ValueError:
+        sr = 16000
+    try:
+        ch = max(1, min(2, int(channels.strip() or "1")))
+    except ValueError:
+        ch = 1
+
+    return _ingest_audio_bytes(
+        raw_bytes=raw_bytes,
+        chunk_id=effective_chunk_id,
+        filename=file.filename or f"ingest.{codec.strip().lower() or 'wav'}",
+        codec=codec,
+        sample_rate=sr,
+        channels=ch,
+        recorded_at=recorded_at,
+        duration_sec=_parse_float(duration_sec),
+        saved_silence_sec=_parse_float(saved_silence_sec),
+        is_highlight=_parse_bool(is_highlight),
+        highlight_note=highlight_note,
+        device_type=clean_type,
+        device_id=clean_dev,
+        device_name=device_name,
+        session_id=clean_sess,
+        seq=parsed_seq,
+        sync=(sync == 1),
+    )
+
+
+@app.websocket("/ws/ingest/esp32")
+async def ws_ingest_esp32(websocket: WebSocket) -> None:
+    """Lightweight streaming WebSocket endpoint for ESP32 PCM16/Opus audio ingestion."""
+    cfg = load_config()
+    expected = (cfg.pairing_token or "").strip()
+    if expected:
+        provided = _extract_token_from_headers_and_query(websocket.headers, websocket.query_params)
+        if not provided or not hmac.compare_digest(provided, expected):
+            await websocket.close(code=4401)
+            return
+
+    await websocket.accept()
+    device_type = "esp32"
+    device_id = "esp32-ws"
+    session_id = f"ws_{uuid.uuid4().hex[:8]}"
+    codec = "pcm16"
+    sample_rate = 16000
+    channels = 1
+    chunk_sec = 15.0
+    sync_mode = True
+    seq = 0
+    buf = bytearray()
+
+    def _flush_buffer(reason: str) -> dict[str, Any] | None:
+        nonlocal seq, buf
+        if not buf:
+            return None
+        payload = bytes(buf)
+        buf.clear()
+        seq += 1
+        chunk_id = f"{device_type}_{device_id}_{session_id}_seq{seq}"
+        res = _ingest_audio_bytes(
+            raw_bytes=payload,
+            chunk_id=chunk_id,
+            filename=f"ws_chunk.{codec}",
+            codec=codec,
+            sample_rate=sample_rate,
+            channels=channels,
+            device_type=device_type,
+            device_id=device_id,
+            session_id=session_id,
+            seq=seq,
+            sync=sync_mode,
+        )
+        res["event"] = "chunk_committed"
+        res["reason"] = reason
+        return res
+
+    try:
+        while True:
+            msg = await websocket.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if "text" in msg and msg["text"] is not None:
+                try:
+                    ctrl = json.loads(msg["text"])
+                except json.JSONDecodeError:
+                    await websocket.send_json({"ok": False, "error": "Invalid JSON control frame"})
+                    continue
+                mtype = str(ctrl.get("type") or "").strip().lower()
+                if mtype == "start":
+                    device_type = str(ctrl.get("device_type") or device_type).strip().lower() or "esp32"
+                    device_id = str(ctrl.get("device_id") or device_id).strip() or "esp32-ws"
+                    session_id = str(ctrl.get("session_id") or session_id).strip() or session_id
+                    codec = str(ctrl.get("codec") or codec).strip().lower() or "pcm16"
+                    sample_rate = max(8000, min(48000, int(ctrl.get("sample_rate") or sample_rate)))
+                    channels = max(1, min(2, int(ctrl.get("channels") or channels)))
+                    chunk_sec = max(1.0, min(300.0, float(ctrl.get("chunk_sec") or chunk_sec)))
+                    sync_mode = bool(ctrl.get("sync", sync_mode))
+                    await websocket.send_json({"ok": True, "event": "ready", "session_id": session_id})
+                elif mtype in ("flush", "commit"):
+                    out = _flush_buffer("flush")
+                    await websocket.send_json(out or {"ok": True, "event": "empty"})
+                elif mtype == "stop":
+                    out = _flush_buffer("stop")
+                    await websocket.send_json(out or {"ok": True, "event": "stopped"})
+                    break
+            elif "bytes" in msg and msg["bytes"] is not None:
+                buf.extend(msg["bytes"])
+                if codec == "pcm16":
+                    max_bytes = int(chunk_sec * sample_rate * channels * 2)
+                    if len(buf) >= max_bytes:
+                        out = _flush_buffer("chunk_sec")
+                        if out:
+                            await websocket.send_json(out)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if buf:
+            try:
+                _flush_buffer("disconnect")
+            except Exception:
+                pass
 
 
 @app.post("/api/clip", dependencies=[Depends(require_token)])
@@ -737,6 +1021,21 @@ def api_summarize(body: SummarizeRequest) -> dict[str, Any]:
         "summary_structured": summary_structured,
         "written_paths": written_paths,
     }
+
+
+@app.post("/api/asr/test", dependencies=[Depends(require_token)])
+def api_asr_test(body: ASRTestRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or ASRTestRequest()
+    return transcriber.test_asr_connection(
+        cfg,
+        mode_override=req.mode,
+        engine_override=req.engine,
+        preset_override=req.preset,
+        base_url_override=req.base_url,
+        model_override=req.model,
+        api_key_override=req.api_key,
+    )
 
 
 @app.post("/api/llm/test", dependencies=[Depends(require_token)])

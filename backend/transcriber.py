@@ -1,0 +1,918 @@
+"""Pluggable ASR provider abstraction layer (local zero-cost + low-cost OpenAI-compatible cloud)."""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import os
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import wave
+from abc import ABC, abstractmethod
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+
+from backend.config import EchoBeanConfig, SECRET_MASK, load_config, resolve_path
+
+CHINESE_PROMPT = "以下是普通话简体中文对话记录。"
+DEFAULT_MLX_WHISPER_REPO = "mlx-community/whisper-large-v3-turbo-q4"
+
+CLOUD_ASR_PRESETS: dict[str, dict[str, str]] = {
+    "siliconflow": {
+        "id": "siliconflow",
+        "name": "SiliconFlow (SenseVoiceSmall · 极低成本)",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "model": "FunAudioLLM/SenseVoiceSmall",
+    },
+    "groq": {
+        "id": "groq",
+        "name": "Groq (Whisper Large-v3-Turbo · 极速)",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "whisper-large-v3-turbo",
+    },
+    "openai": {
+        "id": "openai",
+        "name": "OpenAI (gpt-4o-mini-transcribe / whisper-1)",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini-transcribe",
+    },
+    "custom": {
+        "id": "custom",
+        "name": "自定义 OpenAI-Compatible 网关",
+        "base_url": "",
+        "model": "",
+    },
+}
+
+_ENGINE_ALIASES: dict[str, str] = {
+    "auto": "auto",
+    "sensevoice": "sensevoice",
+    "sensevoice-small": "sensevoice",
+    "sensevoice_local": "sensevoice",
+    "mlx-whisper": "mlx-whisper",
+    "mlx_whisper": "mlx-whisper",
+    "mlx": "mlx-whisper",
+    "whisper-cli": "whisper-cli",
+    "whisper_cpp": "whisper-cli",
+    "whisper-cpp": "whisper-cli",
+    "whisper.cpp": "whisper-cli",
+    "faster-whisper": "faster-whisper",
+    "faster_whisper": "faster-whisper",
+    "cloud": "cloud",
+    "cloud_openai_compat": "cloud",
+    "openai_compat": "cloud",
+    "siliconflow": "cloud",
+    "groq": "cloud",
+    "openai": "cloud",
+}
+
+_SENSEVOICE_LOCK = threading.Lock()
+_SENSEVOICE_CACHE: dict[tuple[str, str], Any] = {}
+_MLX_LOCK = threading.Lock()
+
+_SENSEVOICE_TAG_RE = re.compile(r"<\|[^|]*\|>")
+_PUNCT_ONLY_RE = re.compile(r"^[\s.,!?;:，。！？；：、\"'“”‘’\-—~·…()\[\]【】]+$")
+_HALLUCINATION_PATTERNS = (
+    re.compile(r"中文字幕(?:\s*[:：]\s*[A-Za-z0-9_.\-]+)?", re.IGNORECASE),
+    re.compile(r"请不吝点赞[，,、\s]*(?:订阅[，,、\s]*)?(?:转发[，,、\s]*)?(?:打赏支持)?"),
+    re.compile(r"订阅[^。！？\n]{0,12}转发"),
+    re.compile(r"打赏支持"),
+    re.compile(r"明镜与点点"),
+    re.compile(r"以下是普通话简体中文对话记录[。.]?"),
+    re.compile(r"字幕由[^。！？\n]{0,20}提供"),
+    re.compile(r"Amara\.org", re.IGNORECASE),
+    re.compile(r"(?:谢谢观看|感谢收看)[！!。.]?"),
+    re.compile(r"詞者\s*輾雲"),
+)
+
+
+def _cache_models_dir() -> Path:
+    return Path.home() / ".cache" / "echobean" / "models"
+
+
+def find_binary(name: str, extra_paths: tuple[str, ...] = ()) -> str | None:
+    """Locate a CLI binary on PATH or common Homebrew locations."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in extra_paths:
+        if Path(candidate).is_file():
+            return candidate
+    for prefix in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
+        candidate = Path(prefix) / name
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def is_apple_silicon() -> bool:
+    return platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+
+
+def _has_module(mod_name: str) -> bool:
+    return importlib.util.find_spec(mod_name) is not None
+
+
+def normalize_engine_name(raw: str | None) -> str:
+    cleaned = (raw or "auto").strip().lower()
+    return _ENGINE_ALIASES.get(cleaned, cleaned or "auto")
+
+
+def resolve_sensevoice_model(configured_model: str = "") -> tuple[Path, Path] | None:
+    """Resolve SenseVoice (model.int8.onnx, tokens.txt) paths."""
+    candidates: list[Path] = []
+    if configured_model:
+        p = resolve_path(configured_model)
+        if p.is_file() and p.suffix == ".onnx":
+            tok = p.parent / "tokens.txt"
+            if tok.is_file():
+                return p, tok
+        elif p.is_dir():
+            candidates.append(p)
+        joined = _cache_models_dir() / configured_model
+        if joined.is_dir():
+            candidates.append(joined)
+
+    candidates.append(_cache_models_dir() / "sensevoice-small")
+    for folder in candidates:
+        if not folder.is_dir():
+            continue
+        tok = folder / "tokens.txt"
+        if not tok.is_file():
+            continue
+        for model_name in ("model.int8.onnx", "model.onnx"):
+            model_path = folder / model_name
+            if model_path.is_file():
+                return model_path, tok
+    return None
+
+
+def resolve_mlx_whisper_model(configured_model: str = "") -> str:
+    """Resolve local MLX Whisper directory or HuggingFace repo ID."""
+    if configured_model:
+        raw = configured_model.strip()
+        if raw and not raw.endswith((".bin", ".onnx")) and "sensevoice" not in raw.lower():
+            local_cand = resolve_path(raw)
+            if local_cand.is_dir() and (local_cand / "config.json").is_file():
+                return str(local_cand)
+            if "/" in raw or raw.startswith("mlx-community/"):
+                return raw
+
+    local_turbo = _cache_models_dir() / "whisper-large-v3-turbo-q4"
+    if (local_turbo / "config.json").is_file() and (local_turbo / "weights.npz").is_file():
+        return str(local_turbo)
+    return DEFAULT_MLX_WHISPER_REPO
+
+
+def resolve_whisper_model(configured_model: str = "") -> Path | None:
+    """Resolve ggml model path, preferring large-v3-turbo over ggml-small.bin."""
+    desktop_models = Path.home() / "Desktop" / "whisper" / "models"
+    cache_models = _cache_models_dir()
+
+    if configured_model and (configured_model.endswith(".bin") or "ggml" in configured_model.lower()):
+        candidate = resolve_path(configured_model)
+        if candidate.is_file():
+            return candidate
+        for folder in (cache_models, desktop_models):
+            joined = folder / configured_model
+            if joined.is_file():
+                return joined
+
+    preferred_names = (
+        "ggml-large-v3-turbo.bin",
+        "ggml-large-v3-turbo-q5_0.bin",
+        "ggml-large-v3-turbo-q8_0.bin",
+        "ggml-large-v3.bin",
+        "ggml-medium.bin",
+        "ggml-small.bin",
+        "ggml-base.bin",
+    )
+    # Prefer ~/.cache/echobean/models over ~/Desktop/whisper/models to avoid macOS TCC Desktop prompts
+    for folder in (cache_models, desktop_models):
+        if not folder.is_dir():
+            continue
+        turbo_bins = sorted(folder.glob("ggml-large-v3-turbo*.bin"))
+        if turbo_bins:
+            return turbo_bins[0]
+        for name in preferred_names:
+            p = folder / name
+            if p.is_file():
+                return p
+        bins = sorted(folder.glob("ggml-*.bin"))
+        if bins:
+            return bins[0]
+    return None
+
+
+def _display_model_name(model_ref: str) -> str:
+    p = Path(model_ref)
+    if p.exists():
+        return p.name
+    return model_ref
+
+
+def _resolve_cloud_settings(
+    cfg: EchoBeanConfig,
+    *,
+    preset_override: str | None = None,
+    base_url_override: str | None = None,
+    model_override: str | None = None,
+    api_key_override: str | None = None,
+) -> tuple[str, str, str, str]:
+    preset_key = (preset_override or cfg.asr_cloud_preset or "siliconflow").strip().lower()
+    preset = CLOUD_ASR_PRESETS.get(preset_key, CLOUD_ASR_PRESETS["custom"])
+
+    base_url = (base_url_override or cfg.asr_cloud_base_url or preset["base_url"]).strip().rstrip("/")
+    model = (model_override or cfg.asr_cloud_model or preset["model"]).strip()
+
+    key = (cfg.asr_cloud_api_key or "").strip() or os.environ.get("ECHOBEAN_ASR_API_KEY", "").strip()
+    if api_key_override is not None and api_key_override.strip() and api_key_override.strip() != SECRET_MASK:
+        key = api_key_override.strip()
+    return preset_key, base_url, model, key
+
+
+class ASRProvider(ABC):
+    """Abstract base class for pluggable local and cloud ASR providers."""
+
+    provider_id: str
+
+    @abstractmethod
+    def is_available(self, cfg: EchoBeanConfig) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def model_display(self, cfg: EchoBeanConfig) -> str:
+        raise NotImplementedError
+
+    @abstractmethod
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+        """Return (raw_text, model_display_name) from an enhanced 16kHz mono WAV file."""
+        raise NotImplementedError
+
+
+def _get_sensevoice_recognizer(model_path: Path, tokens_path: Path) -> Any:
+    key = (str(model_path), str(tokens_path))
+    with _SENSEVOICE_LOCK:
+        cached = _SENSEVOICE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        import sherpa_onnx  # type: ignore
+
+        recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=str(model_path),
+            tokens=str(tokens_path),
+            num_threads=4,
+            use_itn=True,
+            provider="cpu",
+        )
+        _SENSEVOICE_CACHE[key] = recognizer
+        return recognizer
+
+
+class SenseVoiceLocalProvider(ASRProvider):
+    """Local zero-cost Alibaba SenseVoiceSmall (sherpa-onnx) with chunked low-memory decoding."""
+
+    provider_id = "sensevoice"
+
+    def is_available(self, cfg: EchoBeanConfig) -> bool:
+        explicit = normalize_engine_name(cfg.asr_engine) == "sensevoice"
+        return _has_module("sherpa_onnx") and (
+            resolve_sensevoice_model(cfg.asr_model if explicit else "") is not None
+        )
+
+    def model_display(self, cfg: EchoBeanConfig) -> str:
+        explicit = normalize_engine_name(cfg.asr_engine) == "sensevoice"
+        sv = resolve_sensevoice_model(cfg.asr_model if explicit else "")
+        return sv[0].parent.name if sv else ""
+
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+        explicit = normalize_engine_name(cfg.asr_engine) == "sensevoice"
+        resolved = resolve_sensevoice_model(cfg.asr_model if explicit else "")
+        if resolved is None:
+            raise RuntimeError(
+                "SenseVoice model not found at ~/.cache/echobean/models/sensevoice-small/ (model.int8.onnx + tokens.txt)"
+            )
+        model_path, tokens_path = resolved
+        recognizer = _get_sensevoice_recognizer(model_path, tokens_path)
+
+        with wave.open(str(wav_path), "rb") as wf:
+            sample_rate = wf.getframerate() or 16000
+            raw_bytes = wf.readframes(wf.getnframes())
+        samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if samples.size == 0:
+            return "", model_path.parent.name
+
+        # Split audio longer than 25s at low-energy boundaries so self-attention RSS stays bounded
+        chunk_max = 25 * sample_rate
+        min_split = 15 * sample_rate
+        win = max(1, int(0.4 * sample_rate))
+        hop = max(1, win // 2)
+        parts: list[str] = []
+
+        with _SENSEVOICE_LOCK:
+            pos = 0
+            while pos < samples.size:
+                end = min(samples.size, pos + chunk_max)
+                if end < samples.size and (end - pos) > min_split:
+                    best_idx = end
+                    best_rms = 1e9
+                    for idx in range(pos + min_split, max(pos + min_split + 1, end - win), hop):
+                        seg = samples[idx : idx + win]
+                        rms = float(np.sqrt(np.mean(seg * seg)))
+                        if rms < best_rms:
+                            best_rms = rms
+                            best_idx = idx + hop
+                    end = best_idx
+                seg = samples[pos:end]
+                pos = end
+                if seg.size == 0 or float(np.sqrt(np.mean(seg * seg))) < 1e-4:
+                    continue
+                stream = recognizer.create_stream()
+                stream.accept_waveform(sample_rate, seg)
+                recognizer.decode_stream(stream)
+                txt = (stream.result.text or "").strip()
+                if txt:
+                    parts.append(txt)
+
+        return " ".join(parts).strip(), model_path.parent.name
+
+
+class MLXWhisperLocalProvider(ASRProvider):
+    """Apple Silicon local MLX Whisper (large-v3-turbo-q4) provider."""
+
+    provider_id = "mlx-whisper"
+
+    def is_available(self, cfg: EchoBeanConfig) -> bool:
+        return is_apple_silicon() and _has_module("mlx_whisper")
+
+    def model_display(self, cfg: EchoBeanConfig) -> str:
+        if not self.is_available(cfg):
+            return ""
+        return _display_model_name(resolve_mlx_whisper_model(cfg.asr_model))
+
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+        import mlx_whisper  # type: ignore
+
+        repo = resolve_mlx_whisper_model(cfg.asr_model)
+        with _MLX_LOCK:
+            result = mlx_whisper.transcribe(
+                str(wav_path),
+                path_or_hf_repo=repo,
+                language="zh",
+                initial_prompt=CHINESE_PROMPT,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+                compression_ratio_threshold=2.2,
+                logprob_threshold=-0.8,
+            )
+        text = (result.get("text") or "").strip() if isinstance(result, dict) else str(result).strip()
+        return text, _display_model_name(repo)
+
+
+class WhisperCppLocalProvider(ASRProvider):
+    """Metal-accelerated Homebrew whisper-cli provider."""
+
+    provider_id = "whisper-cli"
+
+    def is_available(self, cfg: EchoBeanConfig) -> bool:
+        whisper_cli = find_binary("whisper-cli", ("/opt/homebrew/bin/whisper-cli",))
+        explicit = normalize_engine_name(cfg.asr_engine) == "whisper-cli"
+        ggml_model = resolve_whisper_model(cfg.asr_model if explicit else "")
+        return bool(whisper_cli and ggml_model)
+
+    def model_display(self, cfg: EchoBeanConfig) -> str:
+        explicit = normalize_engine_name(cfg.asr_engine) == "whisper-cli"
+        ggml_model = resolve_whisper_model(cfg.asr_model if explicit else "")
+        return ggml_model.name if ggml_model else ""
+
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+        whisper_cli = find_binary("whisper-cli", ("/opt/homebrew/bin/whisper-cli",))
+        if not whisper_cli:
+            raise RuntimeError("whisper-cli not found at /opt/homebrew/bin/whisper-cli")
+        explicit = normalize_engine_name(cfg.asr_engine) == "whisper-cli"
+        model_path = resolve_whisper_model(cfg.asr_model if explicit else "")
+        if not model_path:
+            raise RuntimeError(
+                "Whisper ggml model not found (checked ~/.cache/echobean/models/ and ~/Desktop/whisper/models/)"
+            )
+
+        proc = subprocess.run(
+            [
+                whisper_cli,
+                "-m",
+                str(model_path),
+                "-f",
+                str(wav_path),
+                "-l",
+                "zh",
+                "-nt",
+                "--prompt",
+                CHINESE_PROMPT,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise RuntimeError(f"whisper-cli failed (code {proc.returncode}): {err}")
+
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        text = " ".join(lines).strip()
+        return text, model_path.name
+
+
+class FasterWhisperLocalProvider(ASRProvider):
+    """CPU CTranslate2 faster-whisper fallback provider."""
+
+    provider_id = "faster-whisper"
+
+    def is_available(self, cfg: EchoBeanConfig) -> bool:
+        return _has_module("faster_whisper")
+
+    def model_display(self, cfg: EchoBeanConfig) -> str:
+        return (cfg.asr_model or "small") if self.is_available(cfg) else ""
+
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+        from faster_whisper import WhisperModel  # type: ignore
+
+        model_name = cfg.asr_model or "small"
+        model = WhisperModel(model_name, device="cpu", compute_type="int8")
+        segments, _ = model.transcribe(
+            str(wav_path),
+            language="zh",
+            initial_prompt=CHINESE_PROMPT,
+        )
+        text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        return text, model_name
+
+
+class OpenAICompatCloudASRProvider(ASRProvider):
+    """Low-cost OpenAI-compatible /audio/transcriptions cloud provider (SiliconFlow / Groq / OpenAI)."""
+
+    provider_id = "cloud"
+
+    def is_available(self, cfg: EchoBeanConfig) -> bool:
+        _, base_url, model, api_key = _resolve_cloud_settings(cfg)
+        return bool(base_url and model and api_key)
+
+    def model_display(self, cfg: EchoBeanConfig) -> str:
+        preset_key, _, model, _ = _resolve_cloud_settings(cfg)
+        return f"{preset_key}:{model}" if model else preset_key
+
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+        preset_key, base_url, model, api_key = _resolve_cloud_settings(cfg)
+        if not api_key:
+            raise RuntimeError("Cloud ASR API Key is empty (configure asr_cloud_api_key or ECHOBEAN_ASR_API_KEY)")
+        if not base_url:
+            raise RuntimeError("Cloud ASR base_url is empty")
+        if not model:
+            raise RuntimeError("Cloud ASR model is empty")
+
+        url = f"{base_url}/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {api_key}"}
+        data = {
+            "model": model,
+            "language": "zh",
+            "response_format": "json",
+        }
+        with wav_path.open("rb") as fh:
+            files = {"file": (wav_path.name, fh, "audio/wav")}
+            resp = httpx.post(url, data=data, files=files, headers=headers, timeout=60.0)
+        resp.raise_for_status()
+        payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+        text = (payload.get("text") or "").strip() if isinstance(payload, dict) else resp.text.strip()
+        return text, f"{preset_key}:{model}"
+
+
+_PROVIDERS: dict[str, ASRProvider] = {
+    "sensevoice": SenseVoiceLocalProvider(),
+    "mlx-whisper": MLXWhisperLocalProvider(),
+    "whisper-cli": WhisperCppLocalProvider(),
+    "faster-whisper": FasterWhisperLocalProvider(),
+    "cloud": OpenAICompatCloudASRProvider(),
+}
+
+_LOCAL_PRIORITY = ("sensevoice", "mlx-whisper", "whisper-cli", "faster-whisper")
+
+
+def get_provider(engine_id: str) -> ASRProvider | None:
+    return _PROVIDERS.get(normalize_engine_name(engine_id))
+
+
+def select_asr_engine(
+    cfg: EchoBeanConfig | None = None,
+    *,
+    engine_override: str | None = None,
+) -> tuple[str, str]:
+    """Select active ASR provider and return (engine_id, model_display)."""
+    cfg = cfg or load_config()
+    raw_override = (engine_override or "").strip().lower()
+    if raw_override in ("siliconflow", "groq", "openai"):
+        cfg = replace(cfg, asr_cloud_preset=raw_override)
+
+    requested = normalize_engine_name(engine_override or cfg.asr_engine or "auto")
+    effective_mode = (cfg.asr_mode or "local").strip().lower()
+
+    if requested == "cloud" or (not engine_override and effective_mode == "cloud" and requested == "auto"):
+        cloud_p = _PROVIDERS["cloud"]
+        return ("cloud", cloud_p.model_display(cfg))
+
+    if requested != "auto":
+        provider = _PROVIDERS.get(requested)
+        if provider is None:
+            return (requested, "")
+        return (requested, provider.model_display(cfg) if provider.is_available(cfg) else "")
+
+    # Auto local priority: sensevoice -> mlx-whisper -> whisper-cli -> faster-whisper
+    for pid in _LOCAL_PRIORITY:
+        provider = _PROVIDERS[pid]
+        if provider.is_available(cfg):
+            return (pid, provider.model_display(cfg))
+
+    # Fallback if cloud key configured and no local engine available
+    cloud_p = _PROVIDERS["cloud"]
+    if cloud_p.is_available(cfg):
+        return ("cloud", cloud_p.model_display(cfg))
+
+    whisper_cli = find_binary("whisper-cli", ("/opt/homebrew/bin/whisper-cli",))
+    if whisper_cli:
+        return ("whisper-cli", "")
+    return ("none", "")
+
+
+def get_asr_status(cfg: EchoBeanConfig | None = None) -> dict[str, Any]:
+    """Return ASR & ffmpeg readiness info for /api/health."""
+    cfg = cfg or load_config()
+    ffmpeg_bin = find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+    engine, model_name = select_asr_engine(cfg)
+    provider = _PROVIDERS.get(engine)
+    ready = bool(provider and provider.is_available(cfg) and (engine == "cloud" or ffmpeg_bin))
+    return {
+        "asr_mode": cfg.asr_mode,
+        "asr_engine": engine,
+        "asr_ready": ready,
+        "asr_model": model_name,
+        "asr_cloud_preset": cfg.asr_cloud_preset,
+        "ffmpeg_ready": bool(ffmpeg_bin),
+        "apple_silicon": is_apple_silicon(),
+        "cloud_presets": list(CLOUD_ASR_PRESETS.values()),
+    }
+
+
+def probe_duration_sec(audio_path: Path) -> float:
+    """Probe media duration in seconds using ffprobe if available."""
+    ffprobe = find_binary("ffprobe", ("/opt/homebrew/bin/ffprobe",))
+    if not ffprobe:
+        return 0.0
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(audio_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return round(float(proc.stdout.strip()), 2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return 0.0
+
+
+def convert_pcm16_to_wav16k(
+    pcm_path: Path,
+    output_wav: Path,
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+) -> None:
+    """Wrap raw signed 16-bit little-endian PCM bytes into standard 16kHz mono WAV."""
+    ffmpeg_bin = find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg not found; install via `brew install ffmpeg`.")
+    sr = max(8000, min(48000, int(sample_rate or 16000)))
+    ch = max(1, min(2, int(channels or 1)))
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "s16le",
+            "-ar",
+            str(sr),
+            "-ac",
+            str(ch),
+            "-i",
+            str(pcm_path),
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(output_wav),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0 or not output_wav.is_file():
+        err = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise RuntimeError(f"ffmpeg pcm16 conversion failed: {err}")
+
+
+def convert_to_wav16k(input_path: Path, output_wav: Path) -> None:
+    """Convert incoming audio to 16kHz mono 16-bit PCM WAV using ffmpeg."""
+    ffmpeg_bin = find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg not found; install via `brew install ffmpeg`.")
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(input_path),
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(output_wav),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0 or not output_wav.is_file():
+        err = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise RuntimeError(f"ffmpeg audio conversion failed: {err}")
+
+
+def inspect_wav_energy(wav_path: Path) -> dict[str, float]:
+    """Compute RMS dBFS, 20ms active speech duration (>-42 dBFS), p95/peak frame RMS, and peak amplitude."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sample_rate = wf.getframerate() or 16000
+        n_frames = wf.getnframes()
+        raw_bytes = wf.readframes(n_frames)
+
+    samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+    if samples.size == 0:
+        return {
+            "duration_sec": 0.0,
+            "overall_dbfs": -120.0,
+            "active_speech_sec": 0.0,
+            "p95_frame_dbfs": -120.0,
+            "peak_frame_dbfs": -120.0,
+            "peak_amp": 0.0,
+        }
+
+    duration_sec = float(samples.size) / float(sample_rate)
+    peak_amp = float(np.max(np.abs(samples)))
+    overall_rms = float(np.sqrt(np.mean(samples * samples)))
+    overall_dbfs = 20.0 * math.log10(max(overall_rms, 1e-9))
+
+    frame_len = max(1, int(sample_rate * 0.02))
+    n_complete = samples.size // frame_len
+    if n_complete > 0:
+        frames = samples[: n_complete * frame_len].reshape(n_complete, frame_len)
+        frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
+        frame_dbfs = 20.0 * np.log10(np.maximum(frame_rms, 1e-9))
+        active_speech_sec = float(np.sum(frame_dbfs > -42.0)) * (float(frame_len) / float(sample_rate))
+        p95_frame_dbfs = float(np.percentile(frame_dbfs, 95))
+        peak_frame_dbfs = float(np.max(frame_dbfs))
+    else:
+        active_speech_sec = duration_sec if overall_dbfs > -42.0 else 0.0
+        p95_frame_dbfs = overall_dbfs
+        peak_frame_dbfs = overall_dbfs
+
+    return {
+        "duration_sec": round(duration_sec, 3),
+        "overall_dbfs": round(overall_dbfs, 2),
+        "active_speech_sec": round(active_speech_sec, 3),
+        "p95_frame_dbfs": round(p95_frame_dbfs, 2),
+        "peak_frame_dbfs": round(peak_frame_dbfs, 2),
+        "peak_amp": round(peak_amp, 5),
+    }
+
+
+def enhance_wav16k(raw_wav: Path, enhanced_wav: Path) -> None:
+    """Apply bandpass + dynamic normalization voice enhancement before ASR."""
+    ffmpeg_bin = find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg not found; install via `brew install ffmpeg`.")
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(raw_wav),
+            "-af",
+            "highpass=f=80,lowpass=f=7800,dynaudnorm=f=150:g=15",
+            str(enhanced_wav),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0 or not enhanced_wav.is_file():
+        err = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise RuntimeError(f"ffmpeg voice enhancement failed: {err}")
+
+
+def clean_transcript(text: str, *, duration_sec: float = 0.0) -> str:
+    """Strip SenseVoice tags, Whisper/subtitle hallucinations, and short-clip artifacts."""
+    cleaned = _SENSEVOICE_TAG_RE.sub("", text or "")
+    for pat in _HALLUCINATION_PATTERNS:
+        cleaned = pat.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = cleaned.lstrip(" ,，.。;；:：、!！?？")
+    if not cleaned or _PUNCT_ONLY_RE.match(cleaned):
+        return ""
+    core = re.sub(r"[\s.,!?;:，。！？；：、\"'“”‘’\-—~·…()\[\]【】]+", "", cleaned)
+    if 0.0 < duration_sec < 1.2 and len(core) <= 1:
+        return ""
+    return cleaned
+
+
+def transcribe_audio(
+    audio_path: str | Path,
+    *,
+    cfg: EchoBeanConfig | None = None,
+    duration_sec: float = 0.0,
+    engine_override: str | None = None,
+) -> dict[str, Any]:
+    """Run 3-layer anti-hallucination + voice enhancement + pluggable ASR provider."""
+    cfg = cfg or load_config()
+    src = Path(audio_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Audio file not found: {src}")
+
+    measured_duration = duration_sec if duration_sec > 0 else probe_duration_sec(src)
+    engine, selected_model = select_asr_engine(cfg, engine_override=engine_override)
+    provider = _PROVIDERS.get(engine)
+    if engine == "none" or provider is None:
+        raise RuntimeError(
+            "No ASR provider available (checked sensevoice, mlx-whisper, whisper-cli, faster-whisper, cloud)."
+        )
+
+    with tempfile.TemporaryDirectory(prefix="echobean_asr_") as tmpdir:
+        raw_wav = Path(tmpdir) / "raw_16k.wav"
+        convert_to_wav16k(src, raw_wav)
+        energy = inspect_wav_energy(raw_wav)
+        if measured_duration <= 0:
+            measured_duration = energy["duration_sec"] or probe_duration_sec(raw_wav)
+
+        # Step A: Pre-enhancement silence / energy gate
+        is_low_energy = (
+            energy["active_speech_sec"] < 0.55
+            or (energy["p95_frame_dbfs"] < -38.0 and energy["peak_amp"] < 0.012)
+        )
+        if is_low_energy:
+            return {
+                "text": "",
+                "engine": engine,
+                "model": selected_model,
+                "duration_sec": round(float(measured_duration or 0.0), 2),
+                "skipped_reason": "low_energy_silence",
+            }
+
+        # Step B: Voice enhancement before ASR
+        enhanced_wav = Path(tmpdir) / "enhanced_16k.wav"
+        enhance_wav16k(raw_wav, enhanced_wav)
+
+        raw_text, model_name = provider.transcribe_wav(enhanced_wav, cfg)
+
+    # Step C: Post-ASR hallucination filter
+    text = clean_transcript(raw_text, duration_sec=float(measured_duration or 0.0))
+
+    return {
+        "text": text,
+        "engine": engine,
+        "model": model_name,
+        "duration_sec": round(float(measured_duration or 0.0), 2),
+    }
+
+
+def test_asr_connection(
+    cfg: EchoBeanConfig | None = None,
+    *,
+    mode_override: str | None = None,
+    engine_override: str | None = None,
+    preset_override: str | None = None,
+    base_url_override: str | None = None,
+    model_override: str | None = None,
+    api_key_override: str | None = None,
+) -> dict[str, Any]:
+    """Validate selected local or cloud ASR provider and return diagnostic status + latency."""
+    cfg = cfg or load_config()
+    eff_mode = (mode_override or cfg.asr_mode or "local").strip().lower()
+    preset_key, base_url, cloud_model, api_key = _resolve_cloud_settings(
+        cfg,
+        preset_override=preset_override,
+        base_url_override=base_url_override,
+        model_override=model_override,
+        api_key_override=api_key_override,
+    )
+    eff_cfg = replace(
+        cfg,
+        asr_mode=eff_mode,
+        asr_cloud_preset=preset_key,
+        asr_cloud_base_url=base_url,
+        asr_cloud_model=cloud_model,
+        asr_cloud_api_key=api_key,
+    )
+    engine, model_disp = select_asr_engine(eff_cfg, engine_override=engine_override)
+    provider = _PROVIDERS.get(engine)
+    t0 = time.monotonic()
+
+    def _latency() -> int:
+        return max(0, int((time.monotonic() - t0) * 1000))
+
+    if provider is None or engine == "none":
+        return {
+            "ok": False,
+            "asr_mode": eff_mode,
+            "asr_engine": engine,
+            "asr_model": "",
+            "message": "",
+            "latency_ms": _latency(),
+            "error": "未检测到可用的本地或云端 ASR 引擎",
+        }
+
+    if engine == "cloud":
+        if not api_key:
+            return {
+                "ok": False,
+                "asr_mode": "cloud",
+                "asr_engine": "cloud",
+                "asr_model": model_disp,
+                "message": "",
+                "latency_ms": _latency(),
+                "error": "未配置云端 ASR API Key",
+            }
+        try:
+            with tempfile.TemporaryDirectory(prefix="echobean_asr_test_") as tmpdir:
+                test_wav = Path(tmpdir) / "probe.wav"
+                sr = 16000
+                t_arr = np.linspace(0, 0.5, int(sr * 0.5), endpoint=False)
+                pcm = (0.15 * np.sin(2 * np.pi * 440.0 * t_arr) * 32767.0).astype(np.int16)
+                with wave.open(str(test_wav), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(pcm.tobytes())
+                raw_text, used_model = provider.transcribe_wav(test_wav, eff_cfg)
+            return {
+                "ok": True,
+                "asr_mode": "cloud",
+                "asr_engine": "cloud",
+                "asr_model": used_model,
+                "message": f"云端端点连通正常（返回: {raw_text or '<empty>'}）",
+                "latency_ms": _latency(),
+                "error": "",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "asr_mode": "cloud",
+                "asr_engine": "cloud",
+                "asr_model": model_disp,
+                "message": "",
+                "latency_ms": _latency(),
+                "error": str(exc).strip()[:300],
+            }
+
+    ready = provider.is_available(eff_cfg) and bool(find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",)))
+    return {
+        "ok": ready,
+        "asr_mode": "local",
+        "asr_engine": engine,
+        "asr_model": model_disp,
+        "message": f"本地零成本引擎就绪：{engine} ({model_disp})" if ready else "",
+        "latency_ms": _latency(),
+        "error": "" if ready else f"引擎 {engine} 模型或 ffmpeg 未就绪",
+    }

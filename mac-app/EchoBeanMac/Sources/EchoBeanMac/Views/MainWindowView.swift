@@ -89,7 +89,7 @@ struct MainWindowView: View {
             }
 
             HStack(spacing: 6) {
-                Text("127.0.0.1:\(appState.processManager.port)")
+                Text("127.0.0.1:\(String(appState.processManager.port))")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
                 Spacer()

@@ -52,6 +52,7 @@ final class AppState: ObservableObject {
     @Published var lastSummarizeInfo: SummarizeResponse?
     @Published var lastExportInfo: NotebookLMExportResponse?
     @Published var lastGDriveSyncInfo: GDriveSyncResponse?
+    @Published var lastASRTestResult: ASRTestResponse?
     @Published var lastLLMTestResult: LLMTestResponse?
 
     @Published var isLoadingRefresh: Bool = false
@@ -59,6 +60,7 @@ final class AppState: ObservableObject {
     @Published var isExportingNotebookLM: Bool = false
     @Published var isSavingConfig: Bool = false
     @Published var isSubmittingClip: Bool = false
+    @Published var isTestingASR: Bool = false
     @Published var isTestingLLM: Bool = false
     @Published var isRefreshingGDrive: Bool = false
     @Published var isSyncingGDrive: Bool = false
@@ -277,6 +279,55 @@ final class AppState: ObservableObject {
         }
     }
 
+    func testASRConnection(
+        mode: String?,
+        engine: String?,
+        preset: String?,
+        baseURL: String?,
+        model: String?,
+        apiKey: String?
+    ) async {
+        isTestingASR = true
+        defer { isTestingASR = false }
+
+        let cleanMode = mode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEngine = engine?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPreset = preset?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBaseURL = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        do {
+            let res = try await apiClient.testASRConnection(
+                mode: (cleanMode?.isEmpty == false) ? cleanMode : nil,
+                engine: (cleanEngine?.isEmpty == false) ? cleanEngine : nil,
+                preset: (cleanPreset?.isEmpty == false) ? cleanPreset : nil,
+                baseURL: (cleanBaseURL?.isEmpty == false) ? cleanBaseURL : nil,
+                model: (cleanModel?.isEmpty == false) ? cleanModel : nil,
+                apiKey: (cleanKey?.isEmpty == false && cleanKey != "***") ? cleanKey : nil,
+                token: localPairingToken
+            )
+            lastASRTestResult = res
+            if res.ok {
+                showBanner("ASR 引擎就绪（\(res.asrEngine): \(res.asrModel)，\(res.latencyMs) ms）", isError: false)
+            } else {
+                showBanner("ASR 检查未通过：\(res.error.isEmpty ? "未知错误" : res.error)", isError: true)
+            }
+        } catch {
+            let errMsg = error.localizedDescription
+            lastASRTestResult = ASRTestResponse(
+                ok: false,
+                asrMode: cleanMode ?? config.asrMode,
+                asrEngine: cleanEngine ?? config.asrEngine,
+                asrModel: cleanModel ?? "",
+                message: "",
+                latencyMs: 0,
+                error: errMsg
+            )
+            showBanner("ASR 测试请求失败：\(errMsg)", isError: true)
+        }
+    }
+
     func testLLMConnection(
         provider: String?,
         baseURL: String?,
@@ -365,13 +416,16 @@ final class AppState: ObservableObject {
         }
     }
 
-    func saveConfig(_ updated: BackendConfig, newAPIKey: String?) async {
+    func saveConfig(_ updated: BackendConfig, newAPIKey: String? = nil, newASRAPIKey: String? = nil) async {
         isSavingConfig = true
         defer { isSavingConfig = false }
 
         var payload = updated
         if let key = newAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             payload.llmAPIKey = key
+        }
+        if let asrKey = newASRAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !asrKey.isEmpty {
+            payload.asrCloudAPIKey = asrKey
         }
 
         do {

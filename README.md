@@ -9,15 +9,16 @@
 ```text
 echo-bean/
 ├── docs/API_CONTRACT.md              # iOS / Mac App / Backend 共享接口与 Bonjour 契约
+├── docs/ESP32_PROTOCOL.md            # ESP32 硬件录音板 Wi-Fi HTTP / WebSocket / BLE 中继协议
 ├── ios/                              # iPhone 原生 SwiftUI 工程（0 付费 Capability）
 │   ├── EchoBean.xcodeproj            # 可直接 Xcode 打开选 Personal Team Cmd+R 安装
 │   ├── project.yml                   # XcodeGen 配置（可选）
 │   ├── EchoBean/                     # SwiftUI UI、AVAudioEngine VAD 录音、Bonjour 自动同步、QR 扫码
 │   └── EchoBeanCore/                 # 纯 Swift 核心包（VADDetector / URLSchemeParser / SyncQueueStore + 单测）
 ├── shortcuts/                        # iOS 快捷指令（分享菜单“存入录音豆”）配置指南与配方
-├── backend/                          # Mac 本地 FastAPI + Bonjour + ¥0 ASR + yt-dlp + DeepSeek + 多端导出
+├── backend/                          # FastAPI + Bonjour + 可插拔 ASR (transcriber.py) + ESP32 接入 + 多端导出
 ├── mac-app/                          # 原生 SwiftUI + AppKit 伴侣端工程（打包生成 dist/录音豆.app）
-├── tests/                            # 端到端测试（真实中文语音合成 -> SenseVoiceSmall 转录 -> 知识库落盘）
+├── tests/                            # 端到端测试（真实中文语音 / ESP32 PCM16 / 云端 ASR / 知识库落盘）
 ├── config.example.json               # 本地配置文件模板（复制至 ~/.config/echobean/config.json 可选定制）
 ├── LICENSE                           # MIT 开源协议
 └── dist/录音豆.app                    # 本地构建产物（已忽略出库，并在 ~/Applications/ 建替身）
@@ -32,8 +33,9 @@ echo-bean/
    ```bash
    bash mac-app/build_app.sh
    ```
-3. **本地 ¥0 高精度转录引擎**：
-   - 主力推荐：**阿里 SenseVoiceSmall**（经 `sherpa-onnx` 本地推理，~0.08s/条，自带中文标点与逆文本规整，零字幕组幻觉）+ `mlx-whisper`（`whisper-large-v3-turbo-q4` Apple Silicon Metal 加速）；旧 `ggml-small.bin` 仅作兼容兜底。
+3. **可插拔 ¥0 本地 + 低价云端 ASR（`backend/transcriber.py`）**：
+   - **本地主力（推荐）**：**阿里 SenseVoiceSmall**（`sherpa-onnx` int8 分段推理，44 分钟实测仅 27.9 秒、RTF 0.0105x、系统热状态保持 `Nominal`，自带中文标点且零幻觉），另有 `mlx-whisper`（`whisper-large-v3-turbo-q4`）与 `whisper-cli` 作为备选。
+   - **云端低价切换**：支持在设置页一键切换 OpenAI-Compatible `/audio/transcriptions` 预设（**SiliconFlow `FunAudioLLM/SenseVoiceSmall`** / **Groq `whisper-large-v3-turbo`** / **OpenAI**），填入个人 API Key 即可零发热云端转录（密钥脱敏，绝不入库）。
    - 前置 3 层防幻觉：原生能量/时长静音门限 → `ffmpeg` 人声滤波归一化（`highpass=80,lowpass=7800,dynaudnorm`）→ 字幕幻觉正则过滤。
    - 模型统一缓存于 `~/.cache/echobean/models/`（避开 macOS 桌面目录 TCC 弹窗）。
 4. **每日 AI 总结（三级链路 + 测试连接）**：
@@ -74,7 +76,15 @@ echo-bean/
 
 ---
 
-## 4. 本地测试与验收命令
+## 4. ESP32 硬件录音板预留接入
+
+详见 [`docs/ESP32_PROTOCOL.md`](docs/ESP32_PROTOCOL.md)：
+- **HTTP 分片直传** `POST /api/ingest/audio`：原生支持 `pcm16`（raw signed 16-bit LE）、`opus`、`wav`、`m4a`，支持 `(session_id, seq)` 幂等防丢与 `X-Device-Token` 鉴权。
+- **WebSocket 流式** `WS /ws/ingest/esp32`：支持持续推送二进制音频帧并在服务端自动切片入库转录。
+
+---
+
+## 5. 本地测试与验收命令
 
 ```bash
 # 1. iOS 核心包单测（VAD / URL Scheme / 离线队列）

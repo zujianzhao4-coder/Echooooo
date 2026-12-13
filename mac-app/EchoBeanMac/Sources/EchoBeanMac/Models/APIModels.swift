@@ -10,9 +10,11 @@ struct HealthResponse: Codable, Equatable {
     let lanIP: String
     let hostname: String
     let pairingURL: String
+    let asrMode: String
     let asrEngine: String
     let asrReady: Bool
     let asrModel: String
+    let asrCloudPreset: String
     let ytDlpReady: Bool
     let ffmpegReady: Bool
     let obsidianDir: String
@@ -24,9 +26,11 @@ struct HealthResponse: Codable, Equatable {
         case ok, service, version, port, hostname
         case lanIP = "lan_ip"
         case pairingURL = "pairing_url"
+        case asrMode = "asr_mode"
         case asrEngine = "asr_engine"
         case asrReady = "asr_ready"
         case asrModel = "asr_model"
+        case asrCloudPreset = "asr_cloud_preset"
         case ytDlpReady = "yt_dlp_ready"
         case ffmpegReady = "ffmpeg_ready"
         case obsidianDir = "obsidian_dir"
@@ -44,9 +48,11 @@ struct HealthResponse: Codable, Equatable {
         lanIP = try c.decodeIfPresent(String.self, forKey: .lanIP) ?? "127.0.0.1"
         hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ProcessInfo.processInfo.hostName
         pairingURL = try c.decodeIfPresent(String.self, forKey: .pairingURL) ?? ""
+        asrMode = try c.decodeIfPresent(String.self, forKey: .asrMode) ?? "local"
         asrEngine = try c.decodeIfPresent(String.self, forKey: .asrEngine) ?? "auto"
         asrReady = try c.decodeIfPresent(Bool.self, forKey: .asrReady) ?? false
         asrModel = try c.decodeIfPresent(String.self, forKey: .asrModel) ?? ""
+        asrCloudPreset = try c.decodeIfPresent(String.self, forKey: .asrCloudPreset) ?? "siliconflow"
         ytDlpReady = try c.decodeIfPresent(Bool.self, forKey: .ytDlpReady) ?? false
         ffmpegReady = try c.decodeIfPresent(Bool.self, forKey: .ffmpegReady) ?? false
         obsidianDir = try c.decodeIfPresent(String.self, forKey: .obsidianDir) ?? ""
@@ -202,12 +208,47 @@ enum ASREngineCatalog {
         let shortName: String
     }
 
+    struct CloudPreset: Identifiable, Hashable {
+        let id: String
+        let title: String
+        let baseURL: String
+        let model: String
+    }
+
+    static let cloudPresets: [CloudPreset] = [
+        CloudPreset(
+            id: "siliconflow",
+            title: "SiliconFlow · SenseVoiceSmall (极低成本)",
+            baseURL: "https://api.siliconflow.cn/v1",
+            model: "FunAudioLLM/SenseVoiceSmall"
+        ),
+        CloudPreset(
+            id: "groq",
+            title: "Groq · Whisper Large-v3-Turbo (极速)",
+            baseURL: "https://api.groq.com/openai/v1",
+            model: "whisper-large-v3-turbo"
+        ),
+        CloudPreset(
+            id: "openai",
+            title: "OpenAI · gpt-4o-mini-transcribe",
+            baseURL: "https://api.openai.com/v1",
+            model: "gpt-4o-mini-transcribe"
+        ),
+        CloudPreset(
+            id: "custom",
+            title: "自定义 OpenAI-Compatible 网关",
+            baseURL: "",
+            model: ""
+        ),
+    ]
+
     static let options: [Option] = [
         Option(id: "auto", title: "auto（推荐: SenseVoiceSmall → MLX Turbo）", shortName: "Auto"),
         Option(id: "sensevoice", title: "sensevoice（阿里 SenseVoiceSmall · 极速高精度）", shortName: "SenseVoice"),
         Option(id: "mlx-whisper", title: "mlx-whisper（MLX Large-v3-Turbo）", shortName: "MLX Turbo"),
         Option(id: "whisper-cli", title: "whisper-cli（Metal C++）", shortName: "Whisper Metal"),
-        Option(id: "faster-whisper", title: "faster-whisper（CPU/CTranslate2）", shortName: "Faster-Whisper")
+        Option(id: "faster-whisper", title: "faster-whisper（CPU/CTranslate2）", shortName: "Faster-Whisper"),
+        Option(id: "cloud", title: "cloud（云端 OpenAI-Compatible API）", shortName: "Cloud API")
     ]
 
     static func shortBadgeName(_ raw: String) -> String {
@@ -221,6 +262,8 @@ enum ASREngineCatalog {
             return "Whisper Metal"
         case "faster-whisper":
             return "Faster-Whisper"
+        case "cloud", "cloud_openai_compat", "siliconflow", "groq", "openai":
+            return "Cloud ASR"
         case "auto":
             return "Auto ASR"
         default:
@@ -239,6 +282,8 @@ enum ASREngineCatalog {
             return "Whisper Metal C++"
         case "faster-whisper":
             return "Faster-Whisper"
+        case "cloud", "cloud_openai_compat":
+            return "Cloud OpenAI-Compat ASR"
         case "auto":
             return "SenseVoiceSmall → MLX Turbo"
         default:
@@ -610,6 +655,68 @@ struct SummarizeResponse: Codable, Equatable {
     }
 }
 
+// MARK: - POST /api/asr/test
+
+struct ASRTestRequest: Codable {
+    let mode: String?
+    let engine: String?
+    let preset: String?
+    let baseURL: String?
+    let model: String?
+    let apiKey: String?
+
+    enum CodingKeys: String, CodingKey {
+        case mode, engine, preset, model
+        case baseURL = "base_url"
+        case apiKey = "api_key"
+    }
+}
+
+struct ASRTestResponse: Codable, Equatable {
+    let ok: Bool
+    let asrMode: String
+    let asrEngine: String
+    let asrModel: String
+    let message: String
+    let latencyMs: Int
+    let error: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok, message, error
+        case asrMode = "asr_mode"
+        case asrEngine = "asr_engine"
+        case asrModel = "asr_model"
+        case latencyMs = "latency_ms"
+    }
+
+    init(ok: Bool, asrMode: String, asrEngine: String, asrModel: String, message: String, latencyMs: Int, error: String) {
+        self.ok = ok
+        self.asrMode = asrMode
+        self.asrEngine = asrEngine
+        self.asrModel = asrModel
+        self.message = message
+        self.latencyMs = latencyMs
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        asrMode = try c.decodeIfPresent(String.self, forKey: .asrMode) ?? "local"
+        asrEngine = try c.decodeIfPresent(String.self, forKey: .asrEngine) ?? ""
+        asrModel = try c.decodeIfPresent(String.self, forKey: .asrModel) ?? ""
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+        if let intVal = try? c.decodeIfPresent(Int.self, forKey: .latencyMs) {
+            latencyMs = intVal
+        } else if let doubleVal = try? c.decodeIfPresent(Double.self, forKey: .latencyMs) {
+            latencyMs = Int(doubleVal.rounded())
+        } else {
+            latencyMs = 0
+        }
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+}
+
 // MARK: - POST /api/llm/test
 
 struct LLMTestRequest: Codable {
@@ -761,6 +868,11 @@ struct BackendConfig: Codable, Equatable {
     var gdriveRemoteFolder: String?
     var asrEngine: String
     var asrModel: String
+    var asrMode: String
+    var asrCloudPreset: String
+    var asrCloudBaseURL: String
+    var asrCloudModel: String
+    var asrCloudAPIKey: String?
     var llmProvider: String
     var llmBaseURL: String
     var llmModel: String
@@ -778,6 +890,11 @@ struct BackendConfig: Codable, Equatable {
         case gdriveRemoteFolder = "gdrive_remote_folder"
         case asrEngine = "asr_engine"
         case asrModel = "asr_model"
+        case asrMode = "asr_mode"
+        case asrCloudPreset = "asr_cloud_preset"
+        case asrCloudBaseURL = "asr_cloud_base_url"
+        case asrCloudModel = "asr_cloud_model"
+        case asrCloudAPIKey = "asr_cloud_api_key"
         case llmProvider = "llm_provider"
         case llmBaseURL = "llm_base_url"
         case llmModel = "llm_model"
@@ -795,7 +912,12 @@ struct BackendConfig: Codable, Equatable {
         gdriveRcloneRemote: "",
         gdriveRemoteFolder: "EchoBean",
         asrEngine: "auto",
-        asrModel: "ggml-small.bin",
+        asrModel: "",
+        asrMode: "local",
+        asrCloudPreset: "siliconflow",
+        asrCloudBaseURL: "https://api.siliconflow.cn/v1",
+        asrCloudModel: "FunAudioLLM/SenseVoiceSmall",
+        asrCloudAPIKey: nil,
         llmProvider: "auto",
         llmBaseURL: "",
         llmModel: "",
@@ -814,6 +936,11 @@ struct BackendConfig: Codable, Equatable {
         gdriveRemoteFolder: String? = "EchoBean",
         asrEngine: String,
         asrModel: String,
+        asrMode: String = "local",
+        asrCloudPreset: String = "siliconflow",
+        asrCloudBaseURL: String = "https://api.siliconflow.cn/v1",
+        asrCloudModel: String = "FunAudioLLM/SenseVoiceSmall",
+        asrCloudAPIKey: String? = nil,
         llmProvider: String,
         llmBaseURL: String,
         llmModel: String,
@@ -830,6 +957,11 @@ struct BackendConfig: Codable, Equatable {
         self.gdriveRemoteFolder = gdriveRemoteFolder
         self.asrEngine = asrEngine
         self.asrModel = asrModel
+        self.asrMode = asrMode
+        self.asrCloudPreset = asrCloudPreset
+        self.asrCloudBaseURL = asrCloudBaseURL
+        self.asrCloudModel = asrCloudModel
+        self.asrCloudAPIKey = asrCloudAPIKey
         self.llmProvider = llmProvider
         self.llmBaseURL = llmBaseURL
         self.llmModel = llmModel
@@ -849,6 +981,11 @@ struct BackendConfig: Codable, Equatable {
         gdriveRemoteFolder = try c.decodeIfPresent(String.self, forKey: .gdriveRemoteFolder)
         asrEngine = try c.decodeIfPresent(String.self, forKey: .asrEngine) ?? "auto"
         asrModel = try c.decodeIfPresent(String.self, forKey: .asrModel) ?? ""
+        asrMode = try c.decodeIfPresent(String.self, forKey: .asrMode) ?? "local"
+        asrCloudPreset = try c.decodeIfPresent(String.self, forKey: .asrCloudPreset) ?? "siliconflow"
+        asrCloudBaseURL = try c.decodeIfPresent(String.self, forKey: .asrCloudBaseURL) ?? "https://api.siliconflow.cn/v1"
+        asrCloudModel = try c.decodeIfPresent(String.self, forKey: .asrCloudModel) ?? "FunAudioLLM/SenseVoiceSmall"
+        asrCloudAPIKey = try c.decodeIfPresent(String.self, forKey: .asrCloudAPIKey)
         llmProvider = try c.decodeIfPresent(String.self, forKey: .llmProvider) ?? "auto"
         llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? ""
         llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? ""

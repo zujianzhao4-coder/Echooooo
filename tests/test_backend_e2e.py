@@ -1008,3 +1008,177 @@ def test_detect_lan_ip_skips_clash_fake_ip(monkeypatch: pytest.MonkeyPatch) -> N
         lambda *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("192.168.50.10", 0))],
     )
     assert server.detect_lan_ip() == "192.168.50.10"
+
+
+def test_pluggable_cloud_asr_config_masking_and_transcription(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cloud ASR presets, API key masking, /api/asr/test, and mocked cloud transcription."""
+    from backend import transcriber
+
+    m4a_path = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="云端低价识别接口联调成功。",
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_httpx_post(url: str, data: dict[str, Any] | None = None, files: Any = None, headers: dict[str, str] | None = None, **_kwargs: Any) -> Any:
+        captured["url"] = url
+        captured["model"] = (data or {}).get("model")
+        captured["auth"] = (headers or {}).get("Authorization")
+
+        class _Resp:
+            status_code = 200
+            headers = {"content-type": "application/json"}
+            text = '{"text":"云端低价识别接口联调成功。"}'
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return {"text": "云端低价识别接口联调成功。"}
+
+        return _Resp()
+
+    monkeypatch.setattr(transcriber.httpx, "post", fake_httpx_post)
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        patch_r = client.post(
+            "/api/config",
+            json={
+                "asr_mode": "cloud",
+                "asr_engine": "cloud",
+                "asr_cloud_preset": "siliconflow",
+                "asr_cloud_base_url": "https://api.siliconflow.cn/v1",
+                "asr_cloud_model": "FunAudioLLM/SenseVoiceSmall",
+                "asr_cloud_api_key": "dummy-asr-test-key-1234",
+            },
+        )
+        assert patch_r.status_code == 200
+        assert patch_r.json()["asr_cloud_api_key"] == "***"
+        assert patch_r.json()["asr_mode"] == "cloud"
+
+        # Submitting *** preserves existing cloud ASR key
+        preserve_r = client.post(
+            "/api/config",
+            json={"asr_cloud_api_key": "***", "asr_cloud_preset": "groq", "asr_cloud_base_url": "https://api.groq.com/openai/v1", "asr_cloud_model": "whisper-large-v3-turbo"},
+        )
+        assert preserve_r.status_code == 200
+        assert preserve_r.json()["asr_cloud_api_key"] == "***"
+
+        test_r = client.post("/api/asr/test", json={"mode": "cloud"})
+        assert test_r.status_code == 200
+        test_body = test_r.json()
+        assert test_body["ok"] is True
+        assert test_body["asr_engine"] == "cloud"
+        assert captured["url"] == "https://api.groq.com/openai/v1/audio/transcriptions"
+        assert captured["model"] == "whisper-large-v3-turbo"
+        assert captured["auth"] == "Bearer dummy-asr-test-key-1234"
+
+        with m4a_path.open("rb") as fh:
+            up = client.post(
+                "/api/audio/upload?sync=1",
+                data={"chunk_id": f"cloud-{uuid.uuid4().hex[:8]}", "recorded_at": "2026-12-14T11:00:00+08:00"},
+                files={"file": ("cloud.m4a", fh, "audio/mp4")},
+            )
+        assert up.status_code == 200
+        assert up.json()["ok"] is True
+        assert "云端低价识别接口联调成功" in up.json()["transcript"]
+
+
+def test_esp32_ingest_pcm16_http_and_websocket(isolated_env: dict[str, Path]) -> None:
+    """Verify POST /api/ingest/audio (pcm16 + X-Device-Token + idempotency) and WS /ws/ingest/esp32."""
+    m4a_path = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="硬件录音板正在通过局域网传输语音切片。",
+    )
+    pcm_path = isolated_env["tmp"] / "esp32_raw.pcm"
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-i", str(m4a_path), "-ar", "16000", "-ac", "1", "-f", "s16le", str(pcm_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0 and pcm_path.is_file()
+    pcm_bytes = pcm_path.read_bytes()
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        client.post("/api/config", json={"pairing_token": "dev-secret-token"})
+
+        # Unauthorized without token
+        unauth = client.post(
+            "/api/ingest/audio?sync=1",
+            data={"device_type": "esp32", "device_id": "esp32-s3-01", "session_id": "s1", "seq": "1", "codec": "pcm16"},
+            files={"file": ("chunk.pcm", pcm_bytes, "application/octet-stream")},
+        )
+        assert unauth.status_code == 401
+
+        headers = {"X-Device-Token": "dev-secret-token"}
+        r1 = client.post(
+            "/api/ingest/audio?sync=1",
+            headers=headers,
+            data={
+                "device_type": "esp32",
+                "device_id": "esp32-s3-01",
+                "session_id": "s1",
+                "seq": "1",
+                "codec": "pcm16",
+                "sample_rate": "16000",
+                "channels": "1",
+                "recorded_at": "2026-12-14T12:15:00+08:00",
+            },
+            files={"file": ("chunk.pcm", pcm_bytes, "application/octet-stream")},
+        )
+        assert r1.status_code == 200, r1.text
+        d1 = r1.json()
+        assert d1["ok"] is True
+        assert d1["duplicate"] is False
+        assert d1["device_type"] == "esp32"
+        assert d1["codec"] == "pcm16"
+        assert d1["seq"] == 1
+        assert any(k in d1["transcript"] for k in ("硬件", "录音", "传输", "切片")), d1["transcript"]
+
+        # Playable WAV generated from raw PCM16
+        audio_play = client.get(f"/api/segments/{d1['task_id']}/audio", headers=headers)
+        assert audio_play.status_code == 200
+        assert audio_play.headers["content-type"].startswith("audio/wav")
+
+        # Duplicate retry with same (session_id, seq) is idempotent
+        r_dup = client.post(
+            "/api/ingest/audio?sync=1",
+            headers=headers,
+            data={"device_type": "esp32", "device_id": "esp32-s3-01", "session_id": "s1", "seq": "1", "codec": "pcm16"},
+            files={"file": ("chunk.pcm", pcm_bytes, "application/octet-stream")},
+        )
+        assert r_dup.status_code == 200
+        assert r_dup.json()["duplicate"] is True
+        assert r_dup.json()["task_id"] == d1["task_id"]
+
+        # WebSocket streaming PCM16 ingestion
+        with client.websocket_connect("/ws/ingest/esp32?token=dev-secret-token") as ws:
+            ws.send_json(
+                {
+                    "type": "start",
+                    "device_type": "esp32",
+                    "device_id": "esp32-s3-02",
+                    "session_id": "ws-sess-1",
+                    "codec": "pcm16",
+                    "sample_rate": 16000,
+                    "channels": 1,
+                    "chunk_sec": 30,
+                    "sync": True,
+                }
+            )
+            ready = ws.receive_json()
+            assert ready["ok"] is True and ready["event"] == "ready"
+            ws.send_bytes(pcm_bytes)
+            ws.send_json({"type": "flush"})
+            committed = ws.receive_json()
+            assert committed["ok"] is True
+            assert committed["event"] == "chunk_committed"
+            assert committed["seq"] == 1
+            assert any(k in committed["transcript"] for k in ("硬件", "录音", "传输", "切片")), committed["transcript"]
+            ws.send_json({"type": "stop"})
