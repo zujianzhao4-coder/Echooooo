@@ -55,7 +55,8 @@ def resolve_whisper_model(configured_model: str = "") -> Path | None:
         "ggml-large-v3.bin",
         "ggml-large-v3-turbo.bin",
     )
-    for folder in (desktop_models, cache_models):
+    # Prefer ~/.cache/echobean/models over ~/Desktop/whisper/models to avoid macOS TCC Desktop prompts in GUI apps
+    for folder in (cache_models, desktop_models):
         for name in preferred_names:
             p = folder / name
             if p.is_file():

@@ -199,6 +199,30 @@ def export_daily_obsidian(
 
     written_paths.insert(0, str(dest))
     written_paths.extend(_mirror_to_sync_dirs(dest, rel, cfg))
+
+    # Also write compact Sources/YYYY-MM-DD_Sources.md with wikilinks & frontmatter for Obsidian
+    src_rel = f"Sources/{date_str}_Sources.md"
+    src_dest = vault_dir / src_rel
+    source_body = "\n".join(
+        [
+            "---",
+            f"date: {date_str}",
+            "tags: [echobean, source]",
+            f"daily_note: \"[[Daily/{date_str}]]\"",
+            "---",
+            "",
+            f"# EchoBean 原始信源索引 · {date_str}",
+            "",
+            f"- 所属日报：[[Daily/{date_str}|{date_str} 日报]]",
+            "",
+            _format_notebooklm_day_section(date_str, tasks, stats, summary_markdown=None).strip(),
+            "",
+        ]
+    )
+    _write_text_atomic(src_dest, _enforce_size_limit(source_body))
+    written_paths.append(str(src_dest))
+    written_paths.extend(_mirror_to_sync_dirs(src_dest, src_rel, cfg))
+
     # Deduplicate preserving order
     deduped = list(dict.fromkeys(written_paths))
     return str(dest), deduped

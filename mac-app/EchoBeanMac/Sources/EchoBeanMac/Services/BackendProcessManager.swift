@@ -216,9 +216,10 @@ final class BackendProcessManager: ObservableObject {
         env["PYTHONUNBUFFERED"] = "1"
         env["ECHOBEAN_PORT"] = String(port)
 
-        // Finder-launched GUI apps lack Homebrew & miniforge paths; inject them cleanly
+        // Finder-launched GUI apps lack Homebrew, ~/.local/bin (dsh), & miniforge paths; inject them cleanly
         let homeBin = ("~/miniforge3/bin" as NSString).expandingTildeInPath
-        let extraPaths = [homeBin, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        let localBin = ("~/.local/bin" as NSString).expandingTildeInPath
+        let extraPaths = [homeBin, localBin, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
         let currentPath = env["PATH"] ?? ""
         let combinedPath = (extraPaths + currentPath.split(separator: ":").map(String.init))
             .reduce(into: [String]()) { acc, item in
