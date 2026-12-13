@@ -197,7 +197,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
 
         guard (200...299).contains(http.statusCode) else {
             let text = String(data: data, encoding: .utf8) ?? ""
-            throw APIError.httpError(statusCode: http.statusCode, message: text)
+            throw APIError.httpError(statusCode: http.statusCode, message: ErrorMessageCleaner.clean(text) ?? text)
         }
 
         return data
@@ -214,8 +214,8 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         let payload = RetranscribeRequest(engine: engine)
         let bodyData = try JSONEncoder().encode(payload)
         let res: RetranscribeResponse = try await perform(url: url, method: "POST", token: token, bodyData: bodyData, timeout: 120)
-        guard res.ok, let task = res.task else {
-            throw APIError.httpError(statusCode: 500, message: "重新转录未返回有效任务数据")
+        guard let task = res.task else {
+            throw APIError.httpError(statusCode: 500, message: "重新解析未返回有效任务数据")
         }
         return task
     }
@@ -281,7 +281,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
 
         guard (200...299).contains(http.statusCode) else {
             let text = String(data: data, encoding: .utf8) ?? ""
-            throw APIError.httpError(statusCode: http.statusCode, message: text)
+            throw APIError.httpError(statusCode: http.statusCode, message: ErrorMessageCleaner.clean(text) ?? text)
         }
 
         do {

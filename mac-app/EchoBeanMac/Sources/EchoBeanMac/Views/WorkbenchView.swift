@@ -9,6 +9,13 @@ enum WorkbenchFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum WorkbenchCanvasMode: String, CaseIterable, Identifiable {
+    case dailyReview = "今日工作复盘"
+    case singleRead = "单条精读"
+
+    var id: String { rawValue }
+}
+
 struct WorkbenchView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var audioPlayer: AudioPlayerManager
@@ -16,7 +23,11 @@ struct WorkbenchView: View {
     @State private var selectedDateObj: Date = Date()
     @State private var searchText: String = ""
     @State private var activeFilter: WorkbenchFilter = .all
+    @State private var selectedSessionFilter: String? = nil
     @State private var todoToggleOverrides: [String: Bool] = [:]
+    @State private var quickClipInput: String = ""
+    @State private var canvasMode: WorkbenchCanvasMode = .dailyReview
+    @State private var hasUserToggledMode: Bool = false
 
     init(appState: AppState) {
         self.appState = appState
@@ -27,6 +38,18 @@ struct WorkbenchView: View {
 
     private var allTasks: [TaskItem] {
         appState.workbenchTasks
+    }
+
+    private var availableSessionLabels: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for task in allTasks {
+            if let label = task.displaySessionLabel, !seen.contains(label) {
+                seen.insert(label)
+                result.append(label)
+            }
+        }
+        return result
     }
 
     private var filteredTasks: [TaskItem] {
@@ -41,6 +64,11 @@ struct WorkbenchView: View {
                 }
             }()
             guard matchesFilter else { return false }
+
+            if let sessionFilter = selectedSessionFilter {
+                guard task.displaySessionLabel == sessionFilter else { return false }
+            }
+
             guard !query.isEmpty else { return true }
 
             let haystack = [
@@ -49,12 +77,22 @@ struct WorkbenchView: View {
                 task.highlightNote ?? "",
                 task.author ?? "",
                 task.displayPlatform,
+                task.displaySessionLabel ?? "",
+                task.displayDeviceType ?? "",
                 task.sourceURL ?? ""
             ]
             .joined(separator: " ")
             .lowercased()
             return haystack.contains(query)
         }
+    }
+
+    private var effectiveSelectedTask: TaskItem? {
+        if let selectedId = appState.selectedTaskId,
+           let matched = allTasks.first(where: { $0.id == selectedId }) {
+            return matched
+        }
+        return filteredTasks.first ?? allTasks.first
     }
 
     private var activeASRBadge: (label: String, ready: Bool) {
@@ -165,9 +203,22 @@ struct WorkbenchView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             syncDatePickerFromAppState()
+            applyAutoCanvasModeIfNeeded()
         }
         .onChange(of: appState.selectedDate) { _, _ in
             syncDatePickerFromAppState()
+            selectedSessionFilter = nil
+            hasUserToggledMode = false
+            applyAutoCanvasModeIfNeeded()
+        }
+        .onChange(of: allTasks.count) { _, _ in
+            if let s = selectedSessionFilter, !availableSessionLabels.contains(s) {
+                selectedSessionFilter = nil
+            }
+            applyAutoCanvasModeIfNeeded()
+        }
+        .onChange(of: resolvedSummary.isEmpty) { _, _ in
+            applyAutoCanvasModeIfNeeded()
         }
     }
 
@@ -319,6 +370,8 @@ struct WorkbenchView: View {
     private var timelinePane: some View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
+                quickClipStrip
+
                 // Search Bar
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
@@ -356,6 +409,18 @@ struct WorkbenchView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+
+                // Session Pills (shown when tasks carry session labels)
+                if !availableSessionLabels.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            sessionFilterPill(label: nil, title: "全部会话")
+                            ForEach(availableSessionLabels, id: \.self) { sessionLabel in
+                                sessionFilterPill(label: sessionLabel, title: sessionLabel)
+                            }
+                        }
+                    }
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -369,12 +434,18 @@ struct WorkbenchView: View {
                 ScrollView {
                     LazyVStack(spacing: 11) {
                         ForEach(filteredTasks) { task in
+                            let cardSelected = (appState.selectedTaskId == task.id)
+                                || (canvasMode == .singleRead && effectiveSelectedTask?.id == task.id)
                             SegmentCardView(
                                 task: task,
                                 audioPlayer: audioPlayer,
                                 isRetranscribing: appState.retranscribingIds.contains(task.id),
                                 isDeleting: appState.deletingIds.contains(task.id),
                                 showDoneStatusPill: false,
+                                isSelected: cardSelected,
+                                onSelect: {
+                                    appState.selectedTaskId = task.id
+                                },
                                 onTogglePlay: { appState.toggleAudioPlayback(for: task) },
                                 onSeek: { time in audioPlayer.seek(segmentId: task.id, to: time) },
                                 onRetranscribe: { engine in
@@ -393,6 +464,139 @@ struct WorkbenchView: View {
             }
         }
         .background(Color(nsColor: .underPageBackgroundColor).opacity(0.45))
+    }
+
+    private var quickClipStrip: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "link.badge.plus")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(EchoTheme.indigoAccent)
+                Text("快速剪藏（粘贴抖音/小红书/B站/YouTube 分享文案）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    TextField("粘贴分享文案或视频链接，回车收录...", text: $quickClipInput)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                        .onSubmit { submitQuickClip() }
+
+                    if !quickClipInput.isEmpty {
+                        Button {
+                            quickClipInput = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+
+                if !quickClipInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        submitQuickClip()
+                    } label: {
+                        if appState.isSubmittingClip {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("收录", systemImage: "paperplane.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(EchoTheme.indigoAccent)
+                    .disabled(appState.isSubmittingClip)
+                }
+
+                Button {
+                    pasteAndSubmitQuickClip()
+                } label: {
+                    Label("粘贴剪藏", systemImage: "doc.on.clipboard")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isSubmittingClip)
+                .help("读取剪贴板中的链接或分享文案并直接提交")
+            }
+
+            if let preview = ShareTextExtractor.extract(from: quickClipInput) {
+                HStack(spacing: 6) {
+                    Text(preview.platform)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(EchoTheme.indigoAccent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(EchoTheme.indigoAccent.opacity(0.12))
+                        .clipShape(Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Text(preview.url)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if !preview.suggestedNote.isEmpty {
+                        Text("· \(preview.suggestedNote)")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(EchoTheme.indigoAccent.opacity(0.16), lineWidth: 1)
+        )
+    }
+
+    private func sessionFilterPill(label: String?, title: String) -> some View {
+        let isSelected = selectedSessionFilter == label
+        return Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                selectedSessionFilter = label
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: label == nil ? "tray.full" : "folder.fill")
+                    .font(.system(size: 9))
+                Text(title)
+                    .font(.caption2.weight(isSelected ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(isSelected ? EchoTheme.tealAccent : .secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(isSelected ? EchoTheme.tealAccent.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+            .clipShape(Capsule(style: .continuous))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(isSelected ? EchoTheme.tealAccent.opacity(0.35) : Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func filterPill(_ filter: WorkbenchFilter) -> some View {
@@ -451,7 +655,7 @@ struct WorkbenchView: View {
             Text(searchText.isEmpty ? "今日时间线尚无记录" : "未找到匹配的录音或视频")
                 .font(.headline)
             Text(searchText.isEmpty
-                 ? "使用 iPhone 录音豆录制语音片段，或前往「实时任务流」投递视频链接，将实时呈现在这里。"
+                 ? "使用 iPhone 录音豆录制语音片段，或直接在上方「快速剪藏」粘贴视频链接与分享文案。"
                  : "尝试更换搜索关键词或切换顶部分类筛选条件。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -462,54 +666,60 @@ struct WorkbenchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Right Column: Rich Visual Daily Summary Canvas
+    // MARK: - Right Column: Rich Visual Work Canvas
 
     private var summaryCanvasPane: some View {
         VStack(spacing: 0) {
-            // Canvas Subheader
+            // Canvas Subheader with Segmented Toggle
             HStack(spacing: 10) {
-                Label("每日知识画布", systemImage: "sparkles")
-                    .font(.system(size: 15, weight: .semibold))
-                StatusPill(text: llmBadgeInfo.text, color: llmBadgeInfo.color, icon: llmBadgeInfo.icon)
+                Picker("工作画布", selection: Binding(
+                    get: { canvasMode },
+                    set: { newMode in
+                        hasUserToggledMode = true
+                        canvasMode = newMode
+                    }
+                )) {
+                    ForEach(WorkbenchCanvasMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 230)
+
+                if canvasMode == .dailyReview {
+                    StatusPill(text: llmBadgeInfo.text, color: llmBadgeInfo.color, icon: llmBadgeInfo.icon)
+                }
+
                 Spacer()
-                if !resolvedSummary.isEmpty {
-                    Text("\(resolvedSummary.keyPoints.count) 要点 · \(resolvedSummary.todos.count) 待办")
-                        .font(.caption2)
+
+                if canvasMode == .dailyReview {
+                    if !resolvedSummary.isEmpty {
+                        Button {
+                            copyFeishuReport()
+                        } label: {
+                            Label("复制飞书/周报格式", systemImage: "doc.on.doc.fill")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(EchoTheme.indigoAccent)
+                    }
+                } else if let selected = effectiveSelectedTask {
+                    Text(selected.displayLocalTime)
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 12)
+            .padding(.vertical, 11)
 
             Divider()
 
-            if resolvedSummary.isEmpty {
-                summaryEmptyState
+            if canvasMode == .singleRead {
+                singleReadCanvas
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if !resolvedSummary.overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !resolvedSummary.keyPoints.isEmpty {
-                            overviewAndKeyPointsCard
-                        }
-
-                        if !resolvedSummary.todos.isEmpty {
-                            actionItemsCard
-                        }
-
-                        if !resolvedSummary.videoCards.isEmpty {
-                            videoKnowledgeSection
-                        }
-
-                        if !resolvedSummary.highlights.isEmpty {
-                            highlightsCard
-                        }
-
-                        if !resolvedSummary.tags.isEmpty {
-                            topicTagsCard
-                        }
-                    }
-                    .padding(18)
-                }
+                dailyReviewCanvas
             }
 
             Divider()
@@ -521,6 +731,38 @@ struct WorkbenchView: View {
                 .background(.bar)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    private var dailyReviewCanvas: some View {
+        if resolvedSummary.isEmpty {
+            summaryEmptyState
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !resolvedSummary.overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !resolvedSummary.keyPoints.isEmpty {
+                        overviewAndKeyPointsCard
+                    }
+
+                    if !resolvedSummary.todos.isEmpty {
+                        actionItemsCard
+                    }
+
+                    if !resolvedSummary.videoCards.isEmpty {
+                        videoKnowledgeSection
+                    }
+
+                    if !resolvedSummary.highlights.isEmpty {
+                        highlightsCard
+                    }
+
+                    if !resolvedSummary.tags.isEmpty {
+                        topicTagsCard
+                    }
+                }
+                .padding(18)
+            }
+        }
     }
 
     private var overviewAndKeyPointsCard: some View {
@@ -879,6 +1121,16 @@ struct WorkbenchView: View {
     private var bottomCanvasToolbar: some View {
         HStack(spacing: 10) {
             Button {
+                copyFeishuReport()
+            } label: {
+                Label("复制飞书/周报格式", systemImage: "text.badge.checkmark")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(EchoTheme.indigoAccent)
+            .disabled(resolvedSummary.isEmpty)
+
+            Button {
                 let md = rawMarkdownForCopy
                 if !md.isEmpty {
                     appState.copyToClipboard(md, label: "每日知识总结 Markdown")
@@ -914,7 +1166,466 @@ struct WorkbenchView: View {
         }
     }
 
+    // MARK: - Single-Item Deep Read Canvas
+
+    @ViewBuilder
+    private var singleReadCanvas: some View {
+        if let task = effectiveSelectedTask {
+            let cleanText = SummaryMarkdownParser.stripInlineMarkdown(task.transcript ?? "")
+            let paragraphs = SummaryMarkdownParser.paragraphizeTranscript(cleanText)
+            let actionSentences = SummaryMarkdownParser.extractActionSentences(
+                from: [task.highlightNote ?? "", cleanText].filter { !$0.isEmpty }.joined(separator: "\n")
+            )
+            let isRetranscribing = appState.retranscribingIds.contains(task.id)
+            let isClip = task.kind == "clip"
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Header Metadata & Quick Actions
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 8) {
+                            Text(task.displayLocalTime)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(EchoTheme.indigoAccent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(EchoTheme.indigoAccent.opacity(0.11))
+                                .clipShape(Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+
+                            Text(isClip ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "语音"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isClip ? .purple : EchoTheme.tealAccent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background((isClip ? Color.purple : EchoTheme.tealAccent).opacity(0.11))
+                                .clipShape(Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+
+                            if let dur = task.durationSec, dur > 0 {
+                                Text(EchoTheme.formatCompactDuration(dur))
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.primary.opacity(0.05))
+                                    .clipShape(Capsule())
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+
+                            if let sessionLabel = task.displaySessionLabel {
+                                Label(sessionLabel, systemImage: "folder.fill")
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(EchoTheme.indigoAccent)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(EchoTheme.indigoAccent.opacity(0.09))
+                                    .clipShape(Capsule())
+                            }
+
+                            if let deviceLabel = task.displayDeviceType {
+                                Label(deviceLabel, systemImage: deviceLabel == "ESP32" ? "cpu" : "iphone")
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.primary.opacity(0.05))
+                                    .clipShape(Capsule())
+                            }
+
+                            if let engineTag = task.displayASREngine {
+                                Text(engineTag)
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.primary.opacity(0.045))
+                                    .clipShape(Capsule())
+                            }
+
+                            Spacer(minLength: 4)
+                        }
+
+                        Text(SummaryMarkdownParser.stripInlineMarkdown(task.title))
+                            .font(.system(size: 16, weight: .bold))
+                            .textSelection(.enabled)
+
+                        // Quick Actions Row
+                        HStack(spacing: 8) {
+                            if !cleanText.isEmpty {
+                                Button {
+                                    appState.copyToClipboard(cleanText, label: "全文转录")
+                                } label: {
+                                    Label("复制全文", systemImage: "doc.on.doc")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+
+                            if isClip {
+                                Button {
+                                    Task { await appState.retranscribeSegment(task.id, engine: nil) }
+                                } label: {
+                                    if isRetranscribing {
+                                        HStack(spacing: 5) {
+                                            ProgressView().controlSize(.small)
+                                            Text("解析中...")
+                                        }
+                                    } else {
+                                        Label("重试解析", systemImage: "arrow.triangle.2.circlepath")
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isRetranscribing)
+                            } else if task.kind == "audio" || task.hasAudio {
+                                Menu {
+                                    Button("智能重转（自动推荐）") {
+                                        Task { await appState.retranscribeSegment(task.id, engine: nil) }
+                                    }
+                                    Divider()
+                                    Button("SenseVoiceSmall（阿里 · 极速高精度）") {
+                                        Task { await appState.retranscribeSegment(task.id, engine: "sensevoice") }
+                                    }
+                                    Button("MLX Large-v3-Turbo（Apple Silicon）") {
+                                        Task { await appState.retranscribeSegment(task.id, engine: "mlx-whisper") }
+                                    }
+                                    Button("Whisper Metal C++（whisper-cli）") {
+                                        Task { await appState.retranscribeSegment(task.id, engine: "whisper-cli") }
+                                    }
+                                } label: {
+                                    if isRetranscribing {
+                                        HStack(spacing: 5) {
+                                            ProgressView().controlSize(.small)
+                                            Text("重转中...")
+                                        }
+                                    } else {
+                                        Label("重新转录", systemImage: "arrow.triangle.2.circlepath")
+                                    }
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .disabled(isRetranscribing)
+                            }
+
+                            if let urlStr = task.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines), !urlStr.isEmpty {
+                                Button {
+                                    appState.openURL(urlStr)
+                                } label: {
+                                    Label("打开原链接", systemImage: "arrow.up.right.square")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+
+                            Spacer()
+                        }
+                    }
+                    .padding(16)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.075), lineWidth: 1)
+                    )
+
+                    // Large Inline Audio Player
+                    if task.hasAudio {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Label("原声回放", systemImage: "headphones")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(EchoTheme.indigoAccent)
+                                Spacer()
+                                if let saved = task.savedSilenceSec, saved >= 1 {
+                                    Text("已跳过静音 \(EchoTheme.formatCompactDuration(saved))")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(EchoTheme.tealAccent)
+                                }
+                            }
+                            InlineAudioPlayerBar(
+                                task: task,
+                                audioPlayer: audioPlayer,
+                                onTogglePlay: { appState.toggleAudioPlayback(for: task) },
+                                onSeek: { time in audioPlayer.seek(segmentId: task.id, to: time) }
+                            )
+                        }
+                        .padding(14)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color(nsColor: .controlBackgroundColor))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.075), lineWidth: 1)
+                        )
+                    }
+
+                    // Source URL & Author Card for Clips
+                    if isClip,
+                       let urlStr = task.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !urlStr.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Label("来源信息", systemImage: "link")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.purple)
+                                if let author = task.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+                                    Text("作者：\(author)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            Button {
+                                appState.openURL(urlStr)
+                            } label: {
+                                Text(urlStr)
+                                    .font(.caption.monospaced())
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .buttonStyle(.link)
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color(nsColor: .controlBackgroundColor))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.purple.opacity(0.18), lineWidth: 1)
+                        )
+                    }
+
+                    // Highlight Note Callout
+                    if let note = task.highlightNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "star.fill")
+                                .foregroundStyle(EchoTheme.amberHighlight)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("高光备注")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(EchoTheme.amberHighlight)
+                                Text(SummaryMarkdownParser.stripInlineMarkdown(note))
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .textSelection(.enabled)
+                            }
+                            Spacer()
+                        }
+                        .padding(14)
+                        .background(EchoTheme.amberHighlight.opacity(0.09))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(EchoTheme.amberHighlight.opacity(0.25), lineWidth: 1)
+                        )
+                    }
+
+                    // Clean Error Display
+                    if let err = task.cleanedError {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                                .padding(.top, 2)
+                            Text(err)
+                                .font(.callout)
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                            Spacer()
+                            Button("重试") {
+                                Task { await appState.retranscribeSegment(task.id, engine: nil) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isRetranscribing)
+                        }
+                        .padding(12)
+                        .background(Color.red.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    // Full Paragraphized Transcript
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Label("完整正文", systemImage: "doc.text")
+                                .font(.headline)
+                            Spacer()
+                            if !cleanText.isEmpty {
+                                Text("\(cleanText.count) 字")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if paragraphs.isEmpty {
+                            Text(task.kind == "highlight" ? "此条为时间点高光标记，暂无关联语音文本。" : "当前片段暂无可展示的转录文本。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 8)
+                        } else {
+                            VStack(alignment: .leading, spacing: 11) {
+                                ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, para in
+                                    Text(para)
+                                        .font(.system(size: 14.5))
+                                        .lineSpacing(6.5)
+                                        .foregroundStyle(.primary.opacity(0.93))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.075), lineWidth: 1)
+                    )
+
+                    // Extracted Action Sentences
+                    if !actionSentences.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Label("提取的行动句", systemImage: "checklist")
+                                    .font(.headline)
+                                    .foregroundStyle(EchoTheme.tealAccent)
+                                Spacer()
+                                Button {
+                                    let joined = actionSentences.map { "- [ ] \($0)" }.joined(separator: "\n")
+                                    appState.copyToClipboard(joined, label: "行动句清单")
+                                } label: {
+                                    Label("全部复制", systemImage: "doc.on.doc")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(Array(actionSentences.enumerated()), id: \.offset) { _, sentence in
+                                    HStack(alignment: .top, spacing: 9) {
+                                        Image(systemName: "arrow.turn.down.right")
+                                            .font(.caption)
+                                            .foregroundStyle(EchoTheme.tealAccent)
+                                            .padding(.top, 3)
+                                        Text(sentence)
+                                            .font(.system(size: 13.5))
+                                            .lineSpacing(4)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Button {
+                                            appState.copyToClipboard(sentence, label: "行动句")
+                                        } label: {
+                                            Image(systemName: "doc.on.doc")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("复制该句")
+                                    }
+                                    .padding(10)
+                                    .background(EchoTheme.tealAccent.opacity(0.06))
+                                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                }
+                            }
+                        }
+                        .padding(16)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color(nsColor: .controlBackgroundColor))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(EchoTheme.tealAccent.opacity(0.22), lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(18)
+            }
+        } else {
+            VStack(spacing: 12) {
+                Spacer()
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 36))
+                    .foregroundStyle(.tertiary)
+                Text("选择左侧任意记录开始精读")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                Text("点击左侧时间线中的语音切片或视频剪藏卡片，即可在此查看完整分段正文、播放器与行动句提取。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
     // MARK: - Helpers
+
+    private func submitQuickClip() {
+        let raw = quickClipInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        Task {
+            let ok = await appState.submitClip(url: raw, note: "")
+            if ok {
+                quickClipInput = ""
+            }
+        }
+    }
+
+    private func pasteAndSubmitQuickClip() {
+        guard let pasted = NSPasteboard.general.string(forType: .string)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !pasted.isEmpty else {
+            appState.showBanner("剪贴板为空，请先复制链接或分享文案", isError: true)
+            return
+        }
+        quickClipInput = pasted
+        Task {
+            let ok = await appState.submitClip(url: pasted, note: "")
+            if ok {
+                quickClipInput = ""
+            }
+        }
+    }
+
+    private func copyFeishuReport() {
+        guard !resolvedSummary.isEmpty else { return }
+        let report = SummaryMarkdownParser.buildFeishuReport(
+            from: resolvedSummary,
+            date: appState.selectedDate,
+            stats: stats
+        )
+        appState.copyToClipboard(report, label: "飞书/周报格式")
+    }
+
+    private func applyAutoCanvasModeIfNeeded() {
+        guard !hasUserToggledMode else { return }
+        if allTasks.count == 1 && resolvedSummary.isEmpty {
+            canvasMode = .singleRead
+            if appState.selectedTaskId == nil {
+                appState.selectedTaskId = allTasks.first?.id
+            }
+        } else {
+            canvasMode = .dailyReview
+        }
+    }
 
     private func todoOverrideKey(index: Int) -> String {
         "\(appState.selectedDate)#\(index)"
