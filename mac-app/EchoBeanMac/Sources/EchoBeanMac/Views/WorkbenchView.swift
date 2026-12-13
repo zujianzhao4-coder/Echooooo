@@ -2,7 +2,7 @@ import SwiftUI
 
 enum WorkbenchFilter: String, CaseIterable, Identifiable {
     case all = "全部"
-    case audio = "语音"
+    case audio = "录音"
     case clip = "视频"
     case highlight = "高光"
 
@@ -96,34 +96,29 @@ struct WorkbenchView: View {
     }
 
     private var activeASRBadge: (label: String, ready: Bool) {
-        let rawEngine = appState.health?.asrEngine ?? appState.config.asrEngine
         let ready = appState.health?.asrReady ?? false
-        return (ASREngineCatalog.headerBadgeName(rawEngine), ready)
+        return (ready ? "已就绪 · 自动转文字" : "准备中 · 自动转文字", ready)
+    }
+
+    private var isUsingLocalFallbackSummary: Bool {
+        if let info = appState.lastSummarizeInfo, info.date == appState.selectedDate {
+            let normalized = (info.llmBackend ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !info.usedLLM || normalized.contains("offline") {
+                return true
+            }
+            if let err = info.llmError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                return true
+            }
+            return false
+        }
+        return appState.config.llmProvider == "offline"
     }
 
     private var llmBadgeInfo: (text: String, color: Color, icon: String) {
-        if let info = appState.lastSummarizeInfo, info.date == appState.selectedDate {
-            let backend = (info.llmBackend ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalized = backend.lowercased()
-            if !info.usedLLM || normalized.contains("offline") {
-                return ("离线结构化", .orange, "doc.plaintext")
-            }
-            if normalized == "dsh" {
-                return ("DeepSeek · dsh", EchoTheme.indigoAccent, "sparkles")
-            }
-            if normalized == "openai_compat" || normalized == "deepseek" || normalized == "deepseek_api" || normalized == "api" {
-                return ("DeepSeek API", EchoTheme.tealAccent, "sparkles")
-            }
-            if !backend.isEmpty {
-                return ("AI · \(backend)", EchoTheme.indigoAccent, "sparkles")
-            }
+        if isUsingLocalFallbackSummary {
+            return ("本地整理", .orange, "doc.plaintext")
         }
-        switch appState.config.llmProvider {
-        case "dsh": return ("DeepSeek · dsh", EchoTheme.indigoAccent, "sparkles")
-        case "openai_compat": return ("DeepSeek API", EchoTheme.tealAccent, "sparkles")
-        case "offline": return ("离线结构化", .orange, "doc.plaintext")
-        default: return ("AI · 自动路由", EchoTheme.indigoAccent, "sparkles")
-        }
+        return ("智能整理", EchoTheme.indigoAccent, "sparkles")
     }
 
     private var llmFallbackError: String? {
@@ -175,15 +170,19 @@ struct WorkbenchView: View {
                 .padding(.vertical, 14)
                 .background(.bar)
 
-            if let fallbackErr = llmFallbackError {
+            if llmFallbackError != nil {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    Image(systemName: "info.circle.fill")
                         .foregroundStyle(.orange)
-                    Text("已触发引擎降级（当前：\(llmBadgeInfo.text)）：\(fallbackErr)")
+                    Text("当前使用本地智能整理（未连在线大模型，可在设置中配置）")
                         .font(.caption)
                         .foregroundStyle(.primary)
-                        .textSelection(.enabled)
                     Spacer()
+                    Button("前往设置") {
+                        appState.selectedTab = .setup
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                 }
                 .padding(.horizontal, 22)
                 .padding(.vertical, 7)
@@ -255,12 +254,12 @@ struct WorkbenchView: View {
                 HStack(spacing: 8) {
                     statMicroPill(
                         icon: "mic.fill",
-                        text: "语音 \(stats.audioChunks) 条 · \(EchoTheme.formatSeconds(stats.speechSec))",
+                        text: "录音 \(stats.audioChunks) 条 · \(EchoTheme.formatSeconds(stats.speechSec))",
                         tint: EchoTheme.indigoAccent
                     )
                     statMicroPill(
                         icon: "bolt.fill",
-                        text: "省静音 \(EchoTheme.formatSeconds(stats.savedSilenceSec))",
+                        text: "省电跳过 \(EchoTheme.formatSeconds(stats.savedSilenceSec))",
                         tint: EchoTheme.tealAccent
                     )
                     statMicroPill(
@@ -377,7 +376,7 @@ struct WorkbenchView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                    TextField("搜索转录正文、视频标题、高光备注...", text: $searchText)
+                    TextField("搜索录音文字、视频标题、高光备注...", text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.callout)
                     if !searchText.isEmpty {
@@ -410,11 +409,11 @@ struct WorkbenchView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                // Session Pills (shown when tasks carry session labels)
-                if !availableSessionLabels.isEmpty {
+                // Session Pills (only shown when multiple distinct session labels exist)
+                if availableSessionLabels.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            sessionFilterPill(label: nil, title: "全部会话")
+                            sessionFilterPill(label: nil, title: "全部时段")
                             ForEach(availableSessionLabels, id: \.self) { sessionLabel in
                                 sessionFilterPill(label: sessionLabel, title: sessionLabel)
                             }
@@ -641,29 +640,137 @@ struct WorkbenchView: View {
         }
     }
 
+    @ViewBuilder
     private var timelineEmptyState: some View {
-        VStack(spacing: 12) {
-            Spacer()
-            ZStack {
-                Circle()
-                    .fill(EchoTheme.indigoAccent.opacity(0.08))
-                    .frame(width: 64, height: 64)
-                Image(systemName: searchText.isEmpty ? "waveform" : "magnifyingglass")
-                    .font(.system(size: 26, weight: .medium))
-                    .foregroundStyle(EchoTheme.indigoAccent)
+        if searchText.isEmpty {
+            ScrollView {
+                VStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                Circle()
+                                    .fill(EchoTheme.indigoAccent.opacity(0.12))
+                                    .frame(width: 40, height: 40)
+                                Image(systemName: "waveform.circle.fill")
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(EchoTheme.indigoAccent)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("欢迎使用录音豆 · 三步轻松上手")
+                                    .font(.headline)
+                                Text("今天还没有记录，按下面任意方式开始即可")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+
+                        Divider()
+
+                        onboardingStepRow(
+                            badge: "①",
+                            tint: EchoTheme.indigoAccent,
+                            title: "手机点红钮随时录",
+                            detail: "说完自动传回电脑转成文字与要点"
+                        )
+                        onboardingStepRow(
+                            badge: "②",
+                            tint: .purple,
+                            title: "顶部一贴就收视频/文章",
+                            detail: "支持抖音、小红书、B 站、YouTube 分享文案"
+                        )
+                        onboardingStepRow(
+                            badge: "③",
+                            tint: EchoTheme.tealAccent,
+                            title: "右栏一键复盘导出",
+                            detail: "自动提取待办事项，一键复制发飞书或同步到笔记与云盘"
+                        )
+
+                        Divider()
+
+                        HStack(spacing: 8) {
+                            Button {
+                                appState.selectedTab = .connect
+                            } label: {
+                                Label("手机扫码配对", systemImage: "qrcode")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                pasteAndSubmitQuickClip()
+                            } label: {
+                                Label("粘贴剪贴板链接", systemImage: "doc.on.clipboard")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            if activeFilter != .all && !allTasks.isEmpty {
+                                Spacer()
+                                Button("查看全部记录") {
+                                    activeFilter = .all
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                            }
+                        }
+                    }
+                    .padding(18)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(EchoTheme.indigoAccent.opacity(0.18), lineWidth: 1)
+                    )
+                }
+                .padding(18)
             }
-            Text(searchText.isEmpty ? "今日时间线尚无记录" : "未找到匹配的录音或视频")
-                .font(.headline)
-            Text(searchText.isEmpty
-                 ? "使用 iPhone 录音豆录制语音片段，或直接在上方「快速剪藏」粘贴视频链接与分享文案。"
-                 : "尝试更换搜索关键词或切换顶部分类筛选条件。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 280)
-            Spacer()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 12) {
+                Spacer()
+                ZStack {
+                    Circle()
+                        .fill(EchoTheme.indigoAccent.opacity(0.08))
+                        .frame(width: 64, height: 64)
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundStyle(EchoTheme.indigoAccent)
+                }
+                Text("未找到匹配的录音或内容")
+                    .font(.headline)
+                Text("尝试更换搜索关键词或切换顶部分类筛选条件。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 280)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func onboardingStepRow(badge: String, tint: Color, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 11) {
+            Text(badge)
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+                .foregroundStyle(tint)
+                .frame(width: 24, height: 24)
+                .background(tint.opacity(0.12))
+                .clipShape(Circle())
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+            }
+        }
     }
 
     // MARK: - Right Column: Rich Visual Work Canvas
@@ -698,7 +805,7 @@ struct WorkbenchView: View {
                         Button {
                             copyFeishuReport()
                         } label: {
-                            Label("复制飞书/周报格式", systemImage: "doc.on.doc.fill")
+                            Label("复制发飞书", systemImage: "doc.on.doc.fill")
                                 .font(.caption.weight(.medium))
                         }
                         .buttonStyle(.bordered)
@@ -1090,9 +1197,9 @@ struct WorkbenchView: View {
                     .font(.system(size: 28, weight: .semibold))
                     .foregroundStyle(EchoTheme.indigoAccent)
             }
-            Text("尚未生成今日知识画布")
+            Text("尚未整理今日内容")
                 .font(.headline)
-            Text("点击右上角或下方「立即总结」，自动将今日语音碎片与视频笔记提炼为要点、待办与高光卡片。")
+            Text("点击「立即总结」，自动将今日录音与收藏内容提炼为要点、待办与重点笔记。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -1104,10 +1211,10 @@ struct WorkbenchView: View {
                 if appState.isSummarizing {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text("总结生成中...")
+                        Text("正在整理...")
                     }
                 } else {
-                    Label("立即生成今日知识总结", systemImage: "sparkles")
+                    Label("立即总结今日内容", systemImage: "sparkles")
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -1123,7 +1230,7 @@ struct WorkbenchView: View {
             Button {
                 copyFeishuReport()
             } label: {
-                Label("复制飞书/周报格式", systemImage: "text.badge.checkmark")
+                Label("复制发飞书", systemImage: "text.badge.checkmark")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -1133,10 +1240,10 @@ struct WorkbenchView: View {
             Button {
                 let md = rawMarkdownForCopy
                 if !md.isEmpty {
-                    appState.copyToClipboard(md, label: "每日知识总结 Markdown")
+                    appState.copyToClipboard(md, label: "全文笔记")
                 }
             } label: {
-                Label("复制 Markdown", systemImage: "doc.on.doc")
+                Label("复制全文笔记", systemImage: "doc.on.doc")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -1148,21 +1255,33 @@ struct WorkbenchView: View {
             Button {
                 appState.openInFinder(obsidianTarget)
             } label: {
-                Label("Obsidian 日记", systemImage: "book.closed")
+                Label("打开笔记", systemImage: "book.closed")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help(obsidianTarget)
+            .help("在访达中打开今日笔记文件")
 
             let notebookDir = appState.daily?.notebooklmDailyPath ?? appState.health?.notebooklmDir ?? appState.config.notebooklmDir
             Button {
-                appState.openInFinder(notebookDir)
+                Task {
+                    await appState.exportNotebookLM(days: 7)
+                    let target = appState.lastExportInfo?.exportDir ?? notebookDir
+                    appState.openInFinder(target)
+                }
             } label: {
-                Label("NotebookLM 目录", systemImage: "folder")
+                if appState.isExportingNotebookLM {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.small)
+                        Text("导出中...")
+                    }
+                } else {
+                    Label("导出学习包", systemImage: "square.and.arrow.up")
+                }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help(notebookDir)
+            .disabled(appState.isExportingNotebookLM)
+            .help("一键导出近 7 天学习包并在访达中打开")
         }
     }
 
@@ -1193,7 +1312,7 @@ struct WorkbenchView: View {
                                 .clipShape(Capsule())
                                 .fixedSize(horizontal: true, vertical: false)
 
-                            Text(isClip ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "语音"))
+                            Text(isClip ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "录音"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(isClip ? .purple : EchoTheme.tealAccent)
                                 .padding(.horizontal, 8)
@@ -1226,7 +1345,7 @@ struct WorkbenchView: View {
                             }
 
                             if let deviceLabel = task.displayDeviceType {
-                                Label(deviceLabel, systemImage: deviceLabel == "ESP32" ? "cpu" : "iphone")
+                                Label(deviceLabel, systemImage: deviceLabel == "随身硬件" ? "cpu" : "iphone")
                                     .font(.caption2.weight(.medium))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
@@ -1234,18 +1353,6 @@ struct WorkbenchView: View {
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
                                     .background(Color.primary.opacity(0.05))
-                                    .clipShape(Capsule())
-                            }
-
-                            if let engineTag = task.displayASREngine {
-                                Text(engineTag)
-                                    .font(.caption2.weight(.medium))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Color.primary.opacity(0.045))
                                     .clipShape(Capsule())
                             }
 
@@ -1260,9 +1367,9 @@ struct WorkbenchView: View {
                         HStack(spacing: 8) {
                             if !cleanText.isEmpty {
                                 Button {
-                                    appState.copyToClipboard(cleanText, label: "全文转录")
+                                    appState.copyToClipboard(cleanText, label: "全文笔记")
                                 } label: {
-                                    Label("复制全文", systemImage: "doc.on.doc")
+                                    Label("复制全文笔记", systemImage: "doc.on.doc")
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -1275,10 +1382,10 @@ struct WorkbenchView: View {
                                     if isRetranscribing {
                                         HStack(spacing: 5) {
                                             ProgressView().controlSize(.small)
-                                            Text("解析中...")
+                                            Text("处理中...")
                                         }
                                     } else {
-                                        Label("重试解析", systemImage: "arrow.triangle.2.circlepath")
+                                        Label("重试", systemImage: "arrow.triangle.2.circlepath")
                                     }
                                 }
                                 .buttonStyle(.bordered)
@@ -1286,27 +1393,27 @@ struct WorkbenchView: View {
                                 .disabled(isRetranscribing)
                             } else if task.kind == "audio" || task.hasAudio {
                                 Menu {
-                                    Button("智能重转（自动推荐）") {
+                                    Button("自动选择最佳引擎（推荐）") {
                                         Task { await appState.retranscribeSegment(task.id, engine: nil) }
                                     }
                                     Divider()
-                                    Button("SenseVoiceSmall（阿里 · 极速高精度）") {
+                                    Button("SenseVoiceSmall（极速高精度）") {
                                         Task { await appState.retranscribeSegment(task.id, engine: "sensevoice") }
                                     }
-                                    Button("MLX Large-v3-Turbo（Apple Silicon）") {
+                                    Button("MLX Large-v3-Turbo（Apple 芯片）") {
                                         Task { await appState.retranscribeSegment(task.id, engine: "mlx-whisper") }
                                     }
-                                    Button("Whisper Metal C++（whisper-cli）") {
+                                    Button("Whisper Metal（本地通用）") {
                                         Task { await appState.retranscribeSegment(task.id, engine: "whisper-cli") }
                                     }
                                 } label: {
                                     if isRetranscribing {
                                         HStack(spacing: 5) {
                                             ProgressView().controlSize(.small)
-                                            Text("重转中...")
+                                            Text("转写中...")
                                         }
                                     } else {
-                                        Label("重新转录", systemImage: "arrow.triangle.2.circlepath")
+                                        Label("重新转写", systemImage: "arrow.triangle.2.circlepath")
                                     }
                                 }
                                 .menuStyle(.borderlessButton)
@@ -1346,7 +1453,7 @@ struct WorkbenchView: View {
                                     .foregroundStyle(EchoTheme.indigoAccent)
                                 Spacer()
                                 if let saved = task.savedSilenceSec, saved >= 1 {
-                                    Text("已跳过静音 \(EchoTheme.formatCompactDuration(saved))")
+                                    Text("省电跳过 \(EchoTheme.formatCompactDuration(saved))")
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(EchoTheme.tealAccent)
                                 }
@@ -1500,7 +1607,7 @@ struct WorkbenchView: View {
                     if !actionSentences.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Label("提取的行动句", systemImage: "checklist")
+                                Label("提取的待办与行动", systemImage: "checklist")
                                     .font(.headline)
                                     .foregroundStyle(EchoTheme.tealAccent)
                                 Spacer()
@@ -1565,7 +1672,7 @@ struct WorkbenchView: View {
                 Text("选择左侧任意记录开始精读")
                     .font(.headline)
                     .foregroundStyle(.secondary)
-                Text("点击左侧时间线中的语音切片或视频剪藏卡片，即可在此查看完整分段正文、播放器与行动句提取。")
+                Text("点击左侧时间线中的录音或收藏卡片，即可在此查看完整正文、原声回放与待办提取。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -1612,7 +1719,7 @@ struct WorkbenchView: View {
             date: appState.selectedDate,
             stats: stats
         )
-        appState.copyToClipboard(report, label: "飞书/周报格式")
+        appState.copyToClipboard(report, label: "飞书汇报内容")
     }
 
     private func applyAutoCanvasModeIfNeeded() {
