@@ -310,6 +310,7 @@ def _process_clip_task(task_id: str) -> dict[str, Any]:
             source_url=res["source_url"],
             transcript=res["transcript"],
             duration_sec=float(res.get("duration_sec") or 0.0),
+            highlight_note=str(res.get("note") if res.get("note") is not None else (task.get("highlight_note") or "")),
             metadata={"track": res.get("track"), "asr_engine": res.get("asr_engine")},
             error=None,
         )

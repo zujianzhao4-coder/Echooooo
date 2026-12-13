@@ -1199,6 +1199,13 @@ def test_share_payload_parser_and_4level_clip_fallbacks(
     assert dy["caption_author"] == "ROAYER"
     assert dy["caption_title"] == "GPT6.3 抖音工作台 # chatgpt"
 
+    dy2 = video_clip.extract_share_payload(
+        "AI 指挥官 Felix：不到 2MB，我们给AI重做 Blender # bl... https://v.douyin.com/9Q2zSgfY8Ig/ t@E.ho 07/03 :8pm WZm:/"
+    )
+    assert dy2["url"] == "https://v.douyin.com/9Q2zSgfY8Ig/"
+    assert "t@E.ho" not in dy2["caption_title"] and "WZm:/" not in dy2["caption_title"]
+    assert "不到 2MB" in dy2["caption_title"]
+
     xhs = video_clip.extract_share_payload(
         "92 【高效学习工作流 - 小红书】 😆 AbCd1234 😆 https://xhslink.com/o/xyz12345，复制本条信息，打开【小红书】App查看精彩内容！"
     )
