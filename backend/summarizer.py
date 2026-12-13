@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from backend import storage
 from backend.asr import find_binary
 from backend.config import EchoBeanConfig, get_data_dir, load_config
 
@@ -46,9 +47,9 @@ _TOPIC_KEYWORDS = [
 
 
 def _extract_time_label(created_at: str) -> str:
-    if "T" in created_at:
-        return created_at.split("T", 1)[1][:5]
-    return created_at[:5] or "--:--"
+    if not created_at or not created_at.strip():
+        return "--:--"
+    return storage.format_hhmm(created_at)
 
 
 def _extract_todos(audio_tasks: list[dict[str, Any]], highlights: list[dict[str, Any]]) -> list[str]:
@@ -164,6 +165,193 @@ def offline_structured_summary(
     lines.append(" ".join(_extract_tags(tasks)))
     lines.append("")
     return "\n".join(lines).strip() + "\n"
+
+
+_CHECKBOX_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.+?)\s*$")
+_BULLET_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+(.+?)\s*$")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+
+
+def _strip_md_inline(text: str) -> str:
+    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def parse_summary_structured(
+    summary_markdown: str,
+    tasks: list[dict[str, Any]],
+    stats: dict[str, Any],
+) -> dict[str, Any]:
+    """Parse summary_markdown + tasks + stats into the structured summary contract."""
+    audio_tasks = [t for t in tasks if t.get("kind") == "audio"]
+    clip_tasks = [t for t in tasks if t.get("kind") == "clip"]
+    highlight_tasks = [t for t in tasks if t.get("is_highlight") or t.get("kind") == "highlight"]
+
+    preamble_lines: list[str] = []
+    sections: dict[str, list[str]] = {}
+    current_section: str | None = None
+
+    for raw_line in (summary_markdown or "").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("### "):
+            current_section = stripped[4:].strip()
+            sections.setdefault(current_section, [])
+            continue
+        if current_section is None:
+            if stripped and not stripped.startswith("## "):
+                preamble_lines.append(stripped)
+        else:
+            sections[current_section].append(raw_line)
+
+    # 1. Overview
+    overview = ""
+    for line in preamble_lines:
+        clean_line = _strip_md_inline(re.sub(r"^\s*[-*]\s+", "", line))
+        if clean_line:
+            overview = clean_line
+            break
+    if not overview:
+        audio_chunks = stats.get("audio_chunks", 0)
+        speech_sec = stats.get("speech_sec", 0)
+        saved_silence = stats.get("saved_silence_sec", 0)
+        clips_count = stats.get("clips_count", 0)
+        highlights_count = stats.get("highlights_count", 0)
+        if audio_chunks == 0 and clips_count == 0 and highlights_count == 0:
+            overview = "暂无语音或剪藏记录。"
+        else:
+            overview = (
+                f"语音切片 {audio_chunks} 条（有效语音 {speech_sec}s，VAD 节省静音 {saved_silence}s），"
+                f"视频剪藏 {clips_count} 条，高光标记 {highlights_count} 条。"
+            )
+
+    # Helper to find matching section lines
+    def _section_lines(*keywords: str) -> list[str]:
+        matched: list[str] = []
+        for heading, lines in sections.items():
+            if any(k in heading for k in keywords):
+                matched.extend(lines)
+        return matched
+
+    # 2. Key points & Todos
+    todos: list[dict[str, Any]] = []
+    seen_todos: set[str] = set()
+    key_points: list[str] = []
+
+    core_lines = _section_lines("核心对话", "待办", "要点")
+    for raw_line in summary_markdown.splitlines() if summary_markdown else []:
+        cb = _CHECKBOX_RE.match(raw_line)
+        if cb:
+            todo_text = _strip_md_inline(cb.group(2))
+            if todo_text and todo_text not in seen_todos:
+                seen_todos.add(todo_text)
+                todos.append({"text": todo_text, "done": cb.group(1).lower() == "x"})
+
+    for raw_line in core_lines:
+        if _CHECKBOX_RE.match(raw_line):
+            continue
+        bm = _BULLET_RE.match(raw_line)
+        if bm:
+            pt = _strip_md_inline(bm.group(1))
+            if pt and "今日暂无" not in pt and "暂无语音" not in pt:
+                key_points.append(pt)
+
+    if not todos:
+        for item in _extract_todos(audio_tasks, highlight_tasks):
+            if item not in seen_todos:
+                seen_todos.add(item)
+                todos.append({"text": item, "done": False})
+
+    if not key_points:
+        for t in audio_tasks:
+            text = (t.get("transcript") or "").strip()
+            if text:
+                hhmm = _extract_time_label(t.get("created_at", ""))
+                snippet = text if len(text) <= 220 else text[:217] + "..."
+                key_points.append(f"{hhmm} {snippet}")
+
+    # 3. Video cards
+    clip_lines = _section_lines("视频", "剪藏")
+    takeaway_by_url: dict[str, str] = {}
+    takeaway_by_title: dict[str, str] = {}
+    last_url = ""
+    last_title = ""
+    for raw_line in clip_lines:
+        stripped = raw_line.strip()
+        if not stripped or "今日暂无" in stripped:
+            continue
+        link_m = _MD_LINK_RE.search(stripped)
+        if link_m and not raw_line.startswith("  "):
+            last_title = link_m.group(1).strip()
+            last_url = link_m.group(2).strip()
+        elif raw_line.startswith("  ") and ("摘要：" in stripped or "总结：" in stripped):
+            val = re.sub(r"^[-*]\s*(?:摘要|总结)：\s*", "", stripped).strip()
+            if last_url:
+                takeaway_by_url[last_url] = val
+            if last_title:
+                takeaway_by_title[last_title] = val
+
+    video_cards: list[dict[str, str]] = []
+    for c in clip_tasks:
+        title = c.get("title") or "未命名视频"
+        url = c.get("source_url") or ""
+        author = c.get("author") or "未知作者"
+        platform = c.get("platform") or "web"
+        fallback_takeaway = (c.get("highlight_note") or c.get("transcript") or "").strip().replace("\n", " ")
+        if len(fallback_takeaway) > 180:
+            fallback_takeaway = fallback_takeaway[:177] + "..."
+        takeaway = (
+            takeaway_by_url.get(url)
+            or takeaway_by_title.get(title)
+            or fallback_takeaway
+        )
+        video_cards.append(
+            {
+                "title": title,
+                "author": author,
+                "platform": platform,
+                "url": url,
+                "takeaway": takeaway,
+            }
+        )
+
+    # 4. Highlights
+    highlights: list[dict[str, str]] = []
+    for h in highlight_tasks:
+        highlights.append(
+            {
+                "time": _extract_time_label(h.get("created_at", "")),
+                "note": (h.get("highlight_note") or "").strip(),
+                "transcript": (h.get("transcript") or "").strip(),
+            }
+        )
+    if not highlights:
+        for raw_line in _section_lines("高光", "灵感"):
+            bm = _BULLET_RE.match(raw_line)
+            if bm:
+                item = _strip_md_inline(bm.group(1))
+                if item and "今日暂无" not in item:
+                    m_time = re.match(r"^(\d{2}:\d{2})\s+(.+)$", item)
+                    if m_time:
+                        highlights.append({"time": m_time.group(1), "note": m_time.group(2).strip(), "transcript": ""})
+                    else:
+                        highlights.append({"time": "--:--", "note": item, "transcript": ""})
+
+    # 5. Tags
+    tag_lines = _section_lines("标签")
+    tags = re.findall(r"#[^\s#]+", " ".join(tag_lines)) if tag_lines else []
+    if not tags:
+        tags = _extract_tags(tasks)
+    tags = list(dict.fromkeys(tags))
+
+    return {
+        "overview": overview,
+        "key_points": key_points,
+        "todos": todos,
+        "video_cards": video_cards,
+        "highlights": highlights,
+        "tags": tags,
+    }
 
 
 def _build_llm_prompt(date_str: str, tasks: list[dict[str, Any]], stats: dict[str, Any]) -> str:

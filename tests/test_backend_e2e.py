@@ -109,7 +109,8 @@ def test_health_and_config_masking_and_token_auth(isolated_env: dict[str, Path])
         assert h["asr_ready"] is True
         assert h["yt_dlp_ready"] is True
         assert h["ffmpeg_ready"] is True
-        assert h["asr_model"] == "ggml-small.bin"
+        assert h["asr_engine"] == "sensevoice"
+        assert h["asr_model"] == "sensevoice-small"
         assert h["pairing_url"].startswith("echobean://pair?")
 
         # Set llm_api_key + pairing_token and verify masking + auth enforcement
@@ -708,3 +709,257 @@ def test_gdrive_status_and_dual_mode_sync(
             assert "oauth token expired" in er["errors"][0]
     finally:
         gd_root.chmod(0o700)
+
+
+def _generate_low_energy_noise_m4a(out_dir: Path, amplitude: float = 0.0018, duration_sec: float = 2.0) -> Path:
+    """Generate a -55 dBFS low-energy noise .m4a file to verify Step A silence gate."""
+    import wave
+    import numpy as np
+
+    wav_path = out_dir / "noise_55dbfs.wav"
+    m4a_path = out_dir / "noise_55dbfs.m4a"
+    sr = 16000
+    rng = np.random.default_rng(42)
+    samples = rng.normal(0.0, amplitude / 1.8, size=int(sr * duration_sec))
+    samples = np.clip(samples, -amplitude, amplitude)
+    pcm = (samples * 32767.0).astype(np.int16)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    ffmpeg_bin = asr.find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+    assert ffmpeg_bin
+    proc = subprocess.run(
+        [ffmpeg_bin, "-y", "-i", str(wav_path), "-ar", "16000", "-ac", "1", "-c:a", "aac", str(m4a_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0 and m4a_path.is_file(), f"ffmpeg noise encode failed: {proc.stderr}"
+    return m4a_path
+
+
+def test_utc_to_local_timezone_conversion(isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    """UTC timestamps must convert to local timezone (Asia/Shanghai +08:00 -> 2026-12-14 00:13)."""
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    time.tzset()
+
+    m4a_path = _generate_chinese_m4a(isolated_env["tmp"], text="凌晨测试语音切片时区转换。")
+    utc_ts = "2026-12-13T16:13:00Z"
+    expected_date = "2026-12-14"
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        with m4a_path.open("rb") as f:
+            up = client.post(
+                "/api/audio/upload?sync=1",
+                data={
+                    "chunk_id": f"utc-{uuid.uuid4().hex[:8]}",
+                    "recorded_at": utc_ts,
+                    "duration_sec": "2.4",
+                    "saved_silence_sec": "5.0",
+                    "is_highlight": "true",
+                    "highlight_note": "凌晨灵感记录",
+                },
+                files={"file": ("utc.m4a", f, "audio/mp4")},
+            )
+        assert up.status_code == 200, up.text
+        assert up.json()["ok"] is True
+
+        # Must appear under local date 2026-12-14 with local_hhmm 00:13 (NOT 2026-12-13 / 16:13)
+        tasks_13 = client.get("/api/tasks?date=2026-12-13").json()["tasks"]
+        assert tasks_13 == []
+
+        tasks_14 = client.get(f"/api/tasks?date={expected_date}").json()["tasks"]
+        assert len(tasks_14) == 1
+        t = tasks_14[0]
+        assert t["local_hhmm"] == "00:13"
+        assert t["title"] == "语音切片 00:13"
+        assert t["created_at"].startswith("2026-12-14T00:13:00")
+
+        # Highlight with UTC timestamp also converts to local date/time
+        hl = client.post(
+            "/api/highlight",
+            json={"timestamp": "2026-12-13T16:20:00Z", "note": "跨日高光校验"},
+        )
+        assert hl.status_code == 200
+
+        sum_resp = client.post("/api/summarize", json={"date": expected_date, "provider": "offline"})
+        assert sum_resp.status_code == 200
+        sum_md = sum_resp.json()["summary_markdown"]
+        assert "`00:13`" in sum_md
+        assert "`00:20`" in sum_md
+        assert "16:13" not in sum_md
+        assert "16:20" not in sum_md
+
+        daily_md = (isolated_env["obsidian"] / "Daily" / f"{expected_date}.md").read_text(encoding="utf-8")
+        assert "### 00:13" in daily_md
+        assert "### 16:13" not in daily_md
+
+        nlm_resp = client.post("/api/notebooklm/export", json={"date": expected_date, "days": 1})
+        assert nlm_resp.status_code == 200
+        nlm_md = (isolated_env["notebooklm"] / f"EchoBean_{expected_date}.md").read_text(encoding="utf-8")
+        assert "[00:13" in nlm_md
+        assert "[16:13" not in nlm_md
+
+
+def test_anti_hallucination_silence_gate_and_sensevoice_accuracy(isolated_env: dict[str, Path]) -> None:
+    """Verify -55 dBFS noise skips ASR, hallucination filter cleans artifacts, and SenseVoice transcribes cleanly."""
+    # 1. Post-ASR hallucination filter unit checks
+    assert asr.clean_transcript("中文字幕:YK") == ""
+    assert asr.clean_transcript("请不吝点赞 订阅转发 打赏支持明镜与点点") == ""
+    assert asr.clean_transcript("字幕由Amara.org提供 谢谢观看！") == ""
+    assert asr.clean_transcript("以下是普通话简体中文对话记录。今天讨论项目排期。") == "今天讨论项目排期。"
+    assert asr.clean_transcript("<|zh|><|NEUTRAL|><|Speech|><|withitn|>你好世界。") == "你好世界。"
+    assert asr.clean_transcript("啊", duration_sec=0.8) == ""
+    assert asr.clean_transcript("。", duration_sec=0.9) == ""
+
+    noise_m4a = _generate_low_energy_noise_m4a(isolated_env["tmp"])
+    mixed_m4a = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="今天下午三点开产品评审会，用 Python 和 Obsidian 整理项目周报。",
+    )
+    test_date = "2026-12-14"
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        # 2. Pure -55 dBFS noise must skip ASR cleanly with empty transcript
+        with noise_m4a.open("rb") as f:
+            noise_resp = client.post(
+                "/api/audio/upload?sync=1",
+                data={
+                    "chunk_id": f"noise-{uuid.uuid4().hex[:8]}",
+                    "recorded_at": f"{test_date}T09:00:00+08:00",
+                    "duration_sec": "2.0",
+                },
+                files={"file": ("noise.m4a", f, "audio/mp4")},
+            )
+        assert noise_resp.status_code == 200, noise_resp.text
+        nd = noise_resp.json()
+        assert nd["ok"] is True
+        assert nd["status"] == "done"
+        assert nd["transcript"] == ""
+
+        # 3. Real Chinese + English speech must use sensevoice with 0 hallucinations
+        with mixed_m4a.open("rb") as f:
+            speech_resp = client.post(
+                "/api/audio/upload?sync=1",
+                data={
+                    "chunk_id": f"sv-{uuid.uuid4().hex[:8]}",
+                    "recorded_at": f"{test_date}T09:05:00+08:00",
+                    "duration_sec": "4.5",
+                },
+                files={"file": ("mixed.m4a", f, "audio/mp4")},
+            )
+        assert speech_resp.status_code == 200, speech_resp.text
+        sd = speech_resp.json()
+        assert sd["ok"] is True
+        assert sd["status"] == "done"
+        transcript = sd["transcript"]
+        assert transcript
+        for bad in ("中文字幕", "请不吝点赞", "打赏支持", "明镜与点点", "<|"):
+            assert bad not in transcript
+        matched = sum(1 for kw in ("下午", "产品", "评审", "周报", "Python") if kw.lower() in transcript.lower())
+        assert matched >= 3, f"Unexpected SenseVoice mixed transcript: {transcript!r}"
+
+        tasks = client.get(f"/api/tasks?date={test_date}").json()["tasks"]
+        speech_task = next(t for t in tasks if t["id"] == sd["task_id"])
+        assert speech_task["asr_engine"] == "sensevoice"
+
+
+def test_segment_audio_retranscribe_delete_and_structured_summary(isolated_env: dict[str, Path]) -> None:
+    """Verify GET /audio, POST /retranscribe, DELETE /segments/{id}, and summary_structured."""
+    m4a_path = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="记得今天完成语音分段回放和结构化总结接口开发。",
+    )
+    test_date = "2026-12-14"
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        with m4a_path.open("rb") as f:
+            up = client.post(
+                "/api/audio/upload?sync=1",
+                data={
+                    "chunk_id": f"seg-{uuid.uuid4().hex[:8]}",
+                    "recorded_at": f"{test_date}T10:30:00+08:00",
+                    "duration_sec": "4.2",
+                    "is_highlight": "true",
+                    "highlight_note": "接口联调重点",
+                },
+                files={"file": ("seg.m4a", f, "audio/mp4")},
+            )
+        assert up.status_code == 200
+        seg_id = up.json()["task_id"]
+
+        # Verify task API fields
+        tasks = client.get(f"/api/tasks?date={test_date}").json()["tasks"]
+        assert len(tasks) == 1
+        t = tasks[0]
+        assert t["local_hhmm"] == "10:30"
+        assert t["has_audio"] is True
+        assert t["audio_url"] == f"/api/segments/{seg_id}/audio"
+        assert t["asr_engine"] == "sensevoice"
+
+        # 1. Audio streaming endpoint
+        audio_resp = client.get(f"/api/segments/{seg_id}/audio")
+        assert audio_resp.status_code == 200
+        assert audio_resp.headers["content-type"].startswith("audio/mp4")
+        assert len(audio_resp.content) == m4a_path.stat().st_size
+
+        assert client.get("/api/segments/audio_nonexistent/audio").status_code == 404
+
+        # 2. Retranscribe with mlx-whisper, then back to default sensevoice
+        re_mlx = client.post(f"/api/segments/{seg_id}/retranscribe", json={"engine": "mlx-whisper"})
+        assert re_mlx.status_code == 200, re_mlx.text
+        mlx_body = re_mlx.json()
+        assert mlx_body["ok"] is True
+        assert mlx_body["task"]["asr_engine"] == "mlx-whisper"
+        assert mlx_body["task"]["transcript"]
+
+        re_sv = client.post(f"/api/segments/{seg_id}/retranscribe", json={})
+        assert re_sv.status_code == 200, re_sv.text
+        sv_body = re_sv.json()
+        assert sv_body["ok"] is True
+        assert sv_body["task"]["asr_engine"] == "sensevoice"
+        assert sv_body["task"]["transcript"]
+
+        # 3. Structured summary in POST /api/summarize and GET /api/daily
+        sum_resp = client.post("/api/summarize", json={"date": test_date, "provider": "offline"})
+        assert sum_resp.status_code == 200
+        sum_json = sum_resp.json()
+        ss = sum_json["summary_structured"]
+        assert isinstance(ss["overview"], str) and ss["overview"]
+        assert isinstance(ss["key_points"], list) and len(ss["key_points"]) >= 1
+        assert isinstance(ss["todos"], list) and len(ss["todos"]) >= 1
+        assert isinstance(ss["todos"][0]["done"], bool)
+        assert isinstance(ss["video_cards"], list)
+        assert isinstance(ss["highlights"], list) and len(ss["highlights"]) == 1
+        assert ss["highlights"][0]["time"] == "10:30"
+        assert ss["highlights"][0]["note"] == "接口联调重点"
+        assert "#echobean" in ss["tags"]
+
+        daily_resp = client.get(f"/api/daily?date={test_date}")
+        assert daily_resp.status_code == 200
+        daily_json = daily_resp.json()
+        assert len(daily_json["tasks"]) == 1
+        assert daily_json["tasks"][0]["id"] == seg_id
+        assert daily_json["summary_structured"]["highlights"][0]["note"] == "接口联调重点"
+
+        # 4. Delete segment removes DB record, audio file, and refreshes Obsidian note
+        del_resp = client.delete(f"/api/segments/{seg_id}")
+        assert del_resp.status_code == 200
+        assert del_resp.json() == {"ok": True, "deleted_id": seg_id}
+
+        assert client.get(f"/api/segments/{seg_id}/audio").status_code == 404
+        assert client.get(f"/api/tasks?date={test_date}").json()["tasks"] == []
+        audio_files_left = list((isolated_env["data"] / "audio").glob("*"))
+        assert audio_files_left == []
+        daily_md = (isolated_env["obsidian"] / "Daily" / f"{test_date}.md").read_text(encoding="utf-8")
+        assert "接口联调重点" not in daily_md

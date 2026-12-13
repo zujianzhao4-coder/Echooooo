@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -13,6 +14,7 @@ from typing import Any
 from backend.config import get_data_dir
 
 _DB_LOCK = threading.RLock()
+_TRAILING_Z_RE = re.compile(r"[zZ]$")
 
 
 def now_iso() -> str:
@@ -20,34 +22,49 @@ def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _parse_iso_to_local(iso_ts: str | None) -> datetime | None:
+    if not iso_ts:
+        return None
+    raw = iso_ts.strip()
+    if not raw:
+        return None
+    try:
+        normalized = _TRAILING_Z_RE.sub("+00:00", raw)
+        dt = datetime.fromisoformat(normalized)
+        return dt.astimezone()
+    except ValueError:
+        return None
+
+
+def _normalize_local_iso(iso_ts: str | None) -> str:
+    """Parse an ISO-8601 timestamp (including UTC 'Z') and normalize to local timezone ISO-8601."""
+    dt = _parse_iso_to_local(iso_ts)
+    if dt is not None:
+        return dt.isoformat(timespec="seconds")
+    return now_iso()
+
+
 def parse_date_str(iso_ts: str | None) -> str:
     """Extract YYYY-MM-DD in local time from an ISO-8601 timestamp, or today."""
     if not iso_ts:
         return datetime.now().astimezone().strftime("%Y-%m-%d")
     raw = iso_ts.strip()
-    try:
-        normalized = raw.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(normalized)
-        if dt.tzinfo is not None:
-            dt = dt.astimezone()
+    if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+        return raw
+    dt = _parse_iso_to_local(raw)
+    if dt is not None:
         return dt.strftime("%Y-%m-%d")
-    except ValueError:
-        if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
-            return raw[:10]
-        return datetime.now().astimezone().strftime("%Y-%m-%d")
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        return raw[:10]
+    return datetime.now().astimezone().strftime("%Y-%m-%d")
 
 
 def format_hhmm(iso_ts: str | None) -> str:
     """Extract HH:MM in local time for task display titles."""
-    if not iso_ts:
-        return datetime.now().astimezone().strftime("%H:%M")
-    try:
-        dt = datetime.fromisoformat(iso_ts.strip().replace("Z", "+00:00"))
-        if dt.tzinfo is not None:
-            dt = dt.astimezone()
+    dt = _parse_iso_to_local(iso_ts)
+    if dt is not None:
         return dt.strftime("%H:%M")
-    except ValueError:
-        return datetime.now().astimezone().strftime("%H:%M")
+    return datetime.now().astimezone().strftime("%H:%M")
 
 
 def get_db_path() -> Path:
@@ -100,10 +117,19 @@ def init_db() -> None:
                     used_llm INTEGER NOT NULL DEFAULT 0,
                     llm_backend TEXT NOT NULL,
                     written_paths_json TEXT NOT NULL DEFAULT '[]',
+                    summary_structured_json TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL
                 );
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(daily_summaries)").fetchall()
+            }
+            if "summary_structured_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE daily_summaries ADD COLUMN summary_structured_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
 
 def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
@@ -139,19 +165,27 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
 
 def task_to_api_dict(task: dict[str, Any]) -> dict[str, Any]:
     """Return task dictionary matching docs/API_CONTRACT.md GET /api/tasks."""
+    audio_path = task.get("audio_path")
+    has_audio = bool(audio_path and Path(audio_path).is_file())
+    meta = task.get("metadata") or {}
     return {
         "id": task["id"],
         "kind": task["kind"],
         "status": task["status"],
         "title": task["title"],
+        "local_hhmm": format_hhmm(task.get("created_at")),
         "source_url": task["source_url"],
         "author": task["author"],
+        "platform": task.get("platform"),
         "transcript": task["transcript"],
         "duration_sec": task["duration_sec"],
         "saved_silence_sec": task["saved_silence_sec"],
         "is_highlight": task["is_highlight"],
         "highlight_note": task["highlight_note"],
-        "created_at": task["created_at"],
+        "has_audio": has_audio,
+        "audio_url": f"/api/segments/{task['id']}/audio" if has_audio else None,
+        "asr_engine": meta.get("asr_engine"),
+        "created_at": _normalize_local_iso(task.get("created_at")),
         "error": task["error"],
     }
 
@@ -177,7 +211,7 @@ def create_audio_task(
             if existing is not None:
                 return _row_to_task(existing), True
 
-            ts = recorded_at.strip() if recorded_at else now_iso()
+            ts = _normalize_local_iso(recorded_at)
             date_str = parse_date_str(ts)
             task_id = f"audio_{uuid.uuid4().hex[:12]}"
             title = f"语音切片 {format_hhmm(ts)}"
@@ -222,7 +256,7 @@ def create_clip_task(
     """Create a queued video/web clip task."""
     init_db()
     with _DB_LOCK:
-        ts = clipped_at.strip() if clipped_at else now_iso()
+        ts = _normalize_local_iso(clipped_at)
         date_str = parse_date_str(ts)
         task_id = f"clip_{uuid.uuid4().hex[:12]}"
         clip_id = uuid.uuid4().hex[:12]
@@ -259,7 +293,7 @@ def create_highlight_task(*, timestamp: str | None, note: str) -> dict[str, Any]
     """Create an immediate highlight marker task."""
     init_db()
     with _DB_LOCK:
-        ts = timestamp.strip() if timestamp else now_iso()
+        ts = _normalize_local_iso(timestamp)
         date_str = parse_date_str(ts)
         task_id = f"hl_{uuid.uuid4().hex[:12]}"
         now = now_iso()
@@ -337,6 +371,18 @@ def get_task(task_id: str) -> dict[str, Any] | None:
             return _row_to_task(row) if row is not None else None
 
 
+def delete_task(task_id: str) -> dict[str, Any] | None:
+    """Delete task row from SQLite and return the deleted task dict if it existed."""
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            return _row_to_task(row)
+
+
 def list_tasks(date_str: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
     init_db()
     with _DB_LOCK:
@@ -377,6 +423,7 @@ def save_daily_summary(
     used_llm: bool,
     llm_backend: str,
     written_paths: list[str],
+    summary_structured: dict[str, Any] | None = None,
 ) -> None:
     init_db()
     with _DB_LOCK:
@@ -384,13 +431,14 @@ def save_daily_summary(
             conn.execute(
                 """
                 INSERT INTO daily_summaries (
-                    date_str, summary_markdown, used_llm, llm_backend, written_paths_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    date_str, summary_markdown, used_llm, llm_backend, written_paths_json, summary_structured_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(date_str) DO UPDATE SET
                     summary_markdown = excluded.summary_markdown,
                     used_llm = excluded.used_llm,
                     llm_backend = excluded.llm_backend,
                     written_paths_json = excluded.written_paths_json,
+                    summary_structured_json = excluded.summary_structured_json,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -399,6 +447,7 @@ def save_daily_summary(
                     1 if used_llm else 0,
                     llm_backend,
                     json.dumps(written_paths, ensure_ascii=False),
+                    json.dumps(summary_structured or {}, ensure_ascii=False),
                     now_iso(),
                 ),
             )
@@ -417,11 +466,23 @@ def get_daily_summary(date_str: str) -> dict[str, Any] | None:
                 paths = json.loads(row["written_paths_json"] or "[]")
             except json.JSONDecodeError:
                 paths = []
+            try:
+                structured = json.loads(row["summary_structured_json"] or "{}")
+            except (json.JSONDecodeError, KeyError, IndexError):
+                structured = {}
             return {
                 "date": row["date_str"],
                 "summary_markdown": row["summary_markdown"],
                 "used_llm": bool(row["used_llm"]),
                 "llm_backend": row["llm_backend"],
                 "written_paths": paths,
+                "summary_structured": structured if isinstance(structured, dict) else {},
                 "updated_at": row["updated_at"],
             }
+
+
+def delete_daily_summary(date_str: str) -> None:
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            conn.execute("DELETE FROM daily_summaries WHERE date_str = ?", (date_str,))
