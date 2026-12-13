@@ -575,6 +575,68 @@ def _combine_caption_and_speech(caption: str, spoken: str) -> str:
     return clean_spoken or clean_cap
 
 
+def _extract_douyin_aweme_fields(payload: Any) -> dict[str, Any]:
+    """Extract desc, author, duration_sec, video play URLs, and images from Douyin aweme/detail JSON."""
+    if not isinstance(payload, dict):
+        return {}
+    aw = payload.get("aweme_detail")
+    if not isinstance(aw, dict):
+        return {}
+
+    desc = str(aw.get("desc") or "").strip()
+    author_obj = aw.get("author") or {}
+    author = str(author_obj.get("nickname") or "").strip() if isinstance(author_obj, dict) else ""
+
+    video = aw.get("video") or {}
+    duration_sec = 0.0
+    stream_urls: list[str] = []
+    if isinstance(video, dict):
+        dur_ms = video.get("duration") or 0
+        try:
+            duration_sec = round(float(dur_ms) / 1000.0, 2) if float(dur_ms) > 0 else 0.0
+        except (TypeError, ValueError):
+            duration_sec = 0.0
+        play_addr = video.get("play_addr") or {}
+        if isinstance(play_addr, dict):
+            for u in play_addr.get("url_list") or []:
+                if isinstance(u, str) and u.strip().startswith(("http://", "https://")):
+                    stream_urls.append(u.strip())
+        # Prefer lower-bitrate streams if primary play_addr fails
+        bit_rates = video.get("bit_rate") or []
+        if isinstance(bit_rates, list):
+            for br in sorted(
+                [b for b in bit_rates if isinstance(b, dict)],
+                key=lambda b: int(b.get("bit_rate") or 0),
+            ):
+                b_play = br.get("play_addr") or {}
+                if isinstance(b_play, dict):
+                    for u in b_play.get("url_list") or []:
+                        if isinstance(u, str) and u.strip().startswith(("http://", "https://")):
+                            stream_urls.append(u.strip())
+
+    images = aw.get("images") or aw.get("image_infos") or []
+    image_count = len(images) if isinstance(images, list) else 0
+    return {
+        "desc": desc,
+        "author": author,
+        "duration_sec": duration_sec,
+        "stream_urls": list(dict.fromkeys(stream_urls)),
+        "image_count": image_count,
+    }
+
+
+def _normalize_douyin_url(url: str) -> str:
+    """Convert modal_id=... discover URLs into canonical /video/<id> URLs."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if "douyin.com" in host:
+        qs = parse_qs(parsed.query)
+        modal_ids = qs.get("modal_id") or []
+        if modal_ids and modal_ids[0].strip().isdigit():
+            return f"https://www.douyin.com/video/{modal_ids[0].strip()}"
+    return url
+
+
 def _extract_douyin_via_playwright(
     target_url: str,
     *,
@@ -584,7 +646,7 @@ def _extract_douyin_via_playwright(
     caption_author: str,
     ytdlp_err: str = "",
 ) -> dict[str, Any]:
-    """Level 3A: Headless system Chrome extraction for Douyin + SenseVoiceSmall ASR."""
+    """Level 3A: Headless Chrome extraction (aweme/detail API + media network capture + DOM) for Douyin."""
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
     except ImportError as exc:
@@ -592,13 +654,42 @@ def _extract_douyin_via_playwright(
             "当前环境未安装 Playwright，无法进行抖音无头浏览器提取。请安装 playwright 或提供有效 Cookies。"
         ) from exc
 
+    normalized_target = _normalize_douyin_url(target_url)
     page_data: dict[str, Any] = {}
+    detail_infos: list[dict[str, Any]] = []
+    captured_media_urls: list[str] = []
+
     try:
         with sync_playwright() as p:
             browser, context, page = _launch_chrome_page(p)
             try:
-                page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
-                page.wait_for_timeout(3500)
+                def _on_response(resp: Any) -> None:
+                    try:
+                        r_url = str(resp.url or "")
+                        if "/aweme/v1/web/aweme/detail" in r_url and resp.status == 200:
+                            parsed = _extract_douyin_aweme_fields(resp.json())
+                            if parsed:
+                                detail_infos.append(parsed)
+                            return
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if (
+                            ("video/" in ctype or "audio/" in ctype or "douyinvod.com" in r_url or "aweme/v1/play" in r_url)
+                            and "uuu_265.mp4" not in r_url
+                            and r_url.startswith(("http://", "https://"))
+                            and resp.status in (200, 206)
+                        ):
+                            captured_media_urls.append(r_url)
+                    except Exception:
+                        pass
+
+                page.on("response", _on_response)
+                page.goto(normalized_target, wait_until="domcontentloaded", timeout=22000)
+                for _ in range(10):
+                    if detail_infos and any(d.get("stream_urls") for d in detail_infos):
+                        page.wait_for_timeout(400)
+                        break
+                    page.wait_for_timeout(500)
+
                 page_data = page.evaluate(
                     """() => {
                         const title = document.title || '';
@@ -624,27 +715,58 @@ def _extract_douyin_via_playwright(
         cookie_hint = "（或配置浏览器 Cookies）" if "cookie" in ytdlp_err.lower() or "sign in" in ytdlp_err.lower() else ""
         raise ClipError(f"抖音浏览器提取失败{cookie_hint}: {exc}") from exc
 
-    raw_srcs = page_data.get("srcs") or []
+    best_detail = next((d for d in detail_infos if d.get("stream_urls") or d.get("desc")), detail_infos[0] if detail_infos else {})
+    api_srcs = best_detail.get("stream_urls") or []
+    dom_srcs = page_data.get("srcs") or []
+
+    # Priority: aweme/detail play_addr MP4 -> DOM non-blob URLs -> captured DASH/network media URLs
     valid_srcs = list(
         dict.fromkeys(
             s.strip()
-            for s in raw_srcs
+            for s in ([*api_srcs, *dom_srcs, *captured_media_urls])
             if isinstance(s, str)
             and s.strip().startswith(("http://", "https://"))
             and "uuu_265.mp4" not in s
         )
     )
+
+    doc_title = re.sub(r"\s*-\s*抖音\s*$", "", str(page_data.get("title") or "")).strip()
+    detail_desc = str(best_detail.get("desc") or "").strip()
+    info_first_line = str(page_data.get("info") or "").splitlines()[0].strip() if page_data.get("info") else ""
+    if caption_title:
+        final_title = caption_title
+    elif detail_desc:
+        final_title = detail_desc.splitlines()[0].strip()[:120]
+    elif doc_title:
+        final_title = doc_title
+    elif info_first_line:
+        final_title = info_first_line
+    else:
+        final_title = "抖音剪藏"
+
+    final_author = str(best_detail.get("author") or page_data.get("author") or "").strip() or caption_author
+    final_url = str(page_data.get("url") or normalized_target).strip() or normalized_target
+    share_caption = detail_desc or caption_title or info_first_line or doc_title
+
+    # Handle Douyin image-text notes (douyin.com/note/...) cleanly without requiring video stream
+    if not valid_srcs and best_detail.get("image_count") and detail_desc:
+        note_text = f"【图文笔记】\n{detail_desc}\n\n附图：{best_detail['image_count']} 张"
+        return {
+            "title": final_title,
+            "author": final_author,
+            "source_url": final_url,
+            "duration_sec": 0.0,
+            "platform": "douyin",
+            "status": "done",
+            "transcript": note_text,
+            "track": "douyin-note-text",
+            "note": note,
+        }
+
     if not valid_srcs:
         raise ClipError(
             "抖音页面需要登录验证或 Cookies，或视频暂不可访问，未提取到可用视频流。可在卡片点击「重试」。"
         )
-
-    doc_title = re.sub(r"\s*-\s*抖音\s*$", "", str(page_data.get("title") or "")).strip()
-    info_first_line = str(page_data.get("info") or "").splitlines()[0].strip() if page_data.get("info") else ""
-    final_title = caption_title or doc_title or info_first_line or "抖音视频剪藏"
-    final_author = str(page_data.get("author") or "").strip() or caption_author
-    final_url = str(page_data.get("url") or target_url).strip() or target_url
-    share_caption = caption_title or info_first_line or doc_title
 
     with tempfile.TemporaryDirectory(prefix="echobean_douyin_") as tmpdir_str:
         mp4_path = Path(tmpdir_str) / "douyin_video.mp4"
@@ -660,7 +782,7 @@ def _extract_douyin_via_playwright(
             "title": final_title,
             "author": final_author,
             "source_url": final_url,
-            "duration_sec": float(asr_res.get("duration_sec") or 0.0),
+            "duration_sec": float(asr_res.get("duration_sec") or best_detail.get("duration_sec") or 0.0),
             "platform": "douyin",
             "status": "done",
             "transcript": transcript,
