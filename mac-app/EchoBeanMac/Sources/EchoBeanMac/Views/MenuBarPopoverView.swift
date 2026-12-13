@@ -39,8 +39,8 @@ struct MenuBarPopoverView: View {
             Divider()
 
             HStack(spacing: 12) {
-                miniStat("语音", "\(stats.audioChunks)")
-                miniStat("省静音", EchoTheme.formatSeconds(stats.savedSilenceSec))
+                miniStat("录音", "\(stats.audioChunks)")
+                miniStat("省电跳过", EchoTheme.formatSeconds(stats.savedSilenceSec))
                 miniStat("视频", "\(stats.clipsCount)")
                 miniStat("高光", "\(stats.highlightsCount)")
             }
@@ -54,13 +54,13 @@ struct MenuBarPopoverView: View {
                     openMainWindow()
                 }
                 menuButton(
-                    appState.isSummarizing ? "正在总结今日..." : "立即总结今日",
+                    appState.isSummarizing ? "正在整理今日笔记..." : "立即整理今日笔记",
                     icon: "sparkles",
                     disabled: appState.isSummarizing
                 ) {
                     Task { await appState.summarizeToday() }
                 }
-                menuButton("打开 NotebookLM 目录", icon: "folder") {
+                menuButton("打开学习包目录", icon: "folder") {
                     let dir = appState.health?.notebooklmDir ?? appState.config.notebooklmDir
                     appState.openInFinder(dir)
                 }

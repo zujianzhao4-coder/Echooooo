@@ -11,6 +11,16 @@ enum BackendRunState: Equatable {
 
     var label: String {
         switch self {
+        case .stopped: return "服务已停止"
+        case .starting: return "正在启动..."
+        case .runningManaged: return "服务运行中"
+        case .runningExternal: return "服务运行中"
+        case .error: return "服务需要检查"
+        }
+    }
+
+    var detailLabel: String {
+        switch self {
         case .stopped: return "已停止"
         case .starting: return "启动中..."
         case .runningManaged: return "运行中（应用托管）"

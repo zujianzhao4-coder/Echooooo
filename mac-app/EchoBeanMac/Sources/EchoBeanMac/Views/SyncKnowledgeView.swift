@@ -12,12 +12,13 @@ struct SyncKnowledgeView: View {
     @State private var didSyncGDriveDraft = false
     @State private var showGDriveGuidePopover = false
     @State private var showGDriveGuideDisclosure = false
+    @State private var showAdvancedSyncOptions = false
 
     private let gdriveModes: [(id: String, label: String)] = [
-        ("auto", "自动双通道 (auto)"),
-        ("desktop", "仅桌面同步盘 (desktop)"),
-        ("rclone", "仅 rclone 远端 (rclone)"),
-        ("disabled", "关闭同步 (disabled)")
+        ("auto", "自动选择最佳方式"),
+        ("desktop", "仅电脑桌面同步盘"),
+        ("rclone", "仅命令行远程网盘 (rclone)"),
+        ("disabled", "关闭同步")
     ]
 
     private var obsidianPath: String {
@@ -71,7 +72,7 @@ struct SyncKnowledgeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text("知识库与云端同步")
+                Text("笔记与云盘同步")
                     .font(.title2.bold())
 
                 googleDriveSyncCard
@@ -112,7 +113,7 @@ struct SyncKnowledgeView: View {
                                 Text("检测中...")
                             }
                         } else {
-                            Label("检测通道", systemImage: "antenna.radiowaves.left.and.right")
+                            Label("检测云盘", systemImage: "antenna.radiowaves.left.and.right")
                         }
                     }
                     .buttonStyle(.bordered)
@@ -124,9 +125,9 @@ struct SyncKnowledgeView: View {
 
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
                     GridRow {
-                        Text("同步策略").foregroundStyle(.secondary)
+                        Text("自动同步").foregroundStyle(.secondary)
                         HStack(spacing: 12) {
-                            Toggle("启用同步", isOn: $gdriveEnabled)
+                            Toggle("开启云盘同步", isOn: $gdriveEnabled)
                                 .toggleStyle(.switch)
                                 .controlSize(.small)
                                 .onChange(of: gdriveEnabled) { _, enabled in
@@ -136,27 +137,19 @@ struct SyncKnowledgeView: View {
                                         gdriveMode = "auto"
                                     }
                                 }
-
-                            Picker("", selection: $gdriveMode) {
-                                ForEach(gdriveModes, id: \.id) { mode in
-                                    Text(mode.label).tag(mode.id)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 210)
-                            .onChange(of: gdriveMode) { _, newMode in
-                                gdriveEnabled = (newMode != "disabled")
-                            }
+                            Text("每日笔记与学习包可一键同步到云端")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
 
                     GridRow {
-                        Text("桌面同步盘").foregroundStyle(.secondary)
+                        Text("电脑云盘目录").foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 8) {
                                 if !detectedGDriveDesktopDirs.isEmpty {
                                     Picker("", selection: $gdriveDesktopDir) {
-                                        Text("自动选择检测到的桌面盘").tag("")
+                                        Text("自动选择检测到的云盘目录").tag("")
                                         ForEach(detectedGDriveDesktopDirs, id: \.self) { dir in
                                             Text(dir).tag(dir)
                                         }
@@ -166,7 +159,7 @@ struct SyncKnowledgeView: View {
                                     }
                                     .labelsHidden()
                                 } else {
-                                    TextField("未检测到桌面盘，可留空或手动选择路径", text: $gdriveDesktopDir)
+                                    TextField("未检测到桌面云盘，可留空或手动选择文件夹", text: $gdriveDesktopDir)
                                         .textFieldStyle(.roundedBorder)
                                 }
 
@@ -187,40 +180,62 @@ struct SyncKnowledgeView: View {
                     }
 
                     GridRow {
-                        Text("rclone 远端").foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            if !detectedRcloneRemotes.isEmpty {
-                                Picker("", selection: $gdriveRcloneRemote) {
-                                    Text("自动匹配 / 未指定").tag("")
-                                    ForEach(detectedRcloneRemotes, id: \.self) { remote in
-                                        Text(remote).tag(remote)
-                                    }
-                                    if !gdriveRcloneRemote.isEmpty && !detectedRcloneRemotes.contains(gdriveRcloneRemote) {
-                                        Text(gdriveRcloneRemote).tag(gdriveRcloneRemote)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(width: 210)
-                            }
-
-                            TextField("输入或微调 remote 名称（如 gdrive-main:）", text: $gdriveRcloneRemote)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                    }
-
-                    GridRow {
-                        Text("云端目标目录").foregroundStyle(.secondary)
+                        Text("云端目标文件夹").foregroundStyle(.secondary)
                         HStack(spacing: 8) {
                             TextField("EchoBean", text: $gdriveRemoteFolder)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 220)
-                            Text("每日笔记与 NotebookLM 来源包将同步至该子目录")
+                            Text("每日笔记与学习包将存放在云盘的这个文件夹下")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
                 .font(.callout)
+
+                DisclosureGroup("高级同步方式（多通道 / 远程网盘配置）", isExpanded: $showAdvancedSyncOptions) {
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                        GridRow {
+                            Text("同步方式").foregroundStyle(.secondary)
+                            Picker("", selection: $gdriveMode) {
+                                ForEach(gdriveModes, id: \.id) { mode in
+                                    Text(mode.label).tag(mode.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 250)
+                            .onChange(of: gdriveMode) { _, newMode in
+                                gdriveEnabled = (newMode != "disabled")
+                            }
+                        }
+
+                        GridRow {
+                            Text("远程网盘名 (rclone)").foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                if !detectedRcloneRemotes.isEmpty {
+                                    Picker("", selection: $gdriveRcloneRemote) {
+                                        Text("自动匹配 / 未指定").tag("")
+                                        ForEach(detectedRcloneRemotes, id: \.self) { remote in
+                                            Text(remote).tag(remote)
+                                        }
+                                        if !gdriveRcloneRemote.isEmpty && !detectedRcloneRemotes.contains(gdriveRcloneRemote) {
+                                            Text(gdriveRcloneRemote).tag(gdriveRcloneRemote)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 210)
+                                }
+
+                                TextField("输入或微调 remote 名称（如 gdrive-main:）", text: $gdriveRcloneRemote)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                        }
+                    }
+                    .font(.callout)
+                    .padding(.top, 8)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
                     Button {
@@ -294,10 +309,10 @@ struct SyncKnowledgeView: View {
                 StatusPill(text: "未连接", color: .orange, icon: "exclamationmark.triangle.fill")
             } else {
                 if status.desktopAvailable {
-                    StatusPill(text: "桌面同步盘", color: .green, icon: "checkmark.icloud.fill")
+                    StatusPill(text: "电脑云盘已连接", color: .green, icon: "checkmark.icloud.fill")
                 }
                 if status.rcloneAvailable {
-                    StatusPill(text: "rclone 远端", color: EchoTheme.tealAccent, icon: "cloud.fill")
+                    StatusPill(text: "远程网盘已连接", color: EchoTheme.tealAccent, icon: "cloud.fill")
                 }
             }
         } else {
@@ -349,8 +364,8 @@ struct SyncKnowledgeView: View {
                 Image(systemName: syncInfo.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .foregroundStyle(syncInfo.ok ? .green : .red)
                 Text(syncInfo.ok
-                     ? "同步成功（模式：\(syncInfo.mode.isEmpty ? "auto" : syncInfo.mode)，共同步 \(syncInfo.syncedFiles.count) 个文件）"
-                     : "同步未完全成功（模式：\(syncInfo.mode)）")
+                     ? "同步成功（共同步 \(syncInfo.syncedFiles.count) 个文件）"
+                     : "同步未完全成功")
                     .font(.callout.weight(.medium))
                 Spacer()
             }
@@ -438,13 +453,13 @@ struct SyncKnowledgeView: View {
         EchoCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Label("Obsidian Vault 目标目录", systemImage: "books.vertical.fill")
+                    Label("本地笔记目录（Obsidian）", systemImage: "books.vertical.fill")
                         .font(.headline)
                     Spacer()
                     Button {
                         appState.openInFinder(obsidianPath)
                     } label: {
-                        Label("在 Finder 中打开", systemImage: "folder")
+                        Label("打开笔记目录", systemImage: "folder")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(EchoTheme.indigoAccent)
@@ -458,7 +473,7 @@ struct SyncKnowledgeView: View {
                     .background(Color.primary.opacity(0.04))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
 
-                Text("每日语音全文、视频笔记与 AI 总结均会以轻量 Markdown（<20KB）写入此 Vault，零阻塞直接被 Obsidian 索引与双链引用。")
+                Text("每天的录音全文、收藏视频与每日总结都会自动保存成轻量的 Markdown 笔记，方便在 Obsidian 或其他笔记软件中直接查看和关联。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -469,7 +484,7 @@ struct SyncKnowledgeView: View {
         EchoCard {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Label("Google Drive / CloudStorage 与自定义同步目录", systemImage: "icloud.and.arrow.up")
+                    Label("其他同步文件夹（iCloud / Dropbox / 坚果云等）", systemImage: "icloud.and.arrow.up")
                         .font(.headline)
                     Spacer()
                     Button {
@@ -482,7 +497,7 @@ struct SyncKnowledgeView: View {
 
                 // Auto-detected Google Drive / CloudStorage
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("自动检测到的云盘目录 (`~/Library/CloudStorage`)")
+                    Text("自动检测到的电脑云盘目录")
                         .font(.subheadline.weight(.medium))
 
                     if detectedCloudDirs.isEmpty {
@@ -491,9 +506,9 @@ struct SyncKnowledgeView: View {
                                 .font(.title2)
                                 .foregroundStyle(.orange)
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("暂未检测到本地 Google Drive 桌面端目录")
+                                Text("暂未检测到已登录的 Google Drive 电脑版")
                                     .font(.callout.weight(.medium))
-                                Text("安装并登录 Google Drive for Desktop 后，系统会自动识别 ~/Library/CloudStorage/GoogleDrive-* 并实时镜像每日笔记与 NotebookLM 来源包。")
+                                Text("安装并登录 Google Drive 电脑版后，会自动同步每日笔记与学习包；也可以直接点击下方「手动选择同步目录」绑定 iCloud、坚果云或任意文件夹。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 HStack(spacing: 10) {
@@ -597,10 +612,10 @@ struct SyncKnowledgeView: View {
         EchoCard {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Label("NotebookLM 专属来源包", systemImage: "doc.zipper")
+                    Label("学习资料包（NotebookLM）", systemImage: "doc.zipper")
                         .font(.headline)
                     Spacer()
-                    StatusPill(text: "Google NotebookLM 适配", color: EchoTheme.tealAccent)
+                    StatusPill(text: "可直接导入 NotebookLM", color: EchoTheme.tealAccent)
                 }
 
                 Text(notebookLMPath)
@@ -621,7 +636,7 @@ struct SyncKnowledgeView: View {
                                 Text("正在导出...")
                             }
                         } else {
-                            Label("导出本周来源包", systemImage: "square.and.arrow.up")
+                            Label("一键导出近 7 天学习包", systemImage: "square.and.arrow.up")
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -631,14 +646,14 @@ struct SyncKnowledgeView: View {
                     Button {
                         appState.openInFinder(notebookLMPath)
                     } label: {
-                        Label("打开来源包目录", systemImage: "folder")
+                        Label("打开学习包目录", systemImage: "folder")
                     }
                     .buttonStyle(.bordered)
 
                     Button {
                         appState.openURL("https://notebooklm.google.com/")
                     } label: {
-                        Label("一键跳转 NotebookLM", systemImage: "safari")
+                        Label("打开 NotebookLM 网页", systemImage: "safari")
                     }
                     .buttonStyle(.bordered)
                 }
