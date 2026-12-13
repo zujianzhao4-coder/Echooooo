@@ -28,7 +28,12 @@ struct RecordHomeView: View {
     }
 
     private var shouldShowOnboarding: Bool {
-        !isRecording && !hasAnyTodayRecord && !onboardingDismissed
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-UITestOnboarding") {
+            return !isRecording
+        }
+        #endif
+        return !isRecording && !hasAnyTodayRecord && !onboardingDismissed
     }
 
     var body: some View {
@@ -81,6 +86,9 @@ struct RecordHomeView: View {
             updatePulseState(for: newState)
         }
         .onAppear {
+            #if DEBUG
+            recorder.applyUITestActiveRecordingIfNeeded()
+            #endif
             updatePulseState(for: recorder.state)
         }
     }

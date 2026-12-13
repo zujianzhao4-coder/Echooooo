@@ -1044,4 +1044,20 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             break
         }
     }
+
+    #if DEBUG
+    func applyUITestActiveRecordingIfNeeded() {
+        guard ProcessInfo.processInfo.arguments.contains("-UITestActiveRecording") else { return }
+        state = .recording
+        hasActiveSession = true
+        isSpeechActive = true
+        sessionElapsedSeconds = 18.4
+        todaySavedSilenceSeconds = 6.0
+        waveformSamples = [
+            0.14, 0.22, 0.45, 0.76, 0.58, 0.31, 0.19, 0.42, 0.84, 0.67, 0.49, 0.28,
+            0.20, 0.54, 0.79, 0.63, 0.39, 0.24, 0.46, 0.88, 0.71, 0.52, 0.33, 0.18,
+            0.36, 0.68, 0.82, 0.55, 0.29, 0.17, 0.44, 0.73, 0.59, 0.34, 0.21, 0.15
+        ]
+    }
+    #endif
 }
