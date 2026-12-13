@@ -1,7 +1,7 @@
 import EchoBeanCore
 import SwiftUI
 
-/// Full offline sync queue view showing pending/uploaded audio chunks (with local playback) and video clips.
+/// Full offline sync queue view showing pending/uploaded audio recordings (with local playback) and video clips.
 struct SyncQueueView: View {
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
@@ -11,7 +11,7 @@ struct SyncQueueView: View {
             Section {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("待同步任务")
+                        Text("待同步内容")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         Text("\(syncManager.totalPendingCount) 项")
@@ -54,9 +54,9 @@ struct SyncQueueView: View {
                 }
             }
 
-            Section("语音切片（\(syncManager.recentAudioChunks.count)）") {
+            Section("录音片段（\(syncManager.recentAudioChunks.count)）") {
                 if syncManager.recentAudioChunks.isEmpty {
-                    Text("暂无语音切片记录")
+                    Text("暂无待同步录音")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(syncManager.recentAudioChunks) { chunk in
@@ -75,9 +75,9 @@ struct SyncQueueView: View {
                 }
             }
 
-            Section("视频 / 网页链接（\(syncManager.recentClips.count)）") {
+            Section("视频 / 网页收藏（\(syncManager.recentClips.count)）") {
                 if syncManager.recentClips.isEmpty {
-                    Text("暂无视频链接记录")
+                    Text("暂无待同步视频收藏")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(syncManager.recentClips) { clip in
@@ -93,7 +93,7 @@ struct SyncQueueView: View {
                 }
             }
         }
-        .navigationTitle("离线同步队列")
+        .navigationTitle("待同步列表")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -128,18 +128,10 @@ struct SyncQueueView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text("语音 \(EchoBeanTheme.formatChineseDuration(chunk.durationSec))")
+                    Text("录音 \(EchoBeanTheme.formatChineseDuration(chunk.durationSec))")
                         .font(.subheadline.weight(.semibold))
-                    if let label = chunk.sessionLabel, !label.isEmpty {
-                        Text(label)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(EchoBeanTheme.teal.opacity(0.12), in: Capsule())
-                            .foregroundStyle(EchoBeanTheme.teal)
-                    }
                     if chunk.isHighlight {
-                        Text("高光")
+                        Text("重点")
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -148,7 +140,7 @@ struct SyncQueueView: View {
                     }
                 }
 
-                Text("省去静音 \(EchoBeanTheme.formatChineseDuration(chunk.savedSilenceSec)) · \(EchoBeanTheme.formatLocalHHMMSS(chunk.recordedAt))")
+                Text("记录于 \(EchoBeanTheme.formatLocalHHMMSS(chunk.recordedAt))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -159,14 +151,14 @@ struct SyncQueueView: View {
                 }
 
                 if !chunk.highlightNote.isEmpty {
-                    Text("笔记：\(chunk.highlightNote)")
+                    Text("备注：\(chunk.highlightNote)")
                         .font(.caption)
                         .foregroundStyle(EchoBeanTheme.amber)
                 }
-                if let error = chunk.lastError {
-                    Text(error)
+                if chunk.status == .failed {
+                    Text("暂未同步成功，联网后将自动重试")
                         .font(.caption2)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(EchoBeanTheme.coral)
                 }
             }
 
@@ -194,10 +186,10 @@ struct SyncQueueView: View {
                         .font(.caption)
                         .foregroundStyle(.primary)
                 }
-                if let error = clip.lastError {
-                    Text(error)
+                if clip.status == .failed {
+                    Text("暂未同步成功，联网后将自动重试")
                         .font(.caption2)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(EchoBeanTheme.coral)
                 }
             }
 
@@ -208,20 +200,12 @@ struct SyncQueueView: View {
     }
 
     private func statusBadge(_ status: SyncItemStatus) -> some View {
-        let (label, color): (String, Color) = {
-            switch status {
-            case .pending: return ("待上传", .orange)
-            case .uploading: return ("上传中", EchoBeanTheme.teal)
-            case .uploaded: return ("已同步", .green)
-            case .failed: return ("待重试", .red)
-            }
-        }()
-
-        return Text(label)
+        let info = EchoBeanTheme.plainLocalStatus(status)
+        return Text(info.label)
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(color.opacity(0.14), in: Capsule())
-            .foregroundStyle(color)
+            .background(info.color.opacity(0.14), in: Capsule())
+            .foregroundStyle(info.color)
     }
 }

@@ -151,7 +151,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         self.currentSessionTag = initialTag
         self.currentSessionId = initialSessionId
         self.vadSessionId = initialSessionId
-        self.vadSessionLabel = initialTag.rawValue
+        self.vadSessionLabel = ""
 
         let config = VADConfig(
             sampleRate: 16_000,
@@ -285,11 +285,10 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         currentHighlightNote = ""
 
         let nextId = Self.makeSessionId()
-        let label = currentSessionTag.rawValue
         currentSessionId = nextId
         vadQueue.sync {
             vadSessionId = nextId
-            vadSessionLabel = label
+            vadSessionLabel = ""
             vadSessionElapsed = 0
         }
     }
@@ -421,10 +420,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         do {
             try configureAudioSession()
             let sessId = currentSessionId
-            let sessLabel = currentSessionTag.rawValue
             vadQueue.sync {
                 vadSessionId = sessId
-                vadSessionLabel = sessLabel
                 vadDetector.reset()
                 preRollBuffer.clear()
                 openNewSafetyFileLocked()
@@ -714,7 +711,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             activeChunkPreRollDuration = 0
             activeChunkWrittenDuration = 0
             Task { @MainActor [weak self] in
-                self?.lastErrorMessage = "创建音频切片文件失败：\(error.localizedDescription)"
+                self?.lastErrorMessage = "准备录音文件失败：\(error.localizedDescription)"
             }
         }
     }
@@ -726,7 +723,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             activeChunkWrittenDuration += duration
         } catch {
             Task { @MainActor [weak self] in
-                self?.lastErrorMessage = "写入音频切片失败：\(error.localizedDescription)"
+                self?.lastErrorMessage = "写入录音文件失败：\(error.localizedDescription)"
             }
         }
     }
@@ -932,7 +929,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             return true
         } catch {
             Task { @MainActor [weak self] in
-                self?.lastErrorMessage = "保存安全录音切片失败：\(error.localizedDescription)"
+                self?.lastErrorMessage = "保存录音文件失败：\(error.localizedDescription)"
             }
             return false
         }

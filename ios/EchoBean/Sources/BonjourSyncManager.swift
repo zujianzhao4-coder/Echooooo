@@ -191,6 +191,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     @Published private(set) var recentAudioChunks: [ChunkQueueItem] = []
     @Published private(set) var recentClips: [ClipQueueItem] = []
     @Published private(set) var remoteTasks: [RemoteSegmentItem] = []
+    @Published private(set) var remoteHistoryTasks: [RemoteSegmentItem] = []
     @Published private(set) var remoteDailyStats: RemoteDailyStats?
     @Published private(set) var remoteSummaryStructured: RemoteDailySummaryStructured?
     @Published private(set) var remoteSummaryMarkdown: String = ""
@@ -285,6 +286,12 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         super.init()
 
         reloadQueueState()
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-UITestSeed") {
+            applyUITestSeed()
+            return
+        }
+        #endif
         startBonjourBrowsing()
         startPeriodicSyncLoop()
 
@@ -447,8 +454,8 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         newBrowser.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if case .failed(let error) = state, self.configuredHost.isEmpty {
-                    self.lastSyncMessage = "Bonjour 扫描中断：\(error.localizedDescription)"
+                if case .failed = state, self.configuredHost.isEmpty {
+                    self.lastSyncMessage = "暂未发现同一 Wi-Fi 下的电脑"
                 }
             }
         }
@@ -688,7 +695,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             connectionState = .connected(macName: resolvedMacName, host: configuredHost, port: configuredPort)
 
             await syncPendingQueue()
-            await fetchRemoteDailyAndTasks()
+            await fetchRemoteDailyAndTasks(includePastDays: remoteHistoryTasks.isEmpty)
             return true
         } catch {
             connectionState = .offline(
@@ -796,7 +803,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
                     let preview = text.count > 24 ? "\(text.prefix(24))…" : text
                     lastSyncMessage = "已转写：\(preview)"
                 } else {
-                    lastSyncMessage = "已同步语音切片（\(String(format: "%.1f", chunk.durationSec))s）"
+                    lastSyncMessage = "已同步一条录音（\(EchoBeanTheme.formatChineseDuration(chunk.durationSec))）"
                 }
                 await fetchRemoteDailyAndTasks()
             } else {
@@ -838,7 +845,8 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             }
             if httpResponse.statusCode == 200 {
                 try? queueStore.markClipUploaded(clipId: clip.clipId)
-                lastSyncMessage = "已同步视频链接（\(clip.sourceApp)）"
+                lastSyncMessage = "已同步一条\(EchoBeanTheme.sourceDisplayName(clip.sourceApp))收藏"
+                await fetchRemoteDailyAndTasks()
             } else {
                 try? queueStore.markClipFailed(clipId: clip.clipId, error: "HTTP \(httpResponse.statusCode)")
             }
@@ -866,7 +874,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             let (_, response) = try await session.data(for: request)
             if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
                 try? queueStore.markHighlightUploaded(id: highlight.id)
-                lastSyncMessage = "已同步高光标记"
+                lastSyncMessage = "已同步重点标记"
             } else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? -1
                 try? queueStore.markHighlightFailed(id: highlight.id, error: "HTTP \(code)")
@@ -878,7 +886,12 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     // MARK: - Live Remote Transcripts & Audio Streaming
 
-    func fetchRemoteDailyAndTasks() async {
+    private struct RemoteTasksResponse: Decodable {
+        let date: String?
+        let tasks: [RemoteSegmentItem]?
+    }
+
+    func fetchRemoteDailyAndTasks(includePastDays: Bool = false) async {
         guard connectionState.isConnected, !isFetchingDaily else { return }
         let today = localDateKey()
         guard let url = buildURL(path: "/api/daily?date=\(today)") else { return }
@@ -897,20 +910,86 @@ final class BonjourSyncManager: NSObject, ObservableObject {
                 return
             }
             let decoded = try JSONDecoder().decode(RemoteDailyResponse.self, from: data)
-            let tasks = decoded.tasks ?? []
-            remoteTasks = tasks.sorted { ($0.createdAt ?? "") > ($1.createdAt ?? "") }
+            let todayTasks = (decoded.tasks ?? []).sorted { ($0.createdAt ?? "") > ($1.createdAt ?? "") }
+            remoteTasks = todayTasks
             remoteDailyStats = decoded.stats
             remoteSummaryStructured = decoded.summaryStructured
             remoteSummaryMarkdown = (decoded.summaryMarkdown ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
             if let serverEngine = serverHealth?.asrEngine, !serverEngine.isEmpty {
                 remoteAsrEngine = serverEngine
-            } else if let taskEngine = tasks.compactMap(\.asrEngine).first(where: { !$0.isEmpty }) {
+            } else if let taskEngine = todayTasks.compactMap(\.asrEngine).first(where: { !$0.isEmpty }) {
                 remoteAsrEngine = taskEngine
+            }
+
+            if includePastDays {
+                let pastTasks = await fetchPastDaysTasks(days: 13)
+                mergeHistoryTasks(todayTasks: todayTasks, pastTasks: pastTasks)
+            } else {
+                mergeTodayIntoHistoryTasks(todayTasks: todayTasks, todayKey: today)
             }
         } catch {
             // Keep previously fetched Mac transcripts visible on transient network errors.
         }
+    }
+
+    private func fetchPastDaysTasks(days: Int) async -> [RemoteSegmentItem] {
+        let calendar = Calendar.current
+        let today = Date()
+        let dateKeys: [String] = (1...days).compactMap { offset in
+            guard let date = calendar.date(byAdding: .day, value: -offset, to: today) else { return nil }
+            return localDateKey(from: date)
+        }
+
+        var collected: [RemoteSegmentItem] = []
+        await withTaskGroup(of: [RemoteSegmentItem].self) { group in
+            for key in dateKeys {
+                guard let url = buildURL(path: "/api/tasks?date=\(key)&limit=200") else { continue }
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                req.timeoutInterval = 6
+                applyAuthHeader(&req)
+                let sessionRef = self.session
+                group.addTask {
+                    do {
+                        let (data, resp) = try await sessionRef.data(for: req)
+                        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return [] }
+                        let decoded = try JSONDecoder().decode(RemoteTasksResponse.self, from: data)
+                        return decoded.tasks ?? []
+                    } catch {
+                        return []
+                    }
+                }
+            }
+            for await items in group {
+                collected.append(contentsOf: items)
+            }
+        }
+        return collected
+    }
+
+    private func mergeHistoryTasks(todayTasks: [RemoteSegmentItem], pastTasks: [RemoteSegmentItem]) {
+        var byId: [String: RemoteSegmentItem] = [:]
+        for item in pastTasks {
+            byId[item.id] = item
+        }
+        for item in todayTasks {
+            byId[item.id] = item
+        }
+        remoteHistoryTasks = byId.values.sorted { ($0.createdAt ?? "") > ($1.createdAt ?? "") }
+    }
+
+    private func mergeTodayIntoHistoryTasks(todayTasks: [RemoteSegmentItem], todayKey: String) {
+        let todayIds = Set(todayTasks.map(\.id))
+        let calendar = Calendar.current
+        let preserved = remoteHistoryTasks.filter { item in
+            if todayIds.contains(item.id) { return false }
+            if let date = EchoBeanTheme.parseISODate(item.createdAt) {
+                return !calendar.isDateInToday(date)
+            }
+            return !(item.createdAt ?? "").hasPrefix(todayKey)
+        }
+        remoteHistoryTasks = (todayTasks + preserved).sorted { ($0.createdAt ?? "") > ($1.createdAt ?? "") }
     }
 
     func requestRemoteSummarize() async {
@@ -936,16 +1015,17 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             let (_, response) = try await session.data(for: request)
             if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
                 await fetchRemoteDailyAndTasks()
-                lastSyncMessage = "已更新今日 AI 总结"
+                lastSyncMessage = "已更新今日要点与待办"
             }
         } catch {
-            lastSyncMessage = "生成总结失败：\(error.localizedDescription)"
+            lastSyncMessage = "生成要点失败，请稍后重试"
         }
     }
 
-    func retranscribeSegment(_ segmentId: String) async {
-        guard connectionState.isConnected else { return }
-        guard let url = buildURL(path: "/api/segments/\(segmentId)/retranscribe") else { return }
+    @discardableResult
+    func retranscribeSegment(_ segmentId: String) async -> Bool {
+        guard connectionState.isConnected else { return false }
+        guard let url = buildURL(path: "/api/segments/\(segmentId)/retranscribe") else { return false }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -957,14 +1037,53 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         do {
             let (_, response) = try await session.data(for: request)
             if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
-                lastSyncMessage = "已重新提交转写"
+                lastSyncMessage = "已重新识别文字"
                 await fetchRemoteDailyAndTasks()
+                return true
             } else {
-                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                lastSyncMessage = "重新转写失败 (HTTP \(code))"
+                lastSyncMessage = "重新识别失败，请稍后重试"
+                return false
             }
         } catch {
-            lastSyncMessage = "重新转写失败：\(error.localizedDescription)"
+            lastSyncMessage = "重新识别失败，请检查电脑连接"
+            return false
+        }
+    }
+
+    @discardableResult
+    func deleteRemoteSegment(_ segmentId: String) async -> Bool {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-UITestSeed") {
+            remoteTasks.removeAll { $0.id == segmentId }
+            remoteHistoryTasks.removeAll { $0.id == segmentId }
+            lastSyncMessage = "已删除记录"
+            return true
+        }
+        #endif
+
+        guard connectionState.isConnected else { return false }
+        guard let url = buildURL(path: "/api/segments/\(segmentId)") else { return false }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 15
+        applyAuthHeader(&request)
+
+        do {
+            let (_, response) = try await session.data(for: request)
+            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
+                remoteTasks.removeAll { $0.id == segmentId }
+                remoteHistoryTasks.removeAll { $0.id == segmentId }
+                lastSyncMessage = "已删除记录"
+                await fetchRemoteDailyAndTasks()
+                return true
+            } else {
+                lastSyncMessage = "删除失败，请稍后重试"
+                return false
+            }
+        } catch {
+            lastSyncMessage = "删除失败，请检查电脑连接"
+            return false
         }
     }
 
@@ -1035,6 +1154,144 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             }
         }
     }
+
+    #if DEBUG
+    /// Populates isolated sample records ONLY when launched with `-UITestSeed` for screenshot/UI verification.
+    func applyUITestSeed() {
+        let now = Date()
+        let calendar = Calendar.current
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
+        let threeDaysAgo = calendar.date(byAdding: .day, value: -3, to: now) ?? now.addingTimeInterval(-259_200)
+
+        let todayAudio = RemoteSegmentItem(
+            id: "seed_audio_today_1",
+            kind: "audio",
+            status: "done",
+            title: "录音 10:15",
+            localHHMM: "10:15",
+            sourceURL: nil,
+            author: nil,
+            platform: nil,
+            transcript: "今天重点把首页交互简化成零选择的一键录音流程，客户拿到手机打开就能直接开始，停下就出文字和要点总结。",
+            durationSec: 84,
+            savedSilenceSec: 32,
+            isHighlight: true,
+            highlightNote: "首页零学习成本方案已确认",
+            hasAudio: false,
+            audioURL: nil,
+            asrEngine: nil,
+            createdAt: localISOString(from: now.addingTimeInterval(-1800)),
+            error: nil,
+            sessionId: nil,
+            sessionLabel: nil
+        )
+
+        let todayClip = RemoteSegmentItem(
+            id: "seed_clip_today_1",
+            kind: "clip",
+            status: "done",
+            title: "极简语音笔记产品设计分享",
+            localHHMM: "09:40",
+            sourceURL: "https://v.douyin.com/example/",
+            author: "效率工具观察",
+            platform: "douyin",
+            transcript: "好工具的核心在于把高频动作放在拇指最容易触达的位置，减少任何多余的分类弹窗，让用户专注内容本身。",
+            durationSec: 135,
+            savedSilenceSec: 0,
+            isHighlight: false,
+            highlightNote: "高频动作放底部拇指区",
+            hasAudio: false,
+            audioURL: nil,
+            asrEngine: nil,
+            createdAt: localISOString(from: now.addingTimeInterval(-5400)),
+            error: nil,
+            sessionId: nil,
+            sessionLabel: nil
+        )
+
+        let yesterdayAudio = RemoteSegmentItem(
+            id: "seed_audio_yesterday_1",
+            kind: "audio",
+            status: "done",
+            title: "录音 16:20",
+            localHHMM: "16:20",
+            sourceURL: nil,
+            author: nil,
+            platform: nil,
+            transcript: "客户反馈希望录音界面像系统自带语音备忘录一样直观，查历史记录时能快速搜到关键词并一键复制全文。",
+            durationSec: 62,
+            savedSilenceSec: 18,
+            isHighlight: false,
+            highlightNote: nil,
+            hasAudio: false,
+            audioURL: nil,
+            asrEngine: nil,
+            createdAt: localISOString(from: yesterday),
+            error: nil,
+            sessionId: nil,
+            sessionLabel: nil
+        )
+
+        let earlierClip = RemoteSegmentItem(
+            id: "seed_clip_earlier_1",
+            kind: "clip",
+            status: "done",
+            title: "桌面知识库自动整理工作流",
+            localHHMM: "14:05",
+            sourceURL: "https://www.xiaohongshu.com/explore/example",
+            author: "数字笔记研究",
+            platform: "xiaohongshu",
+            transcript: "日常零散语音和短视频灵感自动归档到按天整理的笔记本里，每周复盘只需要几分钟即可提炼行动清单。",
+            durationSec: 95,
+            savedSilenceSec: 0,
+            isHighlight: true,
+            highlightNote: "按天归档、每周提炼待办",
+            hasAudio: false,
+            audioURL: nil,
+            asrEngine: nil,
+            createdAt: localISOString(from: threeDaysAgo),
+            error: nil,
+            sessionId: nil,
+            sessionLabel: nil
+        )
+
+        remoteTasks = [todayAudio, todayClip]
+        remoteHistoryTasks = [todayAudio, todayClip, yesterdayAudio, earlierClip]
+        remoteDailyStats = RemoteDailyStats(
+            audioChunks: 1,
+            speechSec: 84,
+            savedSilenceSec: 32,
+            clipsCount: 1,
+            highlightsCount: 1
+        )
+        remoteSummaryStructured = RemoteDailySummaryStructured(
+            overview: "今日围绕极简录音交互与短视频灵感收藏进行了整理，明确了零选择录制和一键复制的核心体验。",
+            keyPoints: [
+                "打开应用即可一键开始录音，停下自动转为文字",
+                "支持从抖音、小红书、YouTube 一键粘贴收藏内容"
+            ],
+            todos: [
+                RemoteSummaryTodo(text: "完成手机端三标签极简界面验证", done: true),
+                RemoteSummaryTodo(text: "整理本周常用视频收藏笔记", done: false)
+            ],
+            videoCards: nil,
+            highlights: nil,
+            tags: nil
+        )
+        connectionState = .connected(macName: "工作室电脑", host: "127.0.0.1", port: 8765)
+        discoveredServices = [
+            DiscoveredMacService(
+                id: "seed-mac",
+                serviceName: "StudioMac",
+                displayName: "工作室电脑",
+                endpoint: NWEndpoint.hostPort(host: "127.0.0.1", port: 8765),
+                tokenRequired: false,
+                resolvedHost: "127.0.0.1",
+                resolvedPort: 8765
+            )
+        ]
+    }
+    #endif
 }
 
 // MARK: - NetServiceDelegate Fallback
