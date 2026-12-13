@@ -47,15 +47,21 @@ final class AppState: ObservableObject {
     @Published var tasks: [TaskItem] = []
     @Published var daily: DailyResponse?
     @Published var config: BackendConfig = .default
+    @Published var gdriveStatus: GDriveStatusResponse?
 
     @Published var lastSummarizeInfo: SummarizeResponse?
     @Published var lastExportInfo: NotebookLMExportResponse?
+    @Published var lastGDriveSyncInfo: GDriveSyncResponse?
+    @Published var lastLLMTestResult: LLMTestResponse?
 
     @Published var isLoadingRefresh: Bool = false
     @Published var isSummarizing: Bool = false
     @Published var isExportingNotebookLM: Bool = false
     @Published var isSavingConfig: Bool = false
     @Published var isSubmittingClip: Bool = false
+    @Published var isTestingLLM: Bool = false
+    @Published var isRefreshingGDrive: Bool = false
+    @Published var isSyncingGDrive: Bool = false
 
     @Published var banner: BannerNotice?
     @Published var localPairingToken: String {
@@ -124,10 +130,14 @@ final class AppState: ObservableObject {
 
             async let tasksCall = apiClient.fetchTasks(date: selectedDate, limit: 80, token: localPairingToken)
             async let dailyCall = apiClient.fetchDaily(date: selectedDate, token: localPairingToken)
+            async let gdriveCall = try? apiClient.fetchGDriveStatus(token: localPairingToken)
 
             let (tRes, dRes) = try await (tasksCall, dailyCall)
             tasks = tRes.tasks
             daily = dRes
+            if let gStatus = await gdriveCall {
+                gdriveStatus = gStatus
+            }
 
             if loadConfig || !hasLoadedInitialConfig {
                 if let cfg = try? await apiClient.fetchConfig(token: localPairingToken) {
@@ -190,10 +200,89 @@ final class AppState: ObservableObject {
             let res = try await apiClient.summarize(date: selectedDate, token: localPairingToken)
             lastSummarizeInfo = res
             await refreshAll()
-            let engineLabel = res.usedLLM ? res.llmBackend : "离线结构化总结"
-            showBanner("总结完成（\(engineLabel)），已同步写入知识库", isError: false)
+            let engineLabel = res.usedLLM ? (res.llmBackend ?? "DeepSeek") : "离线结构化兜底"
+            if let err = res.llmError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                showBanner("总结完成（已降级为 \(engineLabel)）：\(err)", isError: false)
+            } else {
+                showBanner("总结完成（\(engineLabel)），已同步写入知识库", isError: false)
+            }
         } catch {
             showBanner("总结失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func testLLMConnection(
+        provider: String?,
+        baseURL: String?,
+        model: String?,
+        apiKey: String?
+    ) async {
+        isTestingLLM = true
+        defer { isTestingLLM = false }
+
+        let cleanProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBaseURL = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        do {
+            let res = try await apiClient.testLLMConnection(
+                provider: (cleanProvider?.isEmpty == false) ? cleanProvider : nil,
+                baseURL: (cleanBaseURL?.isEmpty == false) ? cleanBaseURL : nil,
+                model: (cleanModel?.isEmpty == false) ? cleanModel : nil,
+                apiKey: (cleanKey?.isEmpty == false && cleanKey != "***") ? cleanKey : nil,
+                token: localPairingToken
+            )
+            lastLLMTestResult = res
+            if res.ok {
+                showBanner("DeepSeek 连接成功（\(res.llmBackend)，\(res.latencyMs) ms）", isError: false)
+            } else {
+                showBanner("DeepSeek 连接失败：\(res.error.isEmpty ? "未知错误" : res.error)", isError: true)
+            }
+        } catch {
+            let errMsg = error.localizedDescription
+            lastLLMTestResult = LLMTestResponse(
+                ok: false,
+                llmBackend: cleanProvider ?? config.llmProvider,
+                reply: "",
+                latencyMs: 0,
+                error: errMsg
+            )
+            showBanner("连接测试请求失败：\(errMsg)", isError: true)
+        }
+    }
+
+    func refreshGDriveStatus() async {
+        isRefreshingGDrive = true
+        defer { isRefreshingGDrive = false }
+        do {
+            let status = try await apiClient.fetchGDriveStatus(token: localPairingToken)
+            gdriveStatus = status
+            if status.desktopAvailable || status.rcloneAvailable {
+                showBanner("已检测到可用 Google Drive 通道（模式：\(status.activeMode)）", isError: false)
+            } else {
+                showBanner("暂未检测到 Google Drive 桌面盘或 rclone 远端", isError: true)
+            }
+        } catch {
+            showBanner("检测 Google Drive 通道失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func syncGDriveNow(mode: String? = nil) async {
+        isSyncingGDrive = true
+        defer { isSyncingGDrive = false }
+        do {
+            let res = try await apiClient.syncGDriveNow(date: selectedDate, mode: mode, token: localPairingToken)
+            lastGDriveSyncInfo = res
+            if res.ok {
+                showBanner("Google Drive 同步完成（\(res.mode)，共 \(res.syncedFiles.count) 个文件）", isError: false)
+            } else {
+                let errSummary = res.errors.first ?? "同步返回失败"
+                showBanner("Google Drive 同步异常：\(errSummary)", isError: true)
+            }
+            await refreshGDriveStatus()
+        } catch {
+            showBanner("Google Drive 同步失败：\(error.localizedDescription)", isError: true)
         }
     }
 

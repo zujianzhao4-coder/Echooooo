@@ -237,13 +237,20 @@ struct DailyStats: Codable, Equatable {
 
 struct SummarizeRequest: Codable {
     let date: String
+    let provider: String?
+
+    init(date: String, provider: String? = nil) {
+        self.date = date
+        self.provider = provider
+    }
 }
 
 struct SummarizeResponse: Codable {
     let ok: Bool
     let date: String
     let usedLLM: Bool
-    let llmBackend: String
+    let llmBackend: String?
+    let llmError: String?
     let summaryMarkdown: String
     let writtenPaths: [String]
 
@@ -251,6 +258,7 @@ struct SummarizeResponse: Codable {
         case ok, date
         case usedLLM = "used_llm"
         case llmBackend = "llm_backend"
+        case llmError = "llm_error"
         case summaryMarkdown = "summary_markdown"
         case writtenPaths = "written_paths"
     }
@@ -260,9 +268,127 @@ struct SummarizeResponse: Codable {
         ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
         date = try c.decodeIfPresent(String.self, forKey: .date) ?? ""
         usedLLM = try c.decodeIfPresent(Bool.self, forKey: .usedLLM) ?? false
-        llmBackend = try c.decodeIfPresent(String.self, forKey: .llmBackend) ?? "offline-structured"
+        llmBackend = try c.decodeIfPresent(String.self, forKey: .llmBackend)
+        llmError = try c.decodeIfPresent(String.self, forKey: .llmError)
         summaryMarkdown = try c.decodeIfPresent(String.self, forKey: .summaryMarkdown) ?? ""
         writtenPaths = try c.decodeIfPresent([String].self, forKey: .writtenPaths) ?? []
+    }
+}
+
+// MARK: - POST /api/llm/test
+
+struct LLMTestRequest: Codable {
+    let provider: String?
+    let baseURL: String?
+    let model: String?
+    let apiKey: String?
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case baseURL = "base_url"
+        case model
+        case apiKey = "api_key"
+    }
+}
+
+struct LLMTestResponse: Codable, Equatable {
+    let ok: Bool
+    let llmBackend: String
+    let reply: String
+    let latencyMs: Int
+    let error: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok, reply, error
+        case llmBackend = "llm_backend"
+        case latencyMs = "latency_ms"
+    }
+
+    init(
+        ok: Bool,
+        llmBackend: String,
+        reply: String,
+        latencyMs: Int,
+        error: String
+    ) {
+        self.ok = ok
+        self.llmBackend = llmBackend
+        self.reply = reply
+        self.latencyMs = latencyMs
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        llmBackend = try c.decodeIfPresent(String.self, forKey: .llmBackend) ?? ""
+        reply = try c.decodeIfPresent(String.self, forKey: .reply) ?? ""
+        if let intVal = try? c.decodeIfPresent(Int.self, forKey: .latencyMs) {
+            latencyMs = intVal
+        } else if let doubleVal = try? c.decodeIfPresent(Double.self, forKey: .latencyMs) {
+            latencyMs = Int(doubleVal.rounded())
+        } else {
+            latencyMs = 0
+        }
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+}
+
+// MARK: - Google Drive (/api/gdrive/status & /api/gdrive/sync)
+
+struct GDriveStatusResponse: Codable, Equatable {
+    let desktopAvailable: Bool
+    let desktopDirs: [String]
+    let rcloneAvailable: Bool
+    let rcloneRemotes: [String]
+    let activeMode: String
+    let remoteFolder: String
+    let setupHint: String
+
+    enum CodingKeys: String, CodingKey {
+        case desktopAvailable = "desktop_available"
+        case desktopDirs = "desktop_dirs"
+        case rcloneAvailable = "rclone_available"
+        case rcloneRemotes = "rclone_remotes"
+        case activeMode = "active_mode"
+        case remoteFolder = "remote_folder"
+        case setupHint = "setup_hint"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        desktopAvailable = try c.decodeIfPresent(Bool.self, forKey: .desktopAvailable) ?? false
+        desktopDirs = try c.decodeIfPresent([String].self, forKey: .desktopDirs) ?? []
+        rcloneAvailable = try c.decodeIfPresent(Bool.self, forKey: .rcloneAvailable) ?? false
+        rcloneRemotes = try c.decodeIfPresent([String].self, forKey: .rcloneRemotes) ?? []
+        activeMode = try c.decodeIfPresent(String.self, forKey: .activeMode) ?? "disabled"
+        remoteFolder = try c.decodeIfPresent(String.self, forKey: .remoteFolder) ?? "EchoBean"
+        setupHint = try c.decodeIfPresent(String.self, forKey: .setupHint) ?? ""
+    }
+}
+
+struct GDriveSyncRequest: Codable {
+    let date: String?
+    let mode: String?
+}
+
+struct GDriveSyncResponse: Codable, Equatable {
+    let ok: Bool
+    let mode: String
+    let syncedFiles: [String]
+    let errors: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, mode, errors
+        case syncedFiles = "synced_files"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? ""
+        syncedFiles = try c.decodeIfPresent([String].self, forKey: .syncedFiles) ?? []
+        errors = try c.decodeIfPresent([String].self, forKey: .errors) ?? []
     }
 }
 
@@ -287,10 +413,17 @@ struct NotebookLMExportResponse: Codable {
 
 // MARK: - GET / POST /api/config
 
+typealias EchoBeanConfigPayload = BackendConfig
+
 struct BackendConfig: Codable, Equatable {
     var obsidianVaultDir: String
     var syncDirs: [String]
     var notebooklmDir: String
+    var gdriveEnabled: Bool?
+    var gdriveMode: String?
+    var gdriveDesktopDir: String?
+    var gdriveRcloneRemote: String?
+    var gdriveRemoteFolder: String?
     var asrEngine: String
     var asrModel: String
     var llmProvider: String
@@ -303,6 +436,11 @@ struct BackendConfig: Codable, Equatable {
         case obsidianVaultDir = "obsidian_vault_dir"
         case syncDirs = "sync_dirs"
         case notebooklmDir = "notebooklm_dir"
+        case gdriveEnabled = "gdrive_enabled"
+        case gdriveMode = "gdrive_mode"
+        case gdriveDesktopDir = "gdrive_desktop_dir"
+        case gdriveRcloneRemote = "gdrive_rclone_remote"
+        case gdriveRemoteFolder = "gdrive_remote_folder"
         case asrEngine = "asr_engine"
         case asrModel = "asr_model"
         case llmProvider = "llm_provider"
@@ -316,6 +454,11 @@ struct BackendConfig: Codable, Equatable {
         obsidianVaultDir: "~/Documents/Obsidian Vault/EchoBean",
         syncDirs: [],
         notebooklmDir: "~/Workspace/echo-bean/data/NotebookLM_Sources",
+        gdriveEnabled: true,
+        gdriveMode: "auto",
+        gdriveDesktopDir: "",
+        gdriveRcloneRemote: "",
+        gdriveRemoteFolder: "EchoBean",
         asrEngine: "auto",
         asrModel: "ggml-small.bin",
         llmProvider: "auto",
@@ -329,6 +472,11 @@ struct BackendConfig: Codable, Equatable {
         obsidianVaultDir: String,
         syncDirs: [String],
         notebooklmDir: String,
+        gdriveEnabled: Bool? = true,
+        gdriveMode: String? = "auto",
+        gdriveDesktopDir: String? = "",
+        gdriveRcloneRemote: String? = "",
+        gdriveRemoteFolder: String? = "EchoBean",
         asrEngine: String,
         asrModel: String,
         llmProvider: String,
@@ -340,6 +488,11 @@ struct BackendConfig: Codable, Equatable {
         self.obsidianVaultDir = obsidianVaultDir
         self.syncDirs = syncDirs
         self.notebooklmDir = notebooklmDir
+        self.gdriveEnabled = gdriveEnabled
+        self.gdriveMode = gdriveMode
+        self.gdriveDesktopDir = gdriveDesktopDir
+        self.gdriveRcloneRemote = gdriveRcloneRemote
+        self.gdriveRemoteFolder = gdriveRemoteFolder
         self.asrEngine = asrEngine
         self.asrModel = asrModel
         self.llmProvider = llmProvider
@@ -354,6 +507,11 @@ struct BackendConfig: Codable, Equatable {
         obsidianVaultDir = try c.decodeIfPresent(String.self, forKey: .obsidianVaultDir) ?? "~/Documents/Obsidian Vault/EchoBean"
         syncDirs = try c.decodeIfPresent([String].self, forKey: .syncDirs) ?? []
         notebooklmDir = try c.decodeIfPresent(String.self, forKey: .notebooklmDir) ?? "~/Workspace/echo-bean/data/NotebookLM_Sources"
+        gdriveEnabled = try c.decodeIfPresent(Bool.self, forKey: .gdriveEnabled)
+        gdriveMode = try c.decodeIfPresent(String.self, forKey: .gdriveMode)
+        gdriveDesktopDir = try c.decodeIfPresent(String.self, forKey: .gdriveDesktopDir)
+        gdriveRcloneRemote = try c.decodeIfPresent(String.self, forKey: .gdriveRcloneRemote)
+        gdriveRemoteFolder = try c.decodeIfPresent(String.self, forKey: .gdriveRemoteFolder)
         asrEngine = try c.decodeIfPresent(String.self, forKey: .asrEngine) ?? "auto"
         asrModel = try c.decodeIfPresent(String.self, forKey: .asrModel) ?? ""
         llmProvider = try c.decodeIfPresent(String.self, forKey: .llmProvider) ?? "auto"
