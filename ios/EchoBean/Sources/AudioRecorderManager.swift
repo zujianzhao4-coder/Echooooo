@@ -63,11 +63,13 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
     // Accessed exclusively on `vadQueue`.
     nonisolated(unsafe) private let vadDetector: VADDetector
+    nonisolated(unsafe) private let preRollBuffer = PreRollRingBuffer(maxDuration: 0.40, maxBuffers: 5)
     nonisolated(unsafe) private var audioConverter: AVAudioConverter?
     nonisolated(unsafe) private var targetPCMFormat: AVAudioFormat
     nonisolated(unsafe) private var activeChunkId: UUID?
     nonisolated(unsafe) private var activeChunkFileName: String?
     nonisolated(unsafe) private var activeChunkStartDate: Date?
+    nonisolated(unsafe) private var activeChunkPreRollDuration: TimeInterval = 0
     nonisolated(unsafe) private var activeAudioFile: AVAudioFile?
     nonisolated(unsafe) private var activeChunkHighlightFlag = false
     nonisolated(unsafe) private var activeChunkHighlightNote = ""
@@ -81,7 +83,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         self.queueStore = queueStore
         self.onChunkEnqueued = onChunkEnqueued
 
-        let storedThreshold = UserDefaults.standard.object(forKey: Self.thresholdDefaultsKey) as? Float ?? -42.0
+        let storedThreshold = UserDefaults.standard.object(forKey: Self.thresholdDefaultsKey) as? Float ?? -38.0
         let storedHangover = UserDefaults.standard.object(forKey: Self.hangoverDefaultsKey) as? TimeInterval ?? 2.5
         let storedMaxChunk = UserDefaults.standard.object(forKey: Self.maxChunkDefaultsKey) as? TimeInterval ?? 300.0
 
@@ -92,11 +94,12 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         let config = VADConfig(
             sampleRate: 16_000,
             rmsThresholdDBFS: storedThreshold,
-            minZCR: 0.01,
+            minZCR: 0.015,
             maxZCR: 0.50,
             hangoverDuration: storedHangover,
             maxChunkDuration: storedMaxChunk,
-            minChunkDuration: 0.25
+            minChunkDuration: 0.6,
+            minVoicedFrames: 5
         )
         self.vadDetector = VADDetector(config: config)
         self.targetPCMFormat = AVAudioFormat(
@@ -226,7 +229,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         #else
         let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
         #endif
-        try session.setCategory(.playAndRecord, mode: .spokenAudio, options: options)
+        try session.setCategory(.playAndRecord, mode: .measurement, options: options)
         try session.setPreferredSampleRate(16_000)
         try session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true)
@@ -296,6 +299,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                 flushPendingSilenceLocked()
                 discardActiveFileLocked()
             }
+            preRollBuffer.clear()
         }
         refreshDailyMetricsFromStore()
     }
@@ -320,6 +324,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             if result.isRecordingActive {
                 writeBufferToActiveFileLocked(convertedBuffer)
             } else {
+                preRollBuffer.append(samples: samples, duration: duration)
                 pendingSilenceFlushCounter += duration
                 if pendingSilenceFlushCounter >= 5.0 {
                     let delta = pendingSilenceFlushCounter
@@ -330,17 +335,25 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
         case .speechStarted:
             pendingSilenceFlushCounter = 0
-            openNewAudioFileLocked()
+            let preRollFrames = preRollBuffer.drain()
+            let preRollDuration = preRollFrames.reduce(0.0) { $0 + $1.duration }
+            openNewAudioFileLocked(preRollDuration: preRollDuration)
+            for frame in preRollFrames {
+                if let pcm = makePCMBuffer(from: frame.samples) {
+                    writeBufferToActiveFileLocked(pcm)
+                }
+            }
             writeBufferToActiveFileLocked(convertedBuffer)
 
         case .chunkSplit(let completed):
             writeBufferToActiveFileLocked(convertedBuffer)
             finalizeActiveFileLocked(completed: completed)
-            openNewAudioFileLocked()
+            openNewAudioFileLocked(preRollDuration: 0)
 
         case .speechEnded(let completed):
             writeBufferToActiveFileLocked(convertedBuffer)
             finalizeActiveFileLocked(completed: completed)
+            preRollBuffer.clear()
         }
 
         let snapshot = queueStore.currentSnapshot()
@@ -393,7 +406,22 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         return outputBuffer
     }
 
-    nonisolated private func openNewAudioFileLocked() {
+    nonisolated private func makePCMBuffer(from samples: [Float]) -> AVAudioPCMBuffer? {
+        let count = AVAudioFrameCount(samples.count)
+        guard count > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: targetPCMFormat, frameCapacity: count),
+              let dst = buffer.floatChannelData?[0] else {
+            return nil
+        }
+        buffer.frameLength = count
+        samples.withUnsafeBufferPointer { src in
+            guard let baseAddress = src.baseAddress else { return }
+            dst.update(from: baseAddress, count: samples.count)
+        }
+        return buffer
+    }
+
+    nonisolated private func openNewAudioFileLocked(preRollDuration: TimeInterval = 0) {
         let chunkId = UUID()
         let fileName = "\(chunkId.uuidString).m4a"
         let fileURL = queueStore.audioDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
@@ -401,7 +429,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: 16_000,
             AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 16_000
+            AVEncoderBitRateKey: 48_000
         ]
 
         do {
@@ -413,7 +441,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             )
             activeChunkId = chunkId
             activeChunkFileName = fileName
-            activeChunkStartDate = Date()
+            activeChunkPreRollDuration = max(0, preRollDuration)
+            activeChunkStartDate = Date().addingTimeInterval(-max(0, preRollDuration))
             activeChunkHighlightFlag = false
             activeChunkHighlightNote = ""
             Task { @MainActor [weak self] in
@@ -424,6 +453,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             activeAudioFile = nil
             activeChunkId = nil
             activeChunkFileName = nil
+            activeChunkPreRollDuration = 0
             Task { @MainActor [weak self] in
                 self?.lastErrorMessage = "创建音频切片文件失败：\(error.localizedDescription)"
             }
@@ -445,6 +475,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         let chunkId = activeChunkId
         let fileName = activeChunkFileName
         let recordedAt = activeChunkStartDate ?? Date()
+        let preRollSec = activeChunkPreRollDuration
         let isHighlight = activeChunkHighlightFlag
         let highlightNote = activeChunkHighlightNote
 
@@ -453,6 +484,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         activeChunkId = nil
         activeChunkFileName = nil
         activeChunkStartDate = nil
+        activeChunkPreRollDuration = 0
         activeChunkHighlightFlag = false
         activeChunkHighlightNote = ""
 
@@ -477,12 +509,14 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
 
         let deviceName = ProcessInfo.processInfo.hostName
+        let effectiveDuration = completed.durationSec + preRollSec
+        let effectiveSavedSilence = max(0, completed.savedSilenceSec - preRollSec)
         let item = ChunkQueueItem(
             chunkId: chunkId,
             fileName: fileName,
             recordedAt: recordedAt,
-            durationSec: completed.durationSec,
-            savedSilenceSec: completed.savedSilenceSec,
+            durationSec: effectiveDuration,
+            savedSilenceSec: effectiveSavedSilence,
             isHighlight: isHighlight,
             highlightNote: highlightNote,
             deviceName: deviceName
@@ -519,6 +553,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         activeChunkId = nil
         activeChunkFileName = nil
         activeChunkStartDate = nil
+        activeChunkPreRollDuration = 0
         activeChunkHighlightFlag = false
         activeChunkHighlightNote = ""
     }
