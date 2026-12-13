@@ -5,6 +5,7 @@ import SwiftUI
 struct EchoBeanApp: App {
     @StateObject private var syncManager: BonjourSyncManager
     @StateObject private var recorder: AudioRecorderManager
+    @StateObject private var playbackController: AudioPlaybackController
     @State private var toastMessage: String?
 
     init() {
@@ -33,8 +34,12 @@ struct EchoBeanApp: App {
                 sync.triggerSync()
             }
         }
+        let playback = AudioPlaybackController {
+            audio.state == .recording
+        }
         _syncManager = StateObject(wrappedValue: sync)
         _recorder = StateObject(wrappedValue: audio)
+        _playbackController = StateObject(wrappedValue: playback)
     }
 
     var body: some Scene {
@@ -42,6 +47,7 @@ struct EchoBeanApp: App {
             ContentView(
                 recorder: recorder,
                 syncManager: syncManager,
+                playbackController: playbackController,
                 toastMessage: $toastMessage
             )
             .onOpenURL { url in

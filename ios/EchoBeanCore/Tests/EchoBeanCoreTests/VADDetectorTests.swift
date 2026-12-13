@@ -136,4 +136,72 @@ struct VADDetectorTests {
         #expect(abs(hissResult.zeroCrossingRate - 1.0) < 0.0001)
         #expect(!hissResult.isSpeechFrame)
     }
+
+    @Test("Stage 8 defaults tune noise floor to -38 dBFS and 0.6s minimum speech")
+    func stage8DefaultsRejectAmbientHumAndShortBursts() {
+        let vad = VADDetector()
+        #expect(vad.config.rmsThresholdDBFS == -38.0)
+        #expect(vad.config.minChunkDuration == 0.6)
+        #expect(vad.config.minZCR == 0.015)
+
+        // -41 dBFS hum (below -38 dBFS threshold) must not trigger speech.
+        let lowHum = makeSineBuffer(frequency: 250, amplitude: 0.012, duration: 0.5)
+        let humRes = vad.process(samples: lowHum, duration: 0.5)
+        #expect(humRes.rmsDBFS < -38.0)
+        #expect(!humRes.isSpeechFrame)
+
+        // 60 Hz electrical hum above threshold must be rejected by minZCR (0.015).
+        let acHum = makeSineBuffer(frequency: 60, amplitude: 0.15, duration: 0.5)
+        let acRes = vad.process(samples: acHum, duration: 0.5)
+        #expect(!acRes.isSpeechFrame)
+
+        // Brief 0.3s click/speech burst (< 0.6s minChunkDuration) should fail meetsMinimumDuration.
+        let shortBurst = makeSineBuffer(frequency: 300, amplitude: 0.2, duration: 0.3)
+        let start = vad.process(samples: shortBurst, duration: 0.3)
+        #expect(start.event == .speechStarted)
+        let flushed = vad.flush()
+        #expect(flushed != nil)
+        #expect(flushed?.meetsMinimumDuration == false)
+    }
+
+    @Test("PreRollRingBuffer retains recent 0.4s frames in order and drains cleanly")
+    func preRollRingBufferRetainsRecentFrames() {
+        let ring = PreRollRingBuffer(maxDuration: 0.40, maxBuffers: 5)
+        for idx in 1...8 {
+            let samples = Array(repeating: Float(idx), count: 1_600)
+            ring.append(samples: samples, duration: 0.10)
+        }
+
+        #expect(ring.count == 4)
+        #expect(abs(ring.bufferedDuration - 0.40) < 0.001)
+
+        let drained = ring.drain()
+        #expect(drained.count == 4)
+        #expect(drained.map { Int($0.samples[0]) } == [5, 6, 7, 8])
+        #expect(ring.count == 0)
+        #expect(ring.bufferedDuration == 0)
+    }
+
+    @Test("minVoicedFrames blocks brief transient chunks even if single frame exceeds threshold")
+    func minVoicedFramesRequiresRealVoicedFrames() {
+        let vad = VADDetector(config: VADConfig(
+            sampleRate: 16_000,
+            rmsThresholdDBFS: -38.0,
+            hangoverDuration: 0.2,
+            minChunkDuration: 0.6,
+            minVoicedFrames: 5
+        ))
+
+        // Only 3 voiced frames of 0.25s = 0.75s (>= 0.6s), but < 5 frames.
+        let frame = makeSineBuffer(frequency: 300, amplitude: 0.2, duration: 0.25)
+        vad.process(samples: frame, duration: 0.25)
+        vad.process(samples: frame, duration: 0.25)
+        vad.process(samples: frame, duration: 0.25)
+        let endRes = vad.process(samples: makeSilenceBuffer(duration: 0.25), duration: 0.25)
+        guard case .speechEnded(let chunk) = endRes.event else {
+            Issue.record("Expected .speechEnded event")
+            return
+        }
+        #expect(!chunk.meetsMinimumDuration)
+    }
 }
