@@ -44,6 +44,123 @@ struct ServerHealthInfo: Decodable, Equatable {
     }
 }
 
+/// Segment / clip / highlight item returned by Mac `GET /api/daily` or `GET /api/tasks`.
+struct RemoteSegmentItem: Codable, Identifiable, Equatable {
+    let id: String
+    let kind: String
+    let status: String
+    let title: String?
+    let localHHMM: String?
+    let sourceURL: String?
+    let author: String?
+    let platform: String?
+    let transcript: String?
+    let durationSec: Double?
+    let savedSilenceSec: Double?
+    let isHighlight: Bool?
+    let highlightNote: String?
+    let hasAudio: Bool?
+    let audioURL: String?
+    let asrEngine: String?
+    let createdAt: String?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case status
+        case title
+        case localHHMM = "local_hhmm"
+        case sourceURL = "source_url"
+        case author
+        case platform
+        case transcript
+        case durationSec = "duration_sec"
+        case savedSilenceSec = "saved_silence_sec"
+        case isHighlight = "is_highlight"
+        case highlightNote = "highlight_note"
+        case hasAudio = "has_audio"
+        case audioURL = "audio_url"
+        case asrEngine = "asr_engine"
+        case createdAt = "created_at"
+        case error
+    }
+}
+
+struct RemoteDailyStats: Codable, Equatable {
+    let audioChunks: Int?
+    let speechSec: Double?
+    let savedSilenceSec: Double?
+    let clipsCount: Int?
+    let highlightsCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case audioChunks = "audio_chunks"
+        case speechSec = "speech_sec"
+        case savedSilenceSec = "saved_silence_sec"
+        case clipsCount = "clips_count"
+        case highlightsCount = "highlights_count"
+    }
+}
+
+struct RemoteSummaryTodo: Codable, Equatable, Identifiable {
+    var id: String { text }
+    let text: String
+    let done: Bool?
+}
+
+struct RemoteSummaryVideoCard: Codable, Equatable, Identifiable {
+    var id: String { "\(url ?? "")|\(title ?? "")" }
+    let title: String?
+    let author: String?
+    let platform: String?
+    let url: String?
+    let takeaway: String?
+}
+
+struct RemoteSummaryHighlight: Codable, Equatable, Identifiable {
+    var id: String { "\(time ?? "")|\(note ?? "")|\(transcript ?? "")" }
+    let time: String?
+    let note: String?
+    let transcript: String?
+}
+
+struct RemoteDailySummaryStructured: Codable, Equatable {
+    let overview: String?
+    let keyPoints: [String]?
+    let todos: [RemoteSummaryTodo]?
+    let videoCards: [RemoteSummaryVideoCard]?
+    let highlights: [RemoteSummaryHighlight]?
+    let tags: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case overview
+        case keyPoints = "key_points"
+        case todos
+        case videoCards = "video_cards"
+        case highlights
+        case tags
+    }
+}
+
+struct RemoteDailyResponse: Codable, Equatable {
+    let date: String?
+    let stats: RemoteDailyStats?
+    let tasks: [RemoteSegmentItem]?
+    let transcriptMarkdown: String?
+    let summaryMarkdown: String?
+    let summaryStructured: RemoteDailySummaryStructured?
+
+    enum CodingKeys: String, CodingKey {
+        case date
+        case stats
+        case tasks
+        case transcriptMarkdown = "transcript_markdown"
+        case summaryMarkdown = "summary_markdown"
+        case summaryStructured = "summary_structured"
+    }
+}
+
 /// Manages Bonjour (`_echobean._tcp`) discovery, QR/manual pairing, and silent HTTP sync to the Mac backend.
 @MainActor
 final class BonjourSyncManager: NSObject, ObservableObject {
@@ -69,7 +186,18 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     @Published private(set) var pendingHighlightCount: Int = 0
     @Published private(set) var recentAudioChunks: [ChunkQueueItem] = []
     @Published private(set) var recentClips: [ClipQueueItem] = []
+    @Published private(set) var remoteTasks: [RemoteSegmentItem] = []
+    @Published private(set) var remoteDailyStats: RemoteDailyStats?
+    @Published private(set) var remoteSummaryStructured: RemoteDailySummaryStructured?
+    @Published private(set) var remoteSummaryMarkdown: String = ""
+    @Published private(set) var remoteAsrEngine: String?
+    @Published private(set) var isFetchingDaily: Bool = false
+    @Published private(set) var isGeneratingSummary: Bool = false
     @Published private(set) var lastSyncMessage: String?
+
+    var audioDirectoryURL: URL {
+        queueStore.audioDirectoryURL
+    }
 
     @Published var configuredHost: String {
         didSet { UserDefaults.standard.set(configuredHost, forKey: Self.hostKey) }
@@ -104,9 +232,24 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     private let isoFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone.current
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }()
+
+    private func localISOString(from date: Date) -> String {
+        isoFormatter.timeZone = TimeZone.current
+        return isoFormatter.string(from: date)
+    }
+
+    private func localDateKey(from date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
 
     init(queueStore: SyncQueueStore) {
         self.queueStore = queueStore
@@ -448,11 +591,15 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
             let decoded = try? JSONDecoder().decode(ServerHealthInfo.self, from: data)
             serverHealth = decoded
+            if let engine = decoded?.asrEngine, !engine.isEmpty {
+                remoteAsrEngine = engine
+            }
             let resolvedMacName = decoded?.hostname ?? displayName
             configuredName = resolvedMacName
             connectionState = .connected(macName: resolvedMacName, host: configuredHost, port: configuredPort)
 
             await syncPendingQueue()
+            await fetchRemoteDailyAndTasks()
             return true
         } catch {
             connectionState = .offline(
@@ -509,7 +656,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
         let fields: [(String, String)] = [
             ("chunk_id", chunk.chunkId.uuidString),
-            ("recorded_at", isoFormatter.string(from: chunk.recordedAt)),
+            ("recorded_at", localISOString(from: chunk.recordedAt)),
             ("duration_sec", String(format: "%.2f", chunk.durationSec)),
             ("saved_silence_sec", String(format: "%.2f", chunk.savedSilenceSec)),
             ("is_highlight", chunk.isHighlight ? "true" : "false"),
@@ -563,7 +710,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             "url": clip.url,
             "source_app": clip.sourceApp,
             "note": clip.note,
-            "clipped_at": isoFormatter.string(from: clip.clippedAt),
+            "clipped_at": localISOString(from: clip.clippedAt),
             "sync": false
         ]
 
@@ -599,7 +746,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         applyAuthHeader(&request)
 
         let payload: [String: Any] = [
-            "timestamp": isoFormatter.string(from: highlight.timestamp),
+            "timestamp": localISOString(from: highlight.timestamp),
             "note": highlight.note
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
@@ -619,6 +766,115 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Live Remote Transcripts & Audio Streaming
+
+    func fetchRemoteDailyAndTasks() async {
+        guard connectionState.isConnected, !isFetchingDaily else { return }
+        let today = localDateKey()
+        guard let url = buildURL(path: "/api/daily?date=\(today)") else { return }
+
+        isFetchingDaily = true
+        defer { isFetchingDaily = false }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 8
+        applyAuthHeader(&request)
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
+                return
+            }
+            let decoded = try JSONDecoder().decode(RemoteDailyResponse.self, from: data)
+            let tasks = decoded.tasks ?? []
+            remoteTasks = tasks.sorted { ($0.createdAt ?? "") > ($1.createdAt ?? "") }
+            remoteDailyStats = decoded.stats
+            remoteSummaryStructured = decoded.summaryStructured
+            remoteSummaryMarkdown = (decoded.summaryMarkdown ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if let serverEngine = serverHealth?.asrEngine, !serverEngine.isEmpty {
+                remoteAsrEngine = serverEngine
+            } else if let taskEngine = tasks.compactMap(\.asrEngine).first(where: { !$0.isEmpty }) {
+                remoteAsrEngine = taskEngine
+            }
+        } catch {
+            // Keep previously fetched Mac transcripts visible on transient network errors.
+        }
+    }
+
+    func requestRemoteSummarize() async {
+        guard connectionState.isConnected, !isGeneratingSummary else { return }
+        guard let url = buildURL(path: "/api/summarize") else { return }
+
+        isGeneratingSummary = true
+        defer { isGeneratingSummary = false }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
+
+        let bodyDict: [String: Any] = [
+            "date": localDateKey(),
+            "provider": "auto"
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: bodyDict)
+
+        do {
+            let (_, response) = try await session.data(for: request)
+            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
+                await fetchRemoteDailyAndTasks()
+                lastSyncMessage = "已更新今日 AI 总结"
+            }
+        } catch {
+            lastSyncMessage = "生成总结失败：\(error.localizedDescription)"
+        }
+    }
+
+    func downloadSegmentAudioData(for item: RemoteSegmentItem) async throws -> (data: Data, fileExtension: String) {
+        let path: String
+        if let rawURL = item.audioURL, !rawURL.isEmpty {
+            path = rawURL.hasPrefix("/") ? rawURL : "/\(rawURL)"
+        } else {
+            path = "/api/segments/\(item.id)/audio"
+        }
+
+        guard let url = buildURL(path: path) else {
+            throw NSError(
+                domain: "EchoBean.Sync",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "未配置有效的 Mac 服务地址"]
+            )
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        applyAuthHeader(&request)
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw NSError(
+                domain: "EchoBean.Sync",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Mac 音频流响应异常"]
+            )
+        }
+        guard httpResponse.statusCode == 200 else {
+            throw NSError(
+                domain: "EchoBean.Sync",
+                code: httpResponse.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "音频拉取失败 (HTTP \(httpResponse.statusCode))"]
+            )
+        }
+
+        let contentType = (httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let ext = contentType.contains("wav") ? "wav" : "m4a"
+        return (data, ext)
+    }
+
     private func buildURL(path: String) -> URL? {
         guard !configuredHost.isEmpty else { return nil }
         return URL(string: "http://\(configuredHost):\(configuredPort)\(path)")
@@ -632,11 +888,14 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     private func startPeriodicSyncLoop() {
         periodicSyncTimer?.invalidate()
-        periodicSyncTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+        periodicSyncTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if !self.configuredHost.isEmpty && (self.totalPendingCount > 0 || !self.connectionState.isConnected) {
+                guard !self.configuredHost.isEmpty else { return }
+                if self.totalPendingCount > 0 || !self.connectionState.isConnected {
                     await self.checkHealthAndSyncIfReady()
+                } else {
+                    await self.fetchRemoteDailyAndTasks()
                 }
             }
         }

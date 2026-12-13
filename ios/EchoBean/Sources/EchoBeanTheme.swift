@@ -3,33 +3,39 @@ import SwiftUI
 import UIKit
 
 enum EchoBeanTheme {
-    static let teal = Color(red: 0.06, green: 0.62, blue: 0.54)
-    static let tealBright = Color(red: 0.08, green: 0.72, blue: 0.65)
-    static let amber = Color(red: 0.96, green: 0.62, blue: 0.04)
-    static let coral = Color(red: 0.92, green: 0.28, blue: 0.25)
+    static let teal = Color(red: 0.05, green: 0.58, blue: 0.50)
+    static let tealBright = Color(red: 0.08, green: 0.72, blue: 0.63)
+    static let amber = Color(red: 0.94, green: 0.58, blue: 0.04)
+    static let coral = Color(red: 0.92, green: 0.25, blue: 0.23)
 
     static let canvasBackground = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.05, green: 0.07, blue: 0.08, alpha: 1.0)
-            : UIColor(red: 0.96, green: 0.97, blue: 0.96, alpha: 1.0)
+            ? UIColor(red: 0.04, green: 0.045, blue: 0.055, alpha: 1.0)
+            : UIColor(red: 0.965, green: 0.965, blue: 0.955, alpha: 1.0)
     })
 
     static let cardBackground = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.09, green: 0.11, blue: 0.13, alpha: 1.0)
+            ? UIColor(red: 0.09, green: 0.098, blue: 0.115, alpha: 1.0)
             : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
     })
 
     static let subtleSurface = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.13, green: 0.16, blue: 0.19, alpha: 1.0)
-            : UIColor(red: 0.93, green: 0.95, blue: 0.94, alpha: 1.0)
+            ? UIColor(red: 0.14, green: 0.15, blue: 0.175, alpha: 1.0)
+            : UIColor(red: 0.935, green: 0.94, blue: 0.935, alpha: 1.0)
     })
 
     static let cardBorder = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
+            ? UIColor(white: 1.0, alpha: 0.09)
+            : UIColor(white: 0.0, alpha: 0.065)
+    })
+
+    static let hairline = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
             ? UIColor(white: 1.0, alpha: 0.08)
-            : UIColor(white: 0.0, alpha: 0.06)
+            : UIColor(white: 0.0, alpha: 0.07)
     })
 
     static func formatDuration(_ seconds: TimeInterval) -> String {
@@ -55,6 +61,41 @@ enum EchoBeanTheme {
             return "\(minutes)分\(secs)秒"
         }
         return "\(secs)秒"
+    }
+
+    static func formatLocalHHMM(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+
+    static func formatLocalHHMMSS(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
+    static func asrDisplayName(_ engine: String?) -> String {
+        guard let engine = engine?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !engine.isEmpty else {
+            return "ASR"
+        }
+        switch engine {
+        case "sensevoice":
+            return "SenseVoice"
+        case "mlx-whisper":
+            return "MLX Whisper"
+        case "whisper-cli":
+            return "Whisper"
+        case "faster-whisper":
+            return "Faster-Whisper"
+        default:
+            return engine
+        }
     }
 
     static func sourceDisplayName(_ sourceApp: String) -> String {

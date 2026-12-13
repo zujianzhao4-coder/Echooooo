@@ -117,7 +117,7 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }
-                        Slider(value: $recorder.vadThresholdDBFS, in: -55 ... -22, step: 1)
+                        Slider(value: $recorder.vadThresholdDBFS, in: -55 ... -20, step: 1)
                             .tint(EchoBeanTheme.teal)
                     }
 
@@ -145,9 +145,9 @@ struct SettingsView: View {
                             .tint(EchoBeanTheme.teal)
                     }
                 } header: {
-                    Text("VAD 语音检测参数")
+                    Text("VAD 语音检测与音质")
                 } footer: {
-                    Text("阈值越低（如 -50 dBFS）对轻声越敏感；阈值越高（如 -32 dBFS）可更好过滤环境底噪。")
+                    Text("默认 -38 dBFS 可有效过滤室内底噪；内置 0.4s 句首预录缓存防吞字，且仅提交 ≥0.6s 的有效人声切片（16kHz · 48kbps AAC）。")
                 }
 
                 Section {
@@ -191,7 +191,8 @@ struct SettingsView: View {
                 Text(statusTitle)
                     .font(.subheadline.weight(.medium))
                 if let health = syncManager.serverHealth {
-                    let asr = health.asrReady == true ? "ASR 就绪" : "ASR 未就绪"
+                    let engineName = EchoBeanTheme.asrDisplayName(health.asrEngine)
+                    let asr = health.asrReady == true ? "\(engineName) 就绪" : "ASR 未就绪"
                     let ytdlp = health.ytDlpReady == true ? "yt-dlp 就绪" : "yt-dlp 缺失"
                     Text("\(asr) · \(ytdlp)")
                         .font(.caption)

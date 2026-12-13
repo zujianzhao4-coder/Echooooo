@@ -6,7 +6,7 @@ public struct VADConfig: Equatable, Codable, Sendable {
     public var sampleRate: Double
     /// Minimum RMS level in dBFS required to consider a frame speech-active.
     public var rmsThresholdDBFS: Float
-    /// Minimum zero-crossing rate (0.0...1.0) to filter out DC offset / sub-bass rumble.
+    /// Minimum zero-crossing rate (0.0...1.0) to filter out DC offset and 50/60Hz AC hum.
     public var minZCR: Float
     /// Maximum zero-crossing rate (0.0...1.0) to filter out broadband high-frequency hiss.
     public var maxZCR: Float
@@ -14,17 +14,20 @@ public struct VADConfig: Equatable, Codable, Sendable {
     public var hangoverDuration: TimeInterval
     /// Maximum single chunk duration (seconds) before forcing an automatic split (default 300s / 5 min).
     public var maxChunkDuration: TimeInterval
-    /// Minimum speech duration (seconds) for a finalized chunk to be considered valid.
+    /// Minimum active speech duration (seconds) for a finalized chunk to be considered valid.
     public var minChunkDuration: TimeInterval
+    /// Minimum number of voiced frames required before a finalized chunk is committed.
+    public var minVoicedFrames: Int
 
     public init(
         sampleRate: Double = 16_000,
-        rmsThresholdDBFS: Float = -42.0,
-        minZCR: Float = 0.01,
+        rmsThresholdDBFS: Float = -38.0,
+        minZCR: Float = 0.015,
         maxZCR: Float = 0.50,
         hangoverDuration: TimeInterval = 2.5,
         maxChunkDuration: TimeInterval = 300.0,
-        minChunkDuration: TimeInterval = 0.25
+        minChunkDuration: TimeInterval = 0.6,
+        minVoicedFrames: Int = 1
     ) {
         self.sampleRate = max(8_000, sampleRate)
         self.rmsThresholdDBFS = rmsThresholdDBFS
@@ -33,6 +36,57 @@ public struct VADConfig: Equatable, Codable, Sendable {
         self.hangoverDuration = max(0, hangoverDuration)
         self.maxChunkDuration = max(1, maxChunkDuration)
         self.minChunkDuration = max(0, minChunkDuration)
+        self.minVoicedFrames = max(1, minVoicedFrames)
+    }
+}
+
+/// Buffered mono PCM frame retained briefly prior to speech onset to avoid clipping initial syllables.
+public struct PreRollFrame: Equatable, Sendable {
+    public let samples: [Float]
+    public let duration: TimeInterval
+
+    public init(samples: [Float], duration: TimeInterval) {
+        self.samples = samples
+        self.duration = duration
+    }
+}
+
+/// Bounded ring buffer holding up to `maxDuration` / `maxBuffers` of recent pre-speech audio.
+public final class PreRollRingBuffer {
+    public let maxDuration: TimeInterval
+    public let maxBuffers: Int
+
+    private var frames: [PreRollFrame] = []
+    public private(set) var bufferedDuration: TimeInterval = 0
+
+    public init(maxDuration: TimeInterval = 0.40, maxBuffers: Int = 6) {
+        self.maxDuration = max(0, maxDuration)
+        self.maxBuffers = max(1, maxBuffers)
+    }
+
+    public var count: Int { frames.count }
+
+    public func append(samples: [Float], duration: TimeInterval) {
+        guard !samples.isEmpty, duration > 0 else { return }
+        frames.append(PreRollFrame(samples: samples, duration: duration))
+        bufferedDuration += duration
+
+        while frames.count > maxBuffers || (bufferedDuration > maxDuration && frames.count > 1) {
+            let removed = frames.removeFirst()
+            bufferedDuration = max(0, bufferedDuration - removed.duration)
+        }
+    }
+
+    public func drain() -> [PreRollFrame] {
+        let output = frames
+        frames.removeAll(keepingCapacity: true)
+        bufferedDuration = 0
+        return output
+    }
+
+    public func clear() {
+        frames.removeAll(keepingCapacity: true)
+        bufferedDuration = 0
     }
 }
 
@@ -99,6 +153,7 @@ public final class VADDetector {
 
     private var currentChunkDuration: TimeInterval = 0
     private var currentChunkPureSpeech: TimeInterval = 0
+    private var currentChunkVoicedFrames: Int = 0
     private var pendingSilenceBeforeChunk: TimeInterval = 0
     private var silenceSinceLastSpeech: TimeInterval = 0
 
@@ -115,6 +170,7 @@ public final class VADDetector {
         totalSavedSilenceSeconds = 0
         currentChunkDuration = 0
         currentChunkPureSpeech = 0
+        currentChunkVoicedFrames = 0
         pendingSilenceBeforeChunk = 0
         silenceSinceLastSpeech = 0
     }
@@ -182,11 +238,13 @@ public final class VADDetector {
                 isSpeechActive = true
                 currentChunkDuration = frameDuration
                 currentChunkPureSpeech = frameDuration
+                currentChunkVoicedFrames = 1
                 totalRecordedSeconds += frameDuration
                 emittedEvent = .speechStarted
             } else {
                 currentChunkDuration += frameDuration
                 currentChunkPureSpeech += frameDuration
+                currentChunkVoicedFrames += 1
                 totalRecordedSeconds += frameDuration
 
                 if currentChunkDuration >= config.maxChunkDuration {
@@ -246,17 +304,20 @@ public final class VADDetector {
     private func makeCompletedChunk(reason: ChunkSplitReason) -> VADCompletedChunk {
         let savedSilence = pendingSilenceBeforeChunk
         pendingSilenceBeforeChunk = 0
+        let validSpeech = currentChunkPureSpeech >= config.minChunkDuration
+            && currentChunkVoicedFrames >= config.minVoicedFrames
         return VADCompletedChunk(
             durationSec: currentChunkDuration,
             pureSpeechSec: currentChunkPureSpeech,
             savedSilenceSec: savedSilence,
             reason: reason,
-            meetsMinimumDuration: currentChunkPureSpeech >= config.minChunkDuration
+            meetsMinimumDuration: validSpeech
         )
     }
 
     private func resetCurrentChunkCounters() {
         currentChunkDuration = 0
         currentChunkPureSpeech = 0
+        currentChunkVoicedFrames = 0
     }
 }
