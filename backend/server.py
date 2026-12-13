@@ -242,25 +242,33 @@ def _refresh_daily_obsidian(date_str: str) -> None:
     exporter.export_daily_obsidian(date_str, tasks, stats, summary_md, cfg=cfg)
 
 
-def _process_audio_task(task_id: str, *, engine_override: str | None = None) -> dict[str, Any]:
+def _process_audio_task(
+    task_id: str,
+    *,
+    engine_override: str | None = None,
+    force_transcribe: bool | None = None,
+) -> dict[str, Any]:
     task = storage.get_task(task_id)
     if task is None:
         raise RuntimeError(f"Audio task not found: {task_id}")
     storage.update_task(task_id, status="processing", error=None)
     try:
         cfg = load_config()
+        meta = task.get("metadata") or {}
+        eff_force = bool(meta.get("force_transcribe", False)) if force_transcribe is None else bool(force_transcribe)
         res = asr.transcribe_audio(
             task["audio_path"],
             cfg=cfg,
             duration_sec=float(task.get("duration_sec") or 0.0),
             engine_override=engine_override,
+            force_transcribe=eff_force,
         )
         meta_patch: dict[str, Any] = {
             "asr_engine": res["engine"],
             "asr_model": res["model"],
+            "force_transcribe": eff_force,
+            "skipped_reason": res.get("skipped_reason"),
         }
-        if res.get("skipped_reason"):
-            meta_patch["skipped_reason"] = res["skipped_reason"]
         updated = storage.update_task(
             task_id,
             status="done",
@@ -284,11 +292,14 @@ def _process_clip_task(task_id: str) -> dict[str, Any]:
     storage.update_task(task_id, status="processing", error=None)
     try:
         cfg = load_config()
+        meta = task.get("metadata") or {}
         res = video_clip.clip_url(
-            task["source_url"] or "",
+            meta.get("raw_share_text") or task["source_url"] or "",
             source_app=task.get("source_app") or "",
             note=task.get("highlight_note") or "",
             cfg=cfg,
+            caption_title=str(meta.get("caption_title") or ""),
+            caption_author=str(meta.get("caption_author") or ""),
         )
         updated = storage.update_task(
             task_id,
@@ -478,7 +489,9 @@ def _ingest_audio_bytes(
     device_id: str = "",
     device_name: str = "",
     session_id: str = "",
+    session_label: str = "",
     seq: int | None = None,
+    force_transcribe: bool = False,
     sync: bool = False,
 ) -> dict[str, Any]:
     """Shared ingestion pipeline for iOS /api/audio/upload, ESP32 /api/ingest/audio, and WS stream."""
@@ -531,10 +544,12 @@ def _ingest_audio_bytes(
         "device_type": device_type,
         "device_id": device_id or None,
         "session_id": session_id or None,
+        "session_label": session_label or None,
         "seq": seq,
         "codec": clean_codec,
         "sample_rate": sample_rate,
         "channels": channels,
+        "force_transcribe": force_transcribe,
     }
     task, duplicate = storage.create_audio_task(
         chunk_id=clean_chunk_id,
@@ -550,7 +565,7 @@ def _ingest_audio_bytes(
 
     if duplicate:
         if sync and task["status"] in ("queued", "processing"):
-            task = _process_audio_task(task["id"])
+            task = _process_audio_task(task["id"], force_transcribe=force_transcribe)
         return {
             "ok": True,
             "chunk_id": clean_chunk_id,
@@ -561,12 +576,13 @@ def _ingest_audio_bytes(
             "device_type": device_type,
             "device_id": device_id,
             "session_id": session_id,
+            "session_label": session_label,
             "seq": seq,
             "codec": clean_codec,
         }
 
     if sync:
-        updated = _process_audio_task(task["id"])
+        updated = _process_audio_task(task["id"], force_transcribe=force_transcribe)
         return {
             "ok": updated["status"] == "done",
             "chunk_id": clean_chunk_id,
@@ -577,12 +593,13 @@ def _ingest_audio_bytes(
             "device_type": device_type,
             "device_id": device_id,
             "session_id": session_id,
+            "session_label": session_label,
             "seq": seq,
             "codec": clean_codec,
             "error": updated.get("error"),
         }
 
-    _get_executor().submit(_process_audio_task, task["id"])
+    _get_executor().submit(_process_audio_task, task["id"], force_transcribe=force_transcribe)
     return {
         "ok": True,
         "chunk_id": clean_chunk_id,
@@ -593,6 +610,7 @@ def _ingest_audio_bytes(
         "device_type": device_type,
         "device_id": device_id,
         "session_id": session_id,
+        "session_label": session_label,
         "seq": seq,
         "codec": clean_codec,
     }
@@ -608,6 +626,9 @@ async def api_audio_upload(
     is_highlight: str = Form("false"),
     highlight_note: str = Form(""),
     device_name: str = Form(""),
+    session_id: str = Form(""),
+    session_label: str = Form(""),
+    force_transcribe: str = Form("false"),
     sync: int = Query(0),
 ) -> dict[str, Any]:
     raw_bytes = await file.read()
@@ -622,6 +643,9 @@ async def api_audio_upload(
         highlight_note=highlight_note,
         device_type="ios",
         device_name=device_name,
+        session_id=session_id.strip(),
+        session_label=session_label.strip(),
+        force_transcribe=_parse_bool(force_transcribe),
         sync=(sync == 1),
     )
 
@@ -632,6 +656,7 @@ async def api_ingest_audio(
     device_type: str = Form("esp32"),
     device_id: str = Form(""),
     session_id: str = Form(""),
+    session_label: str = Form(""),
     seq: str = Form(""),
     chunk_id: str = Form(""),
     codec: str = Form("m4a"),
@@ -643,6 +668,7 @@ async def api_ingest_audio(
     is_highlight: str = Form("false"),
     highlight_note: str = Form(""),
     device_name: str = Form(""),
+    force_transcribe: str = Form("false"),
     sync: int = Query(0),
 ) -> dict[str, Any]:
     raw_bytes = await file.read()
@@ -688,7 +714,9 @@ async def api_ingest_audio(
         device_id=clean_dev,
         device_name=device_name,
         session_id=clean_sess,
+        session_label=session_label.strip(),
         seq=parsed_seq,
+        force_transcribe=_parse_bool(force_transcribe),
         sync=(sync == 1),
     )
 
@@ -790,14 +818,25 @@ async def ws_ingest_esp32(websocket: WebSocket) -> None:
 
 @app.post("/api/clip", dependencies=[Depends(require_token)])
 def api_clip(body: ClipRequest) -> dict[str, Any]:
-    url = body.url.strip()
-    if not url:
+    raw_input = body.url.strip()
+    if not raw_input:
         raise HTTPException(status_code=400, detail="url is required")
+    share_payload = video_clip.extract_share_payload(raw_input)
+    cleaned_url = share_payload["url"] or raw_input
+    detected_platform = video_clip.detect_platform(cleaned_url, source_app=body.source_app)
     task = storage.create_clip_task(
-        url=url,
+        url=cleaned_url,
         source_app=body.source_app,
         note=body.note,
         clipped_at=body.clipped_at or None,
+        title=share_payload["caption_title"],
+        author=share_payload["caption_author"],
+        platform=detected_platform,
+        metadata_extra={
+            "raw_share_text": raw_input,
+            "caption_title": share_payload["caption_title"],
+            "caption_author": share_payload["caption_author"],
+        },
     )
     clip_id = task["metadata"].get("clip_id", task["id"])
 
@@ -808,8 +847,11 @@ def api_clip(body: ClipRequest) -> dict[str, Any]:
             "task_id": updated["id"],
             "clip_id": clip_id,
             "status": updated["status"],
-            "url": updated.get("source_url") or url,
+            "url": updated.get("source_url") or cleaned_url,
             "title": updated.get("title"),
+            "author": updated.get("author"),
+            "platform": updated.get("platform"),
+            "track": (updated.get("metadata") or {}).get("track"),
             "transcript": updated.get("transcript", ""),
             "error": updated.get("error"),
         }
@@ -820,7 +862,27 @@ def api_clip(body: ClipRequest) -> dict[str, Any]:
         "task_id": task["id"],
         "clip_id": clip_id,
         "status": "queued",
-        "url": url,
+        "url": cleaned_url,
+        "title": task.get("title"),
+        "author": task.get("author"),
+        "platform": task.get("platform"),
+    }
+
+
+@app.post("/api/clip/{task_id}/retry", dependencies=[Depends(require_token)])
+def api_clip_retry(task_id: str) -> dict[str, Any]:
+    task = storage.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Clip task not found")
+    if task["kind"] != "clip":
+        raise HTTPException(status_code=400, detail="Only clip tasks can be retried")
+    updated = _process_clip_task(task_id)
+    return {
+        "ok": updated["status"] == "done",
+        "task_id": updated["id"],
+        "status": updated["status"],
+        "task": storage.task_to_api_dict(updated),
+        "error": updated.get("error"),
     }
 
 
@@ -894,12 +956,18 @@ def api_segment_retranscribe(
     task = storage.get_task(segment_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Segment not found")
+    if task["kind"] == "clip":
+        updated = _process_clip_task(segment_id)
+        return {
+            "ok": updated["status"] == "done",
+            "task": storage.task_to_api_dict(updated),
+        }
     if task["kind"] != "audio":
-        raise HTTPException(status_code=400, detail="Only audio segments can be retranscribed")
+        raise HTTPException(status_code=400, detail="Only audio or clip segments can be retranscribed")
     if _resolve_segment_audio_path(task) is None:
         raise HTTPException(status_code=404, detail="Audio file not found")
     engine_override = (body.engine or "").strip() if body and body.engine else None
-    updated = _process_audio_task(segment_id, engine_override=engine_override)
+    updated = _process_audio_task(segment_id, engine_override=engine_override, force_transcribe=True)
     return {
         "ok": updated["status"] == "done",
         "task": storage.task_to_api_dict(updated),
