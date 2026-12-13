@@ -4,10 +4,10 @@ import SwiftUI
 
 enum MainTab: String, CaseIterable, Identifiable {
     case digest = "知识工作台"
-    case tasks = "实时任务流"
-    case connect = "总览与配对"
-    case sync = "知识库与同步"
-    case setup = "iPhone 装机与配置"
+    case tasks = "全部记录与剪藏"
+    case connect = "手机扫码配对"
+    case sync = "笔记与云盘同步"
+    case setup = "设置与装机"
 
     var id: String { rawValue }
 
@@ -17,17 +17,17 @@ enum MainTab: String, CaseIterable, Identifiable {
         case .tasks: return "waveform.badge.mic"
         case .connect: return "qrcode"
         case .sync: return "externaldrive.connected.to.line.below"
-        case .setup: return "iphone.and.arrow.forward"
+        case .setup: return "gearshape"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .digest: return "时间线转录 & AI 画布"
-        case .tasks: return "语音切片 & 视频收录"
-        case .connect: return "状态监控 & 扫码配对"
-        case .sync: return "Obsidian / 云盘 / NotebookLM"
-        case .setup: return "免付费装机 & 引擎配置"
+        case .digest: return "每日记录与自动复盘"
+        case .tasks: return "录音记录与视频收藏"
+        case .connect: return "连接状态与扫码绑定"
+        case .sync: return "笔记目录、云盘与学习包"
+        case .setup: return "手机安装与高级设置"
         }
     }
 }
@@ -185,7 +185,7 @@ final class AppState: ObservableObject {
             return false
         }
         guard let extracted = ShareTextExtractor.extract(from: trimmed) else {
-            showBanner("未识别到有效链接（请包含 http:// 或 https://）", isError: true)
+            showBanner("未识别到有效链接，请粘贴完整的网页或分享链接", isError: true)
             return false
         }
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -200,11 +200,11 @@ final class AppState: ObservableObject {
                 if let newId = res.taskID, !newId.isEmpty {
                     selectedTaskId = newId
                 }
-                showBanner("已加入转录队列（\(extracted.platform)）：\(extracted.url)", isError: false)
+                showBanner("已加入整理队列（\(extracted.platform)）", isError: false)
                 await refreshAll()
                 return true
             } else {
-                showBanner("提交失败，请检查后端日志", isError: true)
+                showBanner("收藏未能提交，请稍后重试", isError: true)
                 return false
             }
         } catch {
@@ -251,12 +251,11 @@ final class AppState: ObservableObject {
             let statusLower = updated.status.lowercased()
             if statusLower == "error" || statusLower == "failed" {
                 let errDetail = updated.cleanedError ?? "请检查链接或网络后重试"
-                showBanner("重新解析未成功：\(errDetail)", isError: true)
+                showBanner("重新处理未成功：\(errDetail)", isError: true)
             } else if updated.kind == "clip" {
-                showBanner("已重新解析视频/网页内容", isError: false)
+                showBanner("已重新整理该条收藏内容", isError: false)
             } else {
-                let engineLabel = updated.displayASREngine ?? (engine.map { ASREngineCatalog.shortBadgeName($0) } ?? "默认引擎")
-                showBanner("已使用 \(engineLabel) 重新转录", isError: false)
+                showBanner("已完成重新转写", isError: false)
             }
             await refreshAll()
         } catch {
@@ -290,11 +289,10 @@ final class AppState: ObservableObject {
             let res = try await apiClient.summarize(date: selectedDate, token: localPairingToken)
             lastSummarizeInfo = res
             await refreshAll()
-            let engineLabel = res.usedLLM ? (res.llmBackend ?? "DeepSeek") : "离线结构化兜底"
-            if let err = res.llmError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
-                showBanner("总结完成（已降级为 \(engineLabel)）：\(err)", isError: false)
+            if !res.usedLLM || (res.llmError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) {
+                showBanner("今日笔记已整理完成（当前使用本地智能整理）", isError: false)
             } else {
-                showBanner("总结完成（\(engineLabel)），已同步写入知识库", isError: false)
+                showBanner("今日笔记已整理完成，并已同步写入笔记目录", isError: false)
             }
         } catch {
             showBanner("总结失败：\(error.localizedDescription)", isError: true)
@@ -398,9 +396,9 @@ final class AppState: ObservableObject {
             let status = try await apiClient.fetchGDriveStatus(token: localPairingToken)
             gdriveStatus = status
             if status.desktopAvailable || status.rcloneAvailable {
-                showBanner("已检测到可用 Google Drive 通道（模式：\(status.activeMode)）", isError: false)
+                showBanner("已检测到可用云盘同步通道", isError: false)
             } else {
-                showBanner("暂未检测到 Google Drive 桌面盘或 rclone 远端", isError: true)
+                showBanner("暂未检测到已登录的云盘同步目录", isError: true)
             }
         } catch {
             showBanner("检测 Google Drive 通道失败：\(error.localizedDescription)", isError: true)
@@ -414,7 +412,7 @@ final class AppState: ObservableObject {
             let res = try await apiClient.syncGDriveNow(date: selectedDate, mode: mode, token: localPairingToken)
             lastGDriveSyncInfo = res
             if res.ok {
-                showBanner("Google Drive 同步完成（\(res.mode)，共 \(res.syncedFiles.count) 个文件）", isError: false)
+                showBanner("云盘同步完成（共同步 \(res.syncedFiles.count) 个文件）", isError: false)
             } else {
                 let errSummary = res.errors.first ?? "同步返回失败"
                 showBanner("Google Drive 同步异常：\(errSummary)", isError: true)
@@ -431,7 +429,7 @@ final class AppState: ObservableObject {
         do {
             let res = try await apiClient.exportNotebookLM(date: selectedDate, days: days, token: localPairingToken)
             lastExportInfo = res
-            showBanner("已导出近 \(days) 天 NotebookLM 来源包（共 \(res.files.count) 个文件）", isError: false)
+            showBanner("已导出近 \(days) 天学习包（共 \(res.files.count) 个文件）", isError: false)
             await refreshAll()
         } catch {
             showBanner("导出失败：\(error.localizedDescription)", isError: true)

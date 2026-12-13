@@ -37,9 +37,9 @@ struct SegmentCardView: View {
     private var statusLabel: String {
         switch task.status.lowercased() {
         case "done", "completed": return "已完成"
-        case "processing", "running": return "转录中"
+        case "processing", "running": return "转写中"
         case "queued", "pending": return "排队中"
-        case "error", "failed": return "失败"
+        case "error", "failed": return "待重试"
         default: return task.status
         }
     }
@@ -163,16 +163,15 @@ struct SegmentCardView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将同时移除本地音频缓存并同步刷新今日知识库笔记，此操作不可撤销。")
+            Text("将同时移除本地录音缓存并同步更新今日笔记，此操作不可撤销。")
         }
     }
 
     private var hasSecondaryMeta: Bool {
         let savedOk = (task.savedSilenceSec ?? 0) >= 1
-        let engineOk = task.displayASREngine != nil
         let sessionOk = task.displaySessionLabel != nil
         let deviceOk = task.displayDeviceType != nil
-        return sessionOk || deviceOk || savedOk || engineOk || !isDone || showDoneStatusPill
+        return sessionOk || deviceOk || savedOk || !isDone || showDoneStatusPill
     }
 
     private var topMetadataRow: some View {
@@ -193,7 +192,7 @@ struct SegmentCardView: View {
                 HStack(spacing: 4) {
                     Image(systemName: task.kind == "clip" ? "play.rectangle.fill" : (task.kind == "highlight" ? "star.fill" : "waveform"))
                         .font(.caption2)
-                    Text(task.kind == "clip" ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "语音"))
+                    Text(task.kind == "clip" ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "录音"))
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                 }
@@ -240,7 +239,7 @@ struct SegmentCardView: View {
                 HStack(spacing: 4) {
                     if !cleanTranscript.isEmpty {
                         Button {
-                            onCopyText(cleanTranscript, "转录文本")
+                            onCopyText(cleanTranscript, "录音文字")
                         } label: {
                             Image(systemName: "doc.on.doc")
                                 .font(.caption)
@@ -249,7 +248,7 @@ struct SegmentCardView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("复制文本")
+                        .help("复制文字")
                     }
 
                     if task.kind == "clip" {
@@ -288,16 +287,16 @@ struct SegmentCardView: View {
                                 .frame(width: 24, height: 24)
                         } else {
                             Menu {
-                                Button("智能重转（自动推荐）") { onRetranscribe(nil) }
+                                Button("自动选择最佳引擎（推荐）") { onRetranscribe(nil) }
                                 Divider()
-                                Button("SenseVoiceSmall（阿里 · 极速高精度）") { onRetranscribe("sensevoice") }
-                                Button("MLX Large-v3-Turbo（Apple Silicon）") { onRetranscribe("mlx-whisper") }
-                                Button("Whisper Metal C++（whisper-cli）") { onRetranscribe("whisper-cli") }
+                                Button("SenseVoiceSmall（极速高精度）") { onRetranscribe("sensevoice") }
+                                Button("MLX Large-v3-Turbo（Apple 芯片）") { onRetranscribe("mlx-whisper") }
+                                Button("Whisper Metal（本地通用）") { onRetranscribe("whisper-cli") }
                             } label: {
                                 HStack(spacing: 3) {
                                     Image(systemName: "arrow.triangle.2.circlepath")
                                         .font(.caption2)
-                                    Text("重转")
+                                    Text("重新转写")
                                         .font(.caption2.weight(.medium))
                                         .lineLimit(1)
                                 }
@@ -310,7 +309,7 @@ struct SegmentCardView: View {
                             }
                             .menuStyle(.borderlessButton)
                             .fixedSize()
-                            .help("使用指定 ASR 引擎重新转录")
+                            .help("选择转写方式并重新识别")
                         }
                     }
 
@@ -356,7 +355,7 @@ struct SegmentCardView: View {
 
                     if let deviceLabel = task.displayDeviceType {
                         HStack(spacing: 3) {
-                            Image(systemName: deviceLabel == "ESP32" ? "cpu" : "iphone")
+                            Image(systemName: deviceLabel == "随身硬件" ? "cpu" : "iphone")
                                 .font(.system(size: 9))
                             Text(deviceLabel)
                                 .font(.caption2.weight(.medium))
@@ -370,20 +369,8 @@ struct SegmentCardView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
 
-                    if let engineTag = task.displayASREngine {
-                        Text(engineTag)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.045))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    }
-
                     if let saved = task.savedSilenceSec, saved >= 1 {
-                        Text("省静音 \(EchoTheme.formatCompactDuration(saved))")
+                        Text("省电跳过 \(EchoTheme.formatCompactDuration(saved))")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(EchoTheme.tealAccent)
                             .lineLimit(1)
@@ -461,18 +448,18 @@ struct SegmentCardView: View {
                     Image(systemName: "exclamationmark.circle")
                         .font(.caption)
                         .foregroundStyle(.red)
-                    Text(task.kind == "clip" ? "未能解析内容，可点击「重试」重新解析" : "转录未能生成文本，可点击「重转」重试")
+                    Text(task.kind == "clip" ? "未能解析内容，可点击「重试」重新获取" : "未能识别出文字，可点击「重新转写」再试一次")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else if !isDone {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.7)
-                    Text(task.kind == "clip" ? "正在下载并解析视频/网页内容..." : "正在处理音频与转写文本...")
+                    Text(task.kind == "clip" ? "正在获取并整理视频/网页内容..." : "正在处理音频并转成文字...")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text(task.kind == "clip" ? "（暂无正文或字幕内容）" : "（无语音识别文本）")
+                    Text(task.kind == "clip" ? "（暂无正文或字幕内容）" : "（这段录音没有检测到说话内容）")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }

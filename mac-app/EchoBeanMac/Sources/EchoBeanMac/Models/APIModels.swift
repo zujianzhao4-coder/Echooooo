@@ -228,7 +228,7 @@ struct TaskItem: Codable, Identifiable, Equatable {
         case "ios", "iphone":
             return "iPhone"
         case "esp32":
-            return "ESP32"
+            return "随身硬件"
         case "mac", "mac_app", "macos":
             return "Mac"
         default:

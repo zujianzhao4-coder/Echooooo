@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MainWindowView: View {
     @ObservedObject var appState: AppState
+    @State private var showConnectionDetails = false
 
     var body: some View {
         NavigationSplitView {
@@ -37,7 +38,7 @@ struct MainWindowView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("录音豆 EchoBean")
                         .font(.headline)
-                    Text("本地知识蒸馏台")
+                    Text("随身录音与智能笔记")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -86,13 +87,6 @@ struct MainWindowView: View {
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
                 Spacer()
-            }
-
-            HStack(spacing: 6) {
-                Text("127.0.0.1:\(String(appState.processManager.port))")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                Spacer()
                 if appState.processManager.runState.isRunning {
                     Button {
                         Task { await appState.processManager.restartBackend() }
@@ -126,10 +120,108 @@ struct MainWindowView: View {
                     .tint(EchoTheme.tealAccent)
                 }
             }
+
+            HStack(spacing: 6) {
+                Button {
+                    showConnectionDetails.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "info.circle")
+                            .font(.caption2)
+                        Text("连接详情")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("查看本机与局域网连接地址")
+                .popover(isPresented: $showConnectionDetails, arrowEdge: .top) {
+                    connectionDetailsPopover
+                }
+
+                Spacer()
+            }
         }
         .padding(10)
         .background(Color.primary.opacity(0.04))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var connectionDetailsPopover: some View {
+        let localAddr = "http://127.0.0.1:\(appState.processManager.port)"
+        let lanAddr = appState.health.map { "http://\($0.lanIP):\($0.port)" }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(appState.processManager.runState.isRunning ? Color.green : Color.orange)
+                    .frame(width: 8, height: 8)
+                Text(appState.processManager.runState.detailLabel)
+                    .font(.subheadline.weight(.semibold))
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("本机连接地址")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Text(localAddr)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button {
+                        appState.copyToClipboard(localAddr, label: "本机地址")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+
+            if let lanAddr {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("手机局域网地址")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Text(lanAddr)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button {
+                            appState.copyToClipboard(lanAddr, label: "局域网地址")
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+
+            HStack {
+                Button("手机扫码配对") {
+                    showConnectionDetails = false
+                    appState.selectedTab = .connect
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(EchoTheme.indigoAccent)
+
+                Spacer()
+
+                Button("高级设置") {
+                    showConnectionDetails = false
+                    appState.selectedTab = .setup
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
     }
 
     @ViewBuilder
