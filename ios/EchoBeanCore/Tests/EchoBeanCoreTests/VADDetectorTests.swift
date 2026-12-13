@@ -137,27 +137,41 @@ struct VADDetectorTests {
         #expect(!hissResult.isSpeechFrame)
     }
 
-    @Test("Stage 8 defaults tune noise floor to -38 dBFS and 0.6s minimum speech")
-    func stage8DefaultsRejectAmbientHumAndShortBursts() {
+    @Test("Stage 9 defaults tune noise floor to -48 dBFS, 0.4s minimum speech, and 2 voiced frames")
+    func stage9DefaultsSupportHandheldSpeechAndRejectNoise() {
         let vad = VADDetector()
-        #expect(vad.config.rmsThresholdDBFS == -38.0)
-        #expect(vad.config.minChunkDuration == 0.6)
+        #expect(vad.config.rmsThresholdDBFS == -48.0)
+        #expect(vad.config.minChunkDuration == 0.4)
+        #expect(vad.config.minVoicedFrames == 2)
         #expect(vad.config.minZCR == 0.015)
 
-        // -41 dBFS hum (below -38 dBFS threshold) must not trigger speech.
-        let lowHum = makeSineBuffer(frequency: 250, amplitude: 0.012, duration: 0.5)
+        // -52 dBFS quiet hum (below -48 dBFS threshold) must not trigger speech.
+        let lowHum = makeSineBuffer(frequency: 250, amplitude: 0.0035, duration: 0.5)
         let humRes = vad.process(samples: lowHum, duration: 0.5)
-        #expect(humRes.rmsDBFS < -38.0)
+        #expect(humRes.rmsDBFS < -48.0)
         #expect(!humRes.isSpeechFrame)
 
+        // -44 dBFS handheld speech (above -48 dBFS threshold) should trigger speech.
+        let softSpeech = makeSineBuffer(frequency: 300, amplitude: 0.009, duration: 0.25)
+        let softRes1 = vad.process(samples: softSpeech, duration: 0.25)
+        #expect(softRes1.rmsDBFS > -48.0)
+        #expect(softRes1.isSpeechFrame)
+        #expect(softRes1.event == .speechStarted)
+        let softRes2 = vad.process(samples: softSpeech, duration: 0.25)
+        #expect(softRes2.isSpeechFrame)
+        let softFlushed = vad.flush()
+        #expect(softFlushed != nil)
+        #expect(softFlushed?.meetsMinimumDuration == true)
+
         // 60 Hz electrical hum above threshold must be rejected by minZCR (0.015).
+        vad.reset()
         let acHum = makeSineBuffer(frequency: 60, amplitude: 0.15, duration: 0.5)
         let acRes = vad.process(samples: acHum, duration: 0.5)
         #expect(!acRes.isSpeechFrame)
 
-        // Brief 0.3s click/speech burst (< 0.6s minChunkDuration) should fail meetsMinimumDuration.
-        let shortBurst = makeSineBuffer(frequency: 300, amplitude: 0.2, duration: 0.3)
-        let start = vad.process(samples: shortBurst, duration: 0.3)
+        // Brief 0.25s click/speech burst (< 0.4s minChunkDuration & < 2 frames) should fail meetsMinimumDuration.
+        let shortBurst = makeSineBuffer(frequency: 300, amplitude: 0.2, duration: 0.25)
+        let start = vad.process(samples: shortBurst, duration: 0.25)
         #expect(start.event == .speechStarted)
         let flushed = vad.flush()
         #expect(flushed != nil)

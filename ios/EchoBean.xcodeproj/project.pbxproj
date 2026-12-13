@@ -20,6 +20,8 @@
 		EB01000B0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = EB02000B0000000000000001 /* Assets.xcassets */; };
 		EB01000C0000000000000001 /* EchoBeanCore in Frameworks */ = {isa = PBXBuildFile; productRef = EB0800010000000000000001 /* EchoBeanCore */; };
 		EB01000D0000000000000001 /* AudioPlaybackController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB02000F0000000000000001 /* AudioPlaybackController.swift */; };
+		EB01000E0000000000000001 /* ThumbComfortDock.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200100000000000000001 /* ThumbComfortDock.swift */; };
+		EB01000F0000000000000001 /* SegmentCardsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200110000000000000001 /* SegmentCardsView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -39,6 +41,8 @@
 		EB02000D0000000000000001 /* EchoBean.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = EchoBean.entitlements; sourceTree = "<group>"; };
 		EB02000E0000000000000001 /* project.yml */ = {isa = PBXFileReference; lastKnownFileType = text; path = project.yml; sourceTree = "<group>"; };
 		EB02000F0000000000000001 /* AudioPlaybackController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlaybackController.swift; sourceTree = "<group>"; };
+		EB0200100000000000000001 /* ThumbComfortDock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbComfortDock.swift; sourceTree = "<group>"; };
+		EB0200110000000000000001 /* SegmentCardsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SegmentCardsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -87,6 +91,8 @@
 				EB0200090000000000000001 /* SettingsView.swift */,
 				EB02000A0000000000000001 /* EchoBeanTheme.swift */,
 				EB02000F0000000000000001 /* AudioPlaybackController.swift */,
+				EB0200100000000000000001 /* ThumbComfortDock.swift */,
+				EB0200110000000000000001 /* SegmentCardsView.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -187,6 +193,8 @@
 				EB0100090000000000000001 /* SettingsView.swift in Sources */,
 				EB01000A0000000000000001 /* EchoBeanTheme.swift in Sources */,
 				EB01000D0000000000000001 /* AudioPlaybackController.swift in Sources */,
+				EB01000E0000000000000001 /* ThumbComfortDock.swift in Sources */,
+				EB01000F0000000000000001 /* SegmentCardsView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
