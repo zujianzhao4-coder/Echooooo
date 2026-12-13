@@ -179,4 +179,182 @@ enum SummaryMarkdownParser {
         }
         return out.joined(separator: "\n")
     }
+
+    /// Formats the daily summary into concise Feishu / Weekly-report ready prose.
+    static func buildFeishuReport(from structured: SummaryStructured, date: String, stats: DailyStats) -> String {
+        var out: [String] = []
+        out.append("【工作复盘｜\(date)】")
+
+        var statParts: [String] = []
+        if stats.audioChunks > 0 {
+            statParts.append("语音记录 \(stats.audioChunks) 条")
+        }
+        if stats.clipsCount > 0 {
+            statParts.append("视频/网页资料 \(stats.clipsCount) 条")
+        }
+        if stats.highlightsCount > 0 {
+            statParts.append("高光标记 \(stats.highlightsCount) 条")
+        }
+        if !statParts.isEmpty {
+            out.append("统计：\(statParts.joined(separator: " · "))")
+        }
+
+        let cleanOverview = stripInlineMarkdown(structured.overview)
+        if !cleanOverview.isEmpty {
+            out.append("\n一、今日概览")
+            out.append(cleanOverview)
+        }
+
+        if !structured.keyPoints.isEmpty {
+            out.append("\n二、核心进展与结论")
+            for (idx, pt) in structured.keyPoints.enumerated() {
+                let clean = stripInlineMarkdown(pt)
+                if !clean.isEmpty {
+                    out.append("\(idx + 1). \(clean)")
+                }
+            }
+        }
+
+        if !structured.todos.isEmpty {
+            out.append("\n三、待办跟进")
+            for todo in structured.todos {
+                let clean = stripInlineMarkdown(todo.text)
+                if !clean.isEmpty {
+                    let prefix = todo.done ? "[已完成]" : "[待办]"
+                    out.append("- \(prefix) \(clean)")
+                }
+            }
+        }
+
+        if !structured.videoCards.isEmpty {
+            out.append("\n四、参考资料沉淀")
+            for card in structured.videoCards {
+                let title = stripInlineMarkdown(card.title)
+                let takeaway = stripInlineMarkdown(card.takeaway)
+                let meta = [card.platform, card.author].filter { !$0.isEmpty }.joined(separator: " · ")
+                let head = meta.isEmpty ? title : "\(title)（\(meta)）"
+                if !head.isEmpty {
+                    out.append(takeaway.isEmpty ? "- \(head)" : "- \(head)：\(takeaway)")
+                }
+            }
+        }
+
+        if !structured.highlights.isEmpty {
+            out.append("\n五、关键灵感记录")
+            for hl in structured.highlights {
+                let prefix = hl.time.isEmpty ? "" : "[\(hl.time)] "
+                let note = stripInlineMarkdown(hl.note)
+                let transcript = stripInlineMarkdown(hl.transcript)
+                let body = [note, transcript].filter { !$0.isEmpty }.joined(separator: "：")
+                if !body.isEmpty {
+                    out.append("- \(prefix)\(body)")
+                }
+            }
+        }
+
+        if !structured.tags.isEmpty {
+            let tagsLine = structured.tags.map { $0.hasPrefix("#") ? $0 : "#\($0)" }.joined(separator: " ")
+            out.append("\n标签：\(tagsLine)")
+        }
+
+        return out.joined(separator: "\n")
+    }
+
+    /// Formats long unformatted transcripts into readable paragraphs for single-item deep reading.
+    static func paragraphizeTranscript(_ raw: String) -> [String] {
+        let cleaned = stripInlineMarkdown(raw)
+        guard !cleaned.isEmpty else { return [] }
+
+        let explicitParagraphs = cleaned
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        if explicitParagraphs.count >= 2 {
+            return explicitParagraphs
+        }
+
+        // Split long single-block transcripts into ~3-sentence paragraphs
+        let single = explicitParagraphs.first ?? cleaned
+        if single.count <= 180 {
+            return [single]
+        }
+
+        let sentenceRegex = try? NSRegularExpression(pattern: #"[^。！？!?.\n]+[。！？!?.]?"#)
+        let nsRange = NSRange(single.startIndex..., in: single)
+        let matches = sentenceRegex?.matches(in: single, range: nsRange) ?? []
+        let sentences = matches.compactMap { match -> String? in
+            guard let r = Range(match.range, in: single) else { return nil }
+            let s = String(single[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return s.isEmpty ? nil : s
+        }
+
+        if sentences.count <= 3 {
+            return [single]
+        }
+
+        var paragraphs: [String] = []
+        var buffer: [String] = []
+        var bufferCharCount = 0
+        for sentence in sentences {
+            buffer.append(sentence)
+            bufferCharCount += sentence.count
+            if buffer.count >= 3 || bufferCharCount >= 180 {
+                paragraphs.append(buffer.joined(separator: ""))
+                buffer.removeAll()
+                bufferCharCount = 0
+            }
+        }
+        if !buffer.isEmpty {
+            paragraphs.append(buffer.joined(separator: ""))
+        }
+        return paragraphs
+    }
+
+    /// Extracts candidate action/todo sentences from a segment's transcript for quick follow-up.
+    static func extractActionSentences(from raw: String) -> [String] {
+        let cleaned = stripInlineMarkdown(raw)
+        guard !cleaned.isEmpty else { return [] }
+
+        let normalized = cleaned.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: .newlines)
+
+        var candidates: [String] = []
+        let sentenceSplitter = try? NSRegularExpression(pattern: #"[^。！？!?\n]+[。！？!?]?"#)
+
+        for line in lines {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            let nsRange = NSRange(t.startIndex..., in: t)
+            let matches = sentenceSplitter?.matches(in: t, range: nsRange) ?? []
+            for m in matches {
+                guard let r = Range(m.range, in: t) else { continue }
+                let s = String(t[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { candidates.append(s) }
+            }
+        }
+
+        let actionKeywords = [
+            "需要", "记得", "待办", "安排", "确认", "跟进", "联系", "发给",
+            "整理", "同步", "修改", "修复", "上线", "测试", "准备", "补充",
+            "核对", "提交", "推进", "明天", "下周", "尽快", "todo", "action", "follow up"
+        ]
+
+        var results: [String] = []
+        var seen = Set<String>()
+        for sentence in candidates {
+            let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 4, trimmed.count <= 140 else { continue }
+            let lower = trimmed.lowercased()
+            let isExplicitTask = lower.hasPrefix("[ ]") || lower.hasPrefix("- [ ]")
+            let matchesKeyword = actionKeywords.contains { lower.contains($0) }
+            if (isExplicitTask || matchesKeyword) && !seen.contains(trimmed) {
+                seen.insert(trimmed)
+                results.append(trimmed)
+            }
+            if results.count >= 8 { break }
+        }
+        return results
+    }
 }

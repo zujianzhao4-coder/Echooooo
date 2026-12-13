@@ -41,6 +41,7 @@ struct BannerNotice: Equatable {
 final class AppState: ObservableObject {
     @Published var selectedTab: MainTab = .digest
     @Published var selectedDate: String = EchoTheme.todayString()
+    @Published var selectedTaskId: String?
     @Published var livePollingEnabled: Bool = true
 
     @Published var health: HealthResponse?
@@ -180,16 +181,26 @@ final class AppState: ObservableObject {
     func submitClip(url: String, note: String) async -> Bool {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            showBanner("请输入视频或网页链接", isError: true)
+            showBanner("请输入视频、网页链接或分享文案", isError: true)
             return false
         }
+        guard let extracted = ShareTextExtractor.extract(from: trimmed) else {
+            showBanner("未识别到有效链接（请包含 http:// 或 https://）", isError: true)
+            return false
+        }
+        let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalNote = trimmedNote.isEmpty ? extracted.suggestedNote : trimmedNote
+
         isSubmittingClip = true
         defer { isSubmittingClip = false }
 
         do {
-            let res = try await apiClient.submitClip(url: trimmed, note: note, token: localPairingToken)
+            let res = try await apiClient.submitClip(url: extracted.url, note: finalNote, token: localPairingToken)
             if res.ok {
-                showBanner("已加入转录队列：\(trimmed)", isError: false)
+                if let newId = res.taskID, !newId.isEmpty {
+                    selectedTaskId = newId
+                }
+                showBanner("已加入转录队列（\(extracted.platform)）：\(extracted.url)", isError: false)
                 await refreshAll()
                 return true
             } else {
@@ -237,11 +248,19 @@ final class AppState: ObservableObject {
             if let idx = tasks.firstIndex(where: { $0.id == segmentId }) {
                 tasks[idx] = updated
             }
-            let engineLabel = updated.displayASREngine ?? (engine.map { ASREngineCatalog.shortBadgeName($0) } ?? "默认引擎")
-            showBanner("已使用 \(engineLabel) 重新转录", isError: false)
+            let statusLower = updated.status.lowercased()
+            if statusLower == "error" || statusLower == "failed" {
+                let errDetail = updated.cleanedError ?? "请检查链接或网络后重试"
+                showBanner("重新解析未成功：\(errDetail)", isError: true)
+            } else if updated.kind == "clip" {
+                showBanner("已重新解析视频/网页内容", isError: false)
+            } else {
+                let engineLabel = updated.displayASREngine ?? (engine.map { ASREngineCatalog.shortBadgeName($0) } ?? "默认引擎")
+                showBanner("已使用 \(engineLabel) 重新转录", isError: false)
+            }
             await refreshAll()
         } catch {
-            showBanner("重新转录失败：\(error.localizedDescription)", isError: true)
+            showBanner("重新解析失败：\(error.localizedDescription)", isError: true)
         }
     }
 
@@ -254,6 +273,9 @@ final class AppState: ObservableObject {
             audioPlayer.invalidateCache(for: segmentId)
             try await apiClient.deleteSegment(segmentId: segmentId, token: localPairingToken)
             tasks.removeAll { $0.id == segmentId }
+            if selectedTaskId == segmentId {
+                selectedTaskId = nil
+            }
             showBanner("已删除该条记录", isError: false)
             await refreshAll()
         } catch {
