@@ -215,6 +215,8 @@ final class BackendProcessManager: ObservableObject {
         env["PYTHONPATH"] = existingPythonPath.isEmpty ? repoRoot : "\(repoRoot):\(existingPythonPath)"
         env["PYTHONUNBUFFERED"] = "1"
         env["ECHOBEAN_PORT"] = String(port)
+        env["LANG"] = "en_US.UTF-8"
+        env["LC_ALL"] = "en_US.UTF-8"
 
         // Finder-launched GUI apps lack Homebrew, ~/.local/bin (dsh), & miniforge paths; inject them cleanly
         let homeBin = ("~/miniforge3/bin" as NSString).expandingTildeInPath

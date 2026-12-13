@@ -76,9 +76,34 @@ final class EchoBeanAPIClient: Sendable {
         return try await request(path: "/api/highlight", method: "POST", token: token, body: payload)
     }
 
-    func summarize(date: String, token: String = "") async throws -> SummarizeResponse {
-        let payload = SummarizeRequest(date: date)
+    func summarize(date: String, provider: String? = nil, token: String = "") async throws -> SummarizeResponse {
+        let payload = SummarizeRequest(date: date, provider: provider)
         return try await request(path: "/api/summarize", method: "POST", token: token, body: payload, timeout: 120)
+    }
+
+    func testLLMConnection(
+        provider: String? = nil,
+        baseURL: String? = nil,
+        model: String? = nil,
+        apiKey: String? = nil,
+        token: String = ""
+    ) async throws -> LLMTestResponse {
+        let payload = LLMTestRequest(
+            provider: provider,
+            baseURL: baseURL,
+            model: model,
+            apiKey: apiKey
+        )
+        return try await request(path: "/api/llm/test", method: "POST", token: token, body: payload, timeout: 60)
+    }
+
+    func fetchGDriveStatus(token: String = "") async throws -> GDriveStatusResponse {
+        try await request(path: "/api/gdrive/status", method: "GET", token: token, body: Optional<String>.none)
+    }
+
+    func syncGDriveNow(date: String? = nil, mode: String? = nil, token: String = "") async throws -> GDriveSyncResponse {
+        let payload = GDriveSyncRequest(date: date, mode: mode)
+        return try await request(path: "/api/gdrive/sync", method: "POST", token: token, body: payload, timeout: 60)
     }
 
     func exportNotebookLM(date: String, days: Int = 7, token: String = "") async throws -> NotebookLMExportResponse {
