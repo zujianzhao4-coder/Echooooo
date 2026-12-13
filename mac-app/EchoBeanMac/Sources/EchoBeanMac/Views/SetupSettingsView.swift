@@ -9,6 +9,7 @@ struct SetupSettingsView: View {
 
     private let asrEngines = ["auto", "whisper-cli", "mlx-whisper", "faster-whisper"]
     private let llmProviders = ["auto", "dsh", "openai_compat", "offline"]
+    private let presetLLMModels = ["deepseek-chat", "deepseek-v4.1-flash"]
 
     var body: some View {
         ScrollView {
@@ -17,6 +18,7 @@ struct SetupSettingsView: View {
                     .font(.title2.bold())
 
                 iphoneInstallGuideCard
+                deepSeekConfigCard
                 settingsFormCard
                 liveLogDrawerCard
             }
@@ -93,13 +95,167 @@ struct SetupSettingsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
+    // MARK: - DeepSeek AI Summary Config & Connectivity Test
+
+    private var deepSeekConfigCard: some View {
+        EchoCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Label("DeepSeek AI 总结配置与连接测试", systemImage: "sparkles")
+                        .font(.headline)
+                    Spacer()
+                    if draftConfig.llmAPIKey == "***" {
+                        StatusPill(text: "API Key 已保存", color: .green, icon: "key.fill")
+                    } else {
+                        StatusPill(text: "未配置 API Key", color: .secondary, icon: "key")
+                    }
+                }
+
+                Divider()
+
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
+                    GridRow {
+                        Text("总结引擎模式").foregroundStyle(.secondary)
+                        Picker("", selection: $draftConfig.llmProvider) {
+                            ForEach(llmProviders, id: \.self) { p in
+                                Text(providerLabel(p)).tag(p)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 360, alignment: .leading)
+                    }
+
+                    GridRow {
+                        Text("模型名称").foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("deepseek-chat 或 deepseek-v4.1-flash", text: $draftConfig.llmModel)
+                                .textFieldStyle(.roundedBorder)
+
+                            ForEach(presetLLMModels, id: \.self) { preset in
+                                Button(preset) {
+                                    draftConfig.llmModel = preset
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    GridRow {
+                        Text("Base URL").foregroundStyle(.secondary)
+                        TextField("https://api.deepseek.com/v1（dsh 模式可留空）", text: $draftConfig.llmBaseURL)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    GridRow {
+                        Text("DeepSeek API Key").foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            SecureField(
+                                draftConfig.llmAPIKey == "***"
+                                    ? "已保存 API Key（留空保持原 Key 不变，输入可更新）"
+                                    : "输入 DeepSeek / OpenAI 兼容 API Key (sk-...)",
+                                text: $apiKeyInput
+                            )
+                            .textFieldStyle(.roundedBorder)
+
+                            if draftConfig.llmAPIKey == "***" {
+                                StatusPill(text: "已保存", color: .green)
+                            }
+                        }
+                    }
+                }
+                .font(.callout)
+
+                HStack(spacing: 12) {
+                    Button {
+                        Task {
+                            await appState.testLLMConnection(
+                                provider: draftConfig.llmProvider,
+                                baseURL: draftConfig.llmBaseURL,
+                                model: draftConfig.llmModel,
+                                apiKey: apiKeyInput
+                            )
+                        }
+                    } label: {
+                        if appState.isTestingLLM {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("正在测试连接...")
+                            }
+                        } else {
+                            Label("测试 DeepSeek 连接", systemImage: "bolt.horizontal.circle.fill")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(EchoTheme.tealAccent)
+                    .disabled(appState.isTestingLLM)
+
+                    Button {
+                        Task {
+                            await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput)
+                            apiKeyInput = ""
+                        }
+                    } label: {
+                        Label("保存 AI 配置", systemImage: "checkmark.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(appState.isSavingConfig)
+
+                    Spacer()
+                }
+
+                if let testResult = appState.lastLLMTestResult {
+                    llmTestDiagnosticBox(testResult)
+                }
+            }
+        }
+    }
+
+    private func llmTestDiagnosticBox(_ res: LLMTestResponse) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                StatusPill(
+                    text: res.ok ? "连接成功" : "连接失败",
+                    color: res.ok ? .green : .red,
+                    icon: res.ok ? "checkmark.circle.fill" : "xmark.octagon.fill"
+                )
+                StatusPill(
+                    text: "引擎：\(res.llmBackend.isEmpty ? draftConfig.llmProvider : res.llmBackend)",
+                    color: EchoTheme.indigoAccent
+                )
+                if res.latencyMs > 0 {
+                    StatusPill(text: "\(res.latencyMs) ms", color: .secondary, icon: "clock")
+                }
+                Spacer()
+            }
+
+            if !res.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text("响应摘要：\(res.reply)")
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+            }
+
+            if !res.error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text("错误诊断：\(res.error)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background((res.ok ? Color.green : Color.red).opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
     // MARK: - Config Form
 
     private var settingsFormCard: some View {
         EchoCard {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Label("引擎与服务配置 (/api/config)", systemImage: "slider.horizontal.3")
+                    Label("引擎与服务基础配置 (/api/config)", systemImage: "slider.horizontal.3")
                         .font(.headline)
                     Spacer()
                     Button("从服务端重新读取") {
@@ -145,42 +301,6 @@ struct SetupSettingsView: View {
 
                             TextField("模型名称或路径 (如 ggml-small.bin)", text: $draftConfig.asrModel)
                                 .textFieldStyle(.roundedBorder)
-                        }
-                    }
-
-                    GridRow {
-                        Text("LLM 总结提供方").foregroundStyle(.secondary)
-                        HStack(spacing: 12) {
-                            Picker("", selection: $draftConfig.llmProvider) {
-                                ForEach(llmProviders, id: \.self) { p in
-                                    Text(providerLabel(p)).tag(p)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 220)
-
-                            TextField("模型名 (如 deepseek-chat / DeepSeek V4.1 Flash)", text: $draftConfig.llmModel)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                    }
-
-                    GridRow {
-                        Text("LLM Base URL").foregroundStyle(.secondary)
-                        TextField("可选（如 https://api.deepseek.com/v1 或 dsh 默认网关）", text: $draftConfig.llmBaseURL)
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                    GridRow {
-                        Text("LLM API Key").foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            SecureField(
-                                draftConfig.llmAPIKey == "***" ? "已设置（留空保持原 Key 不变）" : "输入 DeepSeek / OpenAI 兼容 API Key",
-                                text: $apiKeyInput
-                            )
-                            .textFieldStyle(.roundedBorder)
-                            if draftConfig.llmAPIKey == "***" {
-                                StatusPill(text: "已配置", color: .green)
-                            }
                         }
                     }
 
@@ -235,10 +355,10 @@ struct SetupSettingsView: View {
 
     private func providerLabel(_ raw: String) -> String {
         switch raw {
-        case "auto": return "auto (自动选择)"
-        case "dsh": return "dsh (DeepSeek V4.1 Flash)"
-        case "openai_compat": return "openai_compat (自定义兼容)"
-        case "offline": return "offline (仅离线结构化)"
+        case "auto": return "auto · dsh → DeepSeek API → 离线"
+        case "dsh": return "dsh · DeepSeek Harness"
+        case "openai_compat": return "openai_compat · DeepSeek API"
+        case "offline": return "offline · 仅离线结构化"
         default: return raw
         }
     }

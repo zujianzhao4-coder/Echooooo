@@ -4,21 +4,44 @@ struct DailyDigestView: View {
     @ObservedObject var appState: AppState
     @State private var selectedDateObj: Date = Date()
 
-    private var llmBadgeText: String {
+    private var llmBadgeInfo: (text: String, color: Color, icon: String) {
         if let info = appState.lastSummarizeInfo {
-            return info.usedLLM ? "DeepSeek V4.1 Flash (\(info.llmBackend))" : "离线结构化总结 (\(info.llmBackend))"
+            let backend = (info.llmBackend ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = backend.lowercased()
+            if !info.usedLLM || normalized.contains("offline") {
+                return ("离线结构化兜底", .orange, "doc.plaintext")
+            }
+            if normalized == "dsh" {
+                return ("DeepSeek · dsh", EchoTheme.indigoAccent, "sparkles")
+            }
+            if normalized == "openai_compat" || normalized == "deepseek" || normalized == "deepseek_api" || normalized == "api" {
+                return ("DeepSeek API", EchoTheme.tealAccent, "sparkles")
+            }
+            if !backend.isEmpty {
+                return ("DeepSeek · \(backend)", EchoTheme.indigoAccent, "sparkles")
+            }
+            return ("DeepSeek AI", EchoTheme.indigoAccent, "sparkles")
         }
         let provider = appState.config.llmProvider
-        if provider == "dsh" { return "DeepSeek V4.1 Flash (dsh)" }
-        if provider == "offline" { return "离线结构化模式" }
-        return "AI 引擎：\(provider)"
+        switch provider {
+        case "dsh":
+            return ("DeepSeek · dsh", EchoTheme.indigoAccent, "sparkles")
+        case "openai_compat":
+            return ("DeepSeek API", EchoTheme.tealAccent, "sparkles")
+        case "offline":
+            return ("离线结构化兜底", .orange, "doc.plaintext")
+        default:
+            return ("DeepSeek · 自动路由", EchoTheme.indigoAccent, "sparkles")
+        }
     }
 
-    private var llmBadgeColor: Color {
-        if let info = appState.lastSummarizeInfo {
-            return info.usedLLM ? EchoTheme.indigoAccent : .orange
+    private var llmFallbackError: String? {
+        guard let err = appState.lastSummarizeInfo?.llmError?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !err.isEmpty else {
+            return nil
         }
-        return appState.config.llmProvider == "offline" ? .orange : EchoTheme.indigoAccent
+        return err
     }
 
     var body: some View {
@@ -26,6 +49,21 @@ struct DailyDigestView: View {
             headerBar
                 .padding(.horizontal, 24)
                 .padding(.vertical, 16)
+
+            if let fallbackErr = llmFallbackError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("已触发引擎降级（当前使用：\(llmBadgeInfo.text)）：\(fallbackErr)")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                    Spacer()
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.10))
+            }
 
             Divider()
 
@@ -59,7 +97,7 @@ struct DailyDigestView: View {
                 Text("今日全文与 AI 知识总结")
                     .font(.title3.bold())
                 HStack(spacing: 10) {
-                    StatusPill(text: llmBadgeText, color: llmBadgeColor, icon: "sparkles")
+                    StatusPill(text: llmBadgeInfo.text, color: llmBadgeInfo.color, icon: llmBadgeInfo.icon)
                     if let d = appState.daily {
                         Text("语音 \(d.stats.audioChunks) 条 · 视频 \(d.stats.clipsCount) 条 · 高光 \(d.stats.highlightsCount) 条")
                             .font(.caption)
