@@ -5,13 +5,15 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from backend.asr import find_binary
-from backend.config import EchoBeanConfig, load_config
+from backend.config import EchoBeanConfig, get_data_dir, load_config
 
 _TODO_KEYWORDS = (
     "记得",
@@ -167,6 +169,7 @@ def offline_structured_summary(
 def _build_llm_prompt(date_str: str, tasks: list[dict[str, Any]], stats: dict[str, Any]) -> str:
     sections: list[str] = [
         f"请为 {date_str} 的 EchoBean（录音豆）记录生成一份结构化中文每日知识总结（Markdown 格式）。",
+        "重要要求：请直接输出最终 Markdown 文本本身，不要尝试写入文件或调用任何工具，也不要附带开场白或解释。",
         f"今日统计：语音切片 {stats.get('audio_chunks', 0)} 条，有效语音 {stats.get('speech_sec', 0)}s，"
         f"节省静音 {stats.get('saved_silence_sec', 0)}s，视频剪藏 {stats.get('clips_count', 0)} 条，高光 {stats.get('highlights_count', 0)} 条。",
         "",
@@ -196,10 +199,34 @@ def _build_llm_prompt(date_str: str, tasks: list[dict[str, Any]], stats: dict[st
     return "\n".join(sections)
 
 
+_DSH_APP_BIN = "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+
+
+def _find_dsh_binary() -> str | None:
+    return find_binary(
+        "dsh",
+        (
+            str(Path.home() / ".local" / "bin" / "dsh"),
+            _DSH_APP_BIN,
+        ),
+    )
+
+
+def _resolve_openai_api_key(cfg: EchoBeanConfig) -> str:
+    return (cfg.llm_api_key or "").strip() or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+
+
+def _format_error(exc: Exception, max_len: int = 220) -> str:
+    msg = str(exc).strip().replace("\n", " ")
+    if not msg:
+        msg = exc.__class__.__name__
+    return msg[:max_len]
+
+
 def _call_openai_compat(prompt: str, cfg: EchoBeanConfig) -> str:
-    api_key = (cfg.llm_api_key or "").strip()
+    api_key = _resolve_openai_api_key(cfg)
     if not api_key:
-        raise ValueError("llm_api_key is empty")
+        raise ValueError("llm_api_key and DEEPSEEK_API_KEY are empty")
     base_url = (cfg.llm_base_url or "https://api.deepseek.com/v1").rstrip("/")
     model = (cfg.llm_model or "deepseek-chat").strip()
     url = f"{base_url}/chat/completions"
@@ -230,16 +257,39 @@ def _call_openai_compat(prompt: str, cfg: EchoBeanConfig) -> str:
     return content + "\n"
 
 
+def _build_dsh_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["LANG"] = "en_US.UTF-8"
+    env["LC_ALL"] = "en_US.UTF-8"
+    extra_bins = ["/opt/homebrew/bin", str(Path.home() / ".local" / "bin")]
+    current_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for b in reversed(extra_bins):
+        if b not in current_parts:
+            current_parts.insert(0, b)
+    env["PATH"] = os.pathsep.join(current_parts)
+    return env
+
+
 def _call_dsh_headless(prompt: str) -> str:
-    dsh_bin = find_binary("dsh", (str(Path.home() / ".local" / "bin" / "dsh"),))
+    dsh_bin = _find_dsh_binary()
     if not dsh_bin:
         raise FileNotFoundError("dsh CLI not found")
     proc = subprocess.run(
-        [dsh_bin, "headless", "--permission-mode", "read-only", prompt],
+        [
+            dsh_bin,
+            "headless",
+            "--permission-mode",
+            "read-only",
+            "--approval-policy",
+            "never",
+            prompt,
+        ],
         stdin=subprocess.DEVNULL,
+        cwd=str(get_data_dir()),
+        env=_build_dsh_env(),
         capture_output=True,
         text=True,
-        timeout=25,
+        timeout=45,
         check=False,
     )
     if proc.returncode != 0:
@@ -268,50 +318,192 @@ def summarize_day(
         return {
             "used_llm": False,
             "llm_backend": "offline-structured",
+            "llm_error": "",
             "summary_markdown": offline_structured_summary(date_str, tasks, stats),
         }
 
     if provider == "openai_compat":
         try:
             md = _call_openai_compat(prompt, cfg)
-            return {"used_llm": True, "llm_backend": f"openai_compat:{cfg.llm_model}", "summary_markdown": md}
-        except Exception:
+            return {
+                "used_llm": True,
+                "llm_backend": f"openai_compat:{cfg.llm_model}",
+                "llm_error": "",
+                "summary_markdown": md,
+            }
+        except Exception as exc:
             return {
                 "used_llm": False,
                 "llm_backend": "offline-structured",
+                "llm_error": f"openai_compat: {_format_error(exc)}",
                 "summary_markdown": offline_structured_summary(date_str, tasks, stats),
             }
 
     if provider == "dsh":
         try:
             md = _call_dsh_headless(prompt)
-            return {"used_llm": True, "llm_backend": "dsh", "summary_markdown": md}
-        except Exception:
+            return {
+                "used_llm": True,
+                "llm_backend": "dsh",
+                "llm_error": "",
+                "summary_markdown": md,
+            }
+        except Exception as exc:
             return {
                 "used_llm": False,
                 "llm_backend": "offline-structured",
+                "llm_error": f"dsh: {_format_error(exc)}",
                 "summary_markdown": offline_structured_summary(date_str, tasks, stats),
             }
 
     # auto mode: openai_compat (if api_key configured) -> dsh (if installed & not disabled) -> offline-structured
-    if (cfg.llm_api_key or "").strip():
+    errors: list[str] = []
+    if _resolve_openai_api_key(cfg):
         try:
             md = _call_openai_compat(prompt, cfg)
-            return {"used_llm": True, "llm_backend": f"openai_compat:{cfg.llm_model}", "summary_markdown": md}
-        except Exception:
-            pass
+            return {
+                "used_llm": True,
+                "llm_backend": f"openai_compat:{cfg.llm_model}",
+                "llm_error": "",
+                "summary_markdown": md,
+            }
+        except Exception as exc:
+            errors.append(f"openai_compat: {_format_error(exc)}")
 
     if os.environ.get("ECHOBEAN_DISABLE_DSH", "") != "1":
-        dsh_bin = find_binary("dsh", (str(Path.home() / ".local" / "bin" / "dsh"),))
+        dsh_bin = _find_dsh_binary()
         if dsh_bin:
             try:
                 md = _call_dsh_headless(prompt)
-                return {"used_llm": True, "llm_backend": "dsh", "summary_markdown": md}
-            except Exception:
-                pass
+                return {
+                    "used_llm": True,
+                    "llm_backend": "dsh",
+                    "llm_error": "",
+                    "summary_markdown": md,
+                }
+            except Exception as exc:
+                errors.append(f"dsh: {_format_error(exc)}")
+        elif not errors:
+            errors.append("dsh: dsh CLI not found")
 
     return {
         "used_llm": False,
         "llm_backend": "offline-structured",
+        "llm_error": "; ".join(errors),
         "summary_markdown": offline_structured_summary(date_str, tasks, stats),
+    }
+
+
+def test_llm_connection(
+    cfg: EchoBeanConfig,
+    provider_override: str | None = None,
+    *,
+    base_url_override: str | None = None,
+    model_override: str | None = None,
+    api_key_override: str | None = None,
+) -> dict[str, Any]:
+    """Test configured or overridden LLM connectivity and measure latency."""
+    effective_api_key = cfg.llm_api_key
+    if api_key_override is not None and api_key_override.strip() and api_key_override.strip() != "***":
+        effective_api_key = api_key_override.strip()
+
+    effective_cfg = replace(
+        cfg,
+        llm_base_url=(base_url_override or "").strip() or cfg.llm_base_url,
+        llm_model=(model_override or "").strip() or cfg.llm_model,
+        llm_api_key=effective_api_key,
+    )
+    provider = (provider_override or effective_cfg.llm_provider or "auto").strip().lower()
+    test_prompt = "请只回复：连接正常"
+    t0 = time.monotonic()
+
+    def _latency() -> int:
+        return max(0, int((time.monotonic() - t0) * 1000))
+
+    if provider == "offline":
+        return {
+            "ok": True,
+            "llm_backend": "offline-structured",
+            "reply": "离线结构化总结模式可用",
+            "latency_ms": _latency(),
+            "error": "",
+        }
+
+    if provider == "openai_compat":
+        backend_name = f"openai_compat:{effective_cfg.llm_model}"
+        try:
+            reply = _call_openai_compat(test_prompt, effective_cfg).strip()
+            return {
+                "ok": True,
+                "llm_backend": backend_name,
+                "reply": reply,
+                "latency_ms": _latency(),
+                "error": "",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "llm_backend": backend_name,
+                "reply": "",
+                "latency_ms": _latency(),
+                "error": _format_error(exc, max_len=300),
+            }
+
+    if provider == "dsh":
+        try:
+            reply = _call_dsh_headless(test_prompt).strip()
+            return {
+                "ok": True,
+                "llm_backend": "dsh",
+                "reply": reply,
+                "latency_ms": _latency(),
+                "error": "",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "llm_backend": "dsh",
+                "reply": "",
+                "latency_ms": _latency(),
+                "error": _format_error(exc, max_len=300),
+            }
+
+    # auto mode
+    errors: list[str] = []
+    if _resolve_openai_api_key(effective_cfg):
+        backend_name = f"openai_compat:{effective_cfg.llm_model}"
+        try:
+            reply = _call_openai_compat(test_prompt, effective_cfg).strip()
+            return {
+                "ok": True,
+                "llm_backend": backend_name,
+                "reply": reply,
+                "latency_ms": _latency(),
+                "error": "",
+            }
+        except Exception as exc:
+            errors.append(f"openai_compat: {_format_error(exc)}")
+
+    if os.environ.get("ECHOBEAN_DISABLE_DSH", "") != "1":
+        if _find_dsh_binary():
+            try:
+                reply = _call_dsh_headless(test_prompt).strip()
+                return {
+                    "ok": True,
+                    "llm_backend": "dsh",
+                    "reply": reply,
+                    "latency_ms": _latency(),
+                    "error": "",
+                }
+            except Exception as exc:
+                errors.append(f"dsh: {_format_error(exc)}")
+        else:
+            errors.append("dsh: dsh CLI not found")
+
+    return {
+        "ok": False,
+        "llm_backend": "offline-structured",
+        "reply": "",
+        "latency_ms": _latency(),
+        "error": "; ".join(errors) if errors else "未配置 API Key 且 dsh 不可用",
     }
