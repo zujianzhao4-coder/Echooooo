@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct SetupSettingsView: View {
@@ -8,27 +9,56 @@ struct SetupSettingsView: View {
     @State private var asrAPIKeyInput: String = ""
     @State private var didSyncDraft = false
 
+    @State private var showASRSettings = false
+    @State private var showLLMSettings = false
+    @State private var showAdvancedLogs = false
+
     private let asrOptions = ASREngineCatalog.options
     private let cloudASRPresets = ASREngineCatalog.cloudPresets
     private let llmProviders = ["auto", "dsh", "openai_compat", "offline"]
     private let presetLLMModels = ["deepseek-chat", "deepseek-v4.1-flash"]
 
+    private var localAddress: String {
+        "http://127.0.0.1:\(appState.processManager.port)"
+    }
+
+    private var lanAddress: String? {
+        appState.health.map { "http://\($0.lanIP):\($0.port)" }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text("iPhone 装机与后端配置")
+                Text("设置与手机装机")
                     .font(.title2.bold())
 
                 iphoneInstallGuideCard
-                asrConfigCard
-                deepSeekConfigCard
-                settingsFormCard
-                liveLogDrawerCard
+                basicFoldersAndSecurityCard
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("高级设置")
+                            .font(.headline)
+                        Text("（语音转文字引擎、AI 大模型配置、服务路径与实时日志）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 4)
+
+                    asrConfigDisclosureCard
+                    deepSeekConfigDisclosureCard
+                    advancedServiceAndLogsCard
+                }
             }
             .padding(24)
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .onAppear { syncDraftFromAppState() }
+        .onAppear {
+            syncDraftFromAppState()
+            if appState.processManager.resolvedRepoPath == nil {
+                showAdvancedLogs = true
+            }
+        }
         .onChange(of: appState.config) { _, newVal in
             if !didSyncDraft {
                 draftConfig = newVal
@@ -37,35 +67,35 @@ struct SetupSettingsView: View {
         }
     }
 
-    // MARK: - iPhone Free Sideload & Shortcuts Guide
+    // MARK: - Basic Card 1: iPhone Free Install & Shortcuts Guide
 
     private var iphoneInstallGuideCard: some View {
         EchoCard {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Label("iPhone 无付费开发者账号装机指南", systemImage: "iphone.gen3")
+                    Label("基础装机与配对指引（无需付费开发者账号）", systemImage: "iphone.gen3")
                         .font(.headline)
                     Spacer()
-                    StatusPill(text: "无需 ¥688 开发者账号", color: .green, icon: "checkmark.seal.fill")
+                    StatusPill(text: "个人 Apple ID 即可免费安装", color: .green, icon: "checkmark.seal.fill")
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
                     guideStep(
                         badge: "方式 A",
-                        title: "Xcode Personal Team 免费真机直装（30 秒）",
-                        detail: "1. 用数据线将 iPhone 连到本机 Mac。\n2. 打开项目中的 ios/EchoBean.xcodeproj，在 Signing & Capabilities 中登录个人 Apple ID（选择 Personal Team）。\n3. 按下 Cmd + R 构建安装；首次在 iPhone「设置 → 通用 → VPN 与设备管理」中信任开发者证书即可运行（每 7 天免费重签）。"
+                        title: "用数据线直接安装到 iPhone（约 30 秒）",
+                        detail: "1. 用数据线将 iPhone 连到这台 Mac。\n2. 用 Xcode 打开项目里的 ios/EchoBean.xcodeproj，在 Signing & Capabilities 登录你的个人 Apple ID（选择 Personal Team）。\n3. 点击运行按钮（Cmd + R）安装到手机；首次打开前在 iPhone「设置 → 通用 → VPN 与设备管理」中点信任即可。"
                     )
 
                     guideStep(
                         badge: "方式 B",
-                        title: "SideStore / AltStore Wi-Fi 7 天自动续签（免插线）",
-                        detail: "1. 首次通过 Mac 上 AltServer / SideStore 将 EchoBean IPA 装入 iPhone。\n2. 在 iPhone 开启 SideStore 配合 StosVPN / WireGuard 隧道。\n3. 只要连上家庭 Wi-Fi，后台会在到期前自动续签，彻底摆脱 7 天插线烦恼。"
+                        title: "Wi-Fi 自动续签免插线（推荐长期使用）",
+                        detail: "1. 首次通过 Mac 上的 SideStore / AltStore 将安装包导入 iPhone。\n2. 之后只要连上家里或办公室 Wi-Fi，到期前会自动续签，不需要再每周插线。"
                     )
 
                     guideStep(
                         badge: "快捷指令",
-                        title: "iOS 快捷指令「存入录音豆」Share Sheet 配置",
-                        detail: "1. 在 iPhone「快捷指令」App 新建指令，开启「在共享表单中显示」，接收类型为「URL」与「文本」。\n2. 添加操作「URL」：echobean://clip?url=[快捷指令输入]（也可直接调用 POST http://<Mac_LAN_IP>:8765/api/clip）。\n3. 添加「打开 URL」或「获取 URL 内容」；之后在 YouTube / B 站 / 小红书点击「分享 → 存入录音豆」即可秒传 Mac 转录。"
+                        title: "在 iPhone「共享」菜单一键收藏视频与文章",
+                        detail: "1. 在 iPhone「快捷指令」App 新建指令，打开「在共享表单中显示」，接收类型为「URL」与「文本」。\n2. 添加「URL」操作：echobean://clip?url=[快捷指令输入]，再添加「打开 URL」。\n3. 以后刷抖音、小红书、B 站或 YouTube 时点击「分享 → 存入录音豆」，就能直接传回这台电脑整理。"
                     )
                 }
             }
@@ -98,138 +128,93 @@ struct SetupSettingsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - ASR Provider Switching (Local Zero-Cost / Low-Cost Cloud API)
+    // MARK: - Basic Card 2: Common Folders & Pairing Security
 
-    private var asrConfigCard: some View {
+    private var basicFoldersAndSecurityCard: some View {
         EchoCard {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Label("语音转录引擎切换（本地 ¥0 / 低价云端 API）", systemImage: "waveform.and.mic")
+                    Label("笔记保存位置与连接安全", systemImage: "folder.badge.gearshape")
                         .font(.headline)
                     Spacer()
-                    StatusPill(
-                        text: draftConfig.asrMode == "cloud" ? "云端零发热模式" : "本地 ¥0 推荐模式",
-                        color: draftConfig.asrMode == "cloud" ? EchoTheme.indigoAccent : EchoTheme.tealAccent,
-                        icon: draftConfig.asrMode == "cloud" ? "cloud.fill" : "cpu.fill"
-                    )
+                    Button("从服务重新读取") {
+                        Task {
+                            await appState.refreshAll(loadConfig: true)
+                            draftConfig = appState.config
+                            apiKeyInput = ""
+                            asrAPIKeyInput = ""
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
 
                 Divider()
 
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
                     GridRow {
-                        Text("运行模式").foregroundStyle(.secondary)
-                        Picker("", selection: $draftConfig.asrMode) {
-                            Text("本地零成本 ¥0（默认 SenseVoiceSmall）").tag("local")
-                            Text("云端低价 API（SiliconFlow / Groq / OpenAI）").tag("cloud")
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .onChange(of: draftConfig.asrMode) { _, mode in
-                            if mode == "cloud" && draftConfig.asrEngine != "cloud" {
-                                draftConfig.asrEngine = "cloud"
-                            } else if mode == "local" && draftConfig.asrEngine == "cloud" {
-                                draftConfig.asrEngine = "auto"
+                        Text("笔记保存目录").foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("~/Documents/Obsidian Vault/EchoBean", text: $draftConfig.obsidianVaultDir)
+                                .textFieldStyle(.roundedBorder)
+                            Button("选择...") {
+                                chooseDirectory(title: "选择笔记保存目录（Obsidian Vault）") { path in
+                                    draftConfig.obsidianVaultDir = path
+                                }
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
                     }
 
-                    if draftConfig.asrMode == "local" {
-                        GridRow {
-                            Text("本地引擎").foregroundStyle(.secondary)
-                            HStack(spacing: 12) {
-                                Picker("", selection: $draftConfig.asrEngine) {
-                                    ForEach(asrOptions.filter { $0.id != "cloud" }) { option in
-                                        Text(option.title).tag(option.id)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(width: 295)
-
-                                TextField("本地模型名/路径 (留空按优先级自动选择)", text: $draftConfig.asrModel)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                        }
-                    } else {
-                        GridRow {
-                            Text("云端预设").foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
-                                Picker("", selection: $draftConfig.asrCloudPreset) {
-                                    ForEach(cloudASRPresets) { preset in
-                                        Text(preset.title).tag(preset.id)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(width: 295)
-                                .onChange(of: draftConfig.asrCloudPreset) { _, newPreset in
-                                    if let matched = cloudASRPresets.first(where: { $0.id == newPreset }), newPreset != "custom" {
-                                        draftConfig.asrCloudBaseURL = matched.baseURL
-                                        draftConfig.asrCloudModel = matched.model
-                                    }
-                                }
-
-                                Spacer()
-                            }
-                        }
-
-                        GridRow {
-                            Text("云端 Base URL").foregroundStyle(.secondary)
-                            TextField("https://api.siliconflow.cn/v1", text: $draftConfig.asrCloudBaseURL)
+                    GridRow {
+                        Text("学习包目录").foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("~/Workspace/echo-bean/data/NotebookLM_Sources", text: $draftConfig.notebooklmDir)
                                 .textFieldStyle(.roundedBorder)
-                        }
-
-                        GridRow {
-                            Text("云端 ASR 模型").foregroundStyle(.secondary)
-                            TextField("FunAudioLLM/SenseVoiceSmall 或 whisper-large-v3-turbo", text: $draftConfig.asrCloudModel)
-                                .textFieldStyle(.roundedBorder)
-                        }
-
-                        GridRow {
-                            Text("云端 ASR Key").foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
-                                SecureField(
-                                    draftConfig.asrCloudAPIKey == "***"
-                                        ? "已保存云端 ASR Key（留空保持不变，输入可更新）"
-                                        : "输入 SiliconFlow / Groq / OpenAI API Key (不硬编码入库)",
-                                    text: $asrAPIKeyInput
-                                )
-                                .textFieldStyle(.roundedBorder)
-
-                                if draftConfig.asrCloudAPIKey == "***" {
-                                    StatusPill(text: "已保存", color: .green, icon: "key.fill")
+                            Button("选择...") {
+                                chooseDirectory(title: "选择学习包导出目录") { path in
+                                    draftConfig.notebooklmDir = path
                                 }
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    GridRow {
+                        Text("配对安全口令").foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("留空表示同 Wi-Fi 下免密直连", text: $draftConfig.pairingToken)
+                                .textFieldStyle(.roundedBorder)
+                            Button("随机生成") {
+                                draftConfig.pairingToken = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    GridRow {
+                        Text("当前连接地址").foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            Text(localAddress)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                            if let lanAddress {
+                                Text("· 局域网 \(lanAddress)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            Spacer()
                         }
                     }
                 }
                 .font(.callout)
 
-                HStack(spacing: 12) {
-                    Button {
-                        Task {
-                            await appState.testASRConnection(
-                                mode: draftConfig.asrMode,
-                                engine: draftConfig.asrMode == "cloud" ? "cloud" : draftConfig.asrEngine,
-                                preset: draftConfig.asrCloudPreset,
-                                baseURL: draftConfig.asrCloudBaseURL,
-                                model: draftConfig.asrCloudModel,
-                                apiKey: asrAPIKeyInput
-                            )
-                        }
-                    } label: {
-                        if appState.isTestingASR {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("正在测试 ASR...")
-                            }
-                        } else {
-                            Label("测试 ASR 引擎", systemImage: "waveform.badge.magnifyingglass")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(EchoTheme.indigoAccent)
-                    .disabled(appState.isTestingASR)
-
+                HStack {
+                    Spacer()
                     Button {
                         Task {
                             await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput, newASRAPIKey: asrAPIKeyInput)
@@ -237,152 +222,311 @@ struct SetupSettingsView: View {
                             asrAPIKeyInput = ""
                         }
                     } label: {
-                        Label("保存 ASR 配置", systemImage: "checkmark.circle")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(appState.isSavingConfig)
-
-                    Spacer()
-                }
-
-                if let asrTest = appState.lastASRTestResult {
-                    HStack(spacing: 10) {
-                        StatusPill(
-                            text: asrTest.ok ? "ASR 就绪" : "不可用",
-                            color: asrTest.ok ? .green : .red,
-                            icon: asrTest.ok ? "checkmark.circle.fill" : "xmark.octagon.fill"
-                        )
-                        Text(asrTest.ok ? asrTest.message : asrTest.error)
-                            .font(.caption)
-                            .foregroundStyle(asrTest.ok ? Color.primary : Color.red)
-                            .textSelection(.enabled)
-                        Spacer()
-                        if asrTest.latencyMs > 0 {
-                            Text("\(asrTest.latencyMs) ms")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
+                        if appState.isSavingConfig {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("保存设置", systemImage: "checkmark.circle.fill")
                         }
                     }
-                    .padding(10)
-                    .background((asrTest.ok ? Color.green : Color.red).opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .buttonStyle(.borderedProminent)
+                    .tint(EchoTheme.indigoAccent)
+                    .disabled(appState.isSavingConfig)
                 }
             }
         }
     }
 
-    // MARK: - DeepSeek AI Summary Config & Connectivity Test
+    // MARK: - Advanced Disclosure 1: ASR Engine Switching
 
-    private var deepSeekConfigCard: some View {
+    private var asrConfigDisclosureCard: some View {
         EchoCard {
-            VStack(alignment: .leading, spacing: 14) {
+            DisclosureGroup(isExpanded: $showASRSettings) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Divider()
+                        .padding(.top, 6)
+
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
+                        GridRow {
+                            Text("运行模式").foregroundStyle(.secondary)
+                            Picker("", selection: $draftConfig.asrMode) {
+                                Text("本地零成本 ¥0（默认 SenseVoiceSmall）").tag("local")
+                                Text("云端低价 API（SiliconFlow / Groq / OpenAI）").tag("cloud")
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .onChange(of: draftConfig.asrMode) { _, mode in
+                                if mode == "cloud" && draftConfig.asrEngine != "cloud" {
+                                    draftConfig.asrEngine = "cloud"
+                                } else if mode == "local" && draftConfig.asrEngine == "cloud" {
+                                    draftConfig.asrEngine = "auto"
+                                }
+                            }
+                        }
+
+                        if draftConfig.asrMode == "local" {
+                            GridRow {
+                                Text("本地引擎").foregroundStyle(.secondary)
+                                HStack(spacing: 12) {
+                                    Picker("", selection: $draftConfig.asrEngine) {
+                                        ForEach(asrOptions.filter { $0.id != "cloud" }) { option in
+                                            Text(option.title).tag(option.id)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 295)
+
+                                    TextField("本地模型名/路径 (留空按优先级自动选择)", text: $draftConfig.asrModel)
+                                        .textFieldStyle(.roundedBorder)
+                                }
+                            }
+                        } else {
+                            GridRow {
+                                Text("云端预设").foregroundStyle(.secondary)
+                                HStack(spacing: 8) {
+                                    Picker("", selection: $draftConfig.asrCloudPreset) {
+                                        ForEach(cloudASRPresets) { preset in
+                                            Text(preset.title).tag(preset.id)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 295)
+                                    .onChange(of: draftConfig.asrCloudPreset) { _, newPreset in
+                                        if let matched = cloudASRPresets.first(where: { $0.id == newPreset }), newPreset != "custom" {
+                                            draftConfig.asrCloudBaseURL = matched.baseURL
+                                            draftConfig.asrCloudModel = matched.model
+                                        }
+                                    }
+
+                                    Spacer()
+                                }
+                            }
+
+                            GridRow {
+                                Text("云端 Base URL").foregroundStyle(.secondary)
+                                TextField("https://api.siliconflow.cn/v1", text: $draftConfig.asrCloudBaseURL)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+
+                            GridRow {
+                                Text("云端 ASR 模型").foregroundStyle(.secondary)
+                                TextField("FunAudioLLM/SenseVoiceSmall 或 whisper-large-v3-turbo", text: $draftConfig.asrCloudModel)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+
+                            GridRow {
+                                Text("云端 ASR Key").foregroundStyle(.secondary)
+                                HStack(spacing: 8) {
+                                    SecureField(
+                                        draftConfig.asrCloudAPIKey == "***"
+                                            ? "已保存云端 ASR Key（留空保持不变，输入可更新）"
+                                            : "输入 SiliconFlow / Groq / OpenAI API Key",
+                                        text: $asrAPIKeyInput
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+
+                                    if draftConfig.asrCloudAPIKey == "***" {
+                                        StatusPill(text: "已保存", color: .green, icon: "key.fill")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .font(.callout)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            Task {
+                                await appState.testASRConnection(
+                                    mode: draftConfig.asrMode,
+                                    engine: draftConfig.asrMode == "cloud" ? "cloud" : draftConfig.asrEngine,
+                                    preset: draftConfig.asrCloudPreset,
+                                    baseURL: draftConfig.asrCloudBaseURL,
+                                    model: draftConfig.asrCloudModel,
+                                    apiKey: asrAPIKeyInput
+                                )
+                            }
+                        } label: {
+                            if appState.isTestingASR {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("正在测试 ASR...")
+                                }
+                            } else {
+                                Label("测试 ASR 引擎", systemImage: "waveform.badge.magnifyingglass")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(EchoTheme.indigoAccent)
+                        .disabled(appState.isTestingASR)
+
+                        Button {
+                            Task {
+                                await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput, newASRAPIKey: asrAPIKeyInput)
+                                apiKeyInput = ""
+                                asrAPIKeyInput = ""
+                            }
+                        } label: {
+                            Label("保存 ASR 配置", systemImage: "checkmark.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(appState.isSavingConfig)
+
+                        Spacer()
+                    }
+
+                    if let asrTest = appState.lastASRTestResult {
+                        HStack(spacing: 10) {
+                            StatusPill(
+                                text: asrTest.ok ? "ASR 就绪" : "不可用",
+                                color: asrTest.ok ? .green : .red,
+                                icon: asrTest.ok ? "checkmark.circle.fill" : "xmark.octagon.fill"
+                            )
+                            Text(asrTest.ok ? asrTest.message : asrTest.error)
+                                .font(.caption)
+                                .foregroundStyle(asrTest.ok ? Color.primary : Color.red)
+                                .textSelection(.enabled)
+                            Spacer()
+                            if asrTest.latencyMs > 0 {
+                                Text("\(asrTest.latencyMs) ms")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(10)
+                        .background((asrTest.ok ? Color.green : Color.red).opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            } label: {
                 HStack {
-                    Label("DeepSeek AI 总结配置与连接测试", systemImage: "sparkles")
+                    Label("ASR 语音引擎切换", systemImage: "waveform.and.mic")
+                        .font(.headline)
+                    Spacer()
+                    StatusPill(
+                        text: draftConfig.asrMode == "cloud" ? "云端模式" : ASREngineCatalog.headerBadgeName(appState.health?.asrEngine ?? draftConfig.asrEngine),
+                        color: draftConfig.asrMode == "cloud" ? EchoTheme.indigoAccent : EchoTheme.tealAccent,
+                        icon: draftConfig.asrMode == "cloud" ? "cloud.fill" : "cpu.fill"
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Advanced Disclosure 2: AI Summary LLM Config
+
+    private var deepSeekConfigDisclosureCard: some View {
+        EchoCard {
+            DisclosureGroup(isExpanded: $showLLMSettings) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Divider()
+                        .padding(.top, 6)
+
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
+                        GridRow {
+                            Text("总结引擎模式").foregroundStyle(.secondary)
+                            Picker("", selection: $draftConfig.llmProvider) {
+                                ForEach(llmProviders, id: \.self) { p in
+                                    Text(providerLabel(p)).tag(p)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 360, alignment: .leading)
+                        }
+
+                        GridRow {
+                            Text("模型名称").foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                TextField("deepseek-chat 或 deepseek-v4.1-flash", text: $draftConfig.llmModel)
+                                    .textFieldStyle(.roundedBorder)
+
+                                ForEach(presetLLMModels, id: \.self) { preset in
+                                    Button(preset) {
+                                        draftConfig.llmModel = preset
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+
+                        GridRow {
+                            Text("Base URL").foregroundStyle(.secondary)
+                            TextField("https://api.deepseek.com/v1（dsh 模式可留空）", text: $draftConfig.llmBaseURL)
+                                .textFieldStyle(.roundedBorder)
+                        }
+
+                        GridRow {
+                            Text("DeepSeek API Key").foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                SecureField(
+                                    draftConfig.llmAPIKey == "***"
+                                        ? "已保存 API Key（留空保持原 Key 不变，输入可更新）"
+                                        : "输入 DeepSeek / OpenAI 兼容 API Key (sk-...)",
+                                    text: $apiKeyInput
+                                )
+                                .textFieldStyle(.roundedBorder)
+
+                                if draftConfig.llmAPIKey == "***" {
+                                    StatusPill(text: "已保存", color: .green)
+                                }
+                            }
+                        }
+                    }
+                    .font(.callout)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            Task {
+                                await appState.testLLMConnection(
+                                    provider: draftConfig.llmProvider,
+                                    baseURL: draftConfig.llmBaseURL,
+                                    model: draftConfig.llmModel,
+                                    apiKey: apiKeyInput
+                                )
+                            }
+                        } label: {
+                            if appState.isTestingLLM {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("正在测试连接...")
+                                }
+                            } else {
+                                Label("测试 DeepSeek 连接", systemImage: "bolt.horizontal.circle.fill")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(EchoTheme.tealAccent)
+                        .disabled(appState.isTestingLLM)
+
+                        Button {
+                            Task {
+                                await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput, newASRAPIKey: asrAPIKeyInput)
+                                apiKeyInput = ""
+                                asrAPIKeyInput = ""
+                            }
+                        } label: {
+                            Label("保存 AI 配置", systemImage: "checkmark.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(appState.isSavingConfig)
+
+                        Spacer()
+                    }
+
+                    if let testResult = appState.lastLLMTestResult {
+                        llmTestDiagnosticBox(testResult)
+                    }
+                }
+            } label: {
+                HStack {
+                    Label("AI 总结大模型配置（DeepSeek / 自定义 API）", systemImage: "sparkles")
                         .font(.headline)
                     Spacer()
                     if draftConfig.llmAPIKey == "***" {
                         StatusPill(text: "API Key 已保存", color: .green, icon: "key.fill")
                     } else {
-                        StatusPill(text: "未配置 API Key", color: .secondary, icon: "key")
+                        StatusPill(text: "使用默认 / 本地整理", color: .secondary, icon: "key")
                     }
-                }
-
-                Divider()
-
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
-                    GridRow {
-                        Text("总结引擎模式").foregroundStyle(.secondary)
-                        Picker("", selection: $draftConfig.llmProvider) {
-                            ForEach(llmProviders, id: \.self) { p in
-                                Text(providerLabel(p)).tag(p)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: 360, alignment: .leading)
-                    }
-
-                    GridRow {
-                        Text("模型名称").foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            TextField("deepseek-chat 或 deepseek-v4.1-flash", text: $draftConfig.llmModel)
-                                .textFieldStyle(.roundedBorder)
-
-                            ForEach(presetLLMModels, id: \.self) { preset in
-                                Button(preset) {
-                                    draftConfig.llmModel = preset
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-
-                    GridRow {
-                        Text("Base URL").foregroundStyle(.secondary)
-                        TextField("https://api.deepseek.com/v1（dsh 模式可留空）", text: $draftConfig.llmBaseURL)
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                    GridRow {
-                        Text("DeepSeek API Key").foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            SecureField(
-                                draftConfig.llmAPIKey == "***"
-                                    ? "已保存 API Key（留空保持原 Key 不变，输入可更新）"
-                                    : "输入 DeepSeek / OpenAI 兼容 API Key (sk-...)",
-                                text: $apiKeyInput
-                            )
-                            .textFieldStyle(.roundedBorder)
-
-                            if draftConfig.llmAPIKey == "***" {
-                                StatusPill(text: "已保存", color: .green)
-                            }
-                        }
-                    }
-                }
-                .font(.callout)
-
-                HStack(spacing: 12) {
-                    Button {
-                        Task {
-                            await appState.testLLMConnection(
-                                provider: draftConfig.llmProvider,
-                                baseURL: draftConfig.llmBaseURL,
-                                model: draftConfig.llmModel,
-                                apiKey: apiKeyInput
-                            )
-                        }
-                    } label: {
-                        if appState.isTestingLLM {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("正在测试连接...")
-                            }
-                        } else {
-                            Label("测试 DeepSeek 连接", systemImage: "bolt.horizontal.circle.fill")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(EchoTheme.tealAccent)
-                    .disabled(appState.isTestingLLM)
-
-                    Button {
-                        Task {
-                            await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput, newASRAPIKey: asrAPIKeyInput)
-                            apiKeyInput = ""
-                            asrAPIKeyInput = ""
-                        }
-                    } label: {
-                        Label("保存 AI 配置", systemImage: "checkmark.circle")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(appState.isSavingConfig)
-
-                    Spacer()
-                }
-
-                if let testResult = appState.lastLLMTestResult {
-                    llmTestDiagnosticBox(testResult)
                 }
             }
         }
@@ -426,95 +570,125 @@ struct SetupSettingsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - Config Form
+    // MARK: - Advanced Disclosure 3: Service Paths & Live Logs
 
-    private var settingsFormCard: some View {
+    private var advancedServiceAndLogsCard: some View {
         EchoCard {
-            VStack(alignment: .leading, spacing: 14) {
+            DisclosureGroup(isExpanded: $showAdvancedLogs) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Divider()
+                        .padding(.top, 6)
+
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                        GridRow {
+                            Text("后端仓库目录").foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Text(appState.processManager.resolvedRepoPath ?? "未检测到 backend/")
+                                    .font(.caption.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button("选择目录...") {
+                                    appState.processManager.chooseRepoFolderViaPanel()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        GridRow {
+                            Text("服务运行状态").foregroundStyle(.secondary)
+                            HStack(spacing: 10) {
+                                Text("\(appState.processManager.runState.detailLabel) · \(localAddress)")
+                                    .font(.caption.monospaced())
+                                Spacer()
+                                Button("重启服务") {
+                                    Task { await appState.processManager.restartBackend() }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .font(.callout)
+
+                    Divider()
+
+                    HStack {
+                        Label("后端实时运行日志 (\(appState.processManager.logs.count))", systemImage: "terminal.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button("复制全部") {
+                            let text = appState.processManager.logs
+                                .map { "[\($0.timestamp)] [\($0.stream)] \($0.message)" }
+                                .joined(separator: "\n")
+                            appState.copyToClipboard(text, label: "后端日志")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("清空") {
+                            appState.processManager.clearLogs()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 3) {
+                                if appState.processManager.logs.isEmpty {
+                                    Text("暂无日志输出。当由应用启动后端时，stdout/stderr 将实时显示于此。")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .padding(8)
+                                } else {
+                                    ForEach(appState.processManager.logs) { entry in
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Text(entry.timestamp)
+                                                .foregroundStyle(.secondary)
+                                            Text(entry.stream)
+                                                .foregroundStyle(streamColor(entry.stream))
+                                                .frame(width: 34, alignment: .leading)
+                                            Text(entry.message)
+                                                .textSelection(.enabled)
+                                        }
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .id(entry.id)
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(height: 210)
+                        .background(Color.black.opacity(0.84))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .onChange(of: appState.processManager.logs.last?.id) { _, lastId in
+                            if let lastId {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    proxy.scrollTo(lastId, anchor: .bottom)
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
                 HStack {
-                    Label("引擎与服务基础配置 (/api/config)", systemImage: "slider.horizontal.3")
+                    Label("高级服务路径与实时日志", systemImage: "terminal.fill")
                         .font(.headline)
                     Spacer()
-                    Button("从服务端重新读取") {
-                        Task {
-                            await appState.refreshAll(loadConfig: true)
-                            draftConfig = appState.config
-                            apiKeyInput = ""
-                            asrAPIKeyInput = ""
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                Divider()
-
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
-                    GridRow {
-                        Text("仓库根目录").foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            Text(appState.processManager.resolvedRepoPath ?? "未检测到 backend/")
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Button("选择目录...") {
-                                appState.processManager.chooseRepoFolderViaPanel()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-
-                    GridRow {
-                        Text("配对 Token").foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            TextField("留空表示局域网免密直连", text: $draftConfig.pairingToken)
-                                .textFieldStyle(.roundedBorder)
-                            Button("随机生成") {
-                                draftConfig.pairingToken = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-
-                    GridRow {
-                        Text("Obsidian 目录").foregroundStyle(.secondary)
-                        TextField("~/Documents/Obsidian Vault/EchoBean", text: $draftConfig.obsidianVaultDir)
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                    GridRow {
-                        Text("NotebookLM 目录").foregroundStyle(.secondary)
-                        TextField("~/Workspace/echo-bean/data/NotebookLM_Sources", text: $draftConfig.notebooklmDir)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                }
-                .font(.callout)
-
-                HStack {
-                    Spacer()
-                    Button {
-                        Task {
-                            await appState.saveConfig(draftConfig, newAPIKey: apiKeyInput, newASRAPIKey: asrAPIKeyInput)
-                            apiKeyInput = ""
-                            asrAPIKeyInput = ""
-                        }
-                    } label: {
-                        if appState.isSavingConfig {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("保存配置到后端", systemImage: "checkmark.circle.fill")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(EchoTheme.indigoAccent)
-                    .disabled(appState.isSavingConfig)
+                    StatusPill(
+                        text: appState.processManager.resolvedRepoPath == nil ? "需选择程序目录" : appState.processManager.runState.detailLabel,
+                        color: appState.processManager.resolvedRepoPath == nil ? .red : (appState.processManager.runState.isRunning ? .green : .orange)
+                    )
                 }
             }
         }
     }
+
+    // MARK: - Helpers
 
     private func providerLabel(_ raw: String) -> String {
         switch raw {
@@ -531,71 +705,14 @@ struct SetupSettingsView: View {
         didSyncDraft = true
     }
 
-    // MARK: - Live Backend Log Drawer
-
-    private var liveLogDrawerCard: some View {
-        EchoCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("后端实时运行日志 (\(appState.processManager.logs.count))", systemImage: "terminal.fill")
-                        .font(.headline)
-                    Spacer()
-                    Button("复制全部") {
-                        let text = appState.processManager.logs
-                            .map { "[\($0.timestamp)] [\($0.stream)] \($0.message)" }
-                            .joined(separator: "\n")
-                        appState.copyToClipboard(text, label: "后端日志")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button("清空") {
-                        appState.processManager.clearLogs()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 3) {
-                            if appState.processManager.logs.isEmpty {
-                                Text("暂无日志输出。当由应用启动后端时，stdout/stderr 将实时显示于此。")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .padding(8)
-                            } else {
-                                ForEach(appState.processManager.logs) { entry in
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Text(entry.timestamp)
-                                            .foregroundStyle(.secondary)
-                                        Text(entry.stream)
-                                            .foregroundStyle(streamColor(entry.stream))
-                                            .frame(width: 34, alignment: .leading)
-                                        Text(entry.message)
-                                            .textSelection(.enabled)
-                                    }
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .id(entry.id)
-                                }
-                            }
-                        }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(height: 210)
-                    .background(Color.black.opacity(0.84))
-                    .foregroundStyle(Color.white.opacity(0.92))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .onChange(of: appState.processManager.logs.last?.id) { _, lastId in
-                        if let lastId {
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                proxy.scrollTo(lastId, anchor: .bottom)
-                            }
-                        }
-                    }
-                }
-            }
+    private func chooseDirectory(title: String, onSelect: @escaping (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            onSelect(url.path)
         }
     }
 

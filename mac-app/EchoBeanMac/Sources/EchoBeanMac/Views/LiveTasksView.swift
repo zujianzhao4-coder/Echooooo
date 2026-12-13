@@ -2,9 +2,9 @@ import SwiftUI
 
 enum TaskFilter: String, CaseIterable, Identifiable {
     case all = "全部"
-    case audio = "语音切片"
-    case clip = "视频收录"
-    case highlight = "高光标记"
+    case audio = "录音"
+    case clip = "视频与文章"
+    case highlight = "高光"
 
     var id: String { rawValue }
 }
@@ -83,11 +83,11 @@ struct LiveTasksView: View {
         EchoCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label("提交视频 / 网页链接到录音豆", systemImage: "link.badge.plus")
+                    Label("快速收藏网页或视频", systemImage: "link.badge.plus")
                         .font(.headline)
                     Spacer()
                     HStack(spacing: 8) {
-                        TextField("快速高光备注（可选）", text: $highlightNote)
+                        TextField("高光备注（可选）", text: $highlightNote)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 170)
                         Button {
@@ -120,7 +120,7 @@ struct LiveTasksView: View {
                                 .controlSize(.small)
                                 .frame(width: 72)
                         } else {
-                            Label("立即收录", systemImage: "paperplane.fill")
+                            Label("立即收藏", systemImage: "paperplane.fill")
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -178,7 +178,7 @@ struct LiveTasksView: View {
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
 
-            Toggle("实时轮询 (3s)", isOn: $appState.livePollingEnabled)
+            Toggle("自动刷新", isOn: $appState.livePollingEnabled)
                 .toggleStyle(.switch)
                 .controlSize(.small)
 
@@ -198,10 +198,10 @@ struct LiveTasksView: View {
             Image(systemName: "waveform.and.magnifyingglass")
                 .font(.system(size: 44))
                 .foregroundStyle(.tertiary)
-            Text("暂无符合条件的任务记录")
+            Text("还没有记录")
                 .font(.headline)
                 .foregroundStyle(.secondary)
-            Text("从 iPhone 录音或直接在上方提交视频链接后，实时处理进度与转录结果将在此展示。")
+            Text("用手机录音豆录一段话，或在上方粘贴视频与文章链接，转写和整理结果会实时显示在这里。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
