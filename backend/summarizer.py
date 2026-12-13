@@ -97,8 +97,8 @@ def offline_structured_summary(
 
     lines: list[str] = [f"## {date_str} 录音豆每日总结", ""]
     lines.append(
-        f"- **今日统计**：语音切片 {stats.get('audio_chunks', 0)} 条（有效语音 {stats.get('speech_sec', 0)}s，"
-        f"VAD 节省静音 {stats.get('saved_silence_sec', 0)}s）｜视频剪藏 {stats.get('clips_count', 0)} 条｜"
+        f"- **今日统计**：录音 {stats.get('audio_chunks', 0)} 段（有效语音 {stats.get('speech_sec', 0)}s，"
+        f"省电跳过静音 {stats.get('saved_silence_sec', 0)}s）｜视频剪藏 {stats.get('clips_count', 0)} 条｜"
         f"高光标记 {stats.get('highlights_count', 0)} 条"
     )
     lines.append("")
@@ -221,7 +221,7 @@ def parse_summary_structured(
             overview = "暂无语音或剪藏记录。"
         else:
             overview = (
-                f"语音切片 {audio_chunks} 条（有效语音 {speech_sec}s，VAD 节省静音 {saved_silence}s），"
+                f"录音 {audio_chunks} 段（有效语音 {speech_sec}s，省电跳过静音 {saved_silence}s），"
                 f"视频剪藏 {clips_count} 条，高光标记 {highlights_count} 条。"
             )
 
@@ -358,7 +358,7 @@ def _build_llm_prompt(date_str: str, tasks: list[dict[str, Any]], stats: dict[st
     sections: list[str] = [
         f"请为 {date_str} 的 EchoBean（录音豆）记录生成一份结构化中文每日知识总结（Markdown 格式）。",
         "重要要求：请直接输出最终 Markdown 文本本身，不要尝试写入文件或调用任何工具，也不要附带开场白或解释。",
-        f"今日统计：语音切片 {stats.get('audio_chunks', 0)} 条，有效语音 {stats.get('speech_sec', 0)}s，"
+        f"今日统计：录音 {stats.get('audio_chunks', 0)} 段，有效语音 {stats.get('speech_sec', 0)}s，"
         f"节省静音 {stats.get('saved_silence_sec', 0)}s，视频剪藏 {stats.get('clips_count', 0)} 条，高光 {stats.get('highlights_count', 0)} 条。",
         "",
         "请严格包含以下 4 个小节标题（使用 ###）：",

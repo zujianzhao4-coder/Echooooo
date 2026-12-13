@@ -1230,7 +1230,7 @@ struct WorkbenchView: View {
             Button {
                 copyFeishuReport()
             } label: {
-                Label("复制发飞书", systemImage: "text.badge.checkmark")
+                Label("发飞书", systemImage: "text.badge.checkmark")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -1243,13 +1243,13 @@ struct WorkbenchView: View {
                     appState.copyToClipboard(md, label: "全文笔记")
                 }
             } label: {
-                Label("复制全文笔记", systemImage: "doc.on.doc")
+                Label("复制全文", systemImage: "doc.on.doc")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(rawMarkdownForCopy.isEmpty)
 
-            Spacer()
+            Spacer(minLength: 4)
 
             let obsidianTarget = appState.daily?.obsidianDailyPath ?? appState.health?.obsidianDir ?? appState.config.obsidianVaultDir
             Button {
