@@ -1,0 +1,122 @@
+import AppKit
+import SwiftUI
+
+struct MenuBarPopoverView: View {
+    @ObservedObject var appState: AppState
+    @Environment(\.openWindow) private var openWindow
+
+    private var stats: DailyStats {
+        appState.daily?.stats ?? .empty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(EchoTheme.heroGradient)
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "waveform")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("EchoBean 录音豆")
+                        .font(.headline)
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(appState.processManager.runState.isRunning ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(appState.processManager.runState.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+            }
+
+            Divider()
+
+            HStack(spacing: 12) {
+                miniStat("语音", "\(stats.audioChunks)")
+                miniStat("省静音", EchoTheme.formatSeconds(stats.savedSilenceSec))
+                miniStat("视频", "\(stats.clipsCount)")
+                miniStat("高光", "\(stats.highlightsCount)")
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity)
+            .background(Color.primary.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            VStack(spacing: 6) {
+                menuButton("打开主面板", icon: "macwindow") {
+                    openMainWindow()
+                }
+                menuButton(
+                    appState.isSummarizing ? "正在总结今日..." : "立即总结今日",
+                    icon: "sparkles",
+                    disabled: appState.isSummarizing
+                ) {
+                    Task { await appState.summarizeToday() }
+                }
+                menuButton("打开 NotebookLM 目录", icon: "folder") {
+                    let dir = appState.health?.notebooklmDir ?? appState.config.notebooklmDir
+                    appState.openInFinder(dir)
+                }
+                menuButton("重启服务", icon: "arrow.triangle.2.circlepath") {
+                    Task { await appState.processManager.restartBackend() }
+                }
+            }
+
+            Divider()
+
+            menuButton("退出 录音豆", icon: "power", role: .destructive) {
+                appState.shutdown()
+                NSApplication.shared.terminate(nil)
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+
+    private func miniStat(_ label: String, _ value: String) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.caption.bold().monospacedDigit())
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func menuButton(
+        _ title: String,
+        icon: String,
+        role: ButtonRole? = nil,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(role: role, action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .frame(width: 16)
+                Text(title)
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .background(Color.primary.opacity(0.03))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func openMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow(id: "main")
+    }
+}
