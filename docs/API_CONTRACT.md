@@ -139,16 +139,57 @@ Response (`200`):
 ```
 
 ### `POST /api/summarize` (`application/json`)
-Request: `{"date": "YYYY-MM-DD"}`
+Request: `{"date": "YYYY-MM-DD", "provider": "auto|dsh|openai_compat|offline"}` (provider optional)
 Response (`200`):
 ```json
 {
   "ok": true,
-  "date": "2026-12-12",
-  "used_llm": false,
-  "llm_backend": "offline-structured",
+  "date": "2026-12-13",
+  "used_llm": true,
+  "llm_backend": "dsh",
+  "llm_error": "",
   "summary_markdown": "...",
   "written_paths": ["..."]
+}
+```
+
+### `POST /api/llm/test` (`application/json`)
+Request (all fields optional; falls back to saved config):
+`{"provider": "auto|dsh|openai_compat|offline", "base_url": "...", "model": "...", "api_key": "..."}`
+Response (`200`):
+```json
+{
+  "ok": true,
+  "llm_backend": "dsh",
+  "reply": "连接正常",
+  "latency_ms": 2840,
+  "error": ""
+}
+```
+
+### `GET /api/gdrive/status`
+Response (`200`):
+```json
+{
+  "desktop_available": true,
+  "desktop_dirs": ["/Users/.../Library/CloudStorage/GoogleDrive-.../我的云端硬盘"],
+  "rclone_available": true,
+  "rclone_remotes": ["gdrive-main:"],
+  "active_mode": "both",
+  "remote_folder": "EchoBean",
+  "setup_hint": ""
+}
+```
+
+### `POST /api/gdrive/sync` (`application/json`)
+Request: `{"date": "YYYY-MM-DD", "mode": "auto|desktop|rclone"}` (optional)
+Response (`200`):
+```json
+{
+  "ok": true,
+  "mode": "desktop+rclone",
+  "synced_files": ["..."],
+  "errors": []
 }
 ```
 
@@ -166,8 +207,13 @@ Response (`200`):
 ### `GET /api/config` & `POST /api/config`
 Fields:
 - `obsidian_vault_dir` (default `$HOME/Documents/Obsidian Vault/EchoBean`)
-- `sync_dirs` (list of strings, e.g. detected `~/Library/CloudStorage/GoogleDrive-*` or custom folders)
-- `notebooklm_dir` (default `$HOME/Documents/Obsidian Vault/EchoBean/NotebookLM_Sources` or `data/NotebookLM_Sources`? Note: better inside `EchoBean/NotebookLM_Sources` OR `~/Workspace/echo-bean/data/NotebookLM_Sources`—let's default to `~/Documents/EchoBean/NotebookLM_Sources` or `$HOME/Workspace/echo-bean/data/NotebookLM_Sources` AND mirror to sync_dirs; note Obsidian rule: `严禁向 Obsidian 写入 >100KB 文件`, Markdown text is tiny (<20KB), safe!)
+- `sync_dirs` (list of strings, e.g. detected writable `GoogleDrive-*/我的云端硬盘` or custom folders)
+- `notebooklm_dir` (default `$HOME/Documents/EchoBean/NotebookLM_Sources`)
+- `gdrive_enabled` (bool, default `true`)
+- `gdrive_mode` (`auto` | `desktop` | `rclone` | `disabled`)
+- `gdrive_desktop_dir` (string, auto-detected or custom writable Drive folder)
+- `gdrive_rclone_remote` (string, e.g. `"gdrive-main:"`)
+- `gdrive_remote_folder` (string, default `"EchoBean"`)
 - `asr_engine` (`auto` | `whisper-cli` | `mlx-whisper` | `faster-whisper`)
 - `asr_model` (path or model name)
 - `llm_provider` (`auto` | `dsh` | `openai_compat` | `offline`)
