@@ -61,9 +61,32 @@ final class AudioPlaybackController: NSObject, ObservableObject {
         activeSource == .remoteSegment(segmentId)
     }
 
+    func isActive(_ source: ActiveSource) -> Bool {
+        activeSource == source
+    }
+
+    func isPlaying(_ source: ActiveSource) -> Bool {
+        activeSource == source && isPlaying
+    }
+
+    func isLoading(_ source: ActiveSource) -> Bool {
+        activeSource == source && isLoading
+    }
+
     func progress(for source: ActiveSource) -> Double {
         guard activeSource == source, duration > 0 else { return 0 }
         return min(1.0, max(0.0, currentTime / duration))
+    }
+
+    func seek(to targetTime: TimeInterval) {
+        guard let player = audioPlayer else { return }
+        let clamped = min(max(0, targetTime), max(0, player.duration))
+        player.currentTime = clamped
+        currentTime = clamped
+    }
+
+    func skip(by delta: TimeInterval) {
+        seek(to: currentTime + delta)
     }
 
     // MARK: - Playback Controls
@@ -77,7 +100,7 @@ final class AudioPlaybackController: NSObject, ObservableObject {
 
         let fileURL = chunk.fileURL(in: audioDirectory)
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            errorMessage = "本地音频文件已上传并清理"
+            errorMessage = "这条录音已同步到电脑并清理本地缓存"
             return
         }
 
@@ -162,7 +185,7 @@ final class AudioPlaybackController: NSObject, ObservableObject {
                 startProgressTimer()
             } else {
                 isPlaying = false
-                errorMessage = "无法播放该音频切片"
+                errorMessage = "无法播放这段录音"
             }
         } catch {
             audioPlayer = nil

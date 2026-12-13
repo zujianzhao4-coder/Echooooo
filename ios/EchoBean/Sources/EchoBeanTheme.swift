@@ -6,7 +6,8 @@ enum EchoBeanTheme {
     static let teal = Color(red: 0.05, green: 0.58, blue: 0.50)
     static let tealBright = Color(red: 0.08, green: 0.72, blue: 0.63)
     static let amber = Color(red: 0.94, green: 0.58, blue: 0.04)
-    static let coral = Color(red: 0.92, green: 0.25, blue: 0.23)
+    static let coral = Color(red: 0.91, green: 0.24, blue: 0.22)
+    static let recordRed = Color(red: 0.92, green: 0.23, blue: 0.21)
 
     static let canvasBackground = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -58,9 +59,23 @@ enum EchoBeanTheme {
             return "\(hours)小时\(minutes)分"
         }
         if minutes > 0 {
-            return "\(minutes)分\(secs)秒"
+            return secs > 0 ? "\(minutes)分\(secs)秒" : "\(minutes)分"
         }
         return "\(secs)秒"
+    }
+
+    static func formatBlankDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return minutes > 0 ? "\(hours) 小时 \(minutes) 分" : "\(hours) 小时"
+        }
+        if minutes > 0 {
+            return "\(minutes) 分"
+        }
+        return "\(secs) 秒"
     }
 
     static func formatLocalHHMM(_ date: Date) -> String {
@@ -79,10 +94,24 @@ enum EchoBeanTheme {
         return formatter.string(from: date)
     }
 
+    static func parseISODate(_ raw: String?) -> Date? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: raw) {
+            return date
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: raw)
+    }
+
     static func asrDisplayName(_ engine: String?) -> String {
         guard let engine = engine?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !engine.isEmpty else {
-            return "ASR"
+            return "本地识别"
         }
         switch engine {
         case "sensevoice":
@@ -115,6 +144,70 @@ enum EchoBeanTheme {
         case "bilibili": return "tv.fill"
         case "xiaohongshu": return "bookmark.fill"
         default: return "link"
+        }
+    }
+
+    static func remoteLocalTime(_ item: RemoteSegmentItem) -> String {
+        if let hhmm = item.localHHMM, !hhmm.isEmpty {
+            return hhmm
+        }
+        if let date = parseISODate(item.createdAt) {
+            return formatLocalHHMM(date)
+        }
+        return "--:--"
+    }
+
+    static func humanTitle(for item: RemoteSegmentItem) -> String {
+        let timeText = remoteLocalTime(item)
+        let rawTitle = (item.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch item.kind.lowercased() {
+        case "clip":
+            if !rawTitle.isEmpty && !rawTitle.contains("切片") {
+                return rawTitle
+            }
+            let platformName = sourceDisplayName(item.platform ?? "web")
+            return "\(platformName)收藏 · \(timeText)"
+
+        case "highlight":
+            let note = (item.highlightNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !note.isEmpty {
+                return note
+            }
+            return "重点标记 · \(timeText)"
+
+        default:
+            if !rawTitle.isEmpty && !rawTitle.contains("切片") {
+                return rawTitle
+            }
+            if item.isHighlight == true {
+                return "重点录音 · \(timeText)"
+            }
+            return "录音 · \(timeText)"
+        }
+    }
+
+    static func plainRemoteStatus(_ status: String) -> (label: String, color: Color) {
+        switch status.lowercased() {
+        case "done":
+            return ("已转文字", .green)
+        case "processing", "queued":
+            return ("转写中", teal)
+        case "error", "failed":
+            return ("需重试", coral)
+        default:
+            return ("待同步", amber)
+        }
+    }
+
+    static func plainLocalStatus(_ status: SyncItemStatus) -> (label: String, color: Color) {
+        switch status {
+        case .pending, .uploading:
+            return ("待同步", amber)
+        case .uploaded:
+            return ("已转文字", .green)
+        case .failed:
+            return ("需重试", coral)
         }
     }
 }
