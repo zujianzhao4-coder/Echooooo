@@ -119,6 +119,85 @@ final class EchoBeanAPIClient: Sendable {
         try await request(path: "/api/config", method: "POST", token: token, body: config)
     }
 
+    // MARK: - Segment Audio, Retranscribe & Delete
+
+    func segmentAudioURL(segmentId: String) -> URL? {
+        let cleanId = segmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return nil }
+        return baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("segments")
+            .appendingPathComponent(cleanId)
+            .appendingPathComponent("audio")
+    }
+
+    func fetchSegmentAudioData(segmentId: String, audioPath: String? = nil, token: String = "") async throws -> Data {
+        let targetURL: URL
+        if let audioPath = audioPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !audioPath.isEmpty,
+           let resolved = URL(string: audioPath, relativeTo: baseURL)?.absoluteURL {
+            targetURL = resolved
+        } else if let url = segmentAudioURL(segmentId: segmentId) {
+            targetURL = url
+        } else {
+            throw APIError.invalidURL
+        }
+
+        var req = URLRequest(url: targetURL, timeoutInterval: 30)
+        req.httpMethod = "GET"
+        if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            req.setValue(token, forHTTPHeaderField: "X-EchoBean-Token")
+        }
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            throw APIError.networkError(error)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.httpError(statusCode: -1, message: "非 HTTP 响应")
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            throw APIError.httpError(statusCode: http.statusCode, message: text)
+        }
+
+        return data
+    }
+
+    func retranscribeSegment(segmentId: String, engine: String? = nil, token: String = "") async throws -> TaskItem {
+        let cleanId = segmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { throw APIError.invalidURL }
+        let url = baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("segments")
+            .appendingPathComponent(cleanId)
+            .appendingPathComponent("retranscribe")
+        let payload = RetranscribeRequest(engine: engine)
+        let bodyData = try JSONEncoder().encode(payload)
+        let res: RetranscribeResponse = try await perform(url: url, method: "POST", token: token, bodyData: bodyData, timeout: 120)
+        guard res.ok, let task = res.task else {
+            throw APIError.httpError(statusCode: 500, message: "重新转录未返回有效任务数据")
+        }
+        return task
+    }
+
+    func deleteSegment(segmentId: String, token: String = "") async throws {
+        let cleanId = segmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { throw APIError.invalidURL }
+        let url = baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("segments")
+            .appendingPathComponent(cleanId)
+        let res: DeleteSegmentResponse = try await perform(url: url, method: "DELETE", token: token, bodyData: nil, timeout: 30)
+        if !res.ok {
+            throw APIError.httpError(statusCode: 500, message: "删除记录失败")
+        }
+    }
+
     // MARK: - Helpers
 
     private func request<Body: Encodable, Response: Decodable>(

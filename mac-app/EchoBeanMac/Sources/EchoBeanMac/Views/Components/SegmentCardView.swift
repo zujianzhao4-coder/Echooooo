@@ -1,0 +1,365 @@
+import SwiftUI
+
+struct SegmentCardView: View {
+    let task: TaskItem
+    @ObservedObject var audioPlayer: AudioPlayerManager
+    let isRetranscribing: Bool
+    let isDeleting: Bool
+    var showDoneStatusPill: Bool = false
+    let onTogglePlay: () -> Void
+    let onSeek: (TimeInterval) -> Void
+    let onRetranscribe: (String?) -> Void
+    let onDelete: () -> Void
+    let onOpenURL: (String) -> Void
+    let onCopyText: (String, String) -> Void
+
+    @State private var showDeleteConfirm = false
+    @State private var isExpanded = false
+    @State private var isHovered = false
+
+    private var isDone: Bool {
+        let s = task.status.lowercased()
+        return s == "done" || s == "completed"
+    }
+
+    private var statusColor: Color {
+        switch task.status.lowercased() {
+        case "done", "completed": return .green
+        case "processing", "running": return .blue
+        case "queued", "pending": return .orange
+        case "error", "failed": return .red
+        default: return .secondary
+        }
+    }
+
+    private var statusLabel: String {
+        switch task.status.lowercased() {
+        case "done", "completed": return "已完成"
+        case "processing", "running": return "转录中"
+        case "queued", "pending": return "排队中"
+        case "error", "failed": return "失败"
+        default: return task.status
+        }
+    }
+
+    private var platformColor: Color {
+        switch task.displayPlatform {
+        case "YouTube": return .red
+        case "Bilibili": return Color(red: 0.98, green: 0.45, blue: 0.60)
+        case "小红书": return Color(red: 0.95, green: 0.22, blue: 0.30)
+        case "抖音": return .purple
+        case "X": return .primary
+        default: return task.kind == "clip" ? .purple : EchoTheme.tealAccent
+        }
+    }
+
+    private var cleanTranscript: String {
+        SummaryMarkdownParser.stripInlineMarkdown(task.transcript ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            topMetadataRow
+
+            if let note = task.highlightNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                HStack(spacing: 7) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(EchoTheme.amberHighlight)
+                        .frame(width: 3, height: 16)
+                    Image(systemName: "star.fill")
+                        .font(.caption2)
+                        .foregroundStyle(EchoTheme.amberHighlight)
+                    Text(SummaryMarkdownParser.stripInlineMarkdown(note))
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(EchoTheme.amberHighlight.opacity(0.09))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if task.hasAudio {
+                InlineAudioPlayerBar(
+                    task: task,
+                    audioPlayer: audioPlayer,
+                    onTogglePlay: onTogglePlay,
+                    onSeek: onSeek
+                )
+            }
+
+            if task.kind == "clip" {
+                clipHeaderBlock
+            }
+
+            transcriptBlock
+
+            if let err = task.error?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                    Text(err)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                }
+                .foregroundStyle(.red)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    task.isHighlight
+                        ? EchoTheme.amberHighlight.opacity(0.35)
+                        : (isHovered ? EchoTheme.indigoAccent.opacity(0.24) : Color.primary.opacity(0.07)),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: .black.opacity(isHovered ? 0.06 : 0.025), radius: isHovered ? 8 : 3, y: 2)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isHovered = hovering
+            }
+        }
+        .confirmationDialog(
+            "确认删除这条记录？",
+            isPresented: $showDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("确认删除", role: .destructive) {
+                onDelete()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将同时移除本地音频缓存并同步刷新今日知识库笔记，此操作不可撤销。")
+        }
+    }
+
+    private var topMetadataRow: some View {
+        HStack(spacing: 7) {
+            // Local time badge
+            Text(task.displayLocalTime)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(EchoTheme.indigoAccent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(EchoTheme.indigoAccent.opacity(0.11))
+                .clipShape(Capsule(style: .continuous))
+
+            // Kind / Platform pill
+            HStack(spacing: 4) {
+                Image(systemName: task.kind == "clip" ? "play.rectangle.fill" : (task.kind == "highlight" ? "star.fill" : "waveform"))
+                    .font(.caption2)
+                Text(task.kind == "clip" ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "语音"))
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(platformColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(platformColor.opacity(0.10))
+            .clipShape(Capsule(style: .continuous))
+
+            // Duration capsule
+            if let dur = task.durationSec, dur > 0 {
+                Text(EchoTheme.formatCompactDuration(dur))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.05))
+                    .clipShape(Capsule(style: .continuous))
+            }
+
+            // Saved silence micro-badge
+            if let saved = task.savedSilenceSec, saved >= 1 {
+                Text("省静音 \(EchoTheme.formatCompactDuration(saved))")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(EchoTheme.tealAccent)
+            }
+
+            // Highlight star badge
+            if task.isHighlight {
+                HStack(spacing: 3) {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 9))
+                    Text("高光")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(EchoTheme.amberHighlight)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(EchoTheme.amberHighlight.opacity(0.14))
+                .clipShape(Capsule(style: .continuous))
+            }
+
+            // Subtle ASR engine tag
+            if let engineTag = task.displayASREngine {
+                Text(engineTag)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.045))
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+
+            Spacer(minLength: 4)
+
+            if !isDone || showDoneStatusPill {
+                StatusPill(text: statusLabel, color: statusColor)
+            }
+
+            // Subtle hover/inline actions
+            HStack(spacing: 4) {
+                if !cleanTranscript.isEmpty {
+                    Button {
+                        onCopyText(cleanTranscript, "转录文本")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("复制文本")
+                }
+
+                if task.kind == "audio" || task.hasAudio {
+                    if isRetranscribing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.75)
+                            .frame(width: 24, height: 24)
+                    } else {
+                        Menu {
+                            Button("智能重转（自动推荐）") { onRetranscribe(nil) }
+                            Divider()
+                            Button("SenseVoiceSmall（阿里 · 极速高精度）") { onRetranscribe("sensevoice") }
+                            Button("MLX Large-v3-Turbo（Apple Silicon）") { onRetranscribe("mlx-whisper") }
+                            Button("Whisper Metal C++（whisper-cli）") { onRetranscribe("whisper-cli") }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.caption2)
+                                Text("重转")
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("使用指定 ASR 引擎重新转录")
+                    }
+                }
+
+                if isDeleting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.75)
+                        .frame(width: 24, height: 24)
+                } else {
+                    Button {
+                        showDeleteConfirm = true
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                            .foregroundStyle(isHovered ? .red.opacity(0.85) : .secondary.opacity(0.7))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("删除此记录")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var clipHeaderBlock: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(SummaryMarkdownParser.stripInlineMarkdown(task.title))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+
+            HStack(spacing: 10) {
+                if let author = task.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+                    Label(author, systemImage: "person.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let urlStr = task.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines), !urlStr.isEmpty {
+                    Button {
+                        onOpenURL(urlStr)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.caption2)
+                            Text(urlStr)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var transcriptBlock: some View {
+        if !cleanTranscript.isEmpty {
+            let needsCollapse = cleanTranscript.count > 260
+            VStack(alignment: .leading, spacing: 6) {
+                Text(cleanTranscript)
+                    .font(.system(size: 13.5))
+                    .lineSpacing(4.5)
+                    .foregroundStyle(.primary.opacity(0.92))
+                    .lineLimit(needsCollapse && !isExpanded ? 5 : nil)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if needsCollapse {
+                    Button(isExpanded ? "收起全文" : "展开全文（\(cleanTranscript.count) 字）") {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isExpanded.toggle()
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+            }
+        } else if task.kind != "highlight" {
+            HStack(spacing: 6) {
+                if !isDone {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.7)
+                    Text(task.status.lowercased() == "error" ? "转录未能生成文本，可点击「重转」重试" : "正在处理音频与转写文本...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("（无语音识别文本）")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+    }
+}

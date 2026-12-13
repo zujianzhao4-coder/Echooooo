@@ -20,7 +20,7 @@ struct MainWindowView: View {
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.banner)
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 920, minHeight: 640)
+        .frame(minWidth: 960, minHeight: 660)
     }
 
     private var sidebar: some View {
@@ -140,7 +140,7 @@ struct MainWindowView: View {
         case .tasks:
             LiveTasksView(appState: appState)
         case .digest:
-            DailyDigestView(appState: appState)
+            WorkbenchView(appState: appState)
         case .sync:
             SyncKnowledgeView(appState: appState)
         case .setup:

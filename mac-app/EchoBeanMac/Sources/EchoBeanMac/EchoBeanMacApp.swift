@@ -42,7 +42,7 @@ struct EchoBeanMacApp: App {
         Window("录音豆", id: "main") {
             MainWindowView(appState: appState)
         }
-        .defaultSize(width: 1080, height: 740)
+        .defaultSize(width: 1160, height: 760)
 
         MenuBarExtra("录音豆", systemImage: "waveform.circle.fill") {
             MenuBarPopoverView(appState: appState)

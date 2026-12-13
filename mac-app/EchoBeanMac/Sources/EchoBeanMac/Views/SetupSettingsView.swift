@@ -7,7 +7,7 @@ struct SetupSettingsView: View {
     @State private var apiKeyInput: String = ""
     @State private var didSyncDraft = false
 
-    private let asrEngines = ["auto", "whisper-cli", "mlx-whisper", "faster-whisper"]
+    private let asrOptions = ASREngineCatalog.options
     private let llmProviders = ["auto", "dsh", "openai_compat", "offline"]
     private let presetLLMModels = ["deepseek-chat", "deepseek-v4.1-flash"]
 
@@ -292,14 +292,17 @@ struct SetupSettingsView: View {
                         Text("ASR 语音引擎").foregroundStyle(.secondary)
                         HStack(spacing: 12) {
                             Picker("", selection: $draftConfig.asrEngine) {
-                                ForEach(asrEngines, id: \.self) { engine in
-                                    Text(engine).tag(engine)
+                                ForEach(asrOptions) { option in
+                                    Text(option.title).tag(option.id)
+                                }
+                                if !asrOptions.contains(where: { $0.id == draftConfig.asrEngine }) {
+                                    Text(draftConfig.asrEngine).tag(draftConfig.asrEngine)
                                 }
                             }
                             .labelsHidden()
-                            .frame(width: 180)
+                            .frame(width: 285)
 
-                            TextField("模型名称或路径 (如 ggml-small.bin)", text: $draftConfig.asrModel)
+                            TextField("模型名称或路径 (留空按引擎自动选择)", text: $draftConfig.asrModel)
                                 .textFieldStyle(.roundedBorder)
                         }
                     }

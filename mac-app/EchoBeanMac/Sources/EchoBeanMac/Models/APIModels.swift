@@ -68,24 +68,73 @@ struct TaskItem: Codable, Identifiable, Equatable {
     let kind: String
     let status: String
     let title: String
+    let localHhmm: String?
     let sourceURL: String?
     let author: String?
+    let platform: String?
     let transcript: String?
     let durationSec: Double?
     let savedSilenceSec: Double?
     let isHighlight: Bool
     let highlightNote: String?
+    let hasAudio: Bool
+    let audioURL: String?
+    let asrEngine: String?
     let createdAt: String?
     let error: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, status, title, author, transcript, error
+        case id, kind, status, title, author, platform, transcript, error
+        case localHhmm = "local_hhmm"
         case sourceURL = "source_url"
         case durationSec = "duration_sec"
         case savedSilenceSec = "saved_silence_sec"
         case isHighlight = "is_highlight"
         case highlightNote = "highlight_note"
+        case hasAudio = "has_audio"
+        case audioURL = "audio_url"
+        case asrEngine = "asr_engine"
         case createdAt = "created_at"
+    }
+
+    init(
+        id: String,
+        kind: String,
+        status: String,
+        title: String,
+        localHhmm: String? = nil,
+        sourceURL: String? = nil,
+        author: String? = nil,
+        platform: String? = nil,
+        transcript: String? = nil,
+        durationSec: Double? = nil,
+        savedSilenceSec: Double? = nil,
+        isHighlight: Bool = false,
+        highlightNote: String? = nil,
+        hasAudio: Bool = false,
+        audioURL: String? = nil,
+        asrEngine: String? = nil,
+        createdAt: String? = nil,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.status = status
+        self.title = title
+        self.localHhmm = localHhmm
+        self.sourceURL = sourceURL
+        self.author = author
+        self.platform = platform
+        self.transcript = transcript
+        self.durationSec = durationSec
+        self.savedSilenceSec = savedSilenceSec
+        self.isHighlight = isHighlight
+        self.highlightNote = highlightNote
+        self.hasAudio = hasAudio
+        self.audioURL = audioURL
+        self.asrEngine = asrEngine
+        self.createdAt = createdAt
+        self.error = error
     }
 
     init(from decoder: Decoder) throws {
@@ -94,13 +143,18 @@ struct TaskItem: Codable, Identifiable, Equatable {
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "audio"
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "queued"
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "未命名任务"
+        localHhmm = try c.decodeIfPresent(String.self, forKey: .localHhmm)
         sourceURL = try c.decodeIfPresent(String.self, forKey: .sourceURL)
         author = try c.decodeIfPresent(String.self, forKey: .author)
+        platform = try c.decodeIfPresent(String.self, forKey: .platform)
         transcript = try c.decodeIfPresent(String.self, forKey: .transcript)
         durationSec = try c.decodeIfPresent(Double.self, forKey: .durationSec)
         savedSilenceSec = try c.decodeIfPresent(Double.self, forKey: .savedSilenceSec)
         isHighlight = try c.decodeIfPresent(Bool.self, forKey: .isHighlight) ?? false
         highlightNote = try c.decodeIfPresent(String.self, forKey: .highlightNote)
+        hasAudio = try c.decodeIfPresent(Bool.self, forKey: .hasAudio) ?? false
+        audioURL = try c.decodeIfPresent(String.self, forKey: .audioURL)
+        asrEngine = try c.decodeIfPresent(String.self, forKey: .asrEngine)
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
         error = try c.decodeIfPresent(String.self, forKey: .error)
     }
@@ -115,6 +169,167 @@ struct TaskItem: Codable, Identifiable, Equatable {
         if urlStr.contains("douyin.com") || urlStr.contains("iesdouyin.com") { return "抖音" }
         if urlStr.contains("x.com") || urlStr.contains("twitter.com") { return "X" }
         return "网页视频"
+    }
+
+    var displayPlatform: String {
+        if let platform = platform?.trimmingCharacters(in: .whitespacesAndNewlines), !platform.isEmpty {
+            return ASREngineCatalog.platformDisplayName(platform)
+        }
+        return inferredPlatform
+    }
+
+    var displayLocalTime: String {
+        if let hhmm = localHhmm?.trimmingCharacters(in: .whitespacesAndNewlines), !hhmm.isEmpty {
+            return hhmm
+        }
+        return EchoDateParser.formatLocalHHmm(from: createdAt) ?? "--:--"
+    }
+
+    var displayASREngine: String? {
+        guard let raw = asrEngine?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return ASREngineCatalog.shortBadgeName(raw)
+    }
+}
+
+// MARK: - ASR Engine Metadata & Date Formatting
+
+enum ASREngineCatalog {
+    struct Option: Identifiable, Hashable {
+        let id: String
+        let title: String
+        let shortName: String
+    }
+
+    static let options: [Option] = [
+        Option(id: "auto", title: "auto（推荐: SenseVoiceSmall → MLX Turbo）", shortName: "Auto"),
+        Option(id: "sensevoice", title: "sensevoice（阿里 SenseVoiceSmall · 极速高精度）", shortName: "SenseVoice"),
+        Option(id: "mlx-whisper", title: "mlx-whisper（MLX Large-v3-Turbo）", shortName: "MLX Turbo"),
+        Option(id: "whisper-cli", title: "whisper-cli（Metal C++）", shortName: "Whisper Metal"),
+        Option(id: "faster-whisper", title: "faster-whisper（CPU/CTranslate2）", shortName: "Faster-Whisper")
+    ]
+
+    static func shortBadgeName(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "sensevoice", "sensevoice-small", "sensevoicesmall":
+            return "SenseVoice"
+        case "mlx-whisper", "mlx":
+            return "MLX Turbo"
+        case "whisper-cli", "whisper.cpp":
+            return "Whisper Metal"
+        case "faster-whisper":
+            return "Faster-Whisper"
+        case "auto":
+            return "Auto ASR"
+        default:
+            return raw
+        }
+    }
+
+    static func headerBadgeName(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "sensevoice", "sensevoice-small", "sensevoicesmall":
+            return "SenseVoiceSmall"
+        case "mlx-whisper", "mlx":
+            return "MLX Turbo"
+        case "whisper-cli", "whisper.cpp":
+            return "Whisper Metal C++"
+        case "faster-whisper":
+            return "Faster-Whisper"
+        case "auto":
+            return "SenseVoiceSmall → MLX Turbo"
+        default:
+            return raw
+        }
+    }
+
+    static func platformDisplayName(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "youtube": return "YouTube"
+        case "bilibili": return "Bilibili"
+        case "xiaohongshu", "xhs": return "小红书"
+        case "douyin": return "抖音"
+        case "x", "twitter": return "X"
+        default: return raw
+        }
+    }
+}
+
+enum EchoDateParser {
+    private static let isoWithFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoStandard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let localTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeZone = .current
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    static func parseISO8601(_ raw: String?) -> Date? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let d = isoWithFrac.date(from: raw) { return d }
+        if let d = isoStandard.date(from: raw) { return d }
+        let fallback = DateFormatter()
+        fallback.locale = Locale(identifier: "en_US_POSIX")
+        for fmt in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss.SSSSSS"] {
+            fallback.dateFormat = fmt
+            if let d = fallback.date(from: raw) { return d }
+        }
+        return nil
+    }
+
+    static func formatLocalHHmm(from raw: String?) -> String? {
+        guard let date = parseISO8601(raw) else { return nil }
+        return localTimeFormatter.string(from: date)
+    }
+}
+
+// MARK: - Segment Actions
+
+struct RetranscribeRequest: Codable {
+    let engine: String?
+}
+
+struct RetranscribeResponse: Codable {
+    let ok: Bool
+    let task: TaskItem?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        task = try c.decodeIfPresent(TaskItem.self, forKey: .task)
+    }
+}
+
+struct DeleteSegmentResponse: Codable {
+    let ok: Bool
+    let deletedId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case deletedId = "deleted_id"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        deletedId = try c.decodeIfPresent(String.self, forKey: .deletedId)
     }
 }
 
@@ -163,20 +378,135 @@ struct HighlightSubmitResponse: Codable {
     }
 }
 
+// MARK: - Structured Summary Models
+
+struct SummaryTodoItem: Codable, Equatable, Hashable {
+    let text: String
+    var done: Bool
+
+    init(text: String, done: Bool = false) {
+        self.text = text
+        self.done = done
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        done = try c.decodeIfPresent(Bool.self, forKey: .done) ?? false
+    }
+}
+
+struct SummaryVideoCard: Codable, Equatable, Hashable {
+    let title: String
+    let author: String
+    let platform: String
+    let url: String
+    let takeaway: String
+
+    init(title: String = "", author: String = "", platform: String = "", url: String = "", takeaway: String = "") {
+        self.title = title
+        self.author = author
+        self.platform = platform
+        self.url = url
+        self.takeaway = takeaway
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        author = try c.decodeIfPresent(String.self, forKey: .author) ?? ""
+        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? ""
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        takeaway = try c.decodeIfPresent(String.self, forKey: .takeaway) ?? ""
+    }
+}
+
+struct SummaryHighlightItem: Codable, Equatable, Hashable {
+    let time: String
+    let note: String
+    let transcript: String
+
+    init(time: String = "", note: String = "", transcript: String = "") {
+        self.time = time
+        self.note = note
+        self.transcript = transcript
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        time = try c.decodeIfPresent(String.self, forKey: .time) ?? ""
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        transcript = try c.decodeIfPresent(String.self, forKey: .transcript) ?? ""
+    }
+}
+
+struct SummaryStructured: Codable, Equatable {
+    let overview: String
+    let keyPoints: [String]
+    let todos: [SummaryTodoItem]
+    let videoCards: [SummaryVideoCard]
+    let highlights: [SummaryHighlightItem]
+    let tags: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case overview, todos, highlights, tags
+        case keyPoints = "key_points"
+        case videoCards = "video_cards"
+    }
+
+    init(
+        overview: String = "",
+        keyPoints: [String] = [],
+        todos: [SummaryTodoItem] = [],
+        videoCards: [SummaryVideoCard] = [],
+        highlights: [SummaryHighlightItem] = [],
+        tags: [String] = []
+    ) {
+        self.overview = overview
+        self.keyPoints = keyPoints
+        self.todos = todos
+        self.videoCards = videoCards
+        self.highlights = highlights
+        self.tags = tags
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        overview = try c.decodeIfPresent(String.self, forKey: .overview) ?? ""
+        keyPoints = try c.decodeIfPresent([String].self, forKey: .keyPoints) ?? []
+        todos = try c.decodeIfPresent([SummaryTodoItem].self, forKey: .todos) ?? []
+        videoCards = try c.decodeIfPresent([SummaryVideoCard].self, forKey: .videoCards) ?? []
+        highlights = try c.decodeIfPresent([SummaryHighlightItem].self, forKey: .highlights) ?? []
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+    }
+
+    var isEmpty: Bool {
+        overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && keyPoints.isEmpty
+            && todos.isEmpty
+            && videoCards.isEmpty
+            && highlights.isEmpty
+            && tags.isEmpty
+    }
+}
+
 // MARK: - GET /api/daily
 
 struct DailyResponse: Codable, Equatable {
     let date: String
     let stats: DailyStats
+    let tasks: [TaskItem]
     let transcriptMarkdown: String
     let summaryMarkdown: String
+    let summaryStructured: SummaryStructured?
     let obsidianDailyPath: String?
     let notebooklmDailyPath: String?
 
     enum CodingKeys: String, CodingKey {
-        case date, stats
+        case date, stats, tasks
         case transcriptMarkdown = "transcript_markdown"
         case summaryMarkdown = "summary_markdown"
+        case summaryStructured = "summary_structured"
         case obsidianDailyPath = "obsidian_daily_path"
         case notebooklmDailyPath = "notebooklm_daily_path"
     }
@@ -185,8 +515,10 @@ struct DailyResponse: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         date = try c.decodeIfPresent(String.self, forKey: .date) ?? ""
         stats = try c.decodeIfPresent(DailyStats.self, forKey: .stats) ?? .empty
+        tasks = try c.decodeIfPresent([TaskItem].self, forKey: .tasks) ?? []
         transcriptMarkdown = try c.decodeIfPresent(String.self, forKey: .transcriptMarkdown) ?? ""
         summaryMarkdown = try c.decodeIfPresent(String.self, forKey: .summaryMarkdown) ?? ""
+        summaryStructured = try c.decodeIfPresent(SummaryStructured.self, forKey: .summaryStructured)
         obsidianDailyPath = try c.decodeIfPresent(String.self, forKey: .obsidianDailyPath)
         notebooklmDailyPath = try c.decodeIfPresent(String.self, forKey: .notebooklmDailyPath)
     }
@@ -245,13 +577,14 @@ struct SummarizeRequest: Codable {
     }
 }
 
-struct SummarizeResponse: Codable {
+struct SummarizeResponse: Codable, Equatable {
     let ok: Bool
     let date: String
     let usedLLM: Bool
     let llmBackend: String?
     let llmError: String?
     let summaryMarkdown: String
+    let summaryStructured: SummaryStructured?
     let writtenPaths: [String]
 
     enum CodingKeys: String, CodingKey {
@@ -260,6 +593,7 @@ struct SummarizeResponse: Codable {
         case llmBackend = "llm_backend"
         case llmError = "llm_error"
         case summaryMarkdown = "summary_markdown"
+        case summaryStructured = "summary_structured"
         case writtenPaths = "written_paths"
     }
 
@@ -271,6 +605,7 @@ struct SummarizeResponse: Codable {
         llmBackend = try c.decodeIfPresent(String.self, forKey: .llmBackend)
         llmError = try c.decodeIfPresent(String.self, forKey: .llmError)
         summaryMarkdown = try c.decodeIfPresent(String.self, forKey: .summaryMarkdown) ?? ""
+        summaryStructured = try c.decodeIfPresent(SummaryStructured.self, forKey: .summaryStructured)
         writtenPaths = try c.decodeIfPresent([String].self, forKey: .writtenPaths) ?? []
     }
 }
