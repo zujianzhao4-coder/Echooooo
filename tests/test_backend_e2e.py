@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend import asr, server, video_clip  # noqa: E402
+from backend import asr, config, google_drive_sync, server, summarizer, video_clip  # noqa: E402
 
 
 def _generate_chinese_m4a(out_dir: Path, text: str = "今天下午三点开产品评审会，记得导出录音豆周报到知识库。") -> Path:
@@ -68,6 +68,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, P
     monkeypatch.setenv("ECHOBEAN_PORT", "18765")
     monkeypatch.setenv("ECHOBEAN_DISABLE_BONJOUR", "1")
     monkeypatch.setenv("ECHOBEAN_DISABLE_DSH", "1")
+    monkeypatch.setenv("ECHOBEAN_DISABLE_RCLONE", "1")
+    monkeypatch.setenv("ECHOBEAN_CLOUD_STORAGE_DIR", str(tmp_path / "EmptyCloudStorage"))
 
     return {
         "tmp": tmp_path,
@@ -458,3 +460,251 @@ def test_bonjour_registration_lifecycle_and_live_uvicorn(isolated_env: dict[str,
         except subprocess.TimeoutExpired:
             srv_proc.kill()
             srv_proc.wait(timeout=3)
+
+
+def test_detect_cloud_dirs_resolves_writable_gdrive_subfolder(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cloud_root = isolated_env["tmp"] / "CloudStorage"
+    gd1 = cloud_root / "GoogleDrive-alice@gmail.com"
+    gd2 = cloud_root / "GoogleDrive-bob@gmail.com"
+    sub1 = gd1 / "我的云端硬盘"
+    sub2 = gd2 / "My Drive"
+    sub1.mkdir(parents=True)
+    sub2.mkdir(parents=True)
+
+    # Simulate macOS FileProvider read-only GoogleDrive-* parent mounts (dr-x------)
+    gd1.chmod(0o500)
+    gd2.chmod(0o500)
+    try:
+        monkeypatch.setenv("ECHOBEAN_CLOUD_STORAGE_DIR", str(cloud_root))
+        detected = config.detect_cloud_dirs()
+        assert str(sub1) in detected
+        assert str(sub2) in detected
+        assert str(gd1) not in detected
+        assert str(gd2) not in detected
+
+        desktop_dirs = google_drive_sync.detect_desktop_drive_dirs()
+        assert desktop_dirs == sorted([str(sub1), str(sub2)], key=lambda s: s.lower())
+
+        with TestClient(server.app) as client:
+            _configure_paths(client, isolated_env)
+            cfg_resp = client.get("/api/config")
+            assert cfg_resp.status_code == 200
+            cfg_json = cfg_resp.json()
+            assert cfg_json["gdrive_enabled"] is True
+            assert cfg_json["gdrive_mode"] == "auto"
+            assert cfg_json["gdrive_remote_folder"] == "EchoBean"
+            assert str(sub1) in cfg_json["cloud_dirs_detected"]
+    finally:
+        gd1.chmod(0o700)
+        gd2.chmod(0o700)
+
+
+def test_llm_test_endpoint_and_fallback_diagnostics(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        # 1. Offline mode test
+        off_resp = client.post("/api/llm/test", json={"provider": "offline"})
+        assert off_resp.status_code == 200
+        off_json = off_resp.json()
+        assert off_json["ok"] is True
+        assert off_json["llm_backend"] == "offline-structured"
+        assert off_json["reply"]
+        assert off_json["error"] == ""
+        assert isinstance(off_json["latency_ms"], int)
+
+        # 2. Mocked OpenAI-compatible failure -> /api/llm/test reports ok=False + error; /api/summarize captures llm_error
+        def fake_post_error(*args: Any, **kwargs: Any) -> Any:
+            raise httpx.ConnectError("mocked upstream timeout")
+
+        monkeypatch.setattr(summarizer.httpx, "post", fake_post_error)
+        fail_test = client.post(
+            "/api/llm/test",
+            json={"provider": "openai_compat", "api_key": "sk-test-invalid", "model": "deepseek-chat"},
+        )
+        assert fail_test.status_code == 200
+        ft = fail_test.json()
+        assert ft["ok"] is False
+        assert ft["llm_backend"] == "openai_compat:deepseek-chat"
+        assert "mocked upstream timeout" in ft["error"]
+
+        client.post("/api/config", json={"llm_api_key": "sk-test-invalid"})
+        sum_fail = client.post("/api/summarize", json={"date": "2026-12-13", "provider": "openai_compat"})
+        assert sum_fail.status_code == 200
+        sf = sum_fail.json()
+        assert sf["used_llm"] is False
+        assert sf["llm_backend"] == "offline-structured"
+        assert "openai_compat" in sf["llm_error"]
+        assert "mocked upstream timeout" in sf["llm_error"]
+
+        # 3. DEEPSEEK_API_KEY env fallback (when config llm_api_key is empty)
+        client.post("/api/config", json={"llm_api_key": ""})
+        captured_headers: dict[str, str] = {}
+
+        class FakeResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return {"choices": [{"message": {"content": "连接正常"}}]}
+
+        def fake_post_ok(url: str, *, json: Any = None, headers: dict[str, str] | None = None, timeout: float = 45.0) -> FakeResp:
+            captured_headers.update(headers or {})
+            return FakeResp()
+
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-env-fallback-key")
+        monkeypatch.setattr(summarizer.httpx, "post", fake_post_ok)
+        env_test = client.post("/api/llm/test", json={"provider": "openai_compat"})
+        assert env_test.status_code == 200
+        assert env_test.json()["ok"] is True
+        assert env_test.json()["reply"] == "连接正常"
+        assert captured_headers.get("Authorization") == "Bearer sk-env-fallback-key"
+
+        # 4. dsh headless invocation flags, cwd=data_dir, stdin=DEVNULL, locale & PATH
+        recorded_dsh_call: dict[str, Any] = {}
+
+        def fake_dsh_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            recorded_dsh_call["cmd"] = cmd
+            recorded_dsh_call["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, stdout="连接正常\n", stderr="")
+
+        monkeypatch.setattr(summarizer, "_find_dsh_binary", lambda: "/usr/local/bin/dsh")
+        monkeypatch.setattr(summarizer.subprocess, "run", fake_dsh_run)
+
+        dsh_test = client.post("/api/llm/test", json={"provider": "dsh"})
+        assert dsh_test.status_code == 200
+        dj = dsh_test.json()
+        assert dj["ok"] is True
+        assert dj["llm_backend"] == "dsh"
+        assert dj["reply"] == "连接正常"
+        assert recorded_dsh_call["cmd"][:6] == [
+            "/usr/local/bin/dsh",
+            "headless",
+            "--permission-mode",
+            "read-only",
+            "--approval-policy",
+            "never",
+        ]
+        assert recorded_dsh_call["kwargs"]["stdin"] == subprocess.DEVNULL
+        assert recorded_dsh_call["kwargs"]["cwd"] == str(isolated_env["data"])
+        assert recorded_dsh_call["kwargs"]["timeout"] == 45
+        assert recorded_dsh_call["kwargs"]["env"]["LANG"] == "en_US.UTF-8"
+        assert recorded_dsh_call["kwargs"]["env"]["LC_ALL"] == "en_US.UTF-8"
+        assert "/opt/homebrew/bin" in recorded_dsh_call["kwargs"]["env"]["PATH"]
+
+
+def test_gdrive_status_and_dual_mode_sync(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_date = "2026-12-13"
+
+    # When neither desktop nor rclone is available -> active_mode="none" with clear setup_hint
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        empty_status = client.get("/api/gdrive/status")
+        assert empty_status.status_code == 200
+        es = empty_status.json()
+        assert es["desktop_available"] is False
+        assert es["rclone_available"] is False
+        assert es["active_mode"] == "none"
+        assert es["setup_hint"]
+
+    # Now mount fake read-only GoogleDrive-* with writable 我的云端硬盘 + mocked rclone
+    cloud_root = isolated_env["tmp"] / "CloudStorage"
+    gd_root = cloud_root / "GoogleDrive-test@gmail.com"
+    gd_drive = gd_root / "我的云端硬盘"
+    gd_drive.mkdir(parents=True)
+    gd_root.chmod(0o500)
+
+    rclone_calls: list[list[str]] = []
+
+    def fake_rclone_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        rclone_calls.append(cmd)
+        if cmd[1] == "listremotes":
+            return subprocess.CompletedProcess(cmd, 0, stdout="ugreen:\ngdrive-main:\n", stderr="")
+        if cmd[1:3] == ["config", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="[ugreen]\ntype = webdav\n\n[gdrive-main]\ntype = drive\n",
+                stderr="",
+            )
+        if cmd[1] == "copy":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unknown rclone cmd")
+
+    try:
+        monkeypatch.setenv("ECHOBEAN_CLOUD_STORAGE_DIR", str(cloud_root))
+        monkeypatch.delenv("ECHOBEAN_DISABLE_RCLONE", raising=False)
+        monkeypatch.setattr(google_drive_sync, "_find_rclone_binary", lambda: "/opt/homebrew/bin/rclone")
+        monkeypatch.setattr(google_drive_sync.subprocess, "run", fake_rclone_run)
+
+        with TestClient(server.app) as client:
+            _configure_paths(client, isolated_env)
+
+            st_resp = client.get("/api/gdrive/status")
+            assert st_resp.status_code == 200
+            st = st_resp.json()
+            assert st["desktop_available"] is True
+            assert st["desktop_dirs"] == [str(gd_drive)]
+            assert st["rclone_available"] is True
+            assert st["rclone_remotes"] == ["gdrive-main:", "ugreen:"]
+            assert st["active_mode"] == "both"
+            assert st["remote_folder"] == "EchoBean"
+            assert st["setup_hint"] == ""
+
+            # Create daily note + highlight + NotebookLM export (should auto-sync Desktop files)
+            hl = client.post("/api/highlight", json={"timestamp": f"{test_date}T10:00:00+08:00", "note": "云端同步验证"})
+            assert hl.status_code == 200
+            sum_r = client.post("/api/summarize", json={"date": test_date, "provider": "offline"})
+            assert sum_r.status_code == 200
+            nlm_r = client.post("/api/notebooklm/export", json={"date": test_date, "days": 7})
+            assert nlm_r.status_code == 200
+
+            assert (gd_drive / "EchoBean" / "Daily" / f"{test_date}.md").is_file()
+            assert (gd_drive / "EchoBean" / "Sources" / f"{test_date}_Sources.md").is_file()
+            assert (gd_drive / "EchoBean" / "NotebookLM_Sources" / f"EchoBean_{test_date}.md").is_file()
+
+            # Explicit dual-mode sync via POST /api/gdrive/sync
+            rclone_calls.clear()
+            sync_resp = client.post("/api/gdrive/sync", json={"date": test_date, "mode": "auto"})
+            assert sync_resp.status_code == 200
+            sr = sync_resp.json()
+            assert sr["ok"] is True
+            assert sr["mode"] == "desktop+rclone"
+            assert sr["errors"] == []
+            assert any("gdrive-main:EchoBean/Daily" in item for item in sr["synced_files"])
+            assert any("gdrive-main:EchoBean/NotebookLM_Sources" in item for item in sr["synced_files"])
+
+            copy_cmds = [c for c in rclone_calls if len(c) > 1 and c[1] == "copy"]
+            assert any(c[3] == "gdrive-main:EchoBean/Daily" for c in copy_cmds)
+            assert any(c[3] == "gdrive-main:EchoBean/Sources" for c in copy_cmds)
+            assert any(c[3] == "gdrive-main:EchoBean/NotebookLM_Sources" for c in copy_cmds)
+
+            # Verify rclone error handling surfaces concise error without crashing
+            def fake_rclone_fail(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[1] == "listremotes":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="gdrive-main:\n", stderr="")
+                if cmd[1:3] == ["config", "show"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="[gdrive-main]\ntype = drive\n", stderr="")
+                if cmd[1] == "copy":
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: oauth token expired")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+            monkeypatch.setattr(google_drive_sync.subprocess, "run", fake_rclone_fail)
+            err_resp = client.post("/api/gdrive/sync", json={"date": test_date, "mode": "rclone"})
+            assert err_resp.status_code == 200
+            er = err_resp.json()
+            assert er["ok"] is False
+            assert er["mode"] == "rclone"
+            assert er["errors"]
+            assert "oauth token expired" in er["errors"][0]
+    finally:
+        gd_root.chmod(0o700)

@@ -40,22 +40,50 @@ def resolve_path(raw: str | Path) -> Path:
     return Path(os.path.expandvars(str(raw))).expanduser()
 
 
+_GDRIVE_SUBFOLDERS = ("我的云端硬盘", "My Drive")
+_VALID_GDRIVE_MODES = ("auto", "desktop", "rclone", "disabled")
+
+
+def get_cloud_storage_root() -> Path:
+    """Return CloudStorage root directory (overridable via ECHOBEAN_CLOUD_STORAGE_DIR for tests)."""
+    env_dir = os.environ.get("ECHOBEAN_CLOUD_STORAGE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / "Library" / "CloudStorage"
+
+
+def resolve_gdrive_writable_dirs(drive_root: Path) -> list[Path]:
+    """Resolve writable Drive subfolders inside a GoogleDrive-* mount root."""
+    writable: list[Path] = []
+    for sub_name in _GDRIVE_SUBFOLDERS:
+        sub = drive_root / sub_name
+        try:
+            if sub.is_dir() and os.access(sub, os.W_OK):
+                writable.append(sub)
+        except OSError:
+            continue
+    return writable
+
+
 def detect_cloud_dirs() -> list[str]:
-    """Scan ~/Library/CloudStorage/* for mounted cloud sync directories."""
-    cloud_root = Path.home() / "Library" / "CloudStorage"
+    """Scan ~/Library/CloudStorage/* for writable mounted cloud sync directories."""
+    cloud_root = get_cloud_storage_root()
     if not cloud_root.is_dir():
         return []
     found: list[Path] = []
     try:
         for entry in cloud_root.iterdir():
-            if entry.name.startswith("."):
+            if entry.name.startswith(".") or not entry.is_dir():
                 continue
-            if entry.is_dir():
+            if entry.name.startswith("GoogleDrive-"):
+                found.extend(resolve_gdrive_writable_dirs(entry))
+                continue
+            if os.access(entry, os.W_OK):
                 found.append(entry)
     except OSError:
         return []
     # Sort GoogleDrive-* first, then alphabetically
-    found.sort(key=lambda p: (0 if p.name.startswith("GoogleDrive-") else 1, p.name.lower()))
+    found.sort(key=lambda p: (0 if "GoogleDrive-" in str(p) else 1, str(p).lower()))
     return [str(p) for p in found]
 
 
@@ -68,6 +96,11 @@ class EchoBeanConfig:
         default_factory=lambda: str(Path.home() / "Documents" / "EchoBean" / "NotebookLM_Sources")
     )
     sync_dirs: list[str] = field(default_factory=list)
+    gdrive_enabled: bool = True
+    gdrive_mode: str = "auto"
+    gdrive_desktop_dir: str = ""
+    gdrive_rclone_remote: str = ""
+    gdrive_remote_folder: str = "EchoBean"
     asr_engine: str = "auto"
     asr_model: str = ""
     llm_provider: str = "auto"
@@ -83,6 +116,16 @@ class EchoBeanConfig:
         return data
 
 
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
 def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
     defaults = EchoBeanConfig()
     sync_dirs_raw = raw.get("sync_dirs", defaults.sync_dirs)
@@ -91,10 +134,23 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
     else:
         sync_dirs = list(defaults.sync_dirs)
 
+    raw_mode = str(raw.get("gdrive_mode") or defaults.gdrive_mode).strip().lower()
+    gdrive_mode = raw_mode if raw_mode in _VALID_GDRIVE_MODES else defaults.gdrive_mode
+
     return EchoBeanConfig(
         obsidian_vault_dir=str(raw.get("obsidian_vault_dir") or defaults.obsidian_vault_dir),
         notebooklm_dir=str(raw.get("notebooklm_dir") or defaults.notebooklm_dir),
         sync_dirs=sync_dirs,
+        gdrive_enabled=_coerce_bool(raw.get("gdrive_enabled"), defaults.gdrive_enabled),
+        gdrive_mode=gdrive_mode,
+        gdrive_desktop_dir=str(
+            raw.get("gdrive_desktop_dir") if raw.get("gdrive_desktop_dir") is not None else defaults.gdrive_desktop_dir
+        ).strip(),
+        gdrive_rclone_remote=str(
+            raw.get("gdrive_rclone_remote") if raw.get("gdrive_rclone_remote") is not None else defaults.gdrive_rclone_remote
+        ).strip(),
+        gdrive_remote_folder=str(raw.get("gdrive_remote_folder") or defaults.gdrive_remote_folder).strip()
+        or defaults.gdrive_remote_folder,
         asr_engine=str(raw.get("asr_engine") or defaults.asr_engine),
         asr_model=str(raw.get("asr_model") if raw.get("asr_model") is not None else defaults.asr_model),
         llm_provider=str(raw.get("llm_provider") or defaults.llm_provider),
