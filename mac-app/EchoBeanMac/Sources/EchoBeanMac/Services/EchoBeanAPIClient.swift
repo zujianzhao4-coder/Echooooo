@@ -20,16 +20,29 @@ enum APIError: LocalizedError {
     }
 }
 
-final class EchoBeanAPIClient: Sendable {
+final class EchoBeanAPIClient: @unchecked Sendable {
     private let session: URLSession
-    let baseURL: URL
+    private let portLock = NSLock()
+    private var _baseURL: URL
+
+    var baseURL: URL {
+        portLock.lock()
+        defer { portLock.unlock() }
+        return _baseURL
+    }
 
     init(port: Int = 8765) {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 240
         self.session = URLSession(configuration: config)
-        self.baseURL = URL(string: "http://127.0.0.1:\(port)")!
+        self._baseURL = URL(string: "http://127.0.0.1:\(port)")!
+    }
+
+    func updatePort(_ port: Int) {
+        portLock.lock()
+        _baseURL = URL(string: "http://127.0.0.1:\(port)")!
+        portLock.unlock()
     }
 
     func fetchHealth(token: String = "") async throws -> HealthResponse {
@@ -55,6 +68,7 @@ final class EchoBeanAPIClient: Sendable {
 
     func submitClip(url clipURL: String, note: String, sourceApp: String = "mac_app", token: String = "") async throws -> ClipSubmitResponse {
         let iso = ISO8601DateFormatter()
+        iso.timeZone = TimeZone.current
         iso.formatOptions = [.withInternetDateTime]
         let payload = ClipSubmitRequest(
             url: clipURL,
@@ -68,6 +82,7 @@ final class EchoBeanAPIClient: Sendable {
 
     func submitHighlight(note: String, token: String = "") async throws -> HighlightSubmitResponse {
         let iso = ISO8601DateFormatter()
+        iso.timeZone = TimeZone.current
         iso.formatOptions = [.withInternetDateTime]
         let payload = HighlightSubmitRequest(
             timestamp: iso.string(from: Date()),
