@@ -1182,3 +1182,313 @@ def test_esp32_ingest_pcm16_http_and_websocket(isolated_env: dict[str, Path]) ->
             assert committed["seq"] == 1
             assert any(k in committed["transcript"] for k in ("硬件", "录音", "传输", "切片")), committed["transcript"]
             ws.send_json({"type": "stop"})
+
+
+def test_share_payload_parser_and_4level_clip_fallbacks(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify share-text parsing, XHS image-text note, XHS 300031 error, web article, and clip retry."""
+    from backend import video_clipper
+
+    # 1. extract_share_payload() on Douyin, Xiaohongshu, and Bilibili share copy
+    dy = video_clip.extract_share_payload(
+        "6.64 复制打开抖音，看看【ROAYER的作品】GPT6.3 抖音工作台 # chatgpt # ... https://v.douyin.com/N3aHdQk5yzA/ HiP:/ q@e.od 03/28 :9pm"
+    )
+    assert dy["url"] == "https://v.douyin.com/N3aHdQk5yzA/"
+    assert dy["caption_author"] == "ROAYER"
+    assert dy["caption_title"] == "GPT6.3 抖音工作台 # chatgpt"
+
+    xhs = video_clip.extract_share_payload(
+        "92 【高效学习工作流 - 小红书】 😆 AbCd1234 😆 https://xhslink.com/o/xyz12345，复制本条信息，打开【小红书】App查看精彩内容！"
+    )
+    assert xhs["url"] == "https://xhslink.com/o/xyz12345"
+    assert xhs["caption_title"] == "高效学习工作流"
+    assert xhs["caption_author"] == ""
+
+    bili = video_clip.extract_share_payload("【开源项目推荐】本地语音助手实战 https://b23.tv/abc123。")
+    assert bili["url"] == "https://b23.tv/abc123"
+    assert "本地语音助手实战" in bili["caption_title"]
+
+    # 2. Xiaohongshu image-text note HTML / __INITIAL_STATE__ extraction (track="note-text", 0 video formats error)
+    xhs_state = {
+        "note": {
+            "noteDetailMap": {
+                "67890": {
+                    "note": {
+                        "title": "本地语音知识库搭建指南",
+                        "desc": "第一步安装SenseVoice，第二步接入Obsidian。",
+                        "user": {"nickname": "知识库达人"},
+                        "tagList": [{"name": "AI工具"}, {"name": "Obsidian"}],
+                        "imageList": [{"url": "https://ci.xiaohongshu.com/1.jpg"}, {"url": "https://ci.xiaohongshu.com/2.jpg"}],
+                    }
+                }
+            }
+        }
+    }
+    xhs_html = f"""<!doctype html><html><head><title>本地语音知识库搭建指南 - 小红书</title></head>
+    <body><script>window.__INITIAL_STATE__={json.dumps(xhs_state, ensure_ascii=False)};</script></body></html>"""
+
+    # 3. Generic web article HTML extraction
+    article_html = """<!doctype html><html><head>
+    <title>EchoBean Architecture Notes</title>
+    <meta name="author" content="EchoAuthor" />
+    </head><body>
+    <nav>Home | About</nav>
+    <main><article>
+      <h1>Local-First Voice Notes</h1>
+      <p>EchoBean captures voice segments locally without cloud lock-in.</p>
+      <p>Markdown exports sync directly into Obsidian vaults.</p>
+    </article></main>
+    </body></html>"""
+
+    def fake_ytdlp_unsupported(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if Path(cmd[0]).name == "yt-dlp":
+            url = cmd[-1]
+            if "xiaohongshu.com" in url:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout="",
+                    stderr="ERROR: [Xiaohongshu] No video formats found!; please report this issue on https://github.com/yt-dlp/yt-dlp",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="ERROR: Unsupported URL: https://example.com/post",
+            )
+        return subprocess.run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(video_clip.subprocess, "run", fake_ytdlp_unsupported)
+
+    xhs_blocked_mode = {"blocked": False}
+
+    class _FakeResp:
+        def __init__(self, url: str, text: str, status_code: int = 200) -> None:
+            self.url = url
+            self.text = text
+            self.status_code = status_code
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=httpx.Request("GET", self.url), response=httpx.Response(self.status_code))
+
+    class _FakeStreamResp:
+        def __init__(self, final_url: str) -> None:
+            self.url = final_url
+
+        def __enter__(self) -> "_FakeStreamResp":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    class _FakeHttpxClient:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeHttpxClient":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def stream(self, _method: str, url: str) -> _FakeStreamResp:
+            if "xhslink.com" in url:
+                return _FakeStreamResp("https://www.xiaohongshu.com/explore/67890?xsec_token=ok")
+            return _FakeStreamResp(url)
+
+        def get(self, url: str) -> _FakeResp:
+            if "xiaohongshu.com" in url:
+                if xhs_blocked_mode["blocked"]:
+                    return _FakeResp(
+                        "https://www.xiaohongshu.com/404?error_code=300031&error_msg=%E5%BD%93%E5%89%8D%E7%AC%94%E8%AE%B0%E6%9A%82%E6%97%B6%E6%97%A0%E6%B3%95%E6%B5%8F%E8%A7%88",
+                        "<html><title>404</title><body>当前笔记暂时无法浏览</body></html>",
+                    )
+                return _FakeResp("https://www.xiaohongshu.com/explore/67890?xsec_token=ok", xhs_html)
+            return _FakeResp(url, article_html)
+
+    monkeypatch.setattr(video_clipper.httpx, "Client", _FakeHttpxClient)
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        test_date = "2026-12-14"
+
+        # XHS image-text note via mixed share text -> status="done", track="note-text"
+        r_xhs = client.post(
+            "/api/clip",
+            json={
+                "url": "92 【本地语音知识库搭建指南 - 小红书】 😆 AbCd1234 😆 https://xhslink.com/o/testnote 复制本条信息，打开【小红书】App查看精彩内容！",
+                "clipped_at": f"{test_date}T14:00:00+08:00",
+                "sync": True,
+            },
+        )
+        assert r_xhs.status_code == 200, r_xhs.text
+        dx = r_xhs.json()
+        assert dx["ok"] is True
+        assert dx["status"] == "done"
+        assert dx["track"] == "note-text"
+        assert dx["title"] == "本地语音知识库搭建指南"
+        assert dx["author"] == "知识库达人"
+        assert "第一步安装SenseVoice" in dx["transcript"]
+        assert "#AI工具" in dx["transcript"]
+        assert "附图：2 张" in dx["transcript"]
+        assert "No video formats" not in (dx["error"] or "")
+
+        # Generic web article fallback -> track="web-article", status="done"
+        r_web = client.post(
+            "/api/clip",
+            json={
+                "url": "https://example.com/articles/echobean-notes。",
+                "clipped_at": f"{test_date}T14:05:00+08:00",
+                "sync": True,
+            },
+        )
+        assert r_web.status_code == 200, r_web.text
+        dw = r_web.json()
+        assert dw["ok"] is True
+        assert dw["status"] == "done"
+        assert dw["track"] == "web-article"
+        assert dw["title"] == "EchoBean Architecture Notes"
+        assert dw["author"] == "EchoAuthor"
+        assert "Local-First Voice Notes" in dw["transcript"]
+        assert "Obsidian vaults" in dw["transcript"]
+
+        # XHS 300031 error -> clean actionable Chinese error, 0 yt-dlp traceback/GitHub URL, then retry recovers
+        xhs_blocked_mode["blocked"] = True
+        r_err = client.post(
+            "/api/clip",
+            json={
+                "url": "6.64 【保留分享标题 - 小红书】 https://www.xiaohongshu.com/explore/6b1275c9000000001600a08b",
+                "note": "稍后重试卡片",
+                "clipped_at": f"{test_date}T14:10:00+08:00",
+                "sync": True,
+            },
+        )
+        assert r_err.status_code == 200
+        de = r_err.json()
+        assert de["status"] == "error"
+        assert de["title"] == "保留分享标题"
+        assert "xsec_token" in (de["error"] or "")
+        assert "github.com/yt-dlp" not in (de["error"] or "")
+        assert "Traceback" not in (de["error"] or "")
+
+        # Retry via POST /api/clip/{task_id}/retry and POST /api/segments/{id}/retranscribe
+        xhs_blocked_mode["blocked"] = False
+        retry_r = client.post(f"/api/clip/{de['task_id']}/retry")
+        assert retry_r.status_code == 200, retry_r.text
+        dr = retry_r.json()
+        assert dr["ok"] is True
+        assert dr["status"] == "done"
+        assert dr["task"]["title"] == "本地语音知识库搭建指南"
+
+        re_r = client.post(f"/api/segments/{de['task_id']}/retranscribe")
+        assert re_r.status_code == 200, re_r.text
+        assert re_r.json()["ok"] is True
+        assert re_r.json()["task"]["status"] == "done"
+
+
+def test_force_transcribe_soft_speech_and_session_metadata(isolated_env: dict[str, Path]) -> None:
+    """Verify soft -46 dBFS speech is skipped under auto-VAD, rescued by force_transcribe=True, and persists session fields."""
+    import wave
+    import numpy as np
+
+    loud_m4a = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="手动停止录音片段需要完整保留并提高音量识别。",
+    )
+    raw_wav = isolated_env["tmp"] / "loud.wav"
+    soft_wav = isolated_env["tmp"] / "soft_46dbfs.wav"
+    soft_m4a = isolated_env["tmp"] / "soft_46dbfs.m4a"
+
+    ffmpeg_bin = asr.find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+    assert ffmpeg_bin
+    assert (
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(loud_m4a), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(raw_wav)],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+    with wave.open(str(raw_wav), "rb") as wf:
+        sr = wf.getframerate()
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+
+    # Scale signal so p95 frame RMS sits around -46 dBFS and peak_amp < 0.012 (caught by Step A auto-VAD gate)
+    target_peak = 0.009
+    cur_peak = float(np.max(np.abs(pcm))) or 1.0
+    scaled = np.clip(pcm * (target_peak / cur_peak), -1.0, 1.0)
+    with wave.open(str(soft_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((scaled * 32767.0).astype(np.int16).tobytes())
+
+    assert (
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(soft_wav), "-ar", "16000", "-ac", "1", "-c:a", "aac", str(soft_m4a)],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+    test_date = "2026-12-14"
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        # 1. Default auto-VAD (force_transcribe=false) skips low-energy soft clip
+        with soft_m4a.open("rb") as fh:
+            auto_r = client.post(
+                "/api/audio/upload?sync=1",
+                data={
+                    "chunk_id": f"soft-auto-{uuid.uuid4().hex[:8]}",
+                    "recorded_at": f"{test_date}T18:00:00+08:00",
+                    "session_id": "sess-manual-01",
+                    "session_label": "晚间复盘",
+                    "force_transcribe": "false",
+                },
+                files={"file": ("soft.m4a", fh, "audio/mp4")},
+            )
+        assert auto_r.status_code == 200, auto_r.text
+        auto_body = auto_r.json()
+        assert auto_body["transcript"] == ""
+        assert auto_body["session_id"] == "sess-manual-01"
+        assert auto_body["session_label"] == "晚间复盘"
+
+        # 2. Retranscribe on that task uses force_transcribe=True -> dynaudnorm rescues soft speech
+        re_r = client.post(f"/api/segments/{auto_body['task_id']}/retranscribe", json={})
+        assert re_r.status_code == 200, re_r.text
+        re_task = re_r.json()["task"]
+        assert re_task["transcript"], "force_transcribe on retranscribe should rescue -46 dBFS speech"
+        assert any(k in re_task["transcript"] for k in ("手动", "停止", "录音", "识别")), re_task["transcript"]
+
+        # 3. Direct upload with force_transcribe=true bypasses Step A immediately + persists session metadata
+        with soft_m4a.open("rb") as fh:
+            force_r = client.post(
+                "/api/audio/upload?sync=1",
+                data={
+                    "chunk_id": f"soft-force-{uuid.uuid4().hex[:8]}",
+                    "recorded_at": f"{test_date}T18:05:00+08:00",
+                    "session_id": "sess-manual-02",
+                    "session_label": "手动分段测试",
+                    "force_transcribe": "true",
+                },
+                files={"file": ("soft_force.m4a", fh, "audio/mp4")},
+            )
+        assert force_r.status_code == 200, force_r.text
+        fb = force_r.json()
+        assert fb["ok"] is True
+        assert fb["transcript"], "force_transcribe=true upload must not drop soft speech"
+        assert any(k in fb["transcript"] for k in ("手动", "停止", "录音", "识别")), fb["transcript"]
+
+        # 4. /api/tasks exposes session_id, session_label, device_type
+        tasks = client.get(f"/api/tasks?date={test_date}").json()["tasks"]
+        t_force = next(t for t in tasks if t["id"] == fb["task_id"])
+        assert t_force["session_id"] == "sess-manual-02"
+        assert t_force["session_label"] == "手动分段测试"
+        assert t_force["device_type"] == "ios"
+

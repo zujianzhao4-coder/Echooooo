@@ -55,6 +55,9 @@ Returns server & engine readiness:
 - `is_highlight`: `"true"` | `"false"`
 - `highlight_note`: string (optional)
 - `device_name`: string (optional)
+- `session_id`: string (optional, session grouping ID)
+- `session_label`: string (optional, human-readable session label)
+- `force_transcribe`: `"true"` | `"false"` (optional; bypasses pre-enhancement low-energy silence gate for manual recordings)
 - Query param `?sync=1` (optional, default `0` for background queue; if `1`, awaits ASR completion before returning)
 Response (`200`):
 ```json
@@ -117,6 +120,9 @@ Response (`200`):
       "has_audio": true,
       "audio_url": "/api/segments/audio_abc123/audio",
       "asr_engine": "sensevoice",
+      "session_id": "",
+      "session_label": "",
+      "device_type": "ios",
       "created_at": "2026-12-14T00:13:00+08:00",
       "error": null
     }
@@ -128,8 +134,12 @@ Response (`200`):
 Streams the recorded `.m4a`/`.wav` audio file (`200`, `audio/mp4` or `audio/wav`) for native playback in Mac and iOS apps.
 
 ### `POST /api/segments/{segment_id}/retranscribe` (`application/json`, optional)
-Request: `{"engine": "auto|sensevoice|mlx-whisper|whisper-cli"}` (optional)
+Request: `{"engine": "auto|sensevoice|mlx-whisper|whisper-cli"}` (optional; for `audio` segments, always runs with `force_transcribe=true`; for `clip` segments, retries the clip extraction pipeline)
 Response (`200`): `{"ok": true, "task": { ... }}`
+
+### `POST /api/clip/{task_id}/retry`
+Retries an existing `clip` task (alias for clip retry via `/retranscribe`).
+Response (`200`): `{"ok": true, "task_id": "...", "status": "done|error", "task": { ... }, "error": null}`
 
 ### `DELETE /api/segments/{segment_id}`
 Deletes segment record and local audio file, refreshes Obsidian export.
