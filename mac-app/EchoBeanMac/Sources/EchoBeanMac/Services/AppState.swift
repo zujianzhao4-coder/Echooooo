@@ -3,9 +3,9 @@ import Foundation
 import SwiftUI
 
 enum MainTab: String, CaseIterable, Identifiable {
-    case connect = "总览与配对"
+    case digest = "知识工作台"
     case tasks = "实时任务流"
-    case digest = "今日全文与总结"
+    case connect = "总览与配对"
     case sync = "知识库与同步"
     case setup = "iPhone 装机与配置"
 
@@ -13,9 +13,9 @@ enum MainTab: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
-        case .connect: return "qrcode"
+        case .digest: return "sparkles.rectangle.stack"
         case .tasks: return "waveform.badge.mic"
-        case .digest: return "doc.text.magnifyingglass"
+        case .connect: return "qrcode"
         case .sync: return "externaldrive.connected.to.line.below"
         case .setup: return "iphone.and.arrow.forward"
         }
@@ -23,9 +23,9 @@ enum MainTab: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .connect: return "状态监控 & 扫码配对"
+        case .digest: return "时间线转录 & AI 画布"
         case .tasks: return "语音切片 & 视频收录"
-        case .digest: return "完整转录 & AI 总结"
+        case .connect: return "状态监控 & 扫码配对"
         case .sync: return "Obsidian / 云盘 / NotebookLM"
         case .setup: return "免付费装机 & 引擎配置"
         }
@@ -39,7 +39,7 @@ struct BannerNotice: Equatable {
 
 @MainActor
 final class AppState: ObservableObject {
-    @Published var selectedTab: MainTab = .connect
+    @Published var selectedTab: MainTab = .digest
     @Published var selectedDate: String = EchoTheme.todayString()
     @Published var livePollingEnabled: Bool = true
 
@@ -62,6 +62,8 @@ final class AppState: ObservableObject {
     @Published var isTestingLLM: Bool = false
     @Published var isRefreshingGDrive: Bool = false
     @Published var isSyncingGDrive: Bool = false
+    @Published var retranscribingIds: Set<String> = []
+    @Published var deletingIds: Set<String> = []
 
     @Published var banner: BannerNotice?
     @Published var localPairingToken: String {
@@ -73,6 +75,7 @@ final class AppState: ObservableObject {
     let processManager: BackendProcessManager
     let bonjourMonitor: BonjourMonitor
     let apiClient: EchoBeanAPIClient
+    let audioPlayer: AudioPlayerManager
 
     private var pollingTask: Task<Void, Never>?
     private var bannerClearTask: Task<Void, Never>?
@@ -83,7 +86,18 @@ final class AppState: ObservableObject {
         self.processManager = pm
         self.bonjourMonitor = BonjourMonitor()
         self.apiClient = EchoBeanAPIClient(port: pm.port)
+        self.audioPlayer = AudioPlayerManager()
         self.localPairingToken = UserDefaults.standard.string(forKey: "echobean.localPairingToken") ?? ""
+        self.audioPlayer.onError = { [weak self] msg in
+            self?.showBanner("音频播放失败：\(msg)", isError: true)
+        }
+    }
+
+    var workbenchTasks: [TaskItem] {
+        if let dailyTasks = daily?.tasks, !dailyTasks.isEmpty {
+            return dailyTasks
+        }
+        return tasks
     }
 
     func startUp() {
@@ -98,6 +112,7 @@ final class AppState: ObservableObject {
     func shutdown() {
         pollingTask?.cancel()
         pollingTask = nil
+        audioPlayer.stop()
         bonjourMonitor.stop()
         processManager.stopBackendSyncOnQuit()
     }
@@ -190,6 +205,53 @@ final class AppState: ObservableObject {
             }
         } catch {
             showBanner(error.localizedDescription, isError: true)
+        }
+    }
+
+    func toggleAudioPlayback(for task: TaskItem) {
+        audioPlayer.togglePlayPause(
+            segmentId: task.id,
+            audioPath: task.audioURL,
+            apiClient: apiClient,
+            token: localPairingToken
+        )
+    }
+
+    func retranscribeSegment(_ segmentId: String, engine: String? = nil) async {
+        guard !retranscribingIds.contains(segmentId) else { return }
+        retranscribingIds.insert(segmentId)
+        defer { retranscribingIds.remove(segmentId) }
+
+        do {
+            let updated = try await apiClient.retranscribeSegment(
+                segmentId: segmentId,
+                engine: engine,
+                token: localPairingToken
+            )
+            if let idx = tasks.firstIndex(where: { $0.id == segmentId }) {
+                tasks[idx] = updated
+            }
+            let engineLabel = updated.displayASREngine ?? (engine.map { ASREngineCatalog.shortBadgeName($0) } ?? "默认引擎")
+            showBanner("已使用 \(engineLabel) 重新转录", isError: false)
+            await refreshAll()
+        } catch {
+            showBanner("重新转录失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func deleteSegment(_ segmentId: String) async {
+        guard !deletingIds.contains(segmentId) else { return }
+        deletingIds.insert(segmentId)
+        defer { deletingIds.remove(segmentId) }
+
+        do {
+            audioPlayer.invalidateCache(for: segmentId)
+            try await apiClient.deleteSegment(segmentId: segmentId, token: localPairingToken)
+            tasks.removeAll { $0.id == segmentId }
+            showBanner("已删除该条记录", isError: false)
+            await refreshAll()
+        } catch {
+            showBanner("删除失败：\(error.localizedDescription)", isError: true)
         }
     }
 

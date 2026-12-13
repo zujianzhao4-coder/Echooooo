@@ -30,10 +30,112 @@ enum EchoTheme {
         }
     }
 
+    static func formatCompactDuration(_ seconds: Double?) -> String {
+        guard let seconds, seconds > 0 else { return "0s" }
+        if seconds < 60 {
+            return String(format: "%.1fs", seconds)
+        }
+        let total = Int(seconds.rounded())
+        let m = total / 60
+        let s = total % 60
+        return String(format: "%dm%02ds", m, s)
+    }
+
+    static func formatPlaybackTime(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
+    }
+
     static func todayString() -> String {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
         return f.string(from: Date())
+    }
+
+    static func friendlyDateTitle(_ yyyyMMdd: String) -> String {
+        if yyyyMMdd == todayString() {
+            return "今天 · \(yyyyMMdd)"
+        }
+        let parser = DateFormatter()
+        parser.dateFormat = "yyyy-MM-dd"
+        if let date = parser.date(from: yyyyMMdd) {
+            let display = DateFormatter()
+            display.locale = Locale(identifier: "zh_CN")
+            display.dateFormat = "M月d日 EEEE"
+            return display.string(from: date)
+        }
+        return yyyyMMdd
+    }
+}
+
+struct PulsingStatusDot: View {
+    let isOnline: Bool
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            if isOnline {
+                Circle()
+                    .fill(Color.green.opacity(0.32))
+                    .frame(width: 14, height: 14)
+                    .scaleEffect(pulse ? 1.35 : 0.75)
+                    .opacity(pulse ? 0.0 : 0.85)
+                    .animation(.easeOut(duration: 1.6).repeatForever(autoreverses: false), value: pulse)
+            }
+            Circle()
+                .fill(isOnline ? Color.green : Color.orange)
+                .frame(width: 8, height: 8)
+        }
+        .frame(width: 14, height: 14)
+        .onAppear { pulse = true }
+    }
+}
+
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? 400
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += rowHeight + spacing
+                rowHeight = 0
+            }
+            currentX += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: maxWidth, height: currentY + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            currentX += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }
 
