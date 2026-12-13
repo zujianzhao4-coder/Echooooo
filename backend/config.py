@@ -42,6 +42,7 @@ def resolve_path(raw: str | Path) -> Path:
 
 _GDRIVE_SUBFOLDERS = ("我的云端硬盘", "My Drive")
 _VALID_GDRIVE_MODES = ("auto", "desktop", "rclone", "disabled")
+_VALID_ASR_MODES = ("local", "cloud")
 
 
 def get_cloud_storage_root() -> Path:
@@ -103,6 +104,11 @@ class EchoBeanConfig:
     gdrive_remote_folder: str = "EchoBean"
     asr_engine: str = "auto"
     asr_model: str = ""
+    asr_mode: str = "local"
+    asr_cloud_preset: str = "siliconflow"
+    asr_cloud_base_url: str = "https://api.siliconflow.cn/v1"
+    asr_cloud_model: str = "FunAudioLLM/SenseVoiceSmall"
+    asr_cloud_api_key: str = ""
     llm_provider: str = "auto"
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
@@ -113,6 +119,7 @@ class EchoBeanConfig:
         """Return config dict with secrets masked for GET /api/config."""
         data = asdict(self)
         data["llm_api_key"] = SECRET_MASK if self.llm_api_key else ""
+        data["asr_cloud_api_key"] = SECRET_MASK if self.asr_cloud_api_key else ""
         return data
 
 
@@ -137,6 +144,9 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
     raw_mode = str(raw.get("gdrive_mode") or defaults.gdrive_mode).strip().lower()
     gdrive_mode = raw_mode if raw_mode in _VALID_GDRIVE_MODES else defaults.gdrive_mode
 
+    raw_asr_mode = str(raw.get("asr_mode") or defaults.asr_mode).strip().lower()
+    asr_mode = raw_asr_mode if raw_asr_mode in _VALID_ASR_MODES else defaults.asr_mode
+
     return EchoBeanConfig(
         obsidian_vault_dir=str(raw.get("obsidian_vault_dir") or defaults.obsidian_vault_dir),
         notebooklm_dir=str(raw.get("notebooklm_dir") or defaults.notebooklm_dir),
@@ -153,6 +163,17 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         or defaults.gdrive_remote_folder,
         asr_engine=str(raw.get("asr_engine") or defaults.asr_engine),
         asr_model=str(raw.get("asr_model") if raw.get("asr_model") is not None else defaults.asr_model),
+        asr_mode=asr_mode,
+        asr_cloud_preset=str(raw.get("asr_cloud_preset") or defaults.asr_cloud_preset).strip().lower(),
+        asr_cloud_base_url=str(
+            raw.get("asr_cloud_base_url") if raw.get("asr_cloud_base_url") is not None else defaults.asr_cloud_base_url
+        ).strip(),
+        asr_cloud_model=str(
+            raw.get("asr_cloud_model") if raw.get("asr_cloud_model") is not None else defaults.asr_cloud_model
+        ).strip(),
+        asr_cloud_api_key=str(
+            raw.get("asr_cloud_api_key") if raw.get("asr_cloud_api_key") is not None else defaults.asr_cloud_api_key
+        ),
         llm_provider=str(raw.get("llm_provider") or defaults.llm_provider),
         llm_base_url=str(raw.get("llm_base_url") or defaults.llm_base_url),
         llm_model=str(raw.get("llm_model") or defaults.llm_model),
@@ -200,7 +221,7 @@ def update_config(patch: dict[str, Any]) -> EchoBeanConfig:
         for key, value in patch.items():
             if key not in allowed_fields or value is None:
                 continue
-            if key == "llm_api_key" and value == SECRET_MASK:
+            if key in ("llm_api_key", "asr_cloud_api_key") and value == SECRET_MASK:
                 # Preserve existing secret when client submits masked placeholder
                 continue
             merged[key] = value

@@ -200,6 +200,7 @@ def create_audio_task(
     is_highlight: bool,
     highlight_note: str,
     device_name: str,
+    metadata_extra: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Insert an audio chunk task or return existing one if chunk_id already exists."""
     init_db()
@@ -216,7 +217,9 @@ def create_audio_task(
             task_id = f"audio_{uuid.uuid4().hex[:12]}"
             title = f"语音切片 {format_hhmm(ts)}"
             now = now_iso()
-            meta = {"device_name": device_name}
+            meta: dict[str, Any] = {"device_name": device_name}
+            if metadata_extra:
+                meta.update({k: v for k, v in metadata_extra.items() if v is not None})
             conn.execute(
                 """
                 INSERT INTO tasks (

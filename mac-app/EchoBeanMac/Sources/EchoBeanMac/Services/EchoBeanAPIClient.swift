@@ -96,6 +96,26 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         return try await request(path: "/api/summarize", method: "POST", token: token, body: payload, timeout: 120)
     }
 
+    func testASRConnection(
+        mode: String? = nil,
+        engine: String? = nil,
+        preset: String? = nil,
+        baseURL: String? = nil,
+        model: String? = nil,
+        apiKey: String? = nil,
+        token: String = ""
+    ) async throws -> ASRTestResponse {
+        let payload = ASRTestRequest(
+            mode: mode,
+            engine: engine,
+            preset: preset,
+            baseURL: baseURL,
+            model: model,
+            apiKey: apiKey
+        )
+        return try await request(path: "/api/asr/test", method: "POST", token: token, body: payload, timeout: 60)
+    }
+
     func testLLMConnection(
         provider: String? = nil,
         baseURL: String? = nil,
