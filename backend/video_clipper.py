@@ -35,6 +35,10 @@ _TRAILING_URL_PUNCT = ".,;:!?)'\"}>，。；：！？、）】》」』~"
 _AUTHOR_TAG_RE = re.compile(r"【([^【】]{1,80}?)的作品】")
 _DOUYIN_PREFIX_RE = re.compile(r"^\s*[\d.]+\s*复制打开抖音[，,\s]*(?:看看)?")
 _DOUYIN_NOISE_TAIL_RE = re.compile(r"(?:^|\s+)[A-Za-z0-9]{2,8}:/\s*.*$")
+_DOUYIN_CODE_TAIL_RE = re.compile(
+    r"(?:^|\s+)[A-Za-z0-9]{1,4}@[A-Za-z0-9.]{1,10}(?:\s+\d{1,2}/\d{1,2})?(?:\s+:[0-9a-zA-Z]{1,6})?(?:\s+[A-Za-z0-9]{2,8}:/.*)?\s*$"
+)
+_DOUYIN_ELLIPSIS_TAG_RE = re.compile(r"\s*#[^\s#]{1,40}(?:\.\.\.|…)\s*$")
 _XHS_EMOJI_TOKEN_RE = re.compile(r"[😆📕🔥✨💡]+\s*[A-Za-z0-9]{4,}\s*[😆📕🔥✨💡]+")
 _XHS_COPY_TAIL_RE = re.compile(r"复制(?:本条信息|此链接|口令)[，,\s]*(?:打开)?【?(?:小红书|抖音|Dou音|哔哩哔哩).*$")
 _SHORT_LINK_HOSTS = ("v.douyin.com", "xhslink.com", "b23.tv")
@@ -100,6 +104,25 @@ def detect_platform(url: str, source_app: str = "") -> str:
     return "web"
 
 
+def clean_share_caption(raw: str) -> str:
+    """Strip Douyin/Xiaohongshu boilerplate prefixes and trailing share-code tokens from a caption."""
+    cleaned = _DOUYIN_PREFIX_RE.sub("", raw or "")
+    cleaned = _DOUYIN_NOISE_TAIL_RE.sub("", cleaned)
+    cleaned = _DOUYIN_CODE_TAIL_RE.sub("", cleaned)
+    cleaned = _XHS_COPY_TAIL_RE.sub("", cleaned)
+    cleaned = _XHS_EMOJI_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _DOUYIN_ELLIPSIS_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"^\s*[\d.]{1,8}\s+(?=【)", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"(?:\s+#(?:\s*(?:\.\.\.|…))?)+\s*$", "", cleaned).strip()
+    cleaned = cleaned.strip(" \t\r\n,，;；:：、")
+    if cleaned.startswith("【") and cleaned.endswith("】") and cleaned.count("【") == 1 and cleaned.count("】") == 1:
+        inner = cleaned[1:-1].strip()
+        inner = re.sub(r"\s*[-·|]\s*(?:小红书|抖音|哔哩哔哩)\s*$", "", inner).strip()
+        cleaned = inner
+    return cleaned
+
+
 def extract_share_payload(raw_text: str) -> dict[str, str]:
     """Extract first clean URL, caption_title, and caption_author from mixed share copy."""
     text = (raw_text or "").strip()
@@ -118,21 +141,7 @@ def extract_share_payload(raw_text: str) -> dict[str, str]:
         remaining = f"{text[:match.start()]} {text[match.end():]}"
     if author_match:
         remaining = remaining.replace(author_match.group(0), " ")
-
-    remaining = _DOUYIN_PREFIX_RE.sub("", remaining)
-    remaining = _DOUYIN_NOISE_TAIL_RE.sub("", remaining)
-    remaining = _XHS_COPY_TAIL_RE.sub("", remaining)
-    remaining = _XHS_EMOJI_TOKEN_RE.sub(" ", remaining)
-    remaining = re.sub(r"^\s*[\d.]{1,8}\s+(?=【)", "", remaining)
-    remaining = re.sub(r"\s+", " ", remaining).strip()
-    remaining = re.sub(r"(?:\s+#(?:\s*(?:\.\.\.|…))?)+\s*$", "", remaining).strip()
-    remaining = remaining.strip(" \t\r\n,，;；:：、")
-
-    # Unwrap outer 【... - 小红书】 / 【...】 when the entire remaining text is bracketed
-    if remaining.startswith("【") and remaining.endswith("】") and remaining.count("【") == 1 and remaining.count("】") == 1:
-        inner = remaining[1:-1].strip()
-        inner = re.sub(r"\s*[-·|]\s*(?:小红书|抖音|哔哩哔哩)\s*$", "", inner).strip()
-        remaining = inner
+    remaining = clean_share_caption(remaining)
 
     return {
         "url": extracted_url,
@@ -1276,6 +1285,10 @@ def clip_url(
     cleaned_url = payload["url"] or (url or "").strip()
     eff_caption_title = caption_title or payload["caption_title"]
     eff_caption_author = caption_author or payload["caption_author"]
+    if note:
+        cleaned_note = clean_share_caption(note)
+        if cleaned_note:
+            note = cleaned_note
 
     parsed_url = urlparse(cleaned_url)
     if parsed_url.scheme not in ("http", "https", "file"):
