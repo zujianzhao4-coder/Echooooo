@@ -6,10 +6,10 @@ __pycache__/
 .pytest_cache/
 
 # Local runtime data, audio, DB, and model weights
-data/
-logs/
-work/
-models/
+/data/
+/logs/
+/work/
+/models/
 *.m4a
 *.wav
 *.mp3
