@@ -143,4 +143,67 @@ struct SyncQueueStoreTests {
         #expect(restarted.pendingAudioChunks().count == 1)
         #expect(restarted.pendingAudioChunks().first?.status == .pending)
     }
+
+    @Test("ChunkQueueItem session fields persist and decode backwards-compatibly")
+    func chunkQueueItemSessionFieldsAndBackwardCompatibility() throws {
+        let paths = makeTempPaths()
+        defer { try? FileManager.default.removeItem(at: paths.tempDir) }
+
+        let now = Date()
+        let store = try SyncQueueStore(storeFileURL: paths.storeURL, audioDirectoryURL: paths.audioDir, now: now)
+        let chunkId = UUID()
+        let item = ChunkQueueItem(
+            chunkId: chunkId,
+            fileName: "\(chunkId.uuidString).m4a",
+            recordedAt: now,
+            durationSec: 4.5,
+            savedSilenceSec: 0,
+            sessionId: "sess_001",
+            sessionLabel: "会议",
+            forceTranscribe: true
+        )
+        #expect(try store.enqueueAudio(item, now: now))
+
+        let reloaded = try SyncQueueStore(storeFileURL: paths.storeURL, audioDirectoryURL: paths.audioDir, now: now)
+        let loadedItem = reloaded.currentSnapshot(now: now).audioChunks.first
+        #expect(loadedItem?.sessionId == "sess_001")
+        #expect(loadedItem?.sessionLabel == "会议")
+        #expect(loadedItem?.forceTranscribe == true)
+
+        // Verify legacy JSON without sessionId / sessionLabel / forceTranscribe still decodes cleanly.
+        let legacyJSON = """
+        {
+          "audioChunks": [{
+            "chunkId": "11111111-1111-1111-1111-111111111111",
+            "createdAt": "2026-12-14T00:00:00Z",
+            "deviceName": "iPhone",
+            "durationSec": 3.2,
+            "fileName": "legacy.m4a",
+            "highlightNote": "",
+            "isHighlight": false,
+            "recordedAt": "2026-12-14T00:00:00Z",
+            "retryCount": 0,
+            "savedSilenceSec": 1.0,
+            "status": "pending"
+          }],
+          "clips": [],
+          "dailyStats": {
+            "chunksCount": 1,
+            "clipsCount": 0,
+            "dateKey": "2026-12-14",
+            "highlightsCount": 0,
+            "recordedSpeechSec": 3.2,
+            "savedSilenceSec": 1.0
+          },
+          "highlights": []
+        }
+        """.data(using: .utf8)!
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedLegacy = try decoder.decode(SyncQueueSnapshot.self, from: legacyJSON)
+        #expect(decodedLegacy.audioChunks.count == 1)
+        #expect(decodedLegacy.audioChunks[0].sessionId == nil)
+        #expect(decodedLegacy.audioChunks[0].sessionLabel == nil)
+        #expect(decodedLegacy.audioChunks[0].forceTranscribe == nil)
+    }
 }

@@ -24,6 +24,9 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
     public var retryCount: Int
     public var lastError: String?
     public let createdAt: Date
+    public var sessionId: String?
+    public var sessionLabel: String?
+    public var forceTranscribe: Bool?
 
     public init(
         chunkId: UUID = UUID(),
@@ -37,7 +40,10 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
         status: SyncItemStatus = .pending,
         retryCount: Int = 0,
         lastError: String? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        sessionId: String? = nil,
+        sessionLabel: String? = nil,
+        forceTranscribe: Bool? = nil
     ) {
         self.chunkId = chunkId
         self.fileName = fileName
@@ -51,6 +57,9 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
         self.retryCount = retryCount
         self.lastError = lastError
         self.createdAt = createdAt
+        self.sessionId = sessionId
+        self.sessionLabel = sessionLabel
+        self.forceTranscribe = forceTranscribe
     }
 
     public func fileURL(in audioDirectory: URL) -> URL {

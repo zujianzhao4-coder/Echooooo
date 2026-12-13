@@ -73,7 +73,7 @@ struct EchoBeanApp: App {
                 presentToast("已收到\(EchoBeanTheme.sourceDisplayName(payload.sourceApp))链接，正在同步")
 
             case .highlight(let payload):
-                if recorder.state == .recording && recorder.isSpeechActive {
+                if recorder.state == .recording {
                     recorder.markCurrentChunkHighlight(note: payload.note)
                 }
                 syncManager.enqueueHighlight(note: payload.note)
