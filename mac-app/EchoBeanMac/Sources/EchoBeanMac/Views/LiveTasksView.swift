@@ -103,7 +103,7 @@ struct LiveTasksView: View {
                 }
 
                 HStack(spacing: 10) {
-                    TextField("粘贴 YouTube / Bilibili / 小红书 / 抖音 链接...", text: $clipURL)
+                    TextField("粘贴抖音/小红书/B站/YouTube 分享文案或链接...", text: $clipURL)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { submitClipAction() }
 
@@ -126,6 +126,37 @@ struct LiveTasksView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(EchoTheme.indigoAccent)
                     .disabled(appState.isSubmittingClip || clipURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let preview = ShareTextExtractor.extract(from: clipURL) {
+                    HStack(spacing: 8) {
+                        Text(preview.platform)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(EchoTheme.indigoAccent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(EchoTheme.indigoAccent.opacity(0.12))
+                            .clipShape(Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        Text(preview.url)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        if !preview.suggestedNote.isEmpty && clipNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("· 附注：\(preview.suggestedNote)")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.035))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
             }
         }

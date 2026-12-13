@@ -6,6 +6,8 @@ struct SegmentCardView: View {
     let isRetranscribing: Bool
     let isDeleting: Bool
     var showDoneStatusPill: Bool = false
+    var isSelected: Bool = false
+    var onSelect: (() -> Void)? = nil
     let onTogglePlay: () -> Void
     let onSeek: (TimeInterval) -> Void
     let onRetranscribe: (String?) -> Void
@@ -53,6 +55,11 @@ struct SegmentCardView: View {
         }
     }
 
+    private var isErrorStatus: Bool {
+        let s = task.status.lowercased()
+        return s == "error" || s == "failed"
+    }
+
     private var cleanTranscript: String {
         SummaryMarkdownParser.stripInlineMarkdown(task.transcript ?? "")
     }
@@ -72,7 +79,6 @@ struct SegmentCardView: View {
                     Text(SummaryMarkdownParser.stripInlineMarkdown(note))
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.primary)
-                        .textSelection(.enabled)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -96,13 +102,15 @@ struct SegmentCardView: View {
 
             transcriptBlock
 
-            if let err = task.error?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
-                HStack(spacing: 6) {
+            if let err = task.cleanedError {
+                HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
+                        .padding(.top, 1)
                     Text(err)
                         .font(.caption)
-                        .textSelection(.enabled)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .foregroundStyle(.red)
                 .padding(8)
@@ -115,17 +123,31 @@ struct SegmentCardView: View {
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Color(nsColor: .controlBackgroundColor))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(isSelected ? EchoTheme.indigoAccent.opacity(0.045) : Color.clear)
+                )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(
-                    task.isHighlight
-                        ? EchoTheme.amberHighlight.opacity(0.35)
-                        : (isHovered ? EchoTheme.indigoAccent.opacity(0.24) : Color.primary.opacity(0.07)),
-                    lineWidth: 1
+                    isSelected
+                        ? EchoTheme.indigoAccent
+                        : (task.isHighlight
+                            ? EchoTheme.amberHighlight.opacity(0.35)
+                            : (isHovered ? EchoTheme.indigoAccent.opacity(0.24) : Color.primary.opacity(0.07))),
+                    lineWidth: isSelected ? 1.75 : 1
                 )
         )
-        .shadow(color: .black.opacity(isHovered ? 0.06 : 0.025), radius: isHovered ? 8 : 3, y: 2)
+        .shadow(
+            color: isSelected ? EchoTheme.indigoAccent.opacity(0.14) : .black.opacity(isHovered ? 0.06 : 0.025),
+            radius: isSelected ? 8 : (isHovered ? 8 : 3),
+            y: 2
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onTapGesture {
+            onSelect?()
+        }
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.15)) {
                 isHovered = hovering
@@ -148,7 +170,9 @@ struct SegmentCardView: View {
     private var hasSecondaryMeta: Bool {
         let savedOk = (task.savedSilenceSec ?? 0) >= 1
         let engineOk = task.displayASREngine != nil
-        return savedOk || engineOk || !isDone || showDoneStatusPill
+        let sessionOk = task.displaySessionLabel != nil
+        let deviceOk = task.displayDeviceType != nil
+        return sessionOk || deviceOk || savedOk || engineOk || !isDone || showDoneStatusPill
     }
 
     private var topMetadataRow: some View {
@@ -228,7 +252,35 @@ struct SegmentCardView: View {
                         .help("复制文本")
                     }
 
-                    if task.kind == "audio" || task.hasAudio {
+                    if task.kind == "clip" {
+                        if isRetranscribing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.75)
+                                .frame(width: 24, height: 24)
+                        } else {
+                            Button {
+                                onRetranscribe(nil)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .font(.caption2)
+                                    Text("重试")
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(isErrorStatus ? Color.red : Color.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(isErrorStatus ? Color.red.opacity(0.10) : Color.primary.opacity(0.05))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help("重试解析该链接")
+                            .accessibilityLabel("重试解析")
+                        }
+                    } else if task.kind == "audio" || task.hasAudio {
                         if isRetranscribing {
                             ProgressView()
                                 .controlSize(.small)
@@ -286,6 +338,38 @@ struct SegmentCardView: View {
 
             if hasSecondaryMeta {
                 HStack(spacing: 6) {
+                    if let sessionLabel = task.displaySessionLabel {
+                        HStack(spacing: 3) {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 9))
+                            Text(sessionLabel)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(EchoTheme.indigoAccent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(EchoTheme.indigoAccent.opacity(0.09))
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+
+                    if let deviceLabel = task.displayDeviceType {
+                        HStack(spacing: 3) {
+                            Image(systemName: deviceLabel == "ESP32" ? "cpu" : "iphone")
+                                .font(.system(size: 9))
+                            Text(deviceLabel)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.05))
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+
                     if let engineTag = task.displayASREngine {
                         Text(engineTag)
                             .font(.caption2.weight(.medium))
@@ -323,7 +407,6 @@ struct SegmentCardView: View {
             Text(SummaryMarkdownParser.stripInlineMarkdown(task.title))
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.primary)
-                .textSelection(.enabled)
 
             HStack(spacing: 10) {
                 if let author = task.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
@@ -360,7 +443,6 @@ struct SegmentCardView: View {
                     .lineSpacing(4.5)
                     .foregroundStyle(.primary.opacity(0.92))
                     .lineLimit(needsCollapse && !isExpanded ? 5 : nil)
-                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if needsCollapse {
@@ -375,15 +457,22 @@ struct SegmentCardView: View {
             }
         } else if task.kind != "highlight" {
             HStack(spacing: 6) {
-                if !isDone {
+                if isErrorStatus {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Text(task.kind == "clip" ? "未能解析内容，可点击「重试」重新解析" : "转录未能生成文本，可点击「重转」重试")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if !isDone {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.7)
-                    Text(task.status.lowercased() == "error" ? "转录未能生成文本，可点击「重转」重试" : "正在处理音频与转写文本...")
+                    Text(task.kind == "clip" ? "正在下载并解析视频/网页内容..." : "正在处理音频与转写文本...")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("（无语音识别文本）")
+                    Text(task.kind == "clip" ? "（暂无正文或字幕内容）" : "（无语音识别文本）")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }

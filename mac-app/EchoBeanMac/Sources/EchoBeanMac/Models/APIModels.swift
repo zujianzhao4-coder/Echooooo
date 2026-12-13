@@ -86,6 +86,9 @@ struct TaskItem: Codable, Identifiable, Equatable {
     let hasAudio: Bool
     let audioURL: String?
     let asrEngine: String?
+    let sessionId: String?
+    let sessionLabel: String?
+    let deviceType: String?
     let createdAt: String?
     let error: String?
 
@@ -100,6 +103,9 @@ struct TaskItem: Codable, Identifiable, Equatable {
         case hasAudio = "has_audio"
         case audioURL = "audio_url"
         case asrEngine = "asr_engine"
+        case sessionId = "session_id"
+        case sessionLabel = "session_label"
+        case deviceType = "device_type"
         case createdAt = "created_at"
     }
 
@@ -120,6 +126,9 @@ struct TaskItem: Codable, Identifiable, Equatable {
         hasAudio: Bool = false,
         audioURL: String? = nil,
         asrEngine: String? = nil,
+        sessionId: String? = nil,
+        sessionLabel: String? = nil,
+        deviceType: String? = nil,
         createdAt: String? = nil,
         error: String? = nil
     ) {
@@ -139,6 +148,9 @@ struct TaskItem: Codable, Identifiable, Equatable {
         self.hasAudio = hasAudio
         self.audioURL = audioURL
         self.asrEngine = asrEngine
+        self.sessionId = sessionId
+        self.sessionLabel = sessionLabel
+        self.deviceType = deviceType
         self.createdAt = createdAt
         self.error = error
     }
@@ -161,6 +173,9 @@ struct TaskItem: Codable, Identifiable, Equatable {
         hasAudio = try c.decodeIfPresent(Bool.self, forKey: .hasAudio) ?? false
         audioURL = try c.decodeIfPresent(String.self, forKey: .audioURL)
         asrEngine = try c.decodeIfPresent(String.self, forKey: .asrEngine)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        sessionLabel = try c.decodeIfPresent(String.self, forKey: .sessionLabel)
+        deviceType = try c.decodeIfPresent(String.self, forKey: .deviceType)
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
         error = try c.decodeIfPresent(String.self, forKey: .error)
     }
@@ -196,6 +211,171 @@ struct TaskItem: Codable, Identifiable, Equatable {
             return nil
         }
         return ASREngineCatalog.shortBadgeName(raw)
+    }
+
+    var displaySessionLabel: String? {
+        guard let raw = sessionLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    var displayDeviceType: String? {
+        guard let raw = deviceType?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        switch raw.lowercased() {
+        case "ios", "iphone":
+            return "iPhone"
+        case "esp32":
+            return "ESP32"
+        case "mac", "mac_app", "macos":
+            return "Mac"
+        default:
+            return raw
+        }
+    }
+
+    var cleanedError: String? {
+        ErrorMessageCleaner.clean(error)
+    }
+}
+
+// MARK: - Error Cleanup & Share-Text Extraction
+
+enum ErrorMessageCleaner {
+    static func clean(_ raw: String?) -> String? {
+        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            return nil
+        }
+
+        // Unwrap JSON error payloads like {"detail":"..."}
+        if text.hasPrefix("{"),
+           let data = text.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["detail", "message", "error"] {
+                if let val = obj[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    text = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+        }
+
+        let lines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        guard !lines.isEmpty else { return nil }
+
+        // Strip Python tracebacks to the final exception message
+        var candidate: String
+        if lines.contains(where: { $0.hasPrefix("Traceback (most recent call last)") || $0.hasPrefix("File \"") }) {
+            candidate = lines.last ?? lines[0]
+        } else if let errorLine = lines.first(where: { $0.hasPrefix("ERROR:") || $0.hasPrefix("Error:") }) {
+            candidate = errorLine
+        } else {
+            candidate = lines[0]
+        }
+
+        for prefix in ["ERROR:", "Error:", "yt-dlp:", "RuntimeError:", "ValueError:", "Exception:"] {
+            if candidate.hasPrefix(prefix) {
+                candidate = String(candidate.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        if candidate.isEmpty {
+            candidate = lines[0]
+        }
+
+        if candidate.count > 180 {
+            candidate = String(candidate.prefix(177)) + "..."
+        }
+        return candidate
+    }
+}
+
+enum ShareTextExtractor {
+    struct Result: Equatable {
+        let url: String
+        let platform: String
+        let suggestedNote: String
+        let hadSurroundingCopy: Bool
+    }
+
+    static func extract(from rawInput: String) -> Result? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>"'\[\]（）【】《》「」]+"#, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let nsRange = NSRange(trimmed.startIndex..., in: trimmed)
+        guard let match = regex.firstMatch(in: trimmed, range: nsRange),
+              let range = Range(match.range, in: trimmed) else {
+            return nil
+        }
+
+        var urlStr = String(trimmed[range])
+        let trailingTrimChars = CharacterSet(charactersIn: ".,!?;:。，！？、；：\"'”’）】》」")
+        while let last = urlStr.unicodeScalars.last, trailingTrimChars.contains(last) {
+            urlStr.removeLast()
+        }
+        guard !urlStr.isEmpty, URL(string: urlStr) != nil else { return nil }
+
+        let platform = inferPlatform(from: urlStr)
+        let hadSurrounding = trimmed != urlStr
+
+        // Try extracting meaningful title from surrounding share copy
+        var noteCandidate = ""
+        if hadSurrounding {
+            if let bracketRegex = try? NSRegularExpression(pattern: #"【([^】]{2,80})】"#),
+               let bracketMatch = bracketRegex.firstMatch(in: trimmed, range: nsRange),
+               let innerRange = Range(bracketMatch.range(at: 1), in: trimmed) {
+                let inner = String(trimmed[innerRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let boilerplateBrackets = Set(["小红书", "抖音", "哔哩哔哩", "B站", "微信"])
+                if !boilerplateBrackets.contains(inner) && !inner.hasPrefix("分享") {
+                    noteCandidate = inner
+                }
+            }
+            if noteCandidate.isEmpty {
+                var leftover = trimmed.replacingOccurrences(of: urlStr, with: " ")
+                let noisePatterns = [
+                    #"\d+(\.\d+)?\s*复制打开抖音[，,]?\s*看看"#,
+                    #"复制此链接[，,]?\s*打开(Dou音|抖音)搜索[，,]?\s*直接观看视频[!！]?"#,
+                    #"复制本条信息[，,]?\s*打开【?小红书】?App查看精彩内容[!！]?"#,
+                    #"打开【?小红书】?App查看精彩内容[!！]?"#,
+                    #"😆\s*[A-Za-z0-9]+\s*😆"#
+                ]
+                for pat in noisePatterns {
+                    leftover = leftover.replacingOccurrences(of: pat, with: " ", options: .regularExpression)
+                }
+                leftover = leftover
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if leftover.count >= 4 && leftover.count <= 90 {
+                    noteCandidate = leftover
+                }
+            }
+        }
+
+        return Result(
+            url: urlStr,
+            platform: platform,
+            suggestedNote: noteCandidate,
+            hadSurroundingCopy: hadSurrounding
+        )
+    }
+
+    static func inferPlatform(from urlStr: String) -> String {
+        let lower = urlStr.lowercased()
+        if lower.contains("youtube.com") || lower.contains("youtu.be") { return "YouTube" }
+        if lower.contains("bilibili.com") || lower.contains("b23.tv") { return "Bilibili" }
+        if lower.contains("xiaohongshu.com") || lower.contains("xhslink.com") { return "小红书" }
+        if lower.contains("douyin.com") || lower.contains("iesdouyin.com") { return "抖音" }
+        if lower.contains("x.com") || lower.contains("twitter.com") { return "X" }
+        return "网页"
     }
 }
 
