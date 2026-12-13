@@ -1,0 +1,577 @@
+"""FastAPI + Bonjour (_echobean._tcp) server for EchoBean."""
+
+from __future__ import annotations
+
+import hmac
+import os
+import re
+import socket
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from pydantic import BaseModel, Field
+
+from backend import __version__, asr, exporter, storage, summarizer, video_clip
+from backend.config import (
+    EchoBeanConfig,
+    detect_cloud_dirs,
+    get_data_dir,
+    load_config,
+    resolve_path,
+    update_config,
+)
+
+_EXECUTOR: ThreadPoolExecutor | None = None
+_EXECUTOR_LOCK = threading.Lock()
+_BONJOUR_LOCK = threading.RLock()
+_BONJOUR_PROC: subprocess.Popen[bytes] | None = None
+
+
+def get_server_port() -> int:
+    raw = os.environ.get("ECHOBEAN_PORT", "8765").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return 8765
+
+
+def detect_lan_ip() -> str:
+    """Detect active LAN IPv4 address via UDP socket probe, falling back to 127.0.0.1."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip:
+            return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def get_hostname() -> str:
+    name = socket.gethostname().strip() or "localhost"
+    return name
+
+
+def get_short_hostname() -> str:
+    return get_hostname().split(".")[0] or "Mac"
+
+
+def build_pairing_url(*, lan_ip: str, port: int, token: str, hostname: str) -> str:
+    return (
+        f"echobean://pair?host={quote(lan_ip)}&port={port}"
+        f"&token={quote(token)}&name={quote(hostname)}"
+    )
+
+
+def start_bonjour(port: int, cfg: EchoBeanConfig | None = None) -> subprocess.Popen[bytes] | None:
+    """Register _echobean._tcp via macOS native dns-sd -R subprocess."""
+    global _BONJOUR_PROC
+    if os.environ.get("ECHOBEAN_DISABLE_BONJOUR", "") == "1":
+        return None
+    dns_sd = asr.find_binary("dns-sd", ("/usr/bin/dns-sd",))
+    if not dns_sd:
+        return None
+
+    cfg = cfg or load_config()
+    short_host = get_short_hostname()
+    hostname = get_hostname()
+    token_req = "1" if (cfg.pairing_token or "").strip() else "0"
+    service_name = f"EchoBean-{short_host}"
+
+    cmd = [
+        dns_sd,
+        "-R",
+        service_name,
+        "_echobean._tcp",
+        "local",
+        str(port),
+        "version=1",
+        f"name={hostname}",
+        "path=/api/health",
+        f"token_required={token_req}",
+    ]
+    with _BONJOUR_LOCK:
+        stop_bonjour()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            _BONJOUR_PROC = proc
+            return proc
+        except OSError:
+            _BONJOUR_PROC = None
+            return None
+
+
+def stop_bonjour() -> None:
+    """Terminate active dns-sd Bonjour advertisement subprocess cleanly."""
+    global _BONJOUR_PROC
+    with _BONJOUR_LOCK:
+        proc = _BONJOUR_PROC
+        _BONJOUR_PROC = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+
+
+def _get_executor() -> ThreadPoolExecutor:
+    global _EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _EXECUTOR is None:
+            _EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="echobean-worker")
+        return _EXECUTOR
+
+
+def _shutdown_executor() -> None:
+    global _EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _EXECUTOR is not None:
+            _EXECUTOR.shutdown(wait=True, cancel_futures=False)
+            _EXECUTOR = None
+
+
+def _extract_request_token(request: Request) -> str:
+    header_token = request.headers.get("X-EchoBean-Token", "").strip()
+    if header_token:
+        return header_token
+    return request.query_params.get("token", "").strip()
+
+
+def require_token(request: Request) -> None:
+    """Enforce optional pairing_token via X-EchoBean-Token header or ?token= query param."""
+    cfg = load_config()
+    expected = (cfg.pairing_token or "").strip()
+    if not expected:
+        return
+    provided = _extract_request_token(request)
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing EchoBean pairing token")
+
+
+def _refresh_daily_obsidian(date_str: str) -> None:
+    cfg = load_config()
+    tasks = storage.list_tasks(date_str=date_str, limit=5000)
+    stats = storage.get_daily_stats(date_str)
+    summary_rec = storage.get_daily_summary(date_str)
+    summary_md = summary_rec["summary_markdown"] if summary_rec else ""
+    exporter.export_daily_obsidian(date_str, tasks, stats, summary_md, cfg=cfg)
+
+
+def _process_audio_task(task_id: str) -> dict[str, Any]:
+    task = storage.get_task(task_id)
+    if task is None:
+        raise RuntimeError(f"Audio task not found: {task_id}")
+    storage.update_task(task_id, status="processing", error=None)
+    try:
+        cfg = load_config()
+        res = asr.transcribe_audio(
+            task["audio_path"],
+            cfg=cfg,
+            duration_sec=float(task.get("duration_sec") or 0.0),
+        )
+        updated = storage.update_task(
+            task_id,
+            status="done",
+            transcript=res["text"],
+            duration_sec=res["duration_sec"],
+            metadata={"asr_engine": res["engine"], "asr_model": res["model"]},
+            error=None,
+        )
+        assert updated is not None
+        _refresh_daily_obsidian(updated["date_str"])
+        return updated
+    except Exception as exc:
+        failed = storage.update_task(task_id, status="error", error=str(exc))
+        return failed or task
+
+
+def _process_clip_task(task_id: str) -> dict[str, Any]:
+    task = storage.get_task(task_id)
+    if task is None:
+        raise RuntimeError(f"Clip task not found: {task_id}")
+    storage.update_task(task_id, status="processing", error=None)
+    try:
+        cfg = load_config()
+        res = video_clip.clip_url(
+            task["source_url"] or "",
+            source_app=task.get("source_app") or "",
+            note=task.get("highlight_note") or "",
+            cfg=cfg,
+        )
+        updated = storage.update_task(
+            task_id,
+            status="done",
+            title=res["title"],
+            author=res["author"],
+            platform=res["platform"],
+            source_url=res["source_url"],
+            transcript=res["transcript"],
+            duration_sec=float(res.get("duration_sec") or 0.0),
+            metadata={"track": res.get("track"), "asr_engine": res.get("asr_engine")},
+            error=None,
+        )
+        assert updated is not None
+        exporter.export_clip_note(updated, cfg=cfg)
+        _refresh_daily_obsidian(updated["date_str"])
+        return updated
+    except Exception as exc:
+        failed = storage.update_task(task_id, status="error", error=str(exc))
+        return failed or task
+
+
+def _parse_bool(raw: str) -> bool:
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_float(raw: str) -> float:
+    try:
+        return max(0.0, float((raw or "0").strip()))
+    except ValueError:
+        return 0.0
+
+
+def _safe_filename_stem(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw.strip())
+    return cleaned.strip("._") or "chunk"
+
+
+class ClipRequest(BaseModel):
+    url: str
+    source_app: str = ""
+    note: str = ""
+    clipped_at: str = ""
+    sync: bool = False
+
+
+class HighlightRequest(BaseModel):
+    timestamp: str = ""
+    note: str = ""
+
+
+class SummarizeRequest(BaseModel):
+    date: str = ""
+    provider: str | None = None
+
+
+class NotebookLMExportRequest(BaseModel):
+    date: str = ""
+    days: int = Field(default=7, ge=1, le=31)
+
+
+class ConfigPatchRequest(BaseModel):
+    obsidian_vault_dir: str | None = None
+    notebooklm_dir: str | None = None
+    sync_dirs: list[str] | None = None
+    asr_engine: str | None = None
+    asr_model: str | None = None
+    llm_provider: str | None = None
+    llm_base_url: str | None = None
+    llm_model: str | None = None
+    llm_api_key: str | None = None
+    pairing_token: str | None = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    cfg = load_config()
+    storage.init_db()
+    _get_executor()
+    start_bonjour(get_server_port(), cfg=cfg)
+    try:
+        yield
+    finally:
+        stop_bonjour()
+        _shutdown_executor()
+
+
+app = FastAPI(title="EchoBean Backend", version=__version__, lifespan=lifespan)
+
+
+@app.get("/api/health")
+def api_health(request: Request) -> dict[str, Any]:
+    cfg = load_config()
+    port = get_server_port()
+    lan_ip = detect_lan_ip()
+    hostname = get_hostname()
+    asr_status = asr.get_asr_status(cfg)
+
+    expected_token = (cfg.pairing_token or "").strip()
+    provided_token = _extract_request_token(request)
+    # Only expose raw pairing_token in pairing_url when no token is set or caller is authenticated
+    visible_token = (
+        expected_token
+        if (not expected_token or hmac.compare_digest(provided_token, expected_token))
+        else "***"
+    )
+    pairing_url = build_pairing_url(
+        lan_ip=lan_ip,
+        port=port,
+        token=visible_token,
+        hostname=hostname,
+    )
+    return {
+        "ok": True,
+        "service": "echobean-backend",
+        "version": __version__,
+        "port": port,
+        "lan_ip": lan_ip,
+        "hostname": hostname,
+        "pairing_url": pairing_url,
+        "asr_engine": asr_status["asr_engine"],
+        "asr_ready": asr_status["asr_ready"],
+        "asr_model": asr_status["asr_model"],
+        "yt_dlp_ready": video_clip.is_yt_dlp_ready(),
+        "ffmpeg_ready": asr_status["ffmpeg_ready"],
+        "obsidian_dir": cfg.obsidian_vault_dir,
+        "notebooklm_dir": cfg.notebooklm_dir,
+        "cloud_dirs_detected": detect_cloud_dirs(),
+        "sync_dirs": cfg.sync_dirs,
+    }
+
+
+@app.post("/api/audio/upload", dependencies=[Depends(require_token)])
+async def api_audio_upload(
+    file: UploadFile = File(...),
+    chunk_id: str = Form(...),
+    recorded_at: str = Form(""),
+    duration_sec: str = Form("0.0"),
+    saved_silence_sec: str = Form("0.0"),
+    is_highlight: str = Form("false"),
+    highlight_note: str = Form(""),
+    device_name: str = Form(""),
+    sync: int = Query(0),
+) -> dict[str, Any]:
+    clean_chunk_id = chunk_id.strip()
+    if not clean_chunk_id:
+        raise HTTPException(status_code=400, detail="chunk_id is required")
+
+    audio_dir = get_data_dir() / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    orig_suffix = Path(file.filename or "audio.m4a").suffix.lower() or ".m4a"
+    if orig_suffix not in (".m4a", ".wav", ".aac", ".mp3", ".ogg", ".flac", ".caf", ".aiff"):
+        orig_suffix = ".m4a"
+    dest_path = audio_dir / f"{_safe_filename_stem(clean_chunk_id)}{orig_suffix}"
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
+    if not dest_path.exists():
+        dest_path.write_bytes(raw_bytes)
+
+    task, duplicate = storage.create_audio_task(
+        chunk_id=clean_chunk_id,
+        recorded_at=recorded_at or None,
+        audio_path=str(dest_path),
+        duration_sec=_parse_float(duration_sec),
+        saved_silence_sec=_parse_float(saved_silence_sec),
+        is_highlight=_parse_bool(is_highlight),
+        highlight_note=highlight_note,
+        device_name=device_name,
+    )
+
+    if duplicate:
+        if sync == 1 and task["status"] in ("queued", "processing"):
+            task = _process_audio_task(task["id"])
+        return {
+            "ok": True,
+            "chunk_id": clean_chunk_id,
+            "task_id": task["id"],
+            "status": task["status"],
+            "duplicate": True,
+            "transcript": task["transcript"],
+        }
+
+    if sync == 1:
+        updated = _process_audio_task(task["id"])
+        return {
+            "ok": updated["status"] == "done",
+            "chunk_id": clean_chunk_id,
+            "task_id": updated["id"],
+            "status": updated["status"],
+            "duplicate": False,
+            "transcript": updated["transcript"],
+            "error": updated.get("error"),
+        }
+
+    _get_executor().submit(_process_audio_task, task["id"])
+    return {
+        "ok": True,
+        "chunk_id": clean_chunk_id,
+        "task_id": task["id"],
+        "status": "queued",
+        "duplicate": False,
+        "transcript": "",
+    }
+
+
+@app.post("/api/clip", dependencies=[Depends(require_token)])
+def api_clip(body: ClipRequest) -> dict[str, Any]:
+    url = body.url.strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="url is required")
+    task = storage.create_clip_task(
+        url=url,
+        source_app=body.source_app,
+        note=body.note,
+        clipped_at=body.clipped_at or None,
+    )
+    clip_id = task["metadata"].get("clip_id", task["id"])
+
+    if body.sync:
+        updated = _process_clip_task(task["id"])
+        return {
+            "ok": updated["status"] == "done",
+            "task_id": updated["id"],
+            "clip_id": clip_id,
+            "status": updated["status"],
+            "url": updated.get("source_url") or url,
+            "title": updated.get("title"),
+            "transcript": updated.get("transcript", ""),
+            "error": updated.get("error"),
+        }
+
+    _get_executor().submit(_process_clip_task, task["id"])
+    return {
+        "ok": True,
+        "task_id": task["id"],
+        "clip_id": clip_id,
+        "status": "queued",
+        "url": url,
+    }
+
+
+@app.post("/api/highlight", dependencies=[Depends(require_token)])
+def api_highlight(body: HighlightRequest) -> dict[str, Any]:
+    task = storage.create_highlight_task(
+        timestamp=body.timestamp or None,
+        note=body.note,
+    )
+    _refresh_daily_obsidian(task["date_str"])
+    return {"ok": True, "task_id": task["id"]}
+
+
+@app.get("/api/tasks", dependencies=[Depends(require_token)])
+def api_tasks(
+    date: str = Query(""),
+    limit: int = Query(50, ge=1, le=500),
+) -> dict[str, Any]:
+    date_str = storage.parse_date_str(date or None)
+    tasks = storage.list_tasks(date_str=date_str, limit=limit)
+    return {
+        "date": date_str,
+        "tasks": [storage.task_to_api_dict(t) for t in tasks],
+    }
+
+
+@app.get("/api/daily", dependencies=[Depends(require_token)])
+def api_daily(date: str = Query("")) -> dict[str, Any]:
+    date_str = storage.parse_date_str(date or None)
+    cfg = load_config()
+    tasks = storage.list_tasks(date_str=date_str, limit=5000)
+    stats = storage.get_daily_stats(date_str)
+    transcript_md = exporter.build_transcript_markdown(date_str, tasks)
+    summary_rec = storage.get_daily_summary(date_str)
+    summary_md = summary_rec["summary_markdown"] if summary_rec else ""
+
+    obsidian_daily_path = str(resolve_path(cfg.obsidian_vault_dir) / "Daily" / f"{date_str}.md")
+    notebooklm_daily_path = str(resolve_path(cfg.notebooklm_dir) / f"EchoBean_{date_str}.md")
+    return {
+        "date": date_str,
+        "stats": stats,
+        "transcript_markdown": transcript_md,
+        "summary_markdown": summary_md,
+        "obsidian_daily_path": obsidian_daily_path,
+        "notebooklm_daily_path": notebooklm_daily_path,
+    }
+
+
+@app.post("/api/summarize", dependencies=[Depends(require_token)])
+def api_summarize(body: SummarizeRequest) -> dict[str, Any]:
+    date_str = storage.parse_date_str(body.date or None)
+    cfg = load_config()
+    tasks = storage.list_tasks(date_str=date_str, limit=5000)
+    stats = storage.get_daily_stats(date_str)
+    result = summarizer.summarize_day(
+        date_str,
+        tasks,
+        stats,
+        cfg=cfg,
+        provider_override=body.provider,
+    )
+    _, written_paths = exporter.export_daily_obsidian(
+        date_str,
+        tasks,
+        stats,
+        result["summary_markdown"],
+        cfg=cfg,
+    )
+    storage.save_daily_summary(
+        date_str=date_str,
+        summary_markdown=result["summary_markdown"],
+        used_llm=result["used_llm"],
+        llm_backend=result["llm_backend"],
+        written_paths=written_paths,
+    )
+    return {
+        "ok": True,
+        "date": date_str,
+        "used_llm": result["used_llm"],
+        "llm_backend": result["llm_backend"],
+        "summary_markdown": result["summary_markdown"],
+        "written_paths": written_paths,
+    }
+
+
+@app.post("/api/notebooklm/export", dependencies=[Depends(require_token)])
+def api_notebooklm_export(body: NotebookLMExportRequest) -> dict[str, Any]:
+    date_str = storage.parse_date_str(body.date or None)
+    cfg = load_config()
+    export_dir, files = exporter.export_notebooklm(date_str, days=body.days, cfg=cfg)
+    return {
+        "ok": True,
+        "export_dir": export_dir,
+        "files": files,
+    }
+
+
+@app.get("/api/config", dependencies=[Depends(require_token)])
+def api_get_config() -> dict[str, Any]:
+    cfg = load_config()
+    payload = cfg.to_public_dict()
+    payload["cloud_dirs_detected"] = detect_cloud_dirs()
+    return payload
+
+
+@app.post("/api/config", dependencies=[Depends(require_token)])
+def api_post_config(body: ConfigPatchRequest) -> dict[str, Any]:
+    before = load_config()
+    patch = body.model_dump(exclude_none=True)
+    updated = update_config(patch)
+    if updated.pairing_token != before.pairing_token and _BONJOUR_PROC is not None:
+        start_bonjour(get_server_port(), cfg=updated)
+    payload = updated.to_public_dict()
+    payload["cloud_dirs_detected"] = detect_cloud_dirs()
+    return payload
