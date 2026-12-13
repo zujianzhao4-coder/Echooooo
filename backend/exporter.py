@@ -87,7 +87,7 @@ def build_transcript_markdown(date_str: str, tasks: list[dict[str, Any]]) -> str
     lines.append("## 语音转写记录")
     if audio_tasks:
         for t in audio_tasks:
-            hhmm = t.get("created_at", "")[11:16] or "--:--"
+            hhmm = storage.format_hhmm(t.get("created_at")) if t.get("created_at") else "--:--"
             hl_mark = " ⭐高光" if t.get("is_highlight") else ""
             lines.append(f"### {hhmm}{hl_mark} ({t.get('duration_sec', 0)}s)")
             if t.get("highlight_note"):
@@ -101,7 +101,7 @@ def build_transcript_markdown(date_str: str, tasks: list[dict[str, Any]]) -> str
     if highlight_tasks:
         lines.append("## 灵感与高光标记")
         for h in highlight_tasks:
-            hhmm = h.get("created_at", "")[11:16] or "--:--"
+            hhmm = storage.format_hhmm(h.get("created_at")) if h.get("created_at") else "--:--"
             note = (h.get("highlight_note") or h.get("transcript") or "").strip()
             lines.append(f"- `{hhmm}` {note}")
         lines.append("")
@@ -148,7 +148,7 @@ def export_clip_note(task: dict[str, Any], cfg: EchoBeanConfig | None = None) ->
         "",
         f"- **原始链接**：{source_url}",
         f"- **作者 / 来源**：{author or '未知'} ({platform})",
-        f"- **剪藏时间**：{task.get('created_at', '')}",
+        f"- **剪藏时间**：{storage._normalize_local_iso(task.get('created_at')) if task.get('created_at') else ''}",
     ]
     if note:
         body.append(f"- **个人备注**：{note}")
@@ -255,7 +255,7 @@ def _format_notebooklm_day_section(
     if audio_tasks:
         lines.append("### 原始语音转写")
         for t in audio_tasks:
-            hhmm = t.get("created_at", "")[11:16] or "--:--"
+            hhmm = storage.format_hhmm(t.get("created_at")) if t.get("created_at") else "--:--"
             hl = " [高光]" if t.get("is_highlight") else ""
             lines.append(f"- **[{hhmm}{hl}]** {t['transcript'].strip()}")
         lines.append("")
@@ -277,7 +277,7 @@ def _format_notebooklm_day_section(
     if highlights:
         lines.append("### 高光与灵感记录")
         for h in highlights:
-            hhmm = h.get("created_at", "")[11:16] or "--:--"
+            hhmm = storage.format_hhmm(h.get("created_at")) if h.get("created_at") else "--:--"
             note = (h.get("highlight_note") or h.get("transcript") or "").strip()
             if note:
                 lines.append(f"- [{hhmm}] {note}")
