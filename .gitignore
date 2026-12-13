@@ -24,6 +24,7 @@ DerivedData/
 
 # macOS
 .DS_Store
+dist/
 
 # Secrets
 .env
