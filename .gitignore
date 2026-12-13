@@ -5,28 +5,46 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Local runtime data & test media
+# Local runtime data, audio, DB, and model weights
 data/
 logs/
+work/
+models/
 *.m4a
 *.wav
 *.mp3
 *.mp4
+*.aiff
+*.aac
 *.tmp
-work/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.bin
+*.onnx
+*.npz
+*.safetensors
+*.mobileprovision
 
-# Xcode / SwiftPM
+# Xcode / SwiftPM / Signing
 .build/
 DerivedData/
 *.xcuserstate
-*.xcuserdatad/
+xcuserdata/
 .swiftpm/
+*.xcconfig
+*.p12
+*.cer
 
-# macOS
+# macOS & built bundles
 .DS_Store
 dist/
+*.app/
+*.ipa
 
-# Secrets
+# Secrets & local configs
 .env
 .env.*
 config.local.json
+config.json

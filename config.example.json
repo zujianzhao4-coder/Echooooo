@@ -1,0 +1,17 @@
+{
+  "obsidian_vault_dir": "~/Documents/Obsidian Vault/EchoBean",
+  "notebooklm_dir": "~/Documents/EchoBean/NotebookLM_Sources",
+  "sync_dirs": [],
+  "gdrive_enabled": true,
+  "gdrive_mode": "auto",
+  "gdrive_desktop_dir": "",
+  "gdrive_rclone_remote": "",
+  "gdrive_remote_folder": "EchoBean",
+  "asr_engine": "auto",
+  "asr_model": "",
+  "llm_provider": "auto",
+  "llm_base_url": "https://api.deepseek.com/v1",
+  "llm_model": "deepseek-chat",
+  "llm_api_key": "",
+  "pairing_token": ""
+}

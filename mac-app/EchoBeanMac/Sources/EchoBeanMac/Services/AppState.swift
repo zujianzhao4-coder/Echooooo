@@ -83,11 +83,15 @@ final class AppState: ObservableObject {
 
     init() {
         let pm = BackendProcessManager()
+        let client = EchoBeanAPIClient(port: pm.port)
         self.processManager = pm
         self.bonjourMonitor = BonjourMonitor()
-        self.apiClient = EchoBeanAPIClient(port: pm.port)
+        self.apiClient = client
         self.audioPlayer = AudioPlayerManager()
         self.localPairingToken = UserDefaults.standard.string(forKey: "echobean.localPairingToken") ?? ""
+        pm.onPortChanged = { newPort in
+            client.updatePort(newPort)
+        }
         self.audioPlayer.onError = { [weak self] msg in
             self?.showBanner("音频播放失败：\(msg)", isError: true)
         }

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 enum BackendRunState: Equatable {
@@ -47,7 +48,8 @@ final class BackendProcessManager: ObservableObject {
         }
     }
 
-    let port: Int
+    @Published private(set) var port: Int
+    var onPortChanged: ((Int) -> Void)?
 
     private static let customRepoDefaultsKey = "echobean.customRepoPath"
     private static let maxLogLines = 600
@@ -149,28 +151,66 @@ final class BackendProcessManager: ObservableObject {
 
     // MARK: - Health & Lifecycle
 
-    func probeHealthOnce() async -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/api/health") else { return false }
-        var req = URLRequest(url: url, timeoutInterval: 2.0)
+    private func probeEchoBeanHealth(at candidatePort: Int) async -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:\(candidatePort)/api/health") else { return false }
+        var req = URLRequest(url: url, timeoutInterval: 1.5)
         req.httpMethod = "GET"
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                return true
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return false
+            }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let svc = obj["service"] as? String {
+                return svc == "echobean-backend"
             }
         } catch {}
         return false
     }
 
-    func ensureStartedOnLaunch() async {
-        if await probeHealthOnce() {
-            if childProcess?.isRunning == true {
-                runState = .runningManaged
-            } else {
-                runState = .runningExternal
-                appendLog(stream: "SYS", text: "检测到本地 127.0.0.1:\(port) 已有后端服务运行，已自动连接。")
+    func probeHealthOnce() async -> Bool {
+        await probeEchoBeanHealth(at: port)
+    }
+
+    private func canBindPort(_ candidatePort: Int) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(candidatePort).bigEndian)
+        addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
-            return
+        }
+        return res == 0
+    }
+
+    private func setActivePort(_ newPort: Int) {
+        if port != newPort {
+            port = newPort
+            onPortChanged?(newPort)
+        }
+    }
+
+    func ensureStartedOnLaunch() async {
+        // Prefer configured/default port if EchoBean is already running there; otherwise scan 8765..8775
+        let basePort = Int(ProcessInfo.processInfo.environment["ECHOBEAN_PORT"] ?? "") ?? 8765
+        let scanOrder = Array(Set([port, basePort] + Array(8765...8775))).sorted()
+        for candidate in scanOrder {
+            if await probeEchoBeanHealth(at: candidate) {
+                setActivePort(candidate)
+                if childProcess?.isRunning == true {
+                    runState = .runningManaged
+                } else {
+                    runState = .runningExternal
+                    appendLog(stream: "SYS", text: "检测到本地 127.0.0.1:\(candidate) 已有 EchoBean 后端运行，已自动连接。")
+                }
+                return
+            }
         }
         await startBackend()
     }
@@ -182,8 +222,17 @@ final class BackendProcessManager: ObservableObject {
         }
         if await probeHealthOnce() {
             runState = .runningExternal
-            appendLog(stream: "SYS", text: "端口 \(port) 已有后端服务在运行。")
+            appendLog(stream: "SYS", text: "端口 \(port) 已有 EchoBean 后端服务在运行。")
             return
+        }
+
+        // If configured port is occupied by another app (e.g., robotera-mujoco-console), pick next free port
+        if !canBindPort(port) {
+            let candidates = Array(8765...8785)
+            if let freePort = candidates.first(where: { canBindPort($0) }) {
+                appendLog(stream: "SYS", text: "端口 \(port) 已被其他进程占用，自动切换至空闲端口 \(freePort)。")
+                setActivePort(freePort)
+            }
         }
 
         refreshResolvedRepoPath()

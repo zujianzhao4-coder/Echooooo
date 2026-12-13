@@ -17,21 +17,25 @@ echo-bean/
 ├── shortcuts/                        # iOS 快捷指令（分享菜单“存入录音豆”）配置指南与配方
 ├── backend/                          # Mac 本地 FastAPI + Bonjour + ¥0 ASR + yt-dlp + DeepSeek + 多端导出
 ├── mac-app/                          # 原生 SwiftUI + AppKit 伴侣端工程（打包生成 dist/录音豆.app）
-├── tests/                            # 端到端测试（真实中文语音合成 -> whisper-cli 转录 -> 知识库落盘）
-└── dist/录音豆.app                    # 可直接双击启动的 macOS 原生 UI 应用（并在 ~/Applications/ 建替身）
+├── tests/                            # 端到端测试（真实中文语音合成 -> SenseVoiceSmall 转录 -> 知识库落盘）
+├── config.example.json               # 本地配置文件模板（复制至 ~/.config/echobean/config.json 可选定制）
+├── LICENSE                           # MIT 开源协议
+└── dist/录音豆.app                    # 本地构建产物（已忽略出库，并在 ~/Applications/ 建替身）
 ```
 
 ---
 
 ## 1. Mac 伴侣端：`录音豆.app`（直接双击启动）
 
-1. **直接启动**：双击 `dist/录音豆.app` 或 `~/Applications/录音豆.app` 即可启动菜单栏常驻与主控面板，并自动拉起本地后端（默认监听 `8765` 端口并广播 Bonjour `_echobean._tcp`）。
+1. **直接启动**：双击 `dist/录音豆.app` 或 `~/Applications/录音豆.app` 即可启动 Plaud/Apple 风格双栏知识工作台与菜单栏常驻，并自动拉起本地后端（默认 `8765` 端口，若被占用自动切至空闲端口并经 Bonjour `_echobean._tcp` 广播）。
 2. **重新打包**：
    ```bash
    bash mac-app/build_app.sh
    ```
-3. **本地 ¥0 转录引擎**：
-   - 自动探测 Apple Silicon 与本机 `whisper-cli`（Metal 加速），优先读取 `~/.cache/echobean/models/ggml-small.bin`（避开 macOS 桌面目录 TCC 弹窗）及 `$HOME/Desktop/whisper/models/`；亦支持 `mlx-whisper`、`faster-whisper`。
+3. **本地 ¥0 高精度转录引擎**：
+   - 主力推荐：**阿里 SenseVoiceSmall**（经 `sherpa-onnx` 本地推理，~0.08s/条，自带中文标点与逆文本规整，零字幕组幻觉）+ `mlx-whisper`（`whisper-large-v3-turbo-q4` Apple Silicon Metal 加速）；旧 `ggml-small.bin` 仅作兼容兜底。
+   - 前置 3 层防幻觉：原生能量/时长静音门限 → `ffmpeg` 人声滤波归一化（`highpass=80,lowpass=7800,dynaudnorm`）→ 字幕幻觉正则过滤。
+   - 模型统一缓存于 `~/.cache/echobean/models/`（避开 macOS 桌面目录 TCC 弹窗）。
 4. **每日 AI 总结（三级链路 + 测试连接）**：
    - 优先级：`dsh`（DeepSeek Harness `deepseek-v4.1-flash`）→ OpenAI 兼容 DeepSeek API（`~/.config/echobean/config.json` 或环境变量 `DEEPSEEK_API_KEY`）→ `offline-structured` 离线结构化兜底。
    - 设置页提供「测试 DeepSeek 连接」按钮与实时延迟/引擎诊断，日报页面明确标注实际生成引擎。
