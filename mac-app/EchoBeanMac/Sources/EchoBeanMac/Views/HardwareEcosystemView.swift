@@ -133,7 +133,7 @@ struct HardwareEcosystemView: View {
                     selectedWizardChoice = nil
                     showAddDeviceSheet = true
                 } label: {
-                    Label("+ 添加录音设备", systemImage: "plus")
+                    Label("添加录音设备", systemImage: "plus")
                         .font(.body.weight(.semibold))
                         .padding(.horizontal, 6)
                 }
@@ -182,7 +182,7 @@ struct HardwareEcosystemView: View {
                 selectedWizardChoice = nil
                 showAddDeviceSheet = true
             } label: {
-                Label("+ 添加录音设备", systemImage: "plus")
+                Label("添加录音设备", systemImage: "plus")
                     .lineLimit(1)
             }
             .buttonStyle(.borderedProminent)
