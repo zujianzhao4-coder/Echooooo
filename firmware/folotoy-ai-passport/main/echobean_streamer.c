@@ -1,0 +1,1252 @@
+#include "echobean_streamer.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "driver/i2c_master.h"
+#include "driver/i2s_std.h"
+#include "esp_codec_dev.h"
+#include "esp_codec_dev_defaults.h"
+#include "es8311_codec.h"
+#include "esp_err.h"
+#include "esp_http_client.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_timer.h"
+#include "esp_websocket_client.h"
+#endif
+
+/* ============================================================================
+ * Portable Pure-C Helpers (IMA-ADPCM 4:1, CW2017 math, ADC ladder, JSON)
+ * Matches backend/transcriber.py::_decode_raw_ima_adpcm_to_pcm16 bit-for-bit.
+ * ============================================================================ */
+
+static const int8_t k_ima_index_table[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+};
+
+static const int16_t k_ima_step_table[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+    724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+    3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+};
+
+void echobean_ima_adpcm_reset(echobean_ima_adpcm_state_t *state)
+{
+    if (!state) {
+        return;
+    }
+    state->predictor = 0;
+    state->step_index = 0;
+    state->has_pending_nibble = false;
+    state->pending_nibble = 0;
+}
+
+size_t echobean_ima_adpcm_encode(
+    echobean_ima_adpcm_state_t *state,
+    const int16_t *pcm,
+    size_t sample_count,
+    uint8_t *out_adpcm,
+    size_t out_capacity)
+{
+    if (!state || !pcm || !out_adpcm || sample_count == 0 || out_capacity == 0) {
+        return 0;
+    }
+
+    size_t out_bytes = 0;
+    for (size_t i = 0; i < sample_count; ++i) {
+        int32_t step = k_ima_step_table[state->step_index];
+        int32_t diff = (int32_t)pcm[i] - state->predictor;
+        uint8_t nibble = 0;
+        if (diff < 0) {
+            nibble = 8;
+            diff = -diff;
+        }
+
+        int32_t temp_step = step;
+        if (diff >= temp_step) {
+            nibble |= 4;
+            diff -= temp_step;
+        }
+        temp_step >>= 1;
+        if (diff >= temp_step) {
+            nibble |= 2;
+            diff -= temp_step;
+        }
+        temp_step >>= 1;
+        if (diff >= temp_step) {
+            nibble |= 1;
+        }
+
+        int32_t delta = step >> 3;
+        if (nibble & 4) {
+            delta += step;
+        }
+        if (nibble & 2) {
+            delta += step >> 1;
+        }
+        if (nibble & 1) {
+            delta += step >> 2;
+        }
+
+        state->predictor = (nibble & 8) ? (state->predictor - delta) : (state->predictor + delta);
+        if (state->predictor > 32767) {
+            state->predictor = 32767;
+        } else if (state->predictor < -32768) {
+            state->predictor = -32768;
+        }
+
+        state->step_index += k_ima_index_table[nibble];
+        if (state->step_index < 0) {
+            state->step_index = 0;
+        } else if (state->step_index > 88) {
+            state->step_index = 88;
+        }
+
+        if (!state->has_pending_nibble) {
+            state->pending_nibble = (uint8_t)(nibble & 0x0F);
+            state->has_pending_nibble = true;
+        } else {
+            if (out_bytes >= out_capacity) {
+                break;
+            }
+            out_adpcm[out_bytes++] = (uint8_t)(state->pending_nibble | ((nibble & 0x0F) << 4));
+            state->has_pending_nibble = false;
+        }
+    }
+    return out_bytes;
+}
+
+int echobean_cw2017_soc_from_regs(uint8_t soc_int, uint8_t soc_dec)
+{
+    int pct = ((int)soc_int * 256 + (int)soc_dec + 128) >> 8;
+    if (pct < 0) {
+        return 0;
+    }
+    if (pct > 100) {
+        return 100;
+    }
+    return pct;
+}
+
+float echobean_cw2017_vcell_mv_from_regs(uint8_t msb, uint8_t lsb)
+{
+    uint16_t raw14 = (uint16_t)(((uint16_t)msb << 8) | (uint16_t)lsb) & 0x3FFFU;
+    return (float)raw14 * 0.3125f; /* 312.5 uV per LSB */
+}
+
+folotoy_key_t echobean_adc_mv_to_key(int millivolts)
+{
+    if (millivolts < 0 || millivolts >= FOLOTOY_ADC_MV_RELEASE_MIN) {
+        return FOLOTOY_KEY_NONE;
+    }
+    if (millivolts <= FOLOTOY_ADC_MV_UP_MAX) {
+        return FOLOTOY_KEY_UP;
+    }
+    if (millivolts >= FOLOTOY_ADC_MV_DOWN_MIN && millivolts <= FOLOTOY_ADC_MV_DOWN_MAX) {
+        return FOLOTOY_KEY_DOWN;
+    }
+    if (millivolts >= FOLOTOY_ADC_MV_OK_MIN && millivolts <= FOLOTOY_ADC_MV_OK_MAX) {
+        return FOLOTOY_KEY_OK;
+    }
+    return FOLOTOY_KEY_NONE;
+}
+
+int echobean_format_status_text(
+    echobean_stream_state_t state,
+    uint32_t committed_chunks,
+    char *buf,
+    size_t buf_size)
+{
+    if (!buf || buf_size == 0) {
+        return -1;
+    }
+    switch (state) {
+    case ECHOBEAN_STATE_CONNECTING:
+    case ECHOBEAN_STATE_SYNCING:
+        return snprintf(buf, buf_size, "Wi-Fi 同步中");
+    case ECHOBEAN_STATE_RECORDING:
+        return snprintf(buf, buf_size, "录音中");
+    case ECHOBEAN_STATE_ERROR:
+        return snprintf(buf, buf_size, "连接异常");
+    case ECHOBEAN_STATE_IDLE:
+    default:
+        return snprintf(buf, buf_size, "已完成 %lu 段", (unsigned long)committed_chunks);
+    }
+}
+
+static size_t json_escape_into(char *dst, size_t dst_cap, const char *src)
+{
+    if (!dst || dst_cap == 0) {
+        return 0;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return 0;
+    }
+    size_t w = 0;
+    for (size_t i = 0; src[i] != '\0' && w + 1 < dst_cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        const char *esc = NULL;
+        if (c == '"') {
+            esc = "\\\"";
+        } else if (c == '\\') {
+            esc = "\\\\";
+        } else if (c == '\n') {
+            esc = "\\n";
+        } else if (c == '\r') {
+            esc = "\\r";
+        } else if (c == '\t') {
+            esc = "\\t";
+        }
+        if (esc != NULL) {
+            if (w + 2 >= dst_cap) {
+                break;
+            }
+            dst[w++] = esc[0];
+            dst[w++] = esc[1];
+        } else if (c >= 0x20U) {
+            dst[w++] = (char)c;
+        }
+    }
+    dst[w] = '\0';
+    return w;
+}
+
+int echobean_build_start_frame_json(
+    char *buf,
+    size_t buf_size,
+    const echobean_streamer_config_t *cfg,
+    const char *session_id,
+    int battery_pct)
+{
+    if (!buf || buf_size == 0 || !cfg) {
+        return -1;
+    }
+    char dev_id[96];
+    char dev_name[128];
+    char fw_ver[48];
+    char sess[96];
+    json_escape_into(dev_id, sizeof(dev_id), cfg->device_id ? cfg->device_id : "folotoy-passport-01");
+    json_escape_into(dev_name, sizeof(dev_name), cfg->device_name ? cfg->device_name : "FoloToy AI Passport");
+    json_escape_into(fw_ver, sizeof(fw_ver), cfg->firmware_version ? cfg->firmware_version : "1.0.0");
+    json_escape_into(sess, sizeof(sess), session_id ? session_id : "passport_01");
+
+    const char *codec = cfg->use_adpcm ? "adpcm" : "pcm16";
+    uint16_t chunk_sec = cfg->chunk_sec ? cfg->chunk_sec : 15;
+    char bat_field[24];
+    if (battery_pct >= 0 && battery_pct <= 100) {
+        snprintf(bat_field, sizeof(bat_field), "%d", battery_pct);
+    } else {
+        snprintf(bat_field, sizeof(bat_field), "null");
+    }
+
+    int written = snprintf(
+        buf,
+        buf_size,
+        "{\"type\":\"start\",\"device_type\":\"esp32\",\"device_id\":\"%s\","
+        "\"device_name\":\"%s\",\"firmware_version\":\"%s\",\"battery_pct\":%s,"
+        "\"transport\":\"wifi\",\"session_id\":\"%s\",\"codec\":\"%s\","
+        "\"sample_rate\":%d,\"channels\":%d,\"chunk_sec\":%u,\"sync\":true}",
+        dev_id,
+        dev_name,
+        fw_ver,
+        bat_field,
+        sess,
+        codec,
+        ECHOBEAN_STREAMER_SAMPLE_RATE,
+        ECHOBEAN_STREAMER_CHANNELS,
+        (unsigned)chunk_sec);
+    return (written > 0 && (size_t)written < buf_size) ? written : -1;
+}
+
+int echobean_build_highlight_frame_json(char *buf, size_t buf_size, const char *note)
+{
+    if (!buf || buf_size == 0) {
+        return -1;
+    }
+    char esc_note[192];
+    const char *eff = (note && note[0] != '\0') ? note : "passport_up_key";
+    json_escape_into(esc_note, sizeof(esc_note), eff);
+    int written = snprintf(buf, buf_size, "{\"type\":\"highlight\",\"note\":\"%s\"}", esc_note);
+    return (written > 0 && (size_t)written < buf_size) ? written : -1;
+}
+
+int echobean_build_register_json(
+    char *buf,
+    size_t buf_size,
+    const echobean_streamer_config_t *cfg,
+    int battery_pct,
+    const char *ip_addr)
+{
+    if (!buf || buf_size == 0 || !cfg) {
+        return -1;
+    }
+    char dev_id[96];
+    char dev_name[128];
+    char fw_ver[48];
+    char ip_esc[64];
+    json_escape_into(dev_id, sizeof(dev_id), cfg->device_id ? cfg->device_id : "folotoy-passport-01");
+    json_escape_into(dev_name, sizeof(dev_name), cfg->device_name ? cfg->device_name : "FoloToy AI Passport");
+    json_escape_into(fw_ver, sizeof(fw_ver), cfg->firmware_version ? cfg->firmware_version : "1.0.0");
+    json_escape_into(ip_esc, sizeof(ip_esc), ip_addr ? ip_addr : "");
+
+    char bat_field[24];
+    if (battery_pct >= 0 && battery_pct <= 100) {
+        snprintf(bat_field, sizeof(bat_field), "%d", battery_pct);
+    } else {
+        snprintf(bat_field, sizeof(bat_field), "null");
+    }
+
+    int written = snprintf(
+        buf,
+        buf_size,
+        "{\"device_id\":\"%s\",\"vendor\":\"esp32\",\"device_name\":\"%s\","
+        "\"firmware_version\":\"%s\",\"battery_pct\":%s,\"transport\":\"wifi\","
+        "\"ip_address\":\"%s\","
+        "\"metadata\":{\"board\":\"folotoy-ai-passport\",\"codec\":\"es8311\",\"psram_kb\":%d}}",
+        dev_id,
+        dev_name,
+        fw_ver,
+        bat_field,
+        ip_esc,
+        FOLOTOY_PSRAM_KB);
+    return (written > 0 && (size_t)written < buf_size) ? written : -1;
+}
+
+int echobean_build_heartbeat_json(
+    char *buf,
+    size_t buf_size,
+    const echobean_streamer_config_t *cfg,
+    int battery_pct,
+    const char *ip_addr)
+{
+    if (!buf || buf_size == 0 || !cfg) {
+        return -1;
+    }
+    char dev_name[128];
+    char fw_ver[48];
+    char ip_esc[64];
+    json_escape_into(dev_name, sizeof(dev_name), cfg->device_name ? cfg->device_name : "FoloToy AI Passport");
+    json_escape_into(fw_ver, sizeof(fw_ver), cfg->firmware_version ? cfg->firmware_version : "1.0.0");
+    json_escape_into(ip_esc, sizeof(ip_esc), ip_addr ? ip_addr : "");
+
+    char bat_field[24];
+    if (battery_pct >= 0 && battery_pct <= 100) {
+        snprintf(bat_field, sizeof(bat_field), "%d", battery_pct);
+    } else {
+        snprintf(bat_field, sizeof(bat_field), "null");
+    }
+
+    int written = snprintf(
+        buf,
+        buf_size,
+        "{\"battery_pct\":%s,\"firmware_version\":\"%s\",\"device_name\":\"%s\","
+        "\"vendor\":\"esp32\",\"transport\":\"wifi\",\"ip_address\":\"%s\"}",
+        bat_field,
+        fw_ver,
+        dev_name,
+        ip_esc);
+    return (written > 0 && (size_t)written < buf_size) ? written : -1;
+}
+
+/* ============================================================================
+ * ESP-IDF Implementation (0 PSRAM FreeRTOS Audio + WS Streamer + CW2017)
+ * ============================================================================ */
+
+#ifdef ESP_PLATFORM
+
+static const char *TAG = "echobean_passport";
+
+#define WS_CONNECTED_BIT BIT0
+#define WS_CLOSED_BIT    BIT1
+
+typedef enum {
+    WS_PKT_BINARY = 1,
+    WS_PKT_TEXT = 2,
+} ws_pkt_kind_t;
+
+typedef struct {
+    uint8_t kind;
+    uint16_t len;
+    /* Binary payload <= 960 B (ADPCM 120ms); PCM16 mode sends <= 960 B sub-slices */
+    uint8_t data[ECHOBEAN_STREAMER_ADPCM_FRAME_BYTES];
+} echobean_ws_pkt_t;
+
+typedef struct {
+    bool initialized;
+    bool recording;
+    volatile bool stop_requested;
+    volatile bool flush_requested;
+
+    echobean_streamer_config_t cfg;
+    char host_buf[64];
+    char device_id_buf[48];
+    char device_name_buf[64];
+    char fw_ver_buf[24];
+    char token_buf[64];
+    char session_id[48];
+
+    echobean_stream_state_t state;
+    uint32_t committed_chunks;
+    int last_battery_pct;
+
+    /* 120ms PCM scratch (3,840 B) + 960 B ADPCM scratch: zero large ring buffers */
+    int16_t pcm_frame[ECHOBEAN_STREAMER_FRAME_SAMPLES];
+    size_t pcm_fill;
+    uint8_t adpcm_frame[ECHOBEAN_STREAMER_ADPCM_FRAME_BYTES];
+    echobean_ima_adpcm_state_t adpcm_state;
+    uint32_t chunk_bytes_sent;
+
+    SemaphoreHandle_t lock;
+    QueueHandle_t tx_queue;
+    EventGroupHandle_t ws_events;
+    TaskHandle_t audio_task;
+    TaskHandle_t ws_tx_task;
+    esp_websocket_client_handle_t ws_client;
+
+    /* Optional standalone hardware handles */
+    bool owns_i2c_bus;
+    i2c_master_bus_handle_t i2c_bus;
+    i2c_master_dev_handle_t cw2017_dev;
+    i2s_chan_handle_t i2s_rx_chan;
+    esp_codec_dev_handle_t codec_dev;
+
+    char ws_rx_buf[384];
+} echobean_ctx_t;
+
+static echobean_ctx_t s_ctx;
+
+static void notify_status(echobean_stream_state_t new_state, const char *override_text)
+{
+    s_ctx.state = new_state;
+    if (!s_ctx.cfg.status_cb) {
+        return;
+    }
+    char text[48];
+    if (override_text && override_text[0] != '\0') {
+        snprintf(text, sizeof(text), "%s", override_text);
+    } else {
+        echobean_format_status_text(new_state, s_ctx.committed_chunks, text, sizeof(text));
+    }
+    s_ctx.cfg.status_cb(
+        new_state,
+        s_ctx.committed_chunks,
+        s_ctx.last_battery_pct,
+        text,
+        s_ctx.cfg.status_user_ctx);
+}
+
+static void get_sta_ip_str(char *buf, size_t size)
+{
+    buf[0] = '\0';
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!netif) {
+        return;
+    }
+    esp_netif_ip_info_t info;
+    if (esp_netif_get_ip_info(netif, &info) == ESP_OK) {
+        snprintf(buf, size, IPSTR, IP2STR(&info.ip));
+    }
+}
+
+static void generate_session_id(char *buf, size_t size)
+{
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    uint64_t us = (uint64_t)esp_timer_get_time();
+    snprintf(
+        buf,
+        size,
+        "ft_%02x%02x%02x_%08lx",
+        mac[3],
+        mac[4],
+        mac[5],
+        (unsigned long)(us / 1000ULL));
+}
+
+static esp_err_t ensure_cw2017_dev(i2c_master_bus_handle_t bus_handle)
+{
+    if (!bus_handle) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_ctx.cw2017_dev != NULL) {
+        return ESP_OK;
+    }
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = FOLOTOY_CW2017_I2C_ADDR,
+        .scl_speed_hz = FOLOTOY_I2C_FREQ_HZ,
+    };
+    return i2c_master_bus_add_device(bus_handle, &dev_cfg, &s_ctx.cw2017_dev);
+}
+
+int echobean_cw2017_read_soc(void *i2c_bus_handle, int *out_soc_pct, float *out_vcell_mv)
+{
+    i2c_master_bus_handle_t bus = (i2c_master_bus_handle_t)i2c_bus_handle;
+    if (!bus) {
+        bus = s_ctx.i2c_bus;
+    }
+    if (!bus || ensure_cw2017_dev(bus) != ESP_OK) {
+        return -1;
+    }
+
+    /* Check MODE register (0x08); wake from sleep (0x30) to normal mode (0x00) if needed */
+    uint8_t mode_reg = FOLOTOY_CW2017_REG_MODE;
+    uint8_t mode_val = 0;
+    if (i2c_master_transmit_receive(s_ctx.cw2017_dev, &mode_reg, 1, &mode_val, 1, 100) == ESP_OK) {
+        if ((mode_val & 0x30U) != 0) {
+            uint8_t wake_cmd[2] = {FOLOTOY_CW2017_REG_MODE, 0x00};
+            i2c_master_transmit(s_ctx.cw2017_dev, wake_cmd, sizeof(wake_cmd), 100);
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+
+    uint8_t soc_reg = FOLOTOY_CW2017_REG_SOC_INT;
+    uint8_t soc_buf[2] = {0};
+    if (i2c_master_transmit_receive(s_ctx.cw2017_dev, &soc_reg, 1, soc_buf, 2, 100) != ESP_OK) {
+        return -1;
+    }
+    int pct = echobean_cw2017_soc_from_regs(soc_buf[0], soc_buf[1]);
+    s_ctx.last_battery_pct = pct;
+    if (out_soc_pct) {
+        *out_soc_pct = pct;
+    }
+
+    if (out_vcell_mv) {
+        uint8_t v_reg = FOLOTOY_CW2017_REG_VCELL_H;
+        uint8_t v_buf[2] = {0};
+        if (i2c_master_transmit_receive(s_ctx.cw2017_dev, &v_reg, 1, v_buf, 2, 100) == ESP_OK) {
+            *out_vcell_mv = echobean_cw2017_vcell_mv_from_regs(v_buf[0], v_buf[1]);
+        }
+    }
+    return 0;
+}
+
+static esp_err_t init_standalone_audio_hw(void)
+{
+    if (!s_ctx.i2c_bus) {
+        i2c_master_bus_config_t i2c_cfg = {
+            .clk_source = I2C_CLK_SRC_DEFAULT,
+            .i2c_port = FOLOTOY_I2C_PORT,
+            .scl_io_num = FOLOTOY_I2C_SCL_GPIO,
+            .sda_io_num = FOLOTOY_I2C_SDA_GPIO,
+            .glitch_ignore_cnt = 7,
+            .flags.enable_internal_pullup = true,
+        };
+        ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_cfg, &s_ctx.i2c_bus));
+        s_ctx.owns_i2c_bus = true;
+    }
+
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(FOLOTOY_I2S_PORT, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_frame_num = 480; /* 30ms DMA descriptor */
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, NULL, &s_ctx.i2s_rx_chan));
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(ECHOBEAN_STREAMER_SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+        .gpio_cfg = {
+            .mclk = FOLOTOY_I2S_MCLK_GPIO,
+            .bclk = FOLOTOY_I2S_BCLK_GPIO,
+            .ws = FOLOTOY_I2S_WS_GPIO,
+            .dout = FOLOTOY_I2S_DOUT_GPIO,
+            .din = FOLOTOY_I2S_DIN_GPIO,
+            .invert_flags = {0},
+        },
+    };
+    std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(s_ctx.i2s_rx_chan, &std_cfg));
+    ESP_ERROR_CHECK(i2s_channel_enable(s_ctx.i2s_rx_chan));
+
+    audio_codec_i2s_cfg_t i2s_data_cfg = {
+        .port = FOLOTOY_I2S_PORT,
+        .rx_handle = s_ctx.i2s_rx_chan,
+        .tx_handle = NULL,
+    };
+    const audio_codec_data_if_t *data_if = audio_codec_new_i2s_data(&i2s_data_cfg);
+
+    audio_codec_i2c_cfg_t ctrl_i2c_cfg = {
+        .port = FOLOTOY_I2C_PORT,
+        .addr = FOLOTOY_ES8311_I2C_ADDR,
+        .bus_handle = s_ctx.i2c_bus,
+    };
+    const audio_codec_ctrl_if_t *ctrl_if = audio_codec_new_i2c_ctrl(&ctrl_i2c_cfg);
+
+    es8311_codec_cfg_t es8311_cfg = {
+        .codec_mode = ESP_CODEC_DEV_WORK_MODE_ADC,
+        .ctrl_if = ctrl_if,
+        .gpio_if = audio_codec_new_gpio(),
+        .pa_pin = -1,
+        .use_mclk = true,
+    };
+    const audio_codec_if_t *codec_if = es8311_codec_new(&es8311_cfg);
+    esp_codec_dev_cfg_t dev_cfg = {
+        .codec_if = codec_if,
+        .data_if = data_if,
+        .dev_type = ESP_CODEC_DEV_TYPE_IN,
+    };
+    s_ctx.codec_dev = esp_codec_dev_new(&dev_cfg);
+    if (!s_ctx.codec_dev) {
+        return ESP_FAIL;
+    }
+
+    esp_codec_dev_sample_info_t fs = {
+        .bits_per_sample = 16,
+        .channel = 1,
+        .sample_rate = ECHOBEAN_STREAMER_SAMPLE_RATE,
+    };
+    ESP_ERROR_CHECK(esp_codec_dev_open(s_ctx.codec_dev, &fs));
+    esp_codec_dev_set_in_gain(s_ctx.codec_dev, 24.0f);
+    ESP_LOGI(TAG, "ES8311 codec initialized (I2C0=0x%02X, I2S0 16kHz mono)", FOLOTOY_ES8311_I2C_ADDR);
+    return ESP_OK;
+}
+
+static bool enqueue_packet(ws_pkt_kind_t kind, const void *payload, size_t len, TickType_t wait_ticks)
+{
+    if (!s_ctx.tx_queue || len > sizeof(((echobean_ws_pkt_t *)0)->data)) {
+        return false;
+    }
+    echobean_ws_pkt_t pkt = {
+        .kind = (uint8_t)kind,
+        .len = (uint16_t)len,
+    };
+    if (len > 0 && payload != NULL) {
+        memcpy(pkt.data, payload, len);
+    }
+    return xQueueSend(s_ctx.tx_queue, &pkt, wait_ticks) == pdTRUE;
+}
+
+static uint32_t get_chunk_byte_limit(void)
+{
+    uint32_t chunk_sec = s_ctx.cfg.chunk_sec ? s_ctx.cfg.chunk_sec : 15U;
+    if (s_ctx.cfg.use_adpcm) {
+        return chunk_sec * (uint32_t)ECHOBEAN_STREAMER_SAMPLE_RATE * (uint32_t)ECHOBEAN_STREAMER_CHANNELS / 2U;
+    }
+    return chunk_sec * (uint32_t)ECHOBEAN_STREAMER_SAMPLE_RATE * (uint32_t)ECHOBEAN_STREAMER_CHANNELS * 2U;
+}
+
+/* Flush accumulated PCM samples (up to 120ms) into <=960B WS packet(s) and align ADPCM state on chunk boundaries. */
+static void encode_and_queue_pcm_frame(bool is_boundary_flush)
+{
+    size_t samples = s_ctx.pcm_fill;
+    if (samples == 0) {
+        return;
+    }
+    s_ctx.pcm_fill = 0;
+
+    if (!s_ctx.cfg.use_adpcm) {
+        const uint8_t *raw = (const uint8_t *)s_ctx.pcm_frame;
+        size_t total_bytes = samples * sizeof(int16_t);
+        size_t offset = 0;
+        while (offset < total_bytes) {
+            size_t piece = total_bytes - offset;
+            if (piece > ECHOBEAN_STREAMER_ADPCM_FRAME_BYTES) {
+                piece = ECHOBEAN_STREAMER_ADPCM_FRAME_BYTES;
+            }
+            enqueue_packet(WS_PKT_BINARY, raw + offset, piece, pdMS_TO_TICKS(50));
+            s_ctx.chunk_bytes_sent += (uint32_t)piece;
+            offset += piece;
+        }
+        if (is_boundary_flush || s_ctx.chunk_bytes_sent >= get_chunk_byte_limit()) {
+            s_ctx.chunk_bytes_sent = 0;
+        }
+        return;
+    }
+
+    if (is_boundary_flush && (samples & 1U)) {
+        if (samples < ECHOBEAN_STREAMER_FRAME_SAMPLES) {
+            s_ctx.pcm_frame[samples++] = 0;
+        } else {
+            samples -= 1U;
+        }
+    }
+
+    uint32_t limit = get_chunk_byte_limit();
+    size_t offset = 0;
+    while (offset < samples) {
+        size_t rem_samples = samples - offset;
+        size_t max_bytes_before_limit = (s_ctx.chunk_bytes_sent < limit)
+            ? (size_t)(limit - s_ctx.chunk_bytes_sent)
+            : 0U;
+        size_t take_samples = rem_samples;
+        bool hit_limit = false;
+
+        if (max_bytes_before_limit > 0 && (rem_samples / 2U) >= max_bytes_before_limit) {
+            size_t boundary_samples = max_bytes_before_limit * 2U;
+            if (boundary_samples > 0 && boundary_samples <= rem_samples) {
+                take_samples = boundary_samples;
+                hit_limit = true;
+            }
+        }
+
+        size_t encoded = echobean_ima_adpcm_encode(
+            &s_ctx.adpcm_state,
+            s_ctx.pcm_frame + offset,
+            take_samples,
+            s_ctx.adpcm_frame,
+            sizeof(s_ctx.adpcm_frame));
+        if (encoded > 0) {
+            if (!enqueue_packet(WS_PKT_BINARY, s_ctx.adpcm_frame, encoded, pdMS_TO_TICKS(50))) {
+                ESP_LOGW(TAG, "TX queue full; dropped %u ADPCM bytes", (unsigned)encoded);
+            }
+            s_ctx.chunk_bytes_sent += (uint32_t)encoded;
+        }
+
+        offset += take_samples;
+        if (hit_limit || s_ctx.chunk_bytes_sent >= limit) {
+            echobean_ima_adpcm_reset(&s_ctx.adpcm_state);
+            s_ctx.chunk_bytes_sent = 0;
+        }
+    }
+
+    if (is_boundary_flush) {
+        echobean_ima_adpcm_reset(&s_ctx.adpcm_state);
+        s_ctx.chunk_bytes_sent = 0;
+    }
+}
+
+static void handle_ws_text_message(const char *msg)
+{
+    if (!msg) {
+        return;
+    }
+    if (strstr(msg, "\"chunk_committed\"") != NULL) {
+        s_ctx.committed_chunks += 1;
+        char status_buf[48];
+        snprintf(status_buf, sizeof(status_buf), "已完成 %lu 段", (unsigned long)s_ctx.committed_chunks);
+        ESP_LOGI(TAG, "Server committed chunk #%lu", (unsigned long)s_ctx.committed_chunks);
+        notify_status(
+            s_ctx.recording ? ECHOBEAN_STATE_RECORDING : ECHOBEAN_STATE_IDLE,
+            status_buf);
+    } else if (strstr(msg, "\"highlight_recorded\"") != NULL) {
+        ESP_LOGI(TAG, "Server recorded highlight marker");
+    }
+}
+
+static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    (void)arg;
+    (void)base;
+    esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
+    switch (event_id) {
+    case WEBSOCKET_EVENT_CONNECTED:
+        xEventGroupSetBits(s_ctx.ws_events, WS_CONNECTED_BIT);
+        xEventGroupClearBits(s_ctx.ws_events, WS_CLOSED_BIT);
+        ESP_LOGI(TAG, "WebSocket connected");
+        break;
+    case WEBSOCKET_EVENT_DISCONNECTED:
+    case WEBSOCKET_EVENT_CLOSED:
+        xEventGroupClearBits(s_ctx.ws_events, WS_CONNECTED_BIT);
+        xEventGroupSetBits(s_ctx.ws_events, WS_CLOSED_BIT);
+        break;
+    case WEBSOCKET_EVENT_DATA:
+        if (data && data->op_code == 0x01 && data->data_ptr && data->data_len > 0) {
+            size_t copy_len = (size_t)data->data_len;
+            if (copy_len >= sizeof(s_ctx.ws_rx_buf)) {
+                copy_len = sizeof(s_ctx.ws_rx_buf) - 1U;
+            }
+            memcpy(s_ctx.ws_rx_buf, data->data_ptr, copy_len);
+            s_ctx.ws_rx_buf[copy_len] = '\0';
+            handle_ws_text_message(s_ctx.ws_rx_buf);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void ws_tx_task_fn(void *arg)
+{
+    (void)arg;
+    echobean_ws_pkt_t pkt;
+    while (true) {
+        if (xQueueReceive(s_ctx.tx_queue, &pkt, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (s_ctx.ws_client && esp_websocket_client_is_connected(s_ctx.ws_client)) {
+                if (pkt.kind == WS_PKT_BINARY) {
+                    esp_websocket_client_send_bin(
+                        s_ctx.ws_client,
+                        (const char *)pkt.data,
+                        pkt.len,
+                        pdMS_TO_TICKS(1500));
+                } else if (pkt.kind == WS_PKT_TEXT) {
+                    esp_websocket_client_send_text(
+                        s_ctx.ws_client,
+                        (const char *)pkt.data,
+                        pkt.len,
+                        pdMS_TO_TICKS(1500));
+                }
+            }
+            continue;
+        }
+        if (s_ctx.stop_requested && uxQueueMessagesWaiting(s_ctx.tx_queue) == 0) {
+            break;
+        }
+    }
+    s_ctx.ws_tx_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void audio_capture_task_fn(void *arg)
+{
+    (void)arg;
+    const size_t sub_samples = 480; /* 30ms I2S read so button flush responds in <=30ms */
+    int16_t sub_buf[480];
+
+    while (!s_ctx.stop_requested) {
+        if (s_ctx.codec_dev) {
+            if (esp_codec_dev_read(s_ctx.codec_dev, sub_buf, sizeof(sub_buf)) != ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+        } else {
+            size_t bytes_read = 0;
+            if (!s_ctx.i2s_rx_chan ||
+                i2s_channel_read(s_ctx.i2s_rx_chan, sub_buf, sizeof(sub_buf), &bytes_read, pdMS_TO_TICKS(100)) != ESP_OK ||
+                bytes_read == 0) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+        }
+
+        xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
+        size_t copy_samples = sub_samples;
+        if (s_ctx.pcm_fill + copy_samples > ECHOBEAN_STREAMER_FRAME_SAMPLES) {
+            copy_samples = ECHOBEAN_STREAMER_FRAME_SAMPLES - s_ctx.pcm_fill;
+        }
+        memcpy(s_ctx.pcm_frame + s_ctx.pcm_fill, sub_buf, copy_samples * sizeof(int16_t));
+        s_ctx.pcm_fill += copy_samples;
+
+        bool do_flush = s_ctx.flush_requested;
+        if (do_flush) {
+            s_ctx.flush_requested = false;
+        }
+        if (s_ctx.pcm_fill >= ECHOBEAN_STREAMER_FRAME_SAMPLES || (do_flush && s_ctx.pcm_fill > 0)) {
+            encode_and_queue_pcm_frame(do_flush);
+        }
+        if (do_flush) {
+            echobean_ima_adpcm_reset(&s_ctx.adpcm_state);
+            s_ctx.chunk_bytes_sent = 0;
+            static const char k_flush_cmd[] = "{\"type\":\"flush\"}";
+            enqueue_packet(WS_PKT_TEXT, k_flush_cmd, sizeof(k_flush_cmd) - 1U, pdMS_TO_TICKS(50));
+            notify_status(ECHOBEAN_STATE_SYNCING, "Wi-Fi 同步中");
+        }
+        xSemaphoreGive(s_ctx.lock);
+    }
+
+    /* Final drain before stop */
+    xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
+    if (s_ctx.pcm_fill > 0) {
+        encode_and_queue_pcm_frame(true);
+    }
+    xSemaphoreGive(s_ctx.lock);
+
+    s_ctx.audio_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static int post_json_endpoint(const char *path, const char *json_body)
+{
+    char url[192];
+    snprintf(url, sizeof(url), "http://%s:%u%s", s_ctx.host_buf, (unsigned)s_ctx.cfg.port, path);
+
+    esp_http_client_config_t http_cfg = {
+        .url = url,
+        .method = HTTP_METHOD_POST,
+        .timeout_ms = 5000,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
+    if (!client) {
+        return -1;
+    }
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    if (s_ctx.token_buf[0] != '\0') {
+        esp_http_client_set_header(client, "X-Device-Token", s_ctx.token_buf);
+    }
+    esp_http_client_set_post_field(client, json_body, (int)strlen(json_body));
+
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+    if (err != ESP_OK) {
+        return -1;
+    }
+    return (status >= 200 && status < 300) ? 0 : -status;
+}
+
+int echobean_streamer_init(const echobean_streamer_config_t *cfg)
+{
+    if (!cfg || !cfg->host || cfg->host[0] == '\0') {
+        return -1;
+    }
+    if (s_ctx.initialized) {
+        return 0;
+    }
+
+    memset(&s_ctx, 0, sizeof(s_ctx));
+    s_ctx.last_battery_pct = -1;
+    snprintf(s_ctx.host_buf, sizeof(s_ctx.host_buf), "%s", cfg->host);
+    snprintf(s_ctx.device_id_buf, sizeof(s_ctx.device_id_buf), "%s",
+             (cfg->device_id && cfg->device_id[0]) ? cfg->device_id : "folotoy-passport-01");
+    snprintf(s_ctx.device_name_buf, sizeof(s_ctx.device_name_buf), "%s",
+             (cfg->device_name && cfg->device_name[0]) ? cfg->device_name : "FoloToy AI Passport");
+    snprintf(s_ctx.fw_ver_buf, sizeof(s_ctx.fw_ver_buf), "%s",
+             (cfg->firmware_version && cfg->firmware_version[0]) ? cfg->firmware_version : "1.0.0");
+    if (cfg->auth_token) {
+        snprintf(s_ctx.token_buf, sizeof(s_ctx.token_buf), "%s", cfg->auth_token);
+    }
+
+    s_ctx.cfg = *cfg;
+    s_ctx.cfg.host = s_ctx.host_buf;
+    s_ctx.cfg.device_id = s_ctx.device_id_buf;
+    s_ctx.cfg.device_name = s_ctx.device_name_buf;
+    s_ctx.cfg.firmware_version = s_ctx.fw_ver_buf;
+    s_ctx.cfg.auth_token = s_ctx.token_buf;
+    if (s_ctx.cfg.port == 0) {
+        s_ctx.cfg.port = 8765;
+    }
+    if (s_ctx.cfg.chunk_sec == 0) {
+        s_ctx.cfg.chunk_sec = 15;
+    }
+
+    s_ctx.lock = xSemaphoreCreateMutex();
+    s_ctx.tx_queue = xQueueCreate(ECHOBEAN_STREAMER_QUEUE_SLOTS, sizeof(echobean_ws_pkt_t));
+    s_ctx.ws_events = xEventGroupCreate();
+    if (!s_ctx.lock || !s_ctx.tx_queue || !s_ctx.ws_events) {
+        echobean_streamer_deinit();
+        return -1;
+    }
+
+    if (cfg->shared_i2c_bus != NULL) {
+        s_ctx.i2c_bus = (i2c_master_bus_handle_t)cfg->shared_i2c_bus;
+        s_ctx.owns_i2c_bus = false;
+    }
+
+    if (cfg->init_audio_hw) {
+        if (init_standalone_audio_hw() != ESP_OK) {
+            echobean_streamer_deinit();
+            return -1;
+        }
+    }
+
+    echobean_ima_adpcm_reset(&s_ctx.adpcm_state);
+    s_ctx.initialized = true;
+    notify_status(ECHOBEAN_STATE_IDLE, NULL);
+    return 0;
+}
+
+int echobean_streamer_register_device(int battery_pct)
+{
+    if (!s_ctx.initialized) {
+        return -1;
+    }
+    if (battery_pct >= 0 && battery_pct <= 100) {
+        s_ctx.last_battery_pct = battery_pct;
+    }
+    char ip_str[32];
+    get_sta_ip_str(ip_str, sizeof(ip_str));
+    char body[384];
+    if (echobean_build_register_json(body, sizeof(body), &s_ctx.cfg, battery_pct, ip_str) < 0) {
+        return -1;
+    }
+    return post_json_endpoint("/api/devices/register", body);
+}
+
+int echobean_streamer_send_heartbeat(int battery_pct)
+{
+    if (!s_ctx.initialized) {
+        return -1;
+    }
+    if (battery_pct >= 0 && battery_pct <= 100) {
+        s_ctx.last_battery_pct = battery_pct;
+    }
+    char ip_str[32];
+    get_sta_ip_str(ip_str, sizeof(ip_str));
+    char path[96];
+    snprintf(path, sizeof(path), "/api/devices/%s/heartbeat", s_ctx.device_id_buf);
+    char body[256];
+    if (echobean_build_heartbeat_json(body, sizeof(body), &s_ctx.cfg, battery_pct, ip_str) < 0) {
+        return -1;
+    }
+    return post_json_endpoint(path, body);
+}
+
+int echobean_streamer_start(void)
+{
+    if (!s_ctx.initialized) {
+        return -1;
+    }
+    if (s_ctx.recording) {
+        return 0;
+    }
+
+    notify_status(ECHOBEAN_STATE_CONNECTING, "Wi-Fi 同步中");
+    xQueueReset(s_ctx.tx_queue);
+    xEventGroupClearBits(s_ctx.ws_events, WS_CONNECTED_BIT | WS_CLOSED_BIT);
+
+    s_ctx.stop_requested = false;
+    s_ctx.flush_requested = false;
+    s_ctx.pcm_fill = 0;
+    s_ctx.chunk_bytes_sent = 0;
+    echobean_ima_adpcm_reset(&s_ctx.adpcm_state);
+    generate_session_id(s_ctx.session_id, sizeof(s_ctx.session_id));
+
+    int bat = s_ctx.last_battery_pct;
+    (void)echobean_cw2017_read_soc(NULL, &bat, NULL);
+
+    char ws_uri[160];
+    snprintf(ws_uri, sizeof(ws_uri), "ws://%s:%u/ws/ingest/stream", s_ctx.host_buf, (unsigned)s_ctx.cfg.port);
+    char hdr_buf[96] = {0};
+    if (s_ctx.token_buf[0] != '\0') {
+        snprintf(hdr_buf, sizeof(hdr_buf), "X-Device-Token: %s\r\n", s_ctx.token_buf);
+    }
+
+    esp_websocket_client_config_t ws_cfg = {
+        .uri = ws_uri,
+        .headers = (hdr_buf[0] != '\0') ? hdr_buf : NULL,
+        .buffer_size = 2048,
+        .task_stack = 4096,
+        .reconnect_timeout_ms = 3000,
+        .network_timeout_ms = 5000,
+    };
+    s_ctx.ws_client = esp_websocket_client_init(&ws_cfg);
+    if (!s_ctx.ws_client) {
+        notify_status(ECHOBEAN_STATE_ERROR, NULL);
+        return -1;
+    }
+    esp_websocket_register_events(s_ctx.ws_client, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
+    if (esp_websocket_client_start(s_ctx.ws_client) != ESP_OK) {
+        esp_websocket_client_destroy(s_ctx.ws_client);
+        s_ctx.ws_client = NULL;
+        notify_status(ECHOBEAN_STATE_ERROR, NULL);
+        return -1;
+    }
+
+    EventBits_t bits = xEventGroupWaitBits(
+        s_ctx.ws_events,
+        WS_CONNECTED_BIT,
+        pdFALSE,
+        pdFALSE,
+        pdMS_TO_TICKS(5000));
+    if ((bits & WS_CONNECTED_BIT) == 0) {
+        ESP_LOGE(TAG, "Timed out connecting to %s", ws_uri);
+        esp_websocket_client_stop(s_ctx.ws_client);
+        esp_websocket_client_destroy(s_ctx.ws_client);
+        s_ctx.ws_client = NULL;
+        notify_status(ECHOBEAN_STATE_ERROR, NULL);
+        return -1;
+    }
+
+    char start_json[384];
+    int n = echobean_build_start_frame_json(start_json, sizeof(start_json), &s_ctx.cfg, s_ctx.session_id, bat);
+    if (n <= 0 || esp_websocket_client_send_text(s_ctx.ws_client, start_json, n, pdMS_TO_TICKS(2000)) < 0) {
+        esp_websocket_client_stop(s_ctx.ws_client);
+        esp_websocket_client_destroy(s_ctx.ws_client);
+        s_ctx.ws_client = NULL;
+        notify_status(ECHOBEAN_STATE_ERROR, NULL);
+        return -1;
+    }
+
+    s_ctx.recording = true;
+    xTaskCreate(ws_tx_task_fn, "eb_ws_tx", 4096, NULL, 5, &s_ctx.ws_tx_task);
+    if (s_ctx.cfg.init_audio_hw) {
+        xTaskCreate(audio_capture_task_fn, "eb_audio", 3584, NULL, 6, &s_ctx.audio_task);
+    }
+
+    notify_status(ECHOBEAN_STATE_RECORDING, "录音中");
+    ESP_LOGI(TAG, "Streaming started (%s, 120ms micro-frames, 0 PSRAM)", s_ctx.cfg.use_adpcm ? "adpcm" : "pcm16");
+    return 0;
+}
+
+int echobean_streamer_push_pcm16(const int16_t *samples, size_t sample_count)
+{
+    if (!s_ctx.initialized || !s_ctx.recording || !samples || sample_count == 0) {
+        return -1;
+    }
+    xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
+    size_t offset = 0;
+    while (offset < sample_count) {
+        size_t space = ECHOBEAN_STREAMER_FRAME_SAMPLES - s_ctx.pcm_fill;
+        size_t take = sample_count - offset;
+        if (take > space) {
+            take = space;
+        }
+        memcpy(s_ctx.pcm_frame + s_ctx.pcm_fill, samples + offset, take * sizeof(int16_t));
+        s_ctx.pcm_fill += take;
+        offset += take;
+        if (s_ctx.pcm_fill >= ECHOBEAN_STREAMER_FRAME_SAMPLES) {
+            encode_and_queue_pcm_frame(false);
+        }
+    }
+    xSemaphoreGive(s_ctx.lock);
+    return 0;
+}
+
+int echobean_streamer_send_highlight(const char *note)
+{
+    if (!s_ctx.initialized || !s_ctx.recording) {
+        return -1;
+    }
+    char json[256];
+    int n = echobean_build_highlight_frame_json(json, sizeof(json), note);
+    if (n <= 0) {
+        return -1;
+    }
+    return enqueue_packet(WS_PKT_TEXT, json, (size_t)n, pdMS_TO_TICKS(50)) ? 0 : -1;
+}
+
+int echobean_streamer_send_flush(void)
+{
+    if (!s_ctx.initialized || !s_ctx.recording) {
+        return -1;
+    }
+    if (s_ctx.cfg.init_audio_hw) {
+        s_ctx.flush_requested = true;
+        notify_status(ECHOBEAN_STATE_SYNCING, "Wi-Fi 同步中");
+        return 0;
+    }
+
+    xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
+    if (s_ctx.pcm_fill > 0) {
+        encode_and_queue_pcm_frame(true);
+    } else {
+        echobean_ima_adpcm_reset(&s_ctx.adpcm_state);
+        s_ctx.chunk_bytes_sent = 0;
+    }
+    static const char k_flush_cmd[] = "{\"type\":\"flush\"}";
+    bool ok = enqueue_packet(WS_PKT_TEXT, k_flush_cmd, sizeof(k_flush_cmd) - 1U, pdMS_TO_TICKS(50));
+    xSemaphoreGive(s_ctx.lock);
+    if (ok) {
+        notify_status(ECHOBEAN_STATE_SYNCING, "Wi-Fi 同步中");
+    }
+    return ok ? 0 : -1;
+}
+
+int echobean_streamer_stop(void)
+{
+    if (!s_ctx.initialized || !s_ctx.recording) {
+        return 0;
+    }
+
+    notify_status(ECHOBEAN_STATE_SYNCING, "Wi-Fi 同步中");
+    s_ctx.stop_requested = true;
+
+    for (int i = 0; i < 40 && s_ctx.audio_task != NULL; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+
+    if (!s_ctx.cfg.init_audio_hw) {
+        xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
+        if (s_ctx.pcm_fill > 0) {
+            encode_and_queue_pcm_frame(true);
+        }
+        xSemaphoreGive(s_ctx.lock);
+    }
+
+    static const char k_stop_cmd[] = "{\"type\":\"stop\"}";
+    (void)enqueue_packet(WS_PKT_TEXT, k_stop_cmd, sizeof(k_stop_cmd) - 1U, pdMS_TO_TICKS(100));
+
+    for (int i = 0; i < 60 && s_ctx.ws_tx_task != NULL; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+
+    if (s_ctx.ws_client) {
+        esp_websocket_client_stop(s_ctx.ws_client);
+        esp_websocket_client_destroy(s_ctx.ws_client);
+        s_ctx.ws_client = NULL;
+    }
+
+    s_ctx.recording = false;
+    notify_status(ECHOBEAN_STATE_IDLE, NULL);
+    return 0;
+}
+
+bool echobean_streamer_is_recording(void)
+{
+    return s_ctx.recording;
+}
+
+uint32_t echobean_streamer_get_committed_count(void)
+{
+    return s_ctx.committed_chunks;
+}
+
+void echobean_streamer_deinit(void)
+{
+    if (s_ctx.recording) {
+        echobean_streamer_stop();
+    }
+    if (s_ctx.codec_dev) {
+        esp_codec_dev_close(s_ctx.codec_dev);
+        esp_codec_dev_delete(s_ctx.codec_dev);
+        s_ctx.codec_dev = NULL;
+    }
+    if (s_ctx.i2s_rx_chan) {
+        i2s_channel_disable(s_ctx.i2s_rx_chan);
+        i2s_del_channel(s_ctx.i2s_rx_chan);
+        s_ctx.i2s_rx_chan = NULL;
+    }
+    if (s_ctx.cw2017_dev) {
+        i2c_master_bus_rm_device(s_ctx.cw2017_dev);
+        s_ctx.cw2017_dev = NULL;
+    }
+    if (s_ctx.owns_i2c_bus && s_ctx.i2c_bus) {
+        i2c_del_master_bus(s_ctx.i2c_bus);
+        s_ctx.i2c_bus = NULL;
+    }
+    if (s_ctx.tx_queue) {
+        vQueueDelete(s_ctx.tx_queue);
+        s_ctx.tx_queue = NULL;
+    }
+    if (s_ctx.ws_events) {
+        vEventGroupDelete(s_ctx.ws_events);
+        s_ctx.ws_events = NULL;
+    }
+    if (s_ctx.lock) {
+        vSemaphoreDelete(s_ctx.lock);
+        s_ctx.lock = NULL;
+    }
+    s_ctx.initialized = false;
+}
+
+#else /* Host syntax-check / unit-test build (non-ESP_PLATFORM) */
+
+int echobean_cw2017_read_soc(void *i2c_bus_handle, int *out_soc_pct, float *out_vcell_mv)
+{
+    (void)i2c_bus_handle;
+    (void)out_soc_pct;
+    (void)out_vcell_mv;
+    return -1;
+}
+
+int echobean_streamer_init(const echobean_streamer_config_t *cfg)
+{
+    (void)cfg;
+    return -1;
+}
+
+int echobean_streamer_start(void) { return -1; }
+int echobean_streamer_stop(void) { return -1; }
+int echobean_streamer_send_highlight(const char *note) { (void)note; return -1; }
+int echobean_streamer_send_flush(void) { return -1; }
+bool echobean_streamer_is_recording(void) { return false; }
+uint32_t echobean_streamer_get_committed_count(void) { return 0; }
+int echobean_streamer_push_pcm16(const int16_t *samples, size_t sample_count) { (void)samples; (void)sample_count; return -1; }
+int echobean_streamer_register_device(int battery_pct) { (void)battery_pct; return -1; }
+int echobean_streamer_send_heartbeat(int battery_pct) { (void)battery_pct; return -1; }
+void echobean_streamer_deinit(void) {}
+
+#endif /* ESP_PLATFORM */

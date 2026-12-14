@@ -1,0 +1,19 @@
+idf_component_register(
+    SRCS
+        "main_example.c"
+        "echobean_streamer.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        driver
+        esp_adc
+        esp_http_client
+        esp_wifi
+        esp_event
+        esp_netif
+        nvs_flash
+        esp_timer
+        lwip
+        esp_websocket_client
+        esp_codec_dev
+)
