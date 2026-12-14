@@ -1,6 +1,6 @@
-# EchoBean 系统架构设计（Open Hardware + Local AI Knowledge Base）
+# Echooooo 系统架构设计（Open Hardware + Local AI Knowledge Base）
 
-EchoBean 采用 **端侧采集硬件 + 开放协议适配层 + 本地零成本 AI 流水线 + 多端知识沉淀** 五层解耦架构，实现全天候、低功耗、完全本地掌控的个人声音与视频知识库。
+Echooooo 采用 **端侧采集硬件 + 开放协议适配层 + 本地零成本 AI 流水线 + 多端知识沉淀** 五层解耦架构，实现全天候、低功耗、完全本地掌控的个人声音与视频知识库。
 
 ---
 
@@ -41,7 +41,7 @@ flowchart LR
     end
 
     subgraph L5["5. 原生控制台"]
-        MAC["EchoBean.app (SwiftUI 双栏工作台 + 菜单栏)"]
+        MAC["Echooooo.app (SwiftUI 双栏工作台 + 菜单栏)"]
     end
 
     ESP -->|"Wi-Fi HTTP/WS"| DEV

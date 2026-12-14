@@ -1,6 +1,6 @@
 # Plaud & 第三方录音硬件双轨接入指南
 
-EchoBean 为 Plaud Note / NotePin 及各类便携录音设备提供 **Track A（官方合作 SDK / API 集成）** 与 **Track B（零资质 Watch Folder 即插即用）** 两条完整接入路径。
+Echooooo 为 Plaud Note / NotePin 及各类便携录音设备提供 **Track A（官方合作 SDK / API 集成）** 与 **Track B（零资质 Watch Folder 即插即用）** 两条完整接入路径。
 
 ---
 
@@ -8,22 +8,22 @@ EchoBean 为 Plaud Note / NotePin 及各类便携录音设备提供 **Track A（
 
 ### 1. 为什么闭源二进制不进入 MIT 仓库？
 
-EchoBean 主仓库采用 **MIT 开源协议**。Plaud 官方移动端 SDK（`Plaud-AI/plaud-sdk-public` 中的闭源 `.framework` / `.xcframework` / `.aar` 二进制包）受其厂商商业许可与分发条款约束，**不得直接提交至开源代码库**。
+Echooooo 主仓库采用 **MIT 开源协议**。Plaud 官方移动端 SDK（`Plaud-AI/plaud-sdk-public` 中的闭源 `.framework` / `.xcframework` / `.aar` 二进制包）受其厂商商业许可与分发条款约束，**不得直接提交至开源代码库**。
 
-因此，EchoBean 在 [`adapters/plaud/`](../adapters/plaud/) 中提供干净的开源协议抽象与安全配置模板，二进制依赖完全由开发者/合作方在本地按官方流程引入：
+因此，Echooooo 在 [`adapters/plaud/`](../adapters/plaud/) 中提供干净的开源协议抽象与安全配置模板，二进制依赖完全由开发者/合作方在本地按官方流程引入：
 
 | 文件 | 作用 |
 |---|---|
 | `adapters/plaud/HardwareCaptureAdapter.swift` | 开源 Swift 协议抽象（`HardwareCaptureAdapter`、`HardwareDeviceDescriptor`、`HardwareAudioFile`、`TransferReceipt`） |
 | `adapters/plaud/PartnerConfig.xcconfig.example` | Xcode 合作伙伴凭据配置模板（复制为被 `.gitignore` 忽略的 `PartnerConfig.xcconfig`） |
-| `adapters/plaud/plaud_bridge.py` | Python 桥接脚本：连接 EchoBean 后端设备注册、Token 代理与整段文件同步 |
+| `adapters/plaud/plaud_bridge.py` | Python 桥接脚本：连接 Echooooo 后端设备注册、Token 代理与整段文件同步 |
 | `adapters/plaud/README.md` | 合作 SDK 本地链接、Xcode Build Settings 与签名隔离说明 |
 
 > 仓库 `.gitignore` 已显式屏蔽 `PartnerConfig.xcconfig`、`*.framework`、`*.xcframework`、`*.aar`，防止误提交闭源二进制或合作凭据。
 
 ### 2. 服务端 Partner Token 安全代理
 
-为避免移动端或桌面端直接硬编码 Plaud Developer Secret，EchoBean 后端提供凭据代理接口 `POST /api/integrations/plaud/token`：
+为避免移动端或桌面端直接硬编码 Plaud Developer Secret，Echooooo 后端提供凭据代理接口 `POST /api/integrations/plaud/token`：
 
 1. 在 `~/.config/echobean/config.json`（或通过 `POST /api/config`）填入：
    - `plaud_client_id`
@@ -44,7 +44,7 @@ EchoBean 主仓库采用 **MIT 开源协议**。Plaud 官方移动端 SDK（`Pla
 
 ### 3. 整段文件同步与 `safe_to_delete` 安全擦除协议
 
-硬件录音设备容量有限，EchoBean 严格要求 **落盘 + 幂等校验完成后才允许硬件删文件**：
+硬件录音设备容量有限，Echooooo 严格要求 **落盘 + 幂等校验完成后才允许硬件删文件**：
 
 1. 适配器通过 `POST /api/devices/register` 上报设备（`vendor="plaud"`、电量、剩余存储）。
 2. 将设备录音文件上传至 `POST /api/ingest/file?sync=1`（表单字段：`file`、`hardware_file_id`、`device_id`、`vendor=plaud`、`device_name`、`recorded_at`、`capture_mode=ambient|call`、`is_highlight`、`highlight_note`）。
@@ -69,7 +69,7 @@ EchoBean 主仓库采用 **MIT 开源协议**。Plaud 官方移动端 SDK（`Pla
 
 ## Track B：零资质极速个人方案（Mac Watch Folder）
 
-如果你暂时没有 Plaud 官方开发者资质，或者使用任意 **USB 录音笔 / 飞书/讯飞录音文件导出 / 手机网盘自动同步音频目录**，可直接使用 EchoBean 内置的 **Watch Folder 自动监听服务**（[`adapters/watch_folder/watcher.py`](../adapters/watch_folder/watcher.py) `WatchFolderService`），**零配置门槛、即时生效**：
+如果你暂时没有 Plaud 官方开发者资质，或者使用任意 **USB 录音笔 / 飞书/讯飞录音文件导出 / 手机网盘自动同步音频目录**，可直接使用 Echooooo 内置的 **Watch Folder 自动监听服务**（[`adapters/watch_folder/watcher.py`](../adapters/watch_folder/watcher.py) `WatchFolderService`），**零配置门槛、即时生效**：
 
 ### 使用步骤
 
