@@ -1,6 +1,6 @@
-# EchoBean ESP32 开源参考硬件指南
+# Echooooo ESP32 开源参考硬件指南
 
-EchoBean 提供开箱即用的开源参考固件（[`firmware/esp32/`](../firmware/esp32/)），支持 **ESP32-S3 + INMP441**、**Seeed Studio XIAO ESP32S3 Sense（板载 PDM）** 以及 **通用 ESP32 + INMP441** 三种硬件方案，整套 BOM 成本仅 **¥25 – ¥60**。
+Echooooo 提供开箱即用的开源参考固件（[`firmware/esp32/`](../firmware/esp32/)），支持 **ESP32-S3 + INMP441**、**Seeed Studio XIAO ESP32S3 Sense（板载 PDM）** 以及 **通用 ESP32 + INMP441** 三种硬件方案，整套 BOM 成本仅 **¥25 – ¥60**。
 
 ---
 
@@ -79,7 +79,7 @@ cp include/config.example.h include/config.h
 ```c
 #define WIFI_SSID "你的Wi-Fi名称"
 #define WIFI_PASS "你的Wi-Fi密码"
-#define ECHOBEAN_HOST "192.168.1.100"   // 替换为 EchoBean Mac 端的局域网 IP
+#define ECHOBEAN_HOST "192.168.1.100"   // 替换为 Echooooo Mac 端的局域网 IP
 #define ECHOBEAN_PORT 8765
 #define ECHOBEAN_DEVICE_ID "esp32-s3-desk01"
 #define ECHOBEAN_DEVICE_TOKEN ""        // 若 Mac 设置了配对口令则填入一致字符串
@@ -115,12 +115,12 @@ pio device monitor -b 115200
 
 ## 4. `BasedHardware/omi` BLE Opus 帧兼容说明
 
-对于无 Wi-Fi 随身佩戴场景（参考开源硬件 [`BasedHardware/omi`](https://github.com/BasedHardware/omi) 架构），EchoBean 后端同时兼容 **BLE → 手机中继 → HTTP/WS 入库** 链路：
+对于无 Wi-Fi 随身佩戴场景（参考开源硬件 [`BasedHardware/omi`](https://github.com/BasedHardware/omi) 架构），Echooooo 后端同时兼容 **BLE → 手机中继 → HTTP/WS 入库** 链路：
 
 1. **音频帧规格**：Omi 固件默认通过 BLE GATT Audio Stream Characteristic（`19B10001-E8F2-537E-4F6C-D104768A1214`）推送 **16kHz / mono / Opus（或 16-bit PCM / ADPCM）** 数据包（典型 20ms 帧，每 BLE Notify 含 3-byte 包头 + Opus 负载）。
 2. **中继上传对齐**：中继端（iPhone / Mac BLE 桥接）剥离 BLE 3-byte 序号头并拼接为连续 Ogg/Opus 或 raw `opus` / `pcm16` / `adpcm` 分片后，可直接提交至：
    - `POST /api/ingest/audio`：设置 `device_type=omi`、`codec=opus`（或 `pcm16` / `adpcm`）、`sample_rate=16000`、`channels=1`，并携带 `device_id`、`session_id`、`seq`。
    - `WS /ws/ingest/stream`（及兼容别名 `WS /ws/ingest/esp32`）：发送 `{"type": "start", "device_type": "omi", "codec": "opus", "sample_rate": 16000, "channels": 1}` 后持续推送二进制帧。
-3. **设备注册**：BLE 中继可在设备连接时代表硬件调用 `POST /api/devices/register`（`vendor="omi"`，`transport="ble"`）以在 EchoBean Mac 端展示电量与在线状态。
+3. **设备注册**：BLE 中继可在设备连接时代表硬件调用 `POST /api/devices/register`（`vendor="omi"`，`transport="ble"`）以在 Echooooo Mac 端展示电量与在线状态。
 
 更多流式协议细节请参见 [`ESP32_PROTOCOL.md`](ESP32_PROTOCOL.md) 与 [`API_CONTRACT.md`](API_CONTRACT.md)。

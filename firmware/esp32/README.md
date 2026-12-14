@@ -1,4 +1,4 @@
-# EchoBean ESP32 Reference Firmware
+# Echooooo ESP32 Reference Firmware
 
 PlatformIO and Arduino IDE compatible firmware for ESP32-S3 + INMP441, Seeed Studio XIAO ESP32S3 Sense (PDM), and generic ESP32 + INMP441 boards.
 

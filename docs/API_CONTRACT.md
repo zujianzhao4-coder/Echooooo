@@ -1,4 +1,4 @@
-# EchoBean (录音豆) Shared API & Discovery Contract
+# Echooooo Shared API & Discovery Contract
 
 ## 1. Bonjour Service Discovery
 - **Service Type**: `_echobean._tcp` (domain `local.`)
