@@ -16,6 +16,11 @@ enum WorkbenchCanvasMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum WorkbenchFocusField: Hashable {
+    case search
+    case quickClip
+}
+
 struct WorkbenchView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var audioPlayer: AudioPlayerManager
@@ -28,6 +33,7 @@ struct WorkbenchView: View {
     @State private var quickClipInput: String = ""
     @State private var canvasMode: WorkbenchCanvasMode = .dailyReview
     @State private var hasUserToggledMode: Bool = false
+    @FocusState private var focusedField: WorkbenchFocusField?
 
     init(appState: AppState) {
         self.appState = appState
@@ -76,8 +82,10 @@ struct WorkbenchView: View {
                 task.transcript ?? "",
                 task.highlightNote ?? "",
                 task.author ?? "",
+                task.platform ?? "",
                 task.displayPlatform,
                 task.displaySessionLabel ?? "",
+                task.deviceType ?? "",
                 task.displayDeviceType ?? "",
                 task.sourceURL ?? ""
             ]
@@ -179,10 +187,11 @@ struct WorkbenchView: View {
                         .foregroundStyle(.primary)
                     Spacer()
                     Button("前往设置") {
-                        appState.selectedTab = .setup
+                        appState.selectedTab = .settings
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, 22)
                 .padding(.vertical, 7)
@@ -200,6 +209,23 @@ struct WorkbenchView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .background {
+            Group {
+                Button("") {
+                    focusedField = .search
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                Button("") {
+                    focusedField = .quickClip
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
+            .labelsHidden()
+            .frame(width: 0, height: 0)
+            .opacity(0.001)
+            .accessibilityHidden(true)
+        }
         .onAppear {
             syncDatePickerFromAppState()
             applyAutoCanvasModeIfNeeded()
@@ -322,12 +348,15 @@ struct WorkbenchView: View {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
                             Text("同步中")
+                                .lineLimit(1)
                         }
                     } else {
                         Label("同步云盘", systemImage: "icloud.and.arrow.up")
+                            .lineLimit(1)
                     }
                 }
                 .buttonStyle(.bordered)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(appState.isSyncingGDrive)
 
                 Button {
@@ -337,13 +366,16 @@ struct WorkbenchView: View {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
                             Text("提炼中...")
+                                .lineLimit(1)
                         }
                     } else {
                         Label("立即总结", systemImage: "sparkles")
+                            .lineLimit(1)
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(EchoTheme.indigoAccent)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(appState.isSummarizing)
             }
         }
@@ -376,9 +408,10 @@ struct WorkbenchView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                    TextField("搜索录音文字、视频标题、高光备注...", text: $searchText)
+                    TextField("搜索录音文字、视频标题、来源标签... (⌘K)", text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.callout)
+                        .focused($focusedField, equals: .search)
                     if !searchText.isEmpty {
                         Button {
                             searchText = ""
@@ -471,7 +504,7 @@ struct WorkbenchView: View {
                 Image(systemName: "link.badge.plus")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(EchoTheme.indigoAccent)
-                Text("快速剪藏（粘贴抖音/小红书/B站/YouTube 分享文案）")
+                Text("快速剪藏与音频导入（支持拖入 .m4a/.mp3/.wav）")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -480,9 +513,10 @@ struct WorkbenchView: View {
 
             HStack(spacing: 6) {
                 HStack(spacing: 6) {
-                    TextField("粘贴分享文案或视频链接，回车收录...", text: $quickClipInput)
+                    TextField("粘贴分享文案或视频链接，回车收录... (⌘N)", text: $quickClipInput)
                         .textFieldStyle(.plain)
                         .font(.callout)
+                        .focused($focusedField, equals: .quickClip)
                         .onSubmit { submitQuickClip() }
 
                     if !quickClipInput.isEmpty {
@@ -514,11 +548,13 @@ struct WorkbenchView: View {
                         } else {
                             Label("收录", systemImage: "paperplane.fill")
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .tint(EchoTheme.indigoAccent)
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(appState.isSubmittingClip)
                 }
 
@@ -527,11 +563,30 @@ struct WorkbenchView: View {
                 } label: {
                     Label("粘贴剪藏", systemImage: "doc.on.clipboard")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(appState.isSubmittingClip)
                 .help("读取剪贴板中的链接或分享文案并直接提交")
+
+                Button {
+                    Task { await appState.pickAndUploadAudioFiles() }
+                } label: {
+                    if appState.isUploadingAudioFile {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("导入音频", systemImage: "tray.and.arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+                .disabled(appState.isUploadingAudioFile)
+                .help("选择本地音频文件（或直接拖入窗口）自动转写")
             }
 
             if let preview = ShareTextExtractor.extract(from: quickClipInput) {
@@ -670,14 +725,14 @@ struct WorkbenchView: View {
                         onboardingStepRow(
                             badge: "①",
                             tint: EchoTheme.indigoAccent,
-                            title: "手机点红钮随时录",
-                            detail: "说完自动传回电脑转成文字与要点"
+                            title: "硬件、文件夹或拖入音频直接录",
+                            detail: "支持拖入音频文件、ESP32 / Plaud / 监听文件夹，或手机端录音回传"
                         )
                         onboardingStepRow(
                             badge: "②",
                             tint: .purple,
                             title: "顶部一贴就收视频/文章",
-                            detail: "支持抖音、小红书、B 站、YouTube 分享文案"
+                            detail: "支持抖音、小红书、B 站、YouTube 分享文案与 Webhook 推送"
                         )
                         onboardingStepRow(
                             badge: "③",
@@ -688,32 +743,59 @@ struct WorkbenchView: View {
 
                         Divider()
 
-                        HStack(spacing: 8) {
+                        FlowLayout(spacing: 8) {
                             Button {
-                                appState.selectedTab = .connect
+                                Task { await appState.pickAndUploadAudioFiles() }
                             } label: {
-                                Label("手机扫码配对", systemImage: "qrcode")
+                                Label("导入本地音频", systemImage: "tray.and.arrow.down")
                                     .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(EchoTheme.indigoAccent)
+                            .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                            Button {
+                                appState.selectedTab = .hardware
+                            } label: {
+                                Label("接入硬件与监听目录", systemImage: "puzzlepiece.extension")
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
 
                             Button {
                                 pasteAndSubmitQuickClip()
                             } label: {
                                 Label("粘贴剪贴板链接", systemImage: "doc.on.clipboard")
                                     .font(.caption.weight(.medium))
+                                    .lineLimit(1)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                            Button {
+                                appState.openSettingsPairing()
+                            } label: {
+                                Label("手机扫码配对", systemImage: "qrcode")
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
 
                             if activeFilter != .all && !allTasks.isEmpty {
-                                Spacer()
                                 Button("查看全部记录") {
                                     activeFilter = .all
                                 }
                                 .buttonStyle(.link)
                                 .font(.caption)
+                                .fixedSize(horizontal: true, vertical: false)
                             }
                         }
                     }
@@ -1231,10 +1313,12 @@ struct WorkbenchView: View {
                 copyFeishuReport()
             } label: {
                 Label("发飞书", systemImage: "text.badge.checkmark")
+                    .lineLimit(1)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .tint(EchoTheme.indigoAccent)
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(resolvedSummary.isEmpty)
 
             Button {
@@ -1244,9 +1328,11 @@ struct WorkbenchView: View {
                 }
             } label: {
                 Label("复制全文", systemImage: "doc.on.doc")
+                    .lineLimit(1)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(rawMarkdownForCopy.isEmpty)
 
             Spacer(minLength: 4)
@@ -1256,9 +1342,11 @@ struct WorkbenchView: View {
                 appState.openInFinder(obsidianTarget)
             } label: {
                 Label("打开笔记", systemImage: "book.closed")
+                    .lineLimit(1)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
             .help("在访达中打开今日笔记文件")
 
             let notebookDir = appState.daily?.notebooklmDailyPath ?? appState.health?.notebooklmDir ?? appState.config.notebooklmDir
@@ -1273,13 +1361,16 @@ struct WorkbenchView: View {
                     HStack(spacing: 5) {
                         ProgressView().controlSize(.small)
                         Text("导出中...")
+                            .lineLimit(1)
                     }
                 } else {
                     Label("导出学习包", systemImage: "square.and.arrow.up")
+                        .lineLimit(1)
                 }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(appState.isExportingNotebookLM)
             .help("一键导出近 7 天学习包并在访达中打开")
         }
@@ -1344,15 +1435,16 @@ struct WorkbenchView: View {
                                     .clipShape(Capsule())
                             }
 
-                            if let deviceLabel = task.displayDeviceType {
-                                Label(deviceLabel, systemImage: deviceLabel == "随身硬件" ? "cpu" : "iphone")
-                                    .font(.caption2.weight(.medium))
+                            if let badge = task.sourceBadge {
+                                let tint = EchoTheme.sourceColor(for: badge.tone)
+                                Label(badge.label, systemImage: badge.icon)
+                                    .font(.caption2.weight(.semibold))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(tint)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
-                                    .background(Color.primary.opacity(0.05))
+                                    .background(tint.opacity(0.11))
                                     .clipShape(Capsule())
                             }
 
