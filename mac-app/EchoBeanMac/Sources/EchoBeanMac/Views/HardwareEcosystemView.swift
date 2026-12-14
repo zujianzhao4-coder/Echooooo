@@ -1,12 +1,23 @@
 import AppKit
 import SwiftUI
 
+private enum AddDeviceChoice: String, Identifiable {
+    case folotoy
+    case plaud
+    case folder
+
+    var id: String { rawValue }
+}
+
 struct HardwareEcosystemView: View {
     @ObservedObject var appState: AppState
 
-    @State private var showPlaudConfig = false
+    @State private var showAddDeviceSheet = false
+    @State private var selectedWizardChoice: AddDeviceChoice? = nil
+    @State private var showDeveloperAccess = false
     @State private var showWebhookExample = false
     @State private var showFoloToyGuideSheet = false
+
     @State private var plaudClientId = ""
     @State private var plaudApiKey = ""
     @State private var plaudApiBase = ""
@@ -22,15 +33,19 @@ struct HardwareEcosystemView: View {
     }
 
     private var httpIngestURL: String {
-        "http://\(activeLANIP):\(activePort)/api/ingest/audio"
+        "http://" + "\(activeLANIP):\(activePort)/api/ingest/audio"
     }
 
     private var wsStreamURL: String {
-        "ws://\(activeLANIP):\(activePort)/ws/ingest/stream"
+        "ws://" + "\(activeLANIP):\(activePort)/ws/ingest/stream"
     }
 
     private var webhookURL: String {
-        "http://\(activeLANIP):\(activePort)/api/ingest/webhook"
+        "http://" + "\(activeLANIP):\(activePort)/api/ingest/webhook"
+    }
+
+    private var externalDevices: [HardwareDeviceItem] {
+        appState.externalDevices
     }
 
     private var watchStatus: WatchFolderStatus {
@@ -50,20 +65,27 @@ struct HardwareEcosystemView: View {
         )
     }
 
-    private var plaudConfigured: Bool {
-        let cid = (appState.config.plaudClientId ?? appState.health?.plaudClientId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = (appState.config.plaudApiKey ?? appState.health?.plaudApiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return !cid.isEmpty && !key.isEmpty
+    private var hasAnyConnectedItem: Bool {
+        !externalDevices.isEmpty || !watchStatus.folders.isEmpty
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                headerBar
-                connectedDevicesSection
-                pluginGallerySection
+            VStack(alignment: .leading, spacing: 20) {
+                if hasAnyConnectedItem {
+                    connectedHeaderBar
+                    connectedDevicesListSection
+                } else {
+                    emptyCenteredStateCard
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 36)
+                }
+
+                developerAccessDisclosure
+                    .padding(.top, 12)
             }
-            .padding(20)
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
@@ -75,347 +97,92 @@ struct HardwareEcosystemView: View {
                 syncPlaudDraftFromConfig()
             }
         }
+        .sheet(isPresented: $showAddDeviceSheet) {
+            addDeviceSheet
+        }
         .sheet(isPresented: $showFoloToyGuideSheet) {
             foloToyGuideSheet
         }
     }
 
-    // MARK: - Top Live Header Bar
+    // MARK: - Empty State (Single Clean Card + 1 Primary CTA)
 
-    private var headerBar: some View {
-        HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 10) {
-                    Text("硬件与第三方")
-                        .font(.title2.bold())
-
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(appState.devicesOnlineCount > 0 ? Color.green : Color.secondary.opacity(0.5))
-                            .frame(width: 8, height: 8)
-                        Text("\(appState.devicesOnlineCount) 台在线")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(appState.devicesOnlineCount > 0 ? Color.green : Color.secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background((appState.devicesOnlineCount > 0 ? Color.green : Color.secondary).opacity(0.11))
-                    .clipShape(Capsule(style: .continuous))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder((appState.devicesOnlineCount > 0 ? Color.green : Color.secondary).opacity(0.22), lineWidth: 1)
-                    )
+    private var emptyCenteredStateCard: some View {
+        EchoCard {
+            VStack(spacing: 16) {
+                ZStack {
+                    Circle()
+                        .fill(EchoTheme.indigoAccent.opacity(0.11))
+                        .frame(width: 64, height: 64)
+                    Image(systemName: "headphones")
+                        .font(.system(size: 26, weight: .semibold))
+                        .foregroundStyle(EchoTheme.indigoAccent)
                 }
 
-                Text("连接 FoloToy AI Passport / ESP32 / Omi 随身硬件、Plaud 录音卡、本地自动监听文件夹与自动化 Webhook")
+                VStack(spacing: 6) {
+                    Text("已连接的设备")
+                        .font(.title3.bold())
+                    Text("还没有连接任何录音设备。支持随身录音器、Plaud 录音卡或本地录音文件夹自动同步。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 380)
+                }
+
+                Button {
+                    selectedWizardChoice = nil
+                    showAddDeviceSheet = true
+                } label: {
+                    Label("+ 添加录音设备", systemImage: "plus")
+                        .font(.body.weight(.semibold))
+                        .padding(.horizontal, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(EchoTheme.indigoAccent)
+                .controlSize(.large)
+                .frame(minHeight: 36)
+            }
+            .padding(.vertical, 28)
+            .padding(.horizontal, 20)
+            .frame(maxWidth: 520)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    // MARK: - Connected Devices List
+
+    private var connectedHeaderBar: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("已连接的设备")
+                    .font(.title2.bold())
+                Text("设备连接后录制的音频会自动同步到「记录」并转为文字")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
-            Spacer(minLength: 8)
+            Spacer()
 
             Button {
                 Task { await appState.refreshHardwareEcosystem() }
             } label: {
                 if appState.isRefreshingHardware {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("刷新中...")
-                            .lineLimit(1)
-                    }
+                    ProgressView().controlSize(.small)
                 } else {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                        .lineLimit(1)
+                    Image(systemName: "arrow.clockwise")
                 }
             }
             .buttonStyle(.bordered)
             .controlSize(.regular)
-            .frame(minHeight: 32)
-            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: 32, minHeight: 32)
             .disabled(appState.isRefreshingHardware)
-        }
-    }
-
-    // MARK: - Section 1: Connected Devices & Live Sources
-
-    private var connectedDevicesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("已连接硬件与采集源", systemImage: "antenna.radiowaves.left.and.right")
-                    .font(.headline)
-                Spacer()
-                if !appState.devices.isEmpty {
-                    Text("共 \(appState.devices.count) 个已登记采集源")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if appState.devices.isEmpty {
-                EchoCard {
-                    HStack(alignment: .center, spacing: 16) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Color.primary.opacity(0.05))
-                                .frame(width: 48, height: 48)
-                            Image(systemName: "cpu")
-                                .font(.system(size: 20, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("暂未检测到活跃硬件会话")
-                                .font(.subheadline.weight(.semibold))
-                            Text("下方任意通道配置好并上传第一段音频后，设备在线状态、电量、传输方式与累计段数会自动出现在这里。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-
-                            FlowLayout(spacing: 8) {
-                                sourceQuickChip(icon: "waveform.and.mic", title: "FoloToy AI Passport (ESP32-C3)", tint: EchoTheme.indigoAccent)
-                                sourceQuickChip(icon: "cpu.fill", title: "ESP32-S3 随身麦", tint: EchoTheme.tealAccent)
-                                sourceQuickChip(icon: "creditcard.fill", title: "Plaud 录音卡", tint: .blue)
-                                sourceQuickChip(icon: "folder.badge.gearshape", title: "任意录音笔文件夹", tint: .orange)
-                            }
-                            .padding(.top, 2)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
-            } else {
-                LazyVGrid(
-                    columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)],
-                    alignment: .leading,
-                    spacing: 14
-                ) {
-                    ForEach(appState.devices) { device in
-                        deviceCard(device)
-                    }
-                }
-            }
-        }
-    }
-
-    private func sourceQuickChip(icon: String, title: String, tint: Color) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.caption2.weight(.semibold))
-            Text(title)
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .foregroundStyle(tint)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(tint.opacity(0.09))
-        .clipShape(Capsule(style: .continuous))
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(tint.opacity(0.20), lineWidth: 1)
-        )
-    }
-
-    private func deviceCard(_ device: HardwareDeviceItem) -> some View {
-        EchoCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.primary.opacity(0.055))
-                            .frame(width: 36, height: 36)
-                        Image(systemName: device.vendorIcon)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(device.online ? EchoTheme.indigoAccent : .secondary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(device.deviceName)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            StatusPill(text: device.vendorDisplayName, color: EchoTheme.tealAccent)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-
-                        HStack(spacing: 8) {
-                            Text(device.deviceId)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if !device.firmwareVersion.isEmpty {
-                                Text("v\(device.firmwareVersion)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(device.online ? Color.green : Color.secondary.opacity(0.45))
-                            .frame(width: 8, height: 8)
-                        Text(device.online ? "在线" : "离线")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(device.online ? .green : .secondary)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-
-                Divider()
-
-                HStack(spacing: 12) {
-                    Label("已收 \(device.chunksIngested) 段", systemImage: "waveform")
-                        .font(.caption.weight(.medium).monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-
-                    Label("最近同步 \(device.displaySyncTime)", systemImage: "clock")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-
-                    Spacer(minLength: 4)
-
-                    if let pct = device.batteryPct {
-                        HStack(spacing: 3) {
-                            Image(systemName: device.batteryIconName)
-                                .foregroundStyle(pct <= 20 ? .orange : .green)
-                            Text("\(pct)%")
-                                .monospacedDigit()
-                        }
-                        .font(.caption.weight(.medium))
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    if let mb = device.storageFreeMb, mb > 0 {
-                        Text(String(format: "%.0f MB", mb))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    // MARK: - Section 2: Featured FoloToy Card + 2-Column Plugin Gallery
-
-    private var pluginGallerySection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("接入通道与插件矩阵")
-                .font(.headline)
-
-            foloToyPassportCard
-
-            LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)],
-                alignment: .leading,
-                spacing: 16
-            ) {
-                esp32OmiPluginCard
-                plaudPluginCard
-                watchFolderPluginCard
-                webhookPluginCard
-            }
-        }
-    }
-
-    // MARK: - Featured Card: FoloToy AI Passport (ESP32-C3)
-
-    private var foloToyPassportCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(EchoTheme.indigoAccent.opacity(0.14))
-                        .frame(width: 38, height: 38)
-                    Image(systemName: "waveform.and.mic")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(EchoTheme.indigoAccent)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text("FoloToy AI Passport (ESP32-C3)")
-                            .font(.headline)
-                            .lineLimit(1)
-                        StatusPill(text: "首推开源随身硬件", color: EchoTheme.indigoAccent, icon: "sparkles")
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    Text("无 PSRAM · ES8311 · 4:1 ADPCM 小帧实时推流（WS /ws/ingest/stream）· CW2017 电量遥测")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineSpacing(2)
-                }
-
-                Spacer(minLength: 8)
-
-                StatusPill(
-                    text: appState.health != nil ? "WS 实时流就绪" : "等待服务",
-                    color: appState.health != nil ? .green : .orange
-                )
-                .fixedSize(horizontal: true, vertical: false)
-            }
-
-            FlowLayout(spacing: 7) {
-                foloToySpecPill(icon: "memorychip", text: "无 PSRAM · ESP32-C3", tint: EchoTheme.indigoAccent)
-                foloToySpecPill(icon: "waveform", text: "ES8311 · 4:1 ADPCM 小帧实时推流", tint: EchoTheme.tealAccent)
-                foloToySpecPill(icon: "battery.100", text: "CW2017 电量遥测", tint: .green)
-                foloToySpecPill(icon: "hand.tap.fill", text: "OK 录/停 · UP 标重点 · DOWN 立即转这段", tint: EchoTheme.amberHighlight)
-            }
-
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .bottom, spacing: 12) {
-                    endpointCopyBox(title: "FoloToy WebSocket 推流地址", value: wsStreamURL, copyLabel: "FoloToy WS 流地址")
-                        .frame(minWidth: 320, maxWidth: .infinity)
-                    foloToyActionButtons
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    endpointCopyBox(title: "FoloToy WebSocket 推流地址", value: wsStreamURL, copyLabel: "FoloToy WS 流地址")
-                    foloToyActionButtons
-                }
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(EchoTheme.indigoAccent.opacity(0.035))
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(EchoTheme.indigoAccent.opacity(0.28), lineWidth: 1)
-        )
-    }
-
-    private var foloToyActionButtons: some View {
-        HStack(spacing: 8) {
-            Button {
-                appState.copyToClipboard(wsStreamURL, label: "FoloToy WS 流地址")
-            } label: {
-                Label("复制 WS 流地址", systemImage: "doc.on.doc")
-                    .lineLimit(1)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .frame(minHeight: 32)
-            .fixedSize(horizontal: true, vertical: false)
+            .help("刷新设备状态")
 
             Button {
-                openFoloToyGuide()
+                selectedWizardChoice = nil
+                showAddDeviceSheet = true
             } label: {
-                Label("查看 FoloToy 接入指南", systemImage: "doc.text")
+                Label("+ 添加录音设备", systemImage: "plus")
                     .lineLimit(1)
             }
             .buttonStyle(.borderedProminent)
@@ -424,180 +191,458 @@ struct HardwareEcosystemView: View {
             .frame(minHeight: 32)
             .fixedSize(horizontal: true, vertical: false)
         }
-        .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func foloToySpecPill(icon: String, text: String, tint: Color) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.caption2.weight(.semibold))
-            Text(text)
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
+    private var connectedDevicesListSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !externalDevices.isEmpty {
+                ForEach(externalDevices) { device in
+                    deviceRowCard(device)
+                }
+            }
+
+            ForEach(watchStatus.folders, id: \.self) { folder in
+                watchFolderRowCard(folder)
+            }
         }
-        .fixedSize(horizontal: true, vertical: false)
-        .foregroundStyle(tint)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(tint.opacity(0.09))
-        .clipShape(Capsule(style: .continuous))
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(tint.opacity(0.22), lineWidth: 1)
-        )
     }
 
-    // MARK: - Plugin Card 1: ESP32 / Omi
-
-    private var esp32OmiPluginCard: some View {
+    private func deviceRowCard(_ device: HardwareDeviceItem) -> some View {
         EchoCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 8) {
-                    Image(systemName: "cpu.fill")
-                        .font(.headline)
-                        .foregroundStyle(EchoTheme.indigoAccent)
-                    Text("ESP32 / Omi 开源硬件")
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    StatusPill(
-                        text: appState.health != nil ? "局域网就绪" : "等待服务",
-                        color: appState.health != nil ? .green : .orange
-                    )
-                    .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(EchoTheme.indigoAccent.opacity(0.10))
+                        .frame(width: 42, height: 42)
+                    Image(systemName: device.vendorIcon)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(device.online ? EchoTheme.indigoAccent : .secondary)
                 }
 
-                Text("支持 ESP32-S3 随身麦、Omi 穿戴设备或自制录音板通过局域网 HTTP / WebSocket 直传音频，自动完成降噪、切分与转写。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(3)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(device.displayDeviceName)
+                            .font(.headline)
+                        Text(device.vendorDisplayName)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    endpointCopyBox(title: "HTTP 上传地址", value: httpIngestURL, copyLabel: "ESP32 HTTP 上传地址")
-                    endpointCopyBox(title: "WebSocket 流地址", value: wsStreamURL, copyLabel: "WebSocket 流地址")
+                    HStack(spacing: 12) {
+                        Text("已导入 \(device.chunksIngested) 段")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Text("最近同步 \(device.displaySyncTime)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
-                HStack(spacing: 8) {
-                    let hasToken = !appState.localPairingToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    Image(systemName: hasToken ? "lock.fill" : "lock.open")
-                        .font(.caption2)
-                        .foregroundStyle(hasToken ? EchoTheme.indigoAccent : .secondary)
-                    Text(hasToken ? "设备口令：已启用（X-Device-Token）" : "设备口令：同 Wi-Fi 免密直连")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                    if hasToken {
-                        Button("复制口令") {
-                            appState.copyToClipboard(appState.localPairingToken, label: "设备口令")
-                        }
-                        .buttonStyle(.link)
-                        .font(.caption2)
+                Spacer()
+
+                if let pct = device.batteryPct {
+                    HStack(spacing: 4) {
+                        Image(systemName: device.batteryIconName)
+                            .foregroundStyle(pct <= 20 ? .orange : .green)
+                        Text("\(pct)%")
+                            .font(.caption.weight(.medium).monospacedDigit())
+                    }
+                }
+
+                StatusPill(
+                    text: device.online ? "已连接" : "离线",
+                    color: device.online ? .green : .secondary
+                )
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+
+    private func watchFolderRowCard(_ folder: String) -> some View {
+        EchoCard {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.orange.opacity(0.11))
+                        .frame(width: 42, height: 42)
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.orange)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(EchoTheme.friendlyPathDisplay(folder))
+                            .font(.headline)
+                            .lineLimit(1)
+                        StatusPill(
+                            text: watchStatus.enabled ? "自动导入中" : "已暂停",
+                            color: watchStatus.enabled ? .green : .secondary
+                        )
                         .fixedSize(horizontal: true, vertical: false)
                     }
+
+                    Text("放入该文件夹的录音文件会自动导入并转为文字")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.primary.opacity(0.035))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                Spacer(minLength: 0)
+                Spacer()
 
-                FlowLayout(spacing: 8) {
+                HStack(spacing: 8) {
                     Button {
-                        appState.copyToClipboard(httpIngestURL, label: "HTTP 上传地址")
+                        Task { await appState.scanWatchFoldersNow() }
                     } label: {
-                        Label("复制上传地址", systemImage: "doc.on.doc")
-                            .lineLimit(1)
+                        if appState.isScanningWatchFolder {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("立即扫描")
+                        }
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .frame(minHeight: 32)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .controlSize(.small)
+                    .disabled(appState.isScanningWatchFolder)
 
                     Button {
-                        openESP32FirmwareGuide()
+                        appState.openInFinder(folder)
                     } label: {
-                        Label("查看固件文档", systemImage: "doc.text")
-                            .lineLimit(1)
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("在访达中打开")
+
+                    Button(role: .destructive) {
+                        Task { await appState.removeWatchFolder(folder) }
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("移除此文件夹")
+                }
+            }
+        }
+    }
+
+    // MARK: - + 添加录音设备 3-Choice Sheet & Setup Wizard
+
+    private var addDeviceSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                if selectedWizardChoice != nil {
+                    Button {
+                        selectedWizardChoice = nil
+                    } label: {
+                        Label("返回", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Text(sheetTitle)
+                    .font(.headline)
+
+                Spacer()
+
+                Button("关闭") {
+                    showAddDeviceSheet = false
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Divider()
+
+            if let choice = selectedWizardChoice {
+                wizardContent(for: choice)
+            } else {
+                VStack(spacing: 10) {
+                    deviceChoiceRow(
+                        choice: .folotoy,
+                        icon: "waveform.and.mic",
+                        tint: EchoTheme.indigoAccent,
+                        title: "随身录音器（FoloToy）",
+                        subtitle: "通过 Wi-Fi 自动把随身录制的语音传回电脑"
+                    )
+                    deviceChoiceRow(
+                        choice: .plaud,
+                        icon: "creditcard.fill",
+                        tint: .blue,
+                        title: "Plaud 录音卡",
+                        subtitle: "选择 Plaud 导出目录，新录音自动转为文字笔记"
+                    )
+                    deviceChoiceRow(
+                        choice: .folder,
+                        icon: "folder.badge.plus",
+                        tint: .orange,
+                        title: "其他录音笔 / 音频文件夹",
+                        subtitle: "绑定电脑上的任意文件夹，放入录音文件即自动转写"
+                    )
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+    }
+
+    private var sheetTitle: String {
+        switch selectedWizardChoice {
+        case .none: return "添加录音设备"
+        case .folotoy: return "连接随身录音器（FoloToy）"
+        case .plaud: return "连接 Plaud 录音卡"
+        case .folder: return "添加录音笔 / 音频文件夹"
+        }
+    }
+
+    private func deviceChoiceRow(
+        choice: AddDeviceChoice,
+        icon: String,
+        tint: Color,
+        title: String,
+        subtitle: String
+    ) -> some View {
+        Button {
+            selectedWizardChoice = choice
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(tint.opacity(0.12))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: icon)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(tint)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func wizardContent(for choice: AddDeviceChoice) -> some View {
+        switch choice {
+        case .folotoy:
+            VStack(alignment: .leading, spacing: 12) {
+                wizardStep(number: "1", title: "连接同一 Wi-Fi", detail: "请确保随身录音器与这台 Mac 连在同一个 Wi-Fi 网络下。")
+                wizardStep(number: "2", title: "填入电脑接收地址", detail: "点击下方按钮复制接收地址，并填入随身录音器的设备设置中。")
+                wizardStep(number: "3", title: "按下按键开始录音", detail: "录制完成后语音会自动传回本软件，稍等片刻即可在「记录」中查看文字。")
+
+                HStack {
+                    Spacer()
+                    Button {
+                        appState.copyToClipboard(wsStreamURL, label: "设备连接地址")
+                    } label: {
+                        Label("复制接收地址", systemImage: "doc.on.doc")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(EchoTheme.indigoAccent)
-                    .controlSize(.regular)
-                    .frame(minHeight: 32)
-                    .fixedSize(horizontal: true, vertical: false)
                 }
+                .padding(.top, 4)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+        case .plaud:
+            VStack(alignment: .leading, spacing: 12) {
+                wizardStep(number: "1", title: "准备导出文件夹", detail: "在电脑上新建或选择一个用于存放 Plaud 导出音频的文件夹。")
+                wizardStep(number: "2", title: "绑定文件夹", detail: "点击下方按钮选择该文件夹，Echooooo 会立刻开始自动监测。")
+                wizardStep(number: "3", title: "放入即自动转文字", detail: "以后把 Plaud 导出的音频放到该文件夹，就会自动出现在「记录」里。")
+
+                HStack {
+                    Spacer()
+                    Button {
+                        Task {
+                            if await appState.enableAndPickWatchFolder() != nil {
+                                showAddDeviceSheet = false
+                            }
+                        }
+                    } label: {
+                        Label("选择 Plaud 导出文件夹", systemImage: "folder.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(EchoTheme.indigoAccent)
+                }
+                .padding(.top, 4)
+            }
+
+        case .folder:
+            VStack(alignment: .leading, spacing: 12) {
+                wizardStep(number: "1", title: "同步录音文件到电脑", detail: "通过数据线或网盘，将录音笔的音频存到电脑上的某个文件夹。")
+                wizardStep(number: "2", title: "选择需要监测的文件夹", detail: "点击下方按钮选中该文件夹，立即开启自动导入。")
+                wizardStep(number: "3", title: "自动识别为文字笔记", detail: "支持 m4a、mp3、wav 等常见格式，放入新文件会自动转写。")
+
+                HStack {
+                    Spacer()
+                    Button {
+                        Task {
+                            if await appState.enableAndPickWatchFolder() != nil {
+                                showAddDeviceSheet = false
+                            }
+                        }
+                    } label: {
+                        Label("选择音频文件夹", systemImage: "folder.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(EchoTheme.indigoAccent)
+                }
+                .padding(.top, 4)
+            }
         }
     }
 
-    // MARK: - Plugin Card 2: Plaud Note / NotePin
+    private func wizardStep(number: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(number)
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(EchoTheme.indigoAccent)
+                .clipShape(Circle())
 
-    private var plaudPluginCard: some View {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // MARK: - Bottom Collapsed Developer & Open-Source Hardware Disclosure
+
+    private var developerAccessDisclosure: some View {
         EchoCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 8) {
-                    Image(systemName: "creditcard.fill")
-                        .font(.headline)
-                        .foregroundStyle(.blue)
-                    Text("Plaud 硬件（Note / NotePin）")
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                }
+            DisclosureGroup("开发者与开源硬件接入", isExpanded: $showDeveloperAccess) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Divider()
+                        .padding(.top, 6)
 
-                FlowLayout(spacing: 6) {
-                    StatusPill(text: "免资质目录监听", color: EchoTheme.tealAccent, icon: "folder.fill")
-                    StatusPill(
-                        text: plaudConfigured ? "官方 SDK 已配置" : "官方 SDK（可选）",
-                        color: plaudConfigured ? .green : .secondary,
-                        icon: "key.fill"
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("双轨接入方案：")
-                        .font(.caption.weight(.semibold))
-                    Text("• 轨道 B（零门槛推荐）：将 Plaud 导出的录音文件放入下方「自动监听文件夹」，即可自动转写并生成笔记，无需企业开发者资质。\n• 轨道 A（Partner SDK）：若已申请官方合作伙伴凭证，可在下方配置并校验。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineSpacing(3)
-                }
-
-                DisclosureGroup("Plaud Partner 开发者配置", isExpanded: $showPlaudConfig) {
+                    // FoloToy / ESP32 / Omi Endpoints
                     VStack(alignment: .leading, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Client ID")
-                                .font(.caption2)
+                        Text("开源硬件与穿戴设备接入（FoloToy / ESP32 / Omi）")
+                            .font(.subheadline.weight(.semibold))
+
+                        endpointCopyRow(title: "WebSocket 实时流地址", value: wsStreamURL, copyLabel: "WebSocket 流地址")
+                        endpointCopyRow(title: "音频上传接口地址", value: httpIngestURL, copyLabel: "音频上传地址")
+
+                        let hasToken = !appState.localPairingToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        HStack(spacing: 8) {
+                            Text(hasToken ? "设备校验口令：已设置" : "设备校验口令：未设置（同局域网免密）")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
-                            TextField("输入 Plaud Client ID", text: $plaudClientId)
+                            Spacer()
+                            if hasToken {
+                                Button("复制口令") {
+                                    appState.copyToClipboard(appState.localPairingToken, label: "设备口令")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("查看 FoloToy 接入文档") {
+                                openFoloToyGuide()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button("查看硬件固件文档") {
+                                openESP32FirmwareGuide()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    Divider()
+
+                    // Webhook
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("自动化推送接口（Webhook）")
+                            .font(.subheadline.weight(.semibold))
+
+                        endpointCopyRow(title: "推送接收地址", value: webhookURL, copyLabel: "Webhook 地址")
+
+                        DisclosureGroup("测试命令示例", isExpanded: $showWebhookExample) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(buildWebhookTestCurl())
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.primary.opacity(0.04))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                                Button("复制测试命令") {
+                                    appState.copyToClipboard(buildWebhookTestCurl(), label: "测试命令")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.top, 6)
+                        }
+                        .font(.caption.weight(.medium))
+                    }
+
+                    Divider()
+
+                    // Plaud Developer Credentials
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Plaud 开发者凭据（可选）")
+                            .font(.subheadline.weight(.semibold))
+
+                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                            GridRow {
+                                Text("Client ID").font(.caption).foregroundStyle(.secondary)
+                                TextField("输入 Client ID", text: $plaudClientId)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            GridRow {
+                                Text("API Key").font(.caption).foregroundStyle(.secondary)
+                                SecureField(
+                                    appState.config.plaudApiKey == "***" ? "已保存密钥（留空保持不变）" : "输入 API Key",
+                                    text: $plaudApiKey
+                                )
                                 .textFieldStyle(.roundedBorder)
+                            }
+                            GridRow {
+                                Text("API Base").font(.caption).foregroundStyle(.secondary)
+                                TextField("留空使用默认官方地址", text: $plaudApiBase)
+                                    .textFieldStyle(.roundedBorder)
+                            }
                         }
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("API Key")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            SecureField(
-                                appState.config.plaudApiKey == "***"
-                                    ? "已保存 API Key（留空保持不变）"
-                                    : "输入 Plaud API Key",
-                                text: $plaudApiKey
-                            )
-                            .textFieldStyle(.roundedBorder)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("API Base URL（可选）")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            TextField("留空使用默认官方地址", text: $plaudApiBase)
-                                .textFieldStyle(.roundedBorder)
-                        }
-
-                        FlowLayout(spacing: 8) {
-                            Button {
+                        HStack(spacing: 8) {
+                            Button("保存凭据") {
                                 Task {
                                     await appState.savePlaudConfig(
                                         clientId: plaudClientId,
@@ -606,338 +651,43 @@ struct HardwareEcosystemView: View {
                                     )
                                     plaudApiKey = ""
                                 }
-                            } label: {
-                                Label("保存配置", systemImage: "checkmark.circle")
-                                    .lineLimit(1)
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.regular)
-                            .frame(minHeight: 32)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .controlSize(.small)
                             .disabled(appState.isSavingConfig)
 
-                            Button {
+                            Button("测试连接") {
                                 Task {
                                     await appState.testPlaudConnection(
                                         clientId: plaudClientId,
                                         apiKey: plaudApiKey
                                     )
                                 }
-                            } label: {
-                                if appState.isTestingPlaud {
-                                    HStack(spacing: 5) {
-                                        ProgressView().controlSize(.small)
-                                        Text("检测中...")
-                                            .lineLimit(1)
-                                    }
-                                } else {
-                                    Label("检测连接", systemImage: "bolt.horizontal.circle")
-                                        .lineLimit(1)
-                                }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.blue)
-                            .controlSize(.regular)
-                            .frame(minHeight: 32)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                             .disabled(appState.isTestingPlaud)
                         }
 
                         if let testRes = appState.lastPlaudTestResult {
-                            plaudTestResultBox(testRes)
-                        }
-                    }
-                    .padding(.top, 8)
-                }
-                .font(.callout.weight(.medium))
-
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
-    }
-
-    private func plaudTestResultBox(_ res: PlaudTokenTestResponse) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Image(systemName: res.ok ? "checkmark.circle.fill" : "info.circle.fill")
-                    .foregroundStyle(res.ok ? .green : .orange)
-                Text(res.ok ? "Plaud SDK 校验通过" : (res.configured ? "校验未通过" : "尚未配置完整凭据"))
-                    .font(.caption.weight(.semibold))
-            }
-            if let err = res.error, !err.isEmpty {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-            }
-            if let hint = res.hint, !hint.isEmpty {
-                Text(hint)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            if let guide = res.setupGuide, !guide.isEmpty {
-                Text(guide)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background((res.ok ? Color.green : Color.orange).opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-
-    // MARK: - Plugin Card 3: Watch Folder
-
-    private var watchFolderPluginCard: some View {
-        let status = watchStatus
-        let enabledBinding = Binding<Bool>(
-            get: { status.enabled },
-            set: { newVal in
-                Task { await appState.toggleWatchFolder(newVal) }
-            }
-        )
-
-        return EchoCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 8) {
-                    Image(systemName: "folder.badge.gearshape")
-                        .font(.headline)
-                        .foregroundStyle(.orange)
-                    Text("自动监听文件夹")
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    StatusPill(
-                        text: status.running ? "监听中" : (status.enabled ? "已开启" : "未开启"),
-                        color: status.running ? .green : (status.enabled ? EchoTheme.tealAccent : .secondary)
-                    )
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-
-                Text("绑定任意录音笔、Plaud 导出目录或本地音频收件箱，新音频放入后自动入队转写。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                FlowLayout(spacing: 8) {
-                    Toggle("开启自动监听", isOn: enabledBinding)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .disabled(appState.isUpdatingWatchFolder)
-
-                    Button {
-                        Task { await appState.addWatchFolderViaPanel() }
-                    } label: {
-                        Label("添加目录", systemImage: "folder.badge.plus")
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .frame(minHeight: 32)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .disabled(appState.isUpdatingWatchFolder)
-
-                    Button {
-                        Task { await appState.scanWatchFoldersNow() }
-                    } label: {
-                        if appState.isScanningWatchFolder {
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.small)
-                                Text("扫描中...")
-                                    .lineLimit(1)
-                            }
-                        } else {
-                            Label("立即扫描", systemImage: "magnifyingglass")
-                                .lineLimit(1)
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(EchoTheme.tealAccent)
-                    .controlSize(.regular)
-                    .frame(minHeight: 32)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .disabled(appState.isScanningWatchFolder)
-                }
-
-                if status.folders.isEmpty {
-                    Text("尚未添加监听文件夹，点击「添加目录」选择电脑文件夹。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.035))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else {
-                    VStack(spacing: 6) {
-                        ForEach(status.folders, id: \.self) { folder in
-                            HStack(spacing: 8) {
-                                Image(systemName: "folder.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                                Text(folder)
-                                    .font(.caption.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .textSelection(.enabled)
-                                Spacer(minLength: 4)
-                                Button {
-                                    appState.openInFinder(folder)
-                                } label: {
-                                    Image(systemName: "arrow.up.forward.square")
-                                        .font(.caption)
-                                }
-                                .buttonStyle(.borderless)
-                                .help("在访达中打开")
-
-                                Button {
-                                    Task { await appState.removeWatchFolder(folder) }
-                                } label: {
-                                    Image(systemName: "minus.circle")
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
-                                }
-                                .buttonStyle(.borderless)
-                                .help("移除此目录")
-                                .disabled(appState.isUpdatingWatchFolder)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.primary.opacity(0.035))
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            Text(testRes.ok ? "Plaud 接口校验通过" : (testRes.error ?? testRes.hint ?? "校验未通过"))
+                                .font(.caption)
+                                .foregroundStyle(testRes.ok ? .green : .orange)
                         }
                     }
                 }
-
-                HStack(spacing: 6) {
-                    let lastScan = EchoDateParser.formatLocalHHmm(from: status.lastScanAt) ?? "尚未扫描"
-                    Text("已自动处理 \(status.processedCount) 个音频 · 最近扫描 \(lastScan)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-
-                if !status.lastError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text("最近异常：\(status.lastError)")
-                        .font(.caption2)
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
-                }
-
-                if !status.recentFiles.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("最近导入记录")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        ForEach(Array(status.recentFiles.prefix(3))) { item in
-                            HStack(spacing: 6) {
-                                Image(systemName: "waveform")
-                                    .font(.caption2)
-                                    .foregroundStyle(EchoTheme.tealAccent)
-                                Text(item.filename)
-                                    .font(.caption2.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: 4)
-                                Text(item.displayStatusLabel)
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                if let timeStr = EchoDateParser.formatLocalHHmm(from: item.ingestedAt) {
-                                    Text(timeStr)
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                        }
-                    }
-                    .padding(9)
-                    .background(Color.primary.opacity(0.03))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-
-                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.secondary)
         }
     }
 
-    // MARK: - Plugin Card 4: Webhook & Third-Party Automation
-
-    private var webhookPluginCard: some View {
-        EchoCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 8) {
-                    Image(systemName: "bolt.horizontal.circle.fill")
-                        .font(.headline)
-                        .foregroundStyle(.purple)
-                    Text("Webhook / 第三方自动化")
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    StatusPill(text: "JSON POST", color: .purple)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-
-                Text("配合 n8n、Make、Zapier 或 iOS 快捷指令向本地接口推送会议纪要、网页链接或音频地址，实时进入工作台。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(3)
-
-                endpointCopyBox(title: "Webhook 接收地址", value: webhookURL, copyLabel: "Webhook 地址")
-
-                DisclosureGroup("查看测试请求载荷示例", isExpanded: $showWebhookExample) {
-                    Text(buildWebhookTestCurl())
-                        .font(.system(size: 11, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.04))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .padding(.top, 6)
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-
-                Spacer(minLength: 0)
-
-                FlowLayout(spacing: 8) {
-                    Button {
-                        appState.copyToClipboard(webhookURL, label: "Webhook 地址")
-                    } label: {
-                        Label("复制地址", systemImage: "link")
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .frame(minHeight: 32)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                    Button {
-                        appState.copyToClipboard(buildWebhookTestCurl(), label: "测试 curl 命令")
-                    } label: {
-                        Label("复制测试 curl", systemImage: "terminal")
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.purple)
-                    .controlSize(.regular)
-                    .frame(minHeight: 32)
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
-    }
-
-    // MARK: - Helpers
-
-    private func endpointCopyBox(title: String, value: String, copyLabel: String) -> some View {
+    private func endpointCopyRow(title: String, value: String, copyLabel: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text(value)
                     .font(.caption.monospaced())
                     .lineLimit(1)
@@ -951,9 +701,9 @@ struct HardwareEcosystemView: View {
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)
-                .help("复制\(copyLabel)")
+                .help("复制")
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(Color.primary.opacity(0.04))
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -962,7 +712,7 @@ struct HardwareEcosystemView: View {
 
     private func buildWebhookTestCurl() -> String {
         let token = appState.localPairingToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let payload = #"{"text": "EchoBean Webhook 测试记录：客户确认下周二演示 ESP32 随身硬件方案。", "title": "Webhook 接入测试", "source_app": "webhook", "device_id": "webhook-demo", "note": "来自第三方自动化推送"}"#
+        let payload = #"{"text": "Echooooo Webhook 测试记录：下周二产品演示准备。", "title": "Webhook 测试", "source_app": "webhook", "device_id": "webhook-demo"}"#
         if token.isEmpty {
             return """
             curl -X POST "\(webhookURL)" \\
@@ -1016,78 +766,32 @@ struct HardwareEcosystemView: View {
             NSWorkspace.shared.open(docURL)
             return
         }
-        appState.showBanner("未定位到固件文档目录，可在仓库 docs/ESP32_HARDWARE.md 查看说明", isError: false)
+        appState.showBanner("请在代码仓库的文档目录查看硬件接入说明", isError: false)
     }
 
     private var foloToyGuideSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: "waveform.and.mic")
-                    .font(.title2)
-                    .foregroundStyle(EchoTheme.indigoAccent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("FoloToy AI Passport (ESP32-C3) 接入指南")
-                        .font(.headline)
-                    Text("文档位置：docs/FOLOTOY_AI_PASSPORT.md")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
+            HStack {
+                Text("FoloToy 随身录音器接入说明")
+                    .font(.headline)
                 Spacer()
                 Button("关闭") {
                     showFoloToyGuideSheet = false
                 }
                 .buttonStyle(.bordered)
-                .frame(minHeight: 32)
+                .controlSize(.small)
             }
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 10) {
-                guideBlock(
-                    title: "1. 硬件架构特性",
-                    body: "专为无 PSRAM 的 ESP32-C3 随身硬件优化，通过 ES8311 采集 16kHz 音频并编码为 4:1 IMA-ADPCM 小帧，通过 WebSocket 实时推流至电脑端，内存占用极低。"
-                )
-                guideBlock(
-                    title: "2. 物理三键交互",
-                    body: "• OK 键：开始 / 停止录音推流\n• UP 键：即时打上「高光重点」标记\n• DOWN 键：立即提交并转写当前这一段"
-                )
-                guideBlock(
-                    title: "3. 电量遥测与接入地址",
-                    body: "支持 CW2017 电量计实时上报百分比；在固件配置中填入下方局域网 WebSocket 地址即可："
-                )
-                endpointCopyBox(title: "WebSocket 推流地址", value: wsStreamURL, copyLabel: "FoloToy WS 流地址")
-            }
-
-            HStack {
-                Spacer()
-                Button {
-                    appState.copyToClipboard(wsStreamURL, label: "FoloToy WS 流地址")
-                } label: {
-                    Label("复制 WS 流地址", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(EchoTheme.indigoAccent)
-                .frame(minHeight: 32)
-            }
-        }
-        .padding(20)
-        .frame(width: 520)
-    }
-
-    private func guideBlock(title: String, body: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-            Text(body)
+            Text("在设备固件或配置中填写下方的局域网推流地址，连接同一 Wi-Fi 后即可自动将音频回传至 Echooooo。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .lineSpacing(3)
-                .textSelection(.enabled)
+
+            endpointCopyRow(title: "推流地址", value: wsStreamURL, copyLabel: "推流地址")
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.035))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(20)
+        .frame(width: 460)
     }
 
     private func syncPlaudDraftFromConfig() {

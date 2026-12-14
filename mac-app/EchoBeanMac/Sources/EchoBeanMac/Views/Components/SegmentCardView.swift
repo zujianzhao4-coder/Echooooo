@@ -5,12 +5,14 @@ struct SegmentCardView: View {
     @ObservedObject var audioPlayer: AudioPlayerManager
     let isRetranscribing: Bool
     let isDeleting: Bool
+    let isHighlighted: Bool
     var showDoneStatusPill: Bool = false
     var isSelected: Bool = false
     var onSelect: (() -> Void)? = nil
     let onTogglePlay: () -> Void
     let onSeek: (TimeInterval) -> Void
     let onRetranscribe: (String?) -> Void
+    let onToggleHighlight: () -> Void
     let onDelete: () -> Void
     let onOpenURL: (String) -> Void
     let onCopyText: (String, String) -> Void
@@ -23,6 +25,11 @@ struct SegmentCardView: View {
     private var isDone: Bool {
         let s = task.status.lowercased()
         return s == "done" || s == "completed"
+    }
+
+    private var isErrorStatus: Bool {
+        let s = task.status.lowercased()
+        return s == "error" || s == "failed"
     }
 
     private var statusColor: Color {
@@ -40,7 +47,7 @@ struct SegmentCardView: View {
         case "done", "completed": return "已完成"
         case "processing", "running": return "转写中"
         case "queued", "pending": return "排队中"
-        case "error", "failed": return "待重试"
+        case "error", "failed": return "处理失败"
         default: return task.status
         }
     }
@@ -51,26 +58,44 @@ struct SegmentCardView: View {
         case "Bilibili", "B站": return Color(red: 0.95, green: 0.36, blue: 0.55)
         case "小红书": return Color(red: 0.95, green: 0.22, blue: 0.30)
         case "抖音": return .purple
-        case "Webhook": return .purple
+        case "快捷推送": return .purple
         case "X": return .primary
         default: return task.kind == "clip" ? .purple : EchoTheme.tealAccent
         }
     }
 
-    private var isErrorStatus: Bool {
-        let s = task.status.lowercased()
-        return s == "error" || s == "failed"
+    private var cleanHighlightNote: String {
+        SummaryMarkdownParser.stripInlineMarkdown(task.highlightNote ?? "")
     }
 
     private var cleanTranscript: String {
         SummaryMarkdownParser.stripInlineMarkdown(task.transcript ?? "")
     }
 
+    private var cleanClipURL: String? {
+        guard let raw = task.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    private var shouldShowSourceBadge: Bool {
+        guard let badge = task.sourceBadge else { return false }
+        if task.kind == "clip" && task.displayPlatform == badge.label {
+            return false
+        }
+        return true
+    }
+
+    private var hasSecondaryMeta: Bool {
+        task.displaySessionLabel != nil || !isDone || showDoneStatusPill
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 10) {
             topMetadataRow
 
-            if let note = task.highlightNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            if !cleanHighlightNote.isEmpty {
                 HStack(alignment: .center, spacing: 8) {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(EchoTheme.amberHighlight)
@@ -79,7 +104,7 @@ struct SegmentCardView: View {
                     Image(systemName: "star.fill")
                         .font(.caption2)
                         .foregroundStyle(EchoTheme.amberHighlight)
-                    Text(SummaryMarkdownParser.stripInlineMarkdown(note))
+                    Text(cleanHighlightNote)
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -108,7 +133,9 @@ struct SegmentCardView: View {
                 clipHeaderBlock
             }
 
-            transcriptBlock
+            if !(task.kind == "highlight" && cleanTranscript == cleanHighlightNote) {
+                transcriptBlock
+            }
 
             if let err = task.cleanedError {
                 HStack(alignment: .top, spacing: 6) {
@@ -141,16 +168,16 @@ struct SegmentCardView: View {
                 .strokeBorder(
                     isSelected
                         ? EchoTheme.indigoAccent
-                        : (task.isHighlight
-                            ? EchoTheme.amberHighlight.opacity(0.35)
-                            : (isHovered ? EchoTheme.indigoAccent.opacity(0.24) : Color.primary.opacity(0.07))),
-                    lineWidth: isSelected ? 1.75 : 1
+                        : (isHighlighted
+                            ? EchoTheme.amberHighlight.opacity(0.32)
+                            : (isHovered ? EchoTheme.indigoAccent.opacity(0.24) : Color.primary.opacity(0.08))),
+                    lineWidth: isSelected ? 1.5 : 1
                 )
         )
         .shadow(
-            color: isSelected ? EchoTheme.indigoAccent.opacity(0.14) : .black.opacity(isHovered ? 0.06 : 0.025),
-            radius: isSelected ? 8 : (isHovered ? 8 : 3),
-            y: 2
+            color: isSelected ? EchoTheme.indigoAccent.opacity(0.10) : .black.opacity(isHovered ? 0.045 : 0.018),
+            radius: isSelected ? 7 : (isHovered ? 6 : 2),
+            y: 1.5
         )
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onTapGesture {
@@ -171,29 +198,14 @@ struct SegmentCardView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将同时移除本地录音缓存并同步更新今日笔记，此操作不可撤销。")
+            Text("将同时移除本地录音缓存并同步更新今日总结，此操作不可撤销。")
         }
-    }
-
-    private var hasSecondaryMeta: Bool {
-        let savedOk = (task.savedSilenceSec ?? 0) >= 1
-        let sessionOk = task.displaySessionLabel != nil
-        return sessionOk || savedOk || !isDone || showDoneStatusPill
-    }
-
-    private var shouldShowSourceBadge: Bool {
-        guard let badge = task.sourceBadge else { return false }
-        if task.kind == "clip" && task.displayPlatform == badge.label {
-            return false
-        }
-        return true
     }
 
     private var topMetadataRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 6) {
                 FlowLayout(spacing: 6) {
-                    // Local time badge
                     Text(task.displayLocalTime)
                         .font(.system(size: 12, weight: .semibold))
                         .monospacedDigit()
@@ -209,18 +221,18 @@ struct SegmentCardView: View {
                     HStack(spacing: 4) {
                         Image(systemName: task.kind == "clip" ? "play.rectangle.fill" : (task.kind == "highlight" ? "star.fill" : "waveform"))
                             .font(.caption2)
-                        Text(task.kind == "clip" ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "录音"))
+                        Text(task.kind == "clip" ? task.displayPlatform : (task.kind == "highlight" ? "重点" : "录音"))
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
                     }
                     .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(platformColor)
+                    .foregroundStyle(task.kind == "highlight" ? EchoTheme.amberHighlight : platformColor)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(platformColor.opacity(0.10))
+                    .background((task.kind == "highlight" ? EchoTheme.amberHighlight : platformColor).opacity(0.11))
                     .clipShape(Capsule(style: .continuous))
 
-                    // Color-coded Source Badge (ESP32 / Omi / Plaud / 监听文件夹 / 本地拖入 / Webhook / iPhone)
+                    // Friendly source badge (never .local)
                     if shouldShowSourceBadge, let badge = task.sourceBadge {
                         let tint = EchoTheme.sourceColor(for: badge.tone)
                         HStack(spacing: 3.5) {
@@ -234,17 +246,13 @@ struct SegmentCardView: View {
                         .foregroundStyle(tint)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(tint.opacity(0.11))
+                        .background(tint.opacity(0.10))
                         .clipShape(Capsule(style: .continuous))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(tint.opacity(0.24), lineWidth: 1)
-                        )
                     }
 
-                    // Duration capsule
+                    // Duration formatted cleanly as mm:ss
                     if let dur = task.durationSec, dur > 0 {
-                        Text(EchoTheme.formatCompactDuration(dur))
+                        Text(EchoTheme.formatDurationMMSS(dur))
                             .font(.system(size: 11, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -256,12 +264,12 @@ struct SegmentCardView: View {
                             .clipShape(Capsule(style: .continuous))
                     }
 
-                    // Highlight star badge
-                    if task.isHighlight {
+                    // At most ONE clean "重点" indicator (skip if kind == "highlight" already rendered it)
+                    if task.kind != "highlight" && isHighlighted {
                         HStack(spacing: 3) {
                             Image(systemName: "star.fill")
                                 .font(.system(size: 9))
-                            Text("高光")
+                            Text("重点")
                                 .font(.caption2.weight(.semibold))
                                 .lineLimit(1)
                         }
@@ -275,11 +283,45 @@ struct SegmentCardView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                // Subtle hover/inline actions
                 HStack(spacing: 4) {
+                    // Only error cards show a prominent "重试" button
+                    if isErrorStatus {
+                        if isRetranscribing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.75)
+                                .frame(width: 24, height: 24)
+                        } else {
+                            Button {
+                                onRetranscribe(nil)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .font(.caption2)
+                                    Text("重试")
+                                        .font(.caption2.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(.red)
+                                .padding(.horizontal, 8)
+                                .frame(height: 24)
+                                .background(Color.red.opacity(0.11))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help("重试处理该记录")
+                        }
+                    } else if isRetranscribing || isDeleting {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.75)
+                            .frame(width: 24, height: 24)
+                    }
+
                     if !cleanTranscript.isEmpty {
                         Button {
-                            onCopyText(cleanTranscript, "录音文字")
+                            onCopyText(cleanTranscript, "记录内容")
                         } label: {
                             Image(systemName: "doc.on.doc")
                                 .font(.caption)
@@ -296,93 +338,59 @@ struct SegmentCardView: View {
                         .help("复制文字")
                     }
 
-                    if task.kind == "clip" {
-                        if isRetranscribing {
-                            ProgressView()
-                                .controlSize(.small)
-                                .scaleEffect(0.75)
-                                .frame(width: 24, height: 24)
-                        } else {
+                    Menu {
+                        if task.kind == "clip" {
                             Button {
                                 onRetranscribe(nil)
                             } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "arrow.triangle.2.circlepath")
-                                        .font(.caption2)
-                                    Text("重试")
-                                        .font(.caption2.weight(.medium))
-                                        .lineLimit(1)
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(isErrorStatus ? Color.red : (hoveredAction == "retry" ? Color.primary : Color.secondary))
-                                .padding(.horizontal, 7)
-                                .frame(height: 24)
-                                .background(isErrorStatus ? Color.red.opacity(0.10) : Color.primary.opacity(hoveredAction == "retry" ? 0.09 : 0.05))
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                Label("重新整理内容", systemImage: "arrow.triangle.2.circlepath")
                             }
-                            .buttonStyle(.plain)
-                            .onHover { hoveredAction = $0 ? "retry" : (hoveredAction == "retry" ? nil : hoveredAction) }
-                            .help("重试解析该链接")
-                            .accessibilityLabel("重试解析")
-                        }
-                    } else if task.kind == "audio" || task.hasAudio {
-                        if isRetranscribing {
-                            ProgressView()
-                                .controlSize(.small)
-                                .scaleEffect(0.75)
-                                .frame(width: 24, height: 24)
-                        } else {
-                            Menu {
-                                Button("自动选择最佳引擎（推荐）") { onRetranscribe(nil) }
-                                Divider()
-                                Button("SenseVoiceSmall（极速高精度）") { onRetranscribe("sensevoice") }
-                                Button("MLX Large-v3-Turbo（Apple 芯片）") { onRetranscribe("mlx-whisper") }
-                                Button("Whisper Metal（本地通用）") { onRetranscribe("whisper-cli") }
+                            if let urlStr = cleanClipURL {
+                                Button {
+                                    onOpenURL(urlStr)
+                                } label: {
+                                    Label("打开原链接", systemImage: "arrow.up.right.square")
+                                }
+                            }
+                        } else if task.kind == "audio" || task.hasAudio {
+                            Button {
+                                onRetranscribe(nil)
                             } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "arrow.triangle.2.circlepath")
-                                        .font(.caption2)
-                                    Text("重新转写")
-                                        .font(.caption2.weight(.medium))
-                                        .lineLimit(1)
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(hoveredAction == "retranscribe" ? .primary : .secondary)
-                                .padding(.horizontal, 7)
-                                .frame(height: 24)
-                                .background(Color.primary.opacity(hoveredAction == "retranscribe" ? 0.09 : 0.05))
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                Label("重新转写", systemImage: "arrow.triangle.2.circlepath")
                             }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-                            .onHover { hoveredAction = $0 ? "retranscribe" : (hoveredAction == "retranscribe" ? nil : hoveredAction) }
-                            .help("选择转写方式并重新识别")
                         }
-                    }
 
-                    if isDeleting {
-                        ProgressView()
-                            .controlSize(.small)
-                            .scaleEffect(0.75)
-                            .frame(width: 24, height: 24)
-                    } else {
-                        Button {
+                        if task.kind != "highlight" {
+                            Button {
+                                onToggleHighlight()
+                            } label: {
+                                Label(isHighlighted ? "取消重点" : "标为重点", systemImage: isHighlighted ? "star.slash" : "star.fill")
+                            }
+                        }
+
+                        Divider()
+
+                        Button(role: .destructive) {
                             showDeleteConfirm = true
                         } label: {
-                            Image(systemName: "trash")
-                                .font(.caption)
-                                .foregroundStyle((hoveredAction == "delete" || isHovered) ? .red.opacity(0.9) : .secondary.opacity(0.7))
-                                .frame(width: 24, height: 24)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(hoveredAction == "delete" ? Color.red.opacity(0.10) : Color.clear)
-                                )
-                                .contentShape(Rectangle())
+                            Label("删除", systemImage: "trash")
                         }
-                        .buttonStyle(.plain)
-                        .onHover { hoveredAction = $0 ? "delete" : (hoveredAction == "delete" ? nil : hoveredAction) }
-                        .help("删除此记录")
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(hoveredAction == "more" ? .primary : .secondary)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(hoveredAction == "more" ? Color.primary.opacity(0.08) : Color.clear)
+                            )
+                            .contentShape(Rectangle())
                     }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .onHover { hoveredAction = $0 ? "more" : (hoveredAction == "more" ? nil : hoveredAction) }
+                    .help("更多操作")
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }
@@ -405,15 +413,6 @@ struct SegmentCardView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
 
-                    if let saved = task.savedSilenceSec, saved >= 1 {
-                        Text("省电跳过 \(EchoTheme.formatCompactDuration(saved))")
-                            .font(.caption2.weight(.medium))
-                            .monospacedDigit()
-                            .foregroundStyle(EchoTheme.tealAccent)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-
                     if !isDone || showDoneStatusPill {
                         StatusPill(text: statusLabel, color: statusColor)
                             .fixedSize(horizontal: true, vertical: false)
@@ -427,31 +426,32 @@ struct SegmentCardView: View {
 
     @ViewBuilder
     private var clipHeaderBlock: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(SummaryMarkdownParser.stripInlineMarkdown(task.title))
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.primary)
+                .lineLimit(2)
 
-            HStack(spacing: 10) {
-                if let author = task.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
-                    Label(author, systemImage: "person.circle")
+            HStack(spacing: 8) {
+                if let author = task.author?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !author.isEmpty,
+                   author != "未知作者" {
+                    Label(author, systemImage: "person")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                if let urlStr = task.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines), !urlStr.isEmpty {
+
+                if let urlStr = cleanClipURL {
                     Button {
                         onOpenURL(urlStr)
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.caption2)
-                            Text(urlStr)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.link)
+                    .buttonStyle(.plain)
+                    .help("打开原链接")
                 }
             }
         }
@@ -460,13 +460,13 @@ struct SegmentCardView: View {
     @ViewBuilder
     private var transcriptBlock: some View {
         if !cleanTranscript.isEmpty {
-            let needsCollapse = cleanTranscript.count > 260
+            let needsCollapse = cleanTranscript.count > 240
             VStack(alignment: .leading, spacing: 6) {
                 Text(cleanTranscript)
                     .font(.system(size: 13.5))
                     .lineSpacing(4.5)
                     .foregroundStyle(.primary.opacity(0.92))
-                    .lineLimit(needsCollapse && !isExpanded ? 5 : nil)
+                    .lineLimit(needsCollapse && !isExpanded ? (task.kind == "clip" ? 3 : 5) : nil)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if needsCollapse {
@@ -485,14 +485,14 @@ struct SegmentCardView: View {
                     Image(systemName: "exclamationmark.circle")
                         .font(.caption)
                         .foregroundStyle(.red)
-                    Text(task.kind == "clip" ? "未能解析内容，可点击「重试」重新获取" : "未能识别出文字，可点击「重新转写」再试一次")
+                    Text(task.kind == "clip" ? "未能解析内容，可点击「重试」重新获取" : "未能识别出文字，可点击「重试」再试一次")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else if !isDone {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.7)
-                    Text(task.kind == "clip" ? "正在获取并整理视频/网页内容..." : "正在处理音频并转成文字...")
+                    Text(task.kind == "clip" ? "正在获取并整理内容..." : "正在转为文字...")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {

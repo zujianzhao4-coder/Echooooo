@@ -69,6 +69,8 @@ final class BackendProcessManager: ObservableObject {
     private var outputPipe: Pipe?
     private var errorPipe: Pipe?
     private var intentionallyStopped = false
+    private var autoRestartAttempts = 0
+    private static let maxAutoRestartAttempts = 2
 
     private let logTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -114,7 +116,7 @@ final class BackendProcessManager: ObservableObject {
             candidates.append((plistRepo as NSString).expandingTildeInPath)
         }
 
-        // Walk up from bundle URL (handles dist/录音豆.app inside repo)
+        // Walk up from bundle URL (handles dist/Echooooo.app inside repo)
         var url = Bundle.main.bundleURL.deletingLastPathComponent()
         for _ in 0..<5 {
             candidates.append(url.path)
@@ -161,8 +163,8 @@ final class BackendProcessManager: ObservableObject {
 
     func chooseRepoFolderViaPanel() {
         let panel = NSOpenPanel()
-        panel.title = "选择 EchoBean (录音豆) 仓库根目录"
-        panel.message = "请选择包含 backend/ 目录的 EchoBean 仓库文件夹"
+        panel.title = "选择 Echooooo 后端仓库根目录"
+        panel.message = "请选择包含 backend/ 目录的仓库文件夹"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
@@ -303,7 +305,7 @@ final class BackendProcessManager: ObservableObject {
             appendLog(stream: "SYS", text: "正在启动内置后端运行时：\(bundledExec.path)")
         } else {
             guard let repoRoot = resolvedRepoPath else {
-                let msg = "未找到 EchoBean backend 目录，请在「设置」中选择仓库路径"
+                let msg = "未找到后端程序目录，请在「设置」中选择仓库路径"
                 runState = .error(msg)
                 appendLog(stream: "ERR", text: msg)
                 return
@@ -363,6 +365,16 @@ final class BackendProcessManager: ObservableObject {
                     let msg = "后端进程意外退出 (code \(proc.terminationStatus))"
                     self.runState = .error(msg)
                     self.appendLog(stream: "ERR", text: msg)
+                    if self.autoRestartAttempts < Self.maxAutoRestartAttempts {
+                        self.autoRestartAttempts += 1
+                        let attempt = self.autoRestartAttempts
+                        self.appendLog(stream: "SYS", text: "将在 1.5 秒后尝试自动恢复后台服务（第 \(attempt) 次）...")
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            guard let self, !self.intentionallyStopped else { return }
+                            await self.startBackend()
+                        }
+                    }
                 }
             }
         }
@@ -376,6 +388,7 @@ final class BackendProcessManager: ObservableObject {
             for _ in 0..<30 {
                 if process.isRunning == false { break }
                 if await probeHealthOnce() {
+                    autoRestartAttempts = 0
                     runState = .runningManaged
                     appendLog(stream: "SYS", text: "后端就绪：http://127.0.0.1:\(port)")
                     return

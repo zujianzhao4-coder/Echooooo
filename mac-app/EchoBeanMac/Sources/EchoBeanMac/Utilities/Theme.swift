@@ -47,19 +47,24 @@ enum EchoTheme {
         }
     }
 
-    static func formatCompactDuration(_ seconds: Double?) -> String {
-        guard let seconds, seconds > 0 else { return "0s" }
-        if seconds < 60 {
-            return String(format: "%.1fs", seconds)
-        }
+    static func formatDurationMMSS(_ seconds: Double?) -> String {
+        guard let seconds, seconds.isFinite, seconds > 0 else { return "00:00" }
         let total = Int(seconds.rounded())
-        let m = total / 60
+        let h = total / 3600
+        let m = (total % 3600) / 60
         let s = total % 60
-        return String(format: "%dm%02ds", m, s)
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    static func formatCompactDuration(_ seconds: Double?) -> String {
+        formatDurationMMSS(seconds)
     }
 
     static func formatPlaybackTime(_ seconds: TimeInterval) -> String {
-        guard seconds.isFinite, seconds > 0 else { return "0:00" }
+        guard seconds.isFinite, seconds > 0 else { return "00:00" }
         let total = Int(seconds.rounded(.down))
         let h = total / 3600
         let m = (total % 3600) / 60
@@ -67,7 +72,7 @@ enum EchoTheme {
         if h > 0 {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
-        return String(format: "%d:%02d", m, s)
+        return String(format: "%02d:%02d", m, s)
     }
 
     static func todayString() -> String {
@@ -76,19 +81,73 @@ enum EchoTheme {
         return f.string(from: Date())
     }
 
-    static func friendlyDateTitle(_ yyyyMMdd: String) -> String {
-        if yyyyMMdd == todayString() {
-            return "今天 · \(yyyyMMdd)"
-        }
+    static func friendlyStepperDateTitle(_ yyyyMMdd: String) -> String {
         let parser = DateFormatter()
         parser.dateFormat = "yyyy-MM-dd"
-        if let date = parser.date(from: yyyyMMdd) {
-            let display = DateFormatter()
-            display.locale = Locale(identifier: "zh_CN")
-            display.dateFormat = "M月d日 EEEE"
-            return display.string(from: date)
+        guard let date = parser.date(from: yyyyMMdd) else { return yyyyMMdd }
+
+        let mdFormatter = DateFormatter()
+        mdFormatter.locale = Locale(identifier: "zh_CN")
+        mdFormatter.dateFormat = "M月d日"
+        let md = mdFormatter.string(from: date)
+
+        if yyyyMMdd == todayString() {
+            return "今天 · \(md)"
         }
-        return yyyyMMdd
+        if Calendar.current.isDateInYesterday(date) {
+            return "昨天 · \(md)"
+        }
+
+        let currentYear = Calendar.current.component(.year, from: Date())
+        let targetYear = Calendar.current.component(.year, from: date)
+        if currentYear == targetYear {
+            let weekdayFormatter = DateFormatter()
+            weekdayFormatter.locale = Locale(identifier: "zh_CN")
+            weekdayFormatter.dateFormat = "EEE"
+            return "\(md) · \(weekdayFormatter.string(from: date))"
+        }
+        let fullFormatter = DateFormatter()
+        fullFormatter.locale = Locale(identifier: "zh_CN")
+        fullFormatter.dateFormat = "yyyy年M月d日"
+        return fullFormatter.string(from: date)
+    }
+
+    static func friendlyDateTitle(_ yyyyMMdd: String) -> String {
+        friendlyStepperDateTitle(yyyyMMdd)
+    }
+
+    /// Masks local username directories and personal emails, keeping at most the last 2 friendly path components.
+    static func friendlyPathDisplay(_ rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "未设置位置" }
+
+        var parts = trimmed.split(separator: "/").map(String.init)
+        if parts.first == "~" {
+            parts.removeFirst()
+        } else if parts.count >= 2 && parts[0] == "Users" {
+            parts.removeFirst(2)
+        }
+
+        if parts.isEmpty {
+            return "主目录"
+        }
+
+        let mapped: [String] = parts.map { segment in
+            let lower = segment.lowercased()
+            if lower.hasPrefix("googledrive-") {
+                return "Google 云端硬盘"
+            }
+            if segment == "com~apple~CloudDocs" {
+                return "iCloud 云盘"
+            }
+            if segment.contains("@") {
+                return "个人网盘"
+            }
+            return segment
+        }
+
+        let tail = mapped.suffix(2)
+        return tail.joined(separator: " / ")
     }
 }
 

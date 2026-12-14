@@ -438,54 +438,54 @@ enum ASREngineCatalog {
     static let cloudPresets: [CloudPreset] = [
         CloudPreset(
             id: "siliconflow",
-            title: "SiliconFlow · SenseVoiceSmall (极低成本)",
+            title: "SiliconFlow（推荐）",
             baseURL: "https://api.siliconflow.cn/v1",
             model: "FunAudioLLM/SenseVoiceSmall"
         ),
         CloudPreset(
             id: "groq",
-            title: "Groq · Whisper Large-v3-Turbo (极速)",
+            title: "Groq（极速）",
             baseURL: "https://api.groq.com/openai/v1",
             model: "whisper-large-v3-turbo"
         ),
         CloudPreset(
             id: "openai",
-            title: "OpenAI · gpt-4o-mini-transcribe",
+            title: "OpenAI",
             baseURL: "https://api.openai.com/v1",
             model: "gpt-4o-mini-transcribe"
         ),
         CloudPreset(
             id: "custom",
-            title: "自定义 OpenAI-Compatible 网关",
+            title: "自定义接口",
             baseURL: "",
             model: ""
         ),
     ]
 
     static let options: [Option] = [
-        Option(id: "auto", title: "auto（推荐: SenseVoiceSmall → MLX Turbo）", shortName: "Auto"),
-        Option(id: "sensevoice", title: "sensevoice（阿里 SenseVoiceSmall · 极速高精度）", shortName: "SenseVoice"),
-        Option(id: "mlx-whisper", title: "mlx-whisper（MLX Large-v3-Turbo）", shortName: "MLX Turbo"),
-        Option(id: "whisper-cli", title: "whisper-cli（Metal C++）", shortName: "Whisper Metal"),
-        Option(id: "faster-whisper", title: "faster-whisper（CPU/CTranslate2）", shortName: "Faster-Whisper"),
-        Option(id: "cloud", title: "cloud（云端 OpenAI-Compatible API）", shortName: "Cloud API")
+        Option(id: "auto", title: "自动选择（推荐）", shortName: "自动"),
+        Option(id: "sensevoice", title: "轻量高速离线模型", shortName: "本地模型"),
+        Option(id: "mlx-whisper", title: "Apple 芯片增强模型", shortName: "增强模型"),
+        Option(id: "whisper-cli", title: "通用离线模型", shortName: "离线模型"),
+        Option(id: "faster-whisper", title: "标准离线模型", shortName: "离线模型"),
+        Option(id: "cloud", title: "云端增强服务", shortName: "云端")
     ]
 
     static func shortBadgeName(_ raw: String) -> String {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lower {
         case "sensevoice", "sensevoice-small", "sensevoicesmall":
-            return "SenseVoice"
+            return "本机离线"
         case "mlx-whisper", "mlx":
-            return "MLX Turbo"
+            return "本机增强"
         case "whisper-cli", "whisper.cpp":
-            return "Whisper Metal"
+            return "本机离线"
         case "faster-whisper":
-            return "Faster-Whisper"
+            return "本机离线"
         case "cloud", "cloud_openai_compat", "siliconflow", "groq", "openai":
-            return "Cloud ASR"
+            return "云端增强"
         case "auto":
-            return "Auto ASR"
+            return "自动"
         default:
             return raw
         }
@@ -495,17 +495,17 @@ enum ASREngineCatalog {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lower {
         case "sensevoice", "sensevoice-small", "sensevoicesmall":
-            return "SenseVoiceSmall"
+            return "本地离线模型"
         case "mlx-whisper", "mlx":
-            return "MLX Turbo"
+            return "本地增强模型"
         case "whisper-cli", "whisper.cpp":
-            return "Whisper Metal C++"
+            return "本地通用模型"
         case "faster-whisper":
-            return "Faster-Whisper"
+            return "本地离线模型"
         case "cloud", "cloud_openai_compat":
-            return "Cloud OpenAI-Compat ASR"
+            return "云端增强"
         case "auto":
-            return "SenseVoiceSmall → MLX Turbo"
+            return "自动匹配"
         default:
             return raw
         }
@@ -519,7 +519,7 @@ enum ASREngineCatalog {
         case "xiaohongshu", "xhs": return "小红书"
         case "douyin": return "抖音"
         case "x", "twitter": return "X"
-        case "webhook": return "Webhook"
+        case "webhook": return "快捷推送"
         default: return raw
         }
     }
@@ -543,27 +543,31 @@ struct TaskSourceBadge: Equatable {
 
     static func from(rawSource: String) -> TaskSourceBadge {
         let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch trimmed.lowercased() {
-        case "folotoy", "folotoy_passport", "ai_passport":
-            return TaskSourceBadge(label: "FoloToy", icon: "cpu.fill", tone: .indigo)
-        case "esp32", "esp32c3", "esp32-c3", "esp32s3", "esp32-s3":
-            return TaskSourceBadge(label: "ESP32", icon: "cpu", tone: .indigo)
+        let lower = trimmed.lowercased()
+        if lower.hasSuffix(".local") || lower.contains(".local") {
+            return TaskSourceBadge(label: "iPhone", icon: "iphone", tone: .blue)
+        }
+        switch lower {
+        case "mac_mic", "mac-mic", "mac", "mac_app", "macos":
+            return TaskSourceBadge(label: "本机录音", icon: "mic.fill", tone: .teal)
+        case "ios", "iphone", "ipad":
+            return TaskSourceBadge(label: "iPhone", icon: "iphone", tone: .blue)
+        case "folotoy", "folotoy_passport", "ai_passport", "esp32", "esp32c3", "esp32-c3", "esp32s3", "esp32-s3":
+            return TaskSourceBadge(label: "随身录音器", icon: "waveform.and.mic", tone: .indigo)
         case "omi":
             return TaskSourceBadge(label: "Omi", icon: "dot.radiowaves.left.and.right", tone: .teal)
         case "plaud":
             return TaskSourceBadge(label: "Plaud", icon: "creditcard.fill", tone: .blue)
-        case "watch_folder":
-            return TaskSourceBadge(label: "监听文件夹", icon: "folder.badge.gearshape", tone: .orange)
+        case "watch_folder", "watch":
+            return TaskSourceBadge(label: "自动导入", icon: "folder.badge.gearshape", tone: .orange)
         case "mac_drop":
-            return TaskSourceBadge(label: "本地拖入", icon: "tray.and.arrow.down.fill", tone: .teal)
+            return TaskSourceBadge(label: "本地导入", icon: "tray.and.arrow.down.fill", tone: .teal)
         case "webhook":
-            return TaskSourceBadge(label: "Webhook", icon: "bolt.horizontal.fill", tone: .purple)
-        case "ios", "iphone":
-            return TaskSourceBadge(label: "iPhone", icon: "iphone", tone: .blue)
-        case "mac", "mac_app", "macos":
-            return TaskSourceBadge(label: "Mac", icon: "laptopcomputer", tone: .gray)
+            return TaskSourceBadge(label: "快捷推送", icon: "bolt.horizontal.fill", tone: .purple)
+        case "generic", "custom", "other":
+            return TaskSourceBadge(label: "外部设备", icon: "externaldrive", tone: .gray)
         default:
-            return TaskSourceBadge(label: trimmed, icon: "externaldrive", tone: .gray)
+            return TaskSourceBadge(label: "外部设备", icon: "externaldrive", tone: .gray)
         }
     }
 }
@@ -1372,28 +1376,44 @@ struct HardwareDeviceItem: Codable, Identifiable, Equatable {
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
     }
 
+    var isLocalMacVirtualDevice: Bool {
+        let v = vendor.lowercased()
+        let id = deviceId.lowercased()
+        return v == "mac_mic" || v == "mac_drop" || id == "mac-mic" || id == "mac-dragdrop"
+    }
+
+    var displayDeviceName: String {
+        let clean = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty || clean.lowercased().contains(".local") {
+            return vendorDisplayName
+        }
+        return clean
+    }
+
     var vendorDisplayName: String {
         switch vendor.lowercased() {
-        case "folotoy", "folotoy_passport", "ai_passport": return "FoloToy AI Passport"
-        case "esp32", "esp32c3", "esp32-c3", "esp32s3", "esp32-s3": return "ESP32 开源硬件"
+        case "folotoy", "folotoy_passport", "ai_passport", "esp32", "esp32c3", "esp32-c3", "esp32s3", "esp32-s3":
+            return "随身录音器"
         case "omi": return "Omi 穿戴设备"
         case "plaud": return "Plaud 录音卡"
-        case "watch_folder": return "监听文件夹"
-        case "mac_drop": return "本地拖入"
-        case "webhook": return "Webhook"
+        case "watch_folder": return "自动同步文件夹"
+        case "mac_drop": return "本地导入"
+        case "mac_mic": return "本机麦克风"
+        case "webhook": return "快捷推送"
         case "ios", "iphone": return "iPhone"
-        default: return "外部采集源"
+        default: return "录音设备"
         }
     }
 
     var vendorIcon: String {
         switch vendor.lowercased() {
         case "folotoy", "folotoy_passport", "ai_passport", "esp32", "esp32c3", "esp32-c3", "esp32s3", "esp32-s3":
-            return "cpu.fill"
+            return "waveform.and.mic"
         case "omi": return "dot.radiowaves.left.and.right"
         case "plaud": return "creditcard.fill"
         case "watch_folder": return "folder.badge.gearshape"
         case "mac_drop": return "tray.and.arrow.down.fill"
+        case "mac_mic": return "mic.fill"
         case "webhook": return "bolt.horizontal.fill"
         case "ios", "iphone": return "iphone"
         default: return "externaldrive.fill"
