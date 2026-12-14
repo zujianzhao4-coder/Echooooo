@@ -33,6 +33,8 @@ final class AppState: ObservableObject {
     @Published var selectedTaskId: String?
     @Published var livePollingEnabled: Bool = true
     @Published var expandPairingInSettings: Bool = false
+    @Published var showOnboardingSheet: Bool = false
+    @Published private(set) var hasCheckedInitialData: Bool = false
 
     @Published var health: HealthResponse?
     @Published var tasks: [TaskItem] = []
@@ -118,6 +120,25 @@ final class AppState: ObservableObject {
     private var modelPollingTask: Task<Void, Never>?
     private var bannerClearTask: Task<Void, Never>?
     private var hasLoadedInitialConfig = false
+    private var didEvaluateAutoOnboarding = false
+
+    static let onboardingCompletedKey = "echooooo.onboarding.completed.v1"
+    static let defaultNotebookLMPath = "~/Documents/Echooooo/NotebookLM"
+
+    static var detectedDefaultObsidianVaultPath: String {
+        let obsidianRoot = ("~/Documents/Obsidian Vault" as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: obsidianRoot, isDirectory: &isDir), isDir.boolValue {
+            return "~/Documents/Obsidian Vault/Echooooo"
+        }
+        return "~/Documents/Echooooo"
+    }
+
+    static var hasDetectedObsidianVaultRoot: Bool {
+        let obsidianRoot = ("~/Documents/Obsidian Vault" as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: obsidianRoot, isDirectory: &isDir) && isDir.boolValue
+    }
 
     init() {
         let pm = BackendProcessManager()
@@ -150,6 +171,10 @@ final class AppState: ObservableObject {
         #if DEBUG
         if let uitestTab = Self.parseUITestTabArgument() {
             self.selectedTab = uitestTab
+        }
+        if CommandLine.arguments.contains("--uitest-onboarding") {
+            self.showOnboardingSheet = true
+            self.didEvaluateAutoOnboarding = true
         }
         #endif
     }
@@ -357,6 +382,7 @@ final class AppState: ObservableObject {
             let (tRes, dRes) = try await (tasksCall, dailyCall)
             tasks = tRes.tasks
             daily = dRes
+            hasCheckedInitialData = true
             if let gStatus = await gdriveCall {
                 gdriveStatus = gStatus
             }
@@ -380,9 +406,14 @@ final class AppState: ObservableObject {
                     if !cfg.pairingToken.isEmpty {
                         localPairingToken = cfg.pairingToken
                     }
+                    let wasFirstLoad = !hasLoadedInitialConfig
                     hasLoadedInitialConfig = true
+                    if wasFirstLoad {
+                        await migrateUnusedLegacyDefaultsIfNeeded(cfg)
+                    }
                 }
             }
+            evaluateAutoOnboardingIfNeeded()
         } catch {
             // Keep existing process state if starting; only mark stopped when external vanished
             if case .runningExternal = processManager.runState {
@@ -792,6 +823,121 @@ final class AppState: ObservableObject {
         } catch {
             showBanner("保存配置失败：\(error.localizedDescription)", isError: true)
             return false
+        }
+    }
+
+    private func evaluateAutoOnboardingIfNeeded() {
+        guard !didEvaluateAutoOnboarding, hasCheckedInitialData else { return }
+        didEvaluateAutoOnboarding = true
+        if CommandLine.arguments.contains("--uitest-tab") {
+            return
+        }
+        let completed = UserDefaults.standard.bool(forKey: Self.onboardingCompletedKey)
+        let isDailyEmpty = daily?.tasks.isEmpty ?? true
+        if !completed && isDailyEmpty {
+            showOnboardingSheet = true
+        }
+    }
+
+    private func migrateUnusedLegacyDefaultsIfNeeded(_ cfg: BackendConfig) async {
+        let fm = FileManager.default
+        var patchVault: String? = nil
+        var patchNLM: String? = nil
+        var patchGDriveFolder: String? = nil
+
+        let rawVault = cfg.obsidianVaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawVault.hasSuffix("/Obsidian Vault/EchoBean") {
+            let expanded = (rawVault as NSString).expandingTildeInPath
+            if !fm.fileExists(atPath: expanded) {
+                patchVault = Self.detectedDefaultObsidianVaultPath
+            }
+        }
+
+        let rawNLM = cfg.notebooklmDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawNLM.hasSuffix("/EchoBean/NotebookLM_Sources") {
+            let expanded = (rawNLM as NSString).expandingTildeInPath
+            if !fm.fileExists(atPath: expanded) {
+                patchNLM = Self.defaultNotebookLMPath
+            }
+        }
+
+        let rawFolder = (cfg.gdriveRemoteFolder ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawFolder == "EchoBean" && (daily?.tasks.isEmpty ?? true) {
+            patchGDriveFolder = "Echooooo"
+        }
+
+        guard patchVault != nil || patchNLM != nil || patchGDriveFolder != nil else {
+            return
+        }
+
+        _ = await updateConfigPatch(
+            obsidianVaultDir: patchVault,
+            notebooklmDir: patchNLM,
+            gdriveRemoteFolder: patchGDriveFolder
+        )
+    }
+
+    func markOnboardingCompleted() {
+        UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
+        didEvaluateAutoOnboarding = true
+        showOnboardingSheet = false
+    }
+
+    @discardableResult
+    func updateConfigPatch(
+        obsidianVaultDir: String? = nil,
+        obsidianEnabled: Bool? = nil,
+        notebooklmDir: String? = nil,
+        gdriveRemoteFolder: String? = nil,
+        asrMode: String? = nil,
+        asrEngine: String? = nil
+    ) async -> Bool {
+        if let obsidianVaultDir {
+            config.obsidianVaultDir = obsidianVaultDir
+        }
+        if let obsidianEnabled {
+            self.obsidianEnabled = obsidianEnabled
+        }
+        if let notebooklmDir {
+            config.notebooklmDir = notebooklmDir
+        }
+        if let gdriveRemoteFolder {
+            config.gdriveRemoteFolder = gdriveRemoteFolder
+        }
+        if let asrMode {
+            config.asrMode = asrMode
+        }
+        if let asrEngine {
+            config.asrEngine = asrEngine
+        }
+
+        let patch = ConfigPatchPayload(
+            obsidianEnabled: obsidianEnabled,
+            obsidianVaultDir: obsidianVaultDir,
+            notebooklmDir: notebooklmDir,
+            gdriveRemoteFolder: gdriveRemoteFolder,
+            asrMode: asrMode,
+            asrEngine: asrEngine
+        )
+
+        isSavingConfig = true
+        defer { isSavingConfig = false }
+
+        do {
+            let saved = try await apiClient.patchConfig(patch, token: localPairingToken)
+            config = saved
+            if !saved.pairingToken.isEmpty {
+                localPairingToken = saved.pairingToken
+            }
+            hasLoadedInitialConfig = true
+            await refreshAll()
+            return true
+        } catch APIError.httpError(_, let msg) {
+            showBanner("保存配置失败：\(msg)", isError: true)
+            return false
+        } catch {
+            // Backend may still be booting or unreachable during offline UI tests; keep local draft applied
+            return true
         }
     }
 

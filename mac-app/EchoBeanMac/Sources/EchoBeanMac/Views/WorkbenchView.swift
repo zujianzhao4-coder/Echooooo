@@ -25,6 +25,7 @@ struct WorkbenchView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var audioPlayer: AudioPlayerManager
     @ObservedObject var audioRecorder: MacAudioRecorder
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var searchText: String = ""
     @State private var activeFilter: WorkbenchFilter = .all
@@ -216,7 +217,7 @@ struct WorkbenchView: View {
             applyAutoCanvasModeIfNeeded()
         }
         .onChange(of: audioRecorder.isRecording) { _, recording in
-            if recording {
+            if recording && !reduceMotion {
                 recordingPulse = false
                 withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
                     recordingPulse = true
@@ -318,61 +319,87 @@ struct WorkbenchView: View {
 
     @ViewBuilder
     private var primaryRecordButton: some View {
-        if appState.isUploadingRecording {
-            Button {} label: {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("转写中...")
-                        .lineLimit(1)
+        Group {
+            if appState.isUploadingRecording {
+                Button {} label: {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("转写中...")
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 6)
                 }
-                .padding(.horizontal, 4)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(EchoTheme.indigoAccent)
-            .controlSize(.regular)
-            .frame(minHeight: 32)
-            .disabled(true)
-        } else if audioRecorder.isRecording {
-            Button {
-                Task { await appState.toggleRecording() }
-            } label: {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 8, height: 8)
-                        .opacity(recordingPulse ? 0.35 : 1.0)
-                    Text("停止并转写")
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.Colors.accent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.regular)
+                .frame(minHeight: DesignTokens.Layout.controlHeight)
+                .disabled(true)
+            } else if audioRecorder.isRecording {
+                Button {
+                    Task { await appState.toggleRecording() }
+                } label: {
+                    HStack(spacing: 7) {
+                        ZStack {
+                            if !reduceMotion {
+                                Circle()
+                                    .fill(Color.white.opacity(0.32))
+                                    .frame(width: 14, height: 14)
+                                    .scaleEffect(recordingPulse ? 1.45 : 0.85)
+                                    .opacity(recordingPulse ? 0.15 : 0.65)
+                            }
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 7, height: 7)
+                        }
+                        .frame(width: 14, height: 14)
+
+                        if !reduceMotion {
+                            RecordingMicroWaveformBars(level: audioRecorder.currentLevel)
+                        }
+
+                        Text("停止并转写")
+                            .fontWeight(.semibold)
+                            .lineLimit(1)
+
+                        Text(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds))
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.22))
+                            .clipShape(Capsule())
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .buttonBorderShape(.capsule)
+                .controlSize(.regular)
+                .frame(minHeight: DesignTokens.Layout.controlHeight)
+                .fixedSize(horizontal: true, vertical: false)
+            } else {
+                Button {
+                    Task { await appState.toggleRecording() }
+                } label: {
+                    Label("开始录音", systemImage: "mic.fill")
                         .fontWeight(.semibold)
                         .lineLimit(1)
-                    Text(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds))
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.22))
-                        .clipShape(Capsule())
+                        .padding(.horizontal, 4)
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.Colors.accent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.regular)
+                .frame(minHeight: DesignTokens.Layout.controlHeight)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .controlSize(.regular)
-            .frame(minHeight: 32)
-            .fixedSize(horizontal: true, vertical: false)
-        } else {
-            Button {
-                Task { await appState.toggleRecording() }
-            } label: {
-                Label("开始录音", systemImage: "mic.fill")
-                    .fontWeight(.semibold)
-                    .lineLimit(1)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(EchoTheme.indigoAccent)
-            .controlSize(.regular)
-            .frame(minHeight: 32)
-            .fixedSize(horizontal: true, vertical: false)
         }
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85),
+            value: audioRecorder.isRecording
+        )
     }
 
     private var addImportMenuButton: some View {
@@ -646,7 +673,13 @@ struct WorkbenchView: View {
                                 showDoneStatusPill: false,
                                 isSelected: cardSelected,
                                 onSelect: {
-                                    appState.selectedTaskId = task.id
+                                    if reduceMotion {
+                                        appState.selectedTaskId = task.id
+                                    } else {
+                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                            appState.selectedTaskId = task.id
+                                        }
+                                    }
                                 },
                                 onTogglePlay: { appState.toggleAudioPlayback(for: task) },
                                 onSeek: { time in audioPlayer.seek(segmentId: task.id, to: time) },
@@ -703,33 +736,36 @@ struct WorkbenchView: View {
         let count = countForFilter(filter)
         let isSelected = activeFilter == filter
         return Button {
-            withAnimation(.easeInOut(duration: 0.15)) {
+            if reduceMotion {
                 activeFilter = filter
+            } else {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    activeFilter = filter
+                }
             }
         } label: {
             HStack(spacing: 4) {
                 Text(filter.rawValue)
                     .font(.caption.weight(isSelected ? .semibold : .medium))
                     .lineLimit(1)
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.system(size: 10, weight: .semibold))
-                        .monospacedDigit()
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.08))
-                        .clipShape(Capsule())
-                }
+                Text("\(count)")
+                    .font(.system(size: 10, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? .white : (count > 0 ? .primary : .secondary))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.07))
+                    .clipShape(Capsule())
             }
             .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(isSelected ? .white : .primary)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(isSelected ? EchoTheme.indigoAccent : Color(nsColor: .controlBackgroundColor))
+            .background(isSelected ? DesignTokens.Colors.accent : DesignTokens.Colors.cardBackground)
             .clipShape(Capsule(style: .continuous))
             .overlay(
                 Capsule(style: .continuous)
-                    .strokeBorder(isSelected ? Color.clear : Color.primary.opacity(0.08), lineWidth: 1)
+                    .strokeBorder(isSelected ? Color.clear : DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
             )
         }
         .buttonStyle(.plain)
@@ -945,12 +981,12 @@ struct WorkbenchView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .fill(DesignTokens.Colors.cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
         )
     }
 
@@ -1006,12 +1042,12 @@ struct WorkbenchView: View {
         }
         .padding(16)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .fill(DesignTokens.Colors.cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
         )
     }
 
@@ -1065,12 +1101,12 @@ struct WorkbenchView: View {
         }
         .padding(16)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .fill(DesignTokens.Colors.cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
         )
     }
 
@@ -1150,12 +1186,12 @@ struct WorkbenchView: View {
         }
         .padding(16)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .fill(DesignTokens.Colors.cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
         )
     }
 
@@ -1212,12 +1248,12 @@ struct WorkbenchView: View {
         }
         .padding(16)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .fill(DesignTokens.Colors.cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(EchoTheme.amberHighlight.opacity(0.22), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(EchoTheme.amberHighlight.opacity(0.22), lineWidth: DesignTokens.Layout.hairline)
         )
     }
 
@@ -1252,12 +1288,12 @@ struct WorkbenchView: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .fill(DesignTokens.Colors.cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
         )
     }
 
@@ -1501,12 +1537,12 @@ struct WorkbenchView: View {
                     }
                     .padding(16)
                     .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor))
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                            .fill(DesignTokens.Colors.cardBackground)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                            .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
                     )
 
                     if task.hasAudio {
@@ -1523,12 +1559,12 @@ struct WorkbenchView: View {
                         }
                         .padding(14)
                         .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Color(nsColor: .controlBackgroundColor))
+                            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                                .fill(DesignTokens.Colors.cardBackground)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
                         )
                     }
 
@@ -1604,12 +1640,12 @@ struct WorkbenchView: View {
                     }
                     .padding(16)
                     .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor))
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                            .fill(DesignTokens.Colors.cardBackground)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                            .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
                     )
 
                     if !actionSentences.isEmpty {
@@ -1651,12 +1687,12 @@ struct WorkbenchView: View {
                         }
                         .padding(16)
                         .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Color(nsColor: .controlBackgroundColor))
+                            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                                .fill(DesignTokens.Colors.cardBackground)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(EchoTheme.tealAccent.opacity(0.20), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                                .strokeBorder(EchoTheme.tealAccent.opacity(0.20), lineWidth: DesignTokens.Layout.hairline)
                         )
                     }
                 }

@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct MainWindowView: View {
     @ObservedObject var appState: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
 
     private var shouldShowBackendWarningBar: Bool {
@@ -37,23 +38,23 @@ struct MainWindowView: View {
                     VStack(alignment: .trailing, spacing: 8) {
                         if appState.isUploadingRecording {
                             uploadingToast("正在整理刚才的录音并转为文字...")
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                         }
                         if appState.isUploadingAudioFile {
                             uploadingToast(appState.uploadingFileProgressText ?? "正在上传并转写音频...")
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                         }
                         if let banner = appState.banner {
                             bannerToast(banner)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                         }
                     }
                     .padding(20)
                 }
             }
-            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.banner)
-            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.isUploadingAudioFile)
-            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.isUploadingRecording)
+            .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.banner)
+            .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.isUploadingAudioFile)
+            .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.isUploadingRecording)
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                 handleGlobalAudioDrop(providers)
             }
@@ -89,6 +90,9 @@ struct MainWindowView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 960, minHeight: 660)
+        .sheet(isPresented: $appState.showOnboardingSheet) {
+            OnboardingSheet(appState: appState)
+        }
     }
 
     private var sidebar: some View {
@@ -256,7 +260,7 @@ struct MainWindowView: View {
     }
 
     private func uploadingToast(_ message: String) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: DesignTokens.Spacing.sm) {
             ProgressView()
                 .controlSize(.small)
             Text(message)
@@ -265,41 +269,55 @@ struct MainWindowView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.vertical, 9)
         .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+        .clipShape(Capsule(style: .continuous))
+        .shadow(
+            color: DesignTokens.Elevation.toastShadowColor,
+            radius: DesignTokens.Elevation.toastShadowRadius,
+            y: DesignTokens.Elevation.toastShadowY
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(EchoTheme.indigoAccent.opacity(0.35), lineWidth: 1)
+            Capsule(style: .continuous)
+                .strokeBorder(DesignTokens.Colors.accent.opacity(0.28), lineWidth: DesignTokens.Layout.hairline)
         )
     }
 
     private func bannerToast(_ banner: BannerNotice) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: DesignTokens.Spacing.sm) {
             Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                 .foregroundStyle(banner.isError ? .red : .green)
             Text(banner.message)
-                .font(.callout)
+                .font(.callout.weight(.medium))
                 .foregroundStyle(.primary)
+                .lineLimit(2)
             Button {
                 appState.banner = nil
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption)
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Circle())
             }
             .buttonStyle(.borderless)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.vertical, 9)
         .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+        .clipShape(Capsule(style: .continuous))
+        .shadow(
+            color: DesignTokens.Elevation.toastShadowColor,
+            radius: DesignTokens.Elevation.toastShadowRadius,
+            y: DesignTokens.Elevation.toastShadowY
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(banner.isError ? Color.red.opacity(0.35) : Color.green.opacity(0.3), lineWidth: 1)
+            Capsule(style: .continuous)
+                .strokeBorder(
+                    banner.isError ? Color.red.opacity(0.32) : Color.green.opacity(0.28),
+                    lineWidth: DesignTokens.Layout.hairline
+                )
         )
     }
 }

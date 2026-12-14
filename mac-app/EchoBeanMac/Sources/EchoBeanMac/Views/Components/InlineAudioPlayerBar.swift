@@ -121,16 +121,20 @@ struct InlineAudioPlayerBar: View {
                 .monospacedDigit()
                 .foregroundStyle(isCurrent ? .primary : .secondary)
                 .fixedSize()
+
+            if isCurrent && audioPlayer.isPlaying {
+                PlaybackPulseBars(isPlaying: true, color: DesignTokens.Colors.accent)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isCurrent ? EchoTheme.indigoAccent.opacity(0.06) : Color.primary.opacity(0.035))
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.banner, style: .continuous)
+                .fill(isCurrent ? EchoTheme.indigoAccent.opacity(0.06) : DesignTokens.Colors.subtleSurface)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(isCurrent ? EchoTheme.indigoAccent.opacity(0.25) : Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.banner, style: .continuous)
+                .strokeBorder(isCurrent ? EchoTheme.indigoAccent.opacity(0.25) : DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
         )
     }
 }
