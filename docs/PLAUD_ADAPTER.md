@@ -25,7 +25,7 @@ Echooooo 主仓库采用 **MIT 开源协议**。Plaud 官方移动端 SDK（`Pla
 
 为避免移动端或桌面端直接硬编码 Plaud Developer Secret，Echooooo 后端提供凭据代理接口 `POST /api/integrations/plaud/token`：
 
-1. 在 `~/.config/echobean/config.json`（或通过 `POST /api/config`）填入：
+1. 在 `~/.config/echooooo/config.json`（兼容旧版 `~/.config/echobean/config.json`，或通过 `POST /api/config`）填入：
    - `plaud_client_id`
    - `plaud_api_key`（`GET /api/config` 会自动脱敏为 `"***"`）
    - `plaud_api_base`（默认 `"https://platform.plaud.cn/api"`）
@@ -74,7 +74,7 @@ Echooooo 主仓库采用 **MIT 开源协议**。Plaud 官方移动端 SDK（`Pla
 ### 使用步骤
 
 1. **准备同步目录**：将 Plaud Desktop 导出文件夹、USB 录音笔挂载目录或 iCloud/Dropbox 音频文件夹路径加入监控列表。
-2. **配置 Watch Folder**（通过 Mac App 设置页或直接调用 API）：
+2. **配置 Watch Folder**（通过 Mac App「设备」/「设置」页或直接调用 API）：
    ```bash
    curl -X PUT http://127.0.0.1:8765/api/watch-folder/config \
      -H "Content-Type: application/json" \

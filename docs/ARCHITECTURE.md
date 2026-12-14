@@ -9,7 +9,9 @@ Echooooo 采用 **端侧采集硬件 + 开放协议适配层 + 本地零成本 A
 ```mermaid
 flowchart LR
     subgraph L1["1. 采集硬件与多端信源"]
+        MIC["Mac 原生麦克风 & 音频拖拽 (AVAudioEngine)"]
         ESP["ESP32-S3 / XIAO Sense (I2S / PDM + RMS VAD)"]
+        PASS["FoloToy AI Passport (ESP32-C3 0-PSRAM, ADPCM)"]
         OMI["Omi / BLE 可穿戴设备 (Opus GATT Notify)"]
         PLAUD["Plaud Note / NotePin (SDK / 导出文件)"]
         REC["录音笔 / 桌面目录 (Watch Folder)"]
@@ -33,19 +35,21 @@ flowchart LR
     end
 
     subgraph L4["4. 知识提炼与持久化存储"]
-        DB[("SQLite WAL (echobean.db)")]
+        DB[("SQLite WAL (~/.local/share/echooooo/)")]
         LLM["DeepSeek 日报总结 (dsh / OpenAI-Compat / Offline 兜底)"]
-        OBS["Obsidian Vault (Daily / Clips / Sources, < 100KB)"]
-        NLM["NotebookLM (日/周高信噪比单文件)"]
-        GDRV["Google Drive 双模同步 (Desktop + rclone)"]
+        OBS["Obsidian Vault (~/Documents/Obsidian Vault/Echooooo)"]
+        NLM["NotebookLM (~/Documents/Echooooo/NotebookLM)"]
+        GDRV["Google Drive 双模同步 (Desktop + rclone -> Echooooo/)"]
     end
 
     subgraph L5["5. 原生控制台"]
         MAC["Echooooo.app (SwiftUI 双栏工作台 + 菜单栏)"]
     end
 
+    MIC --> INGEST
     ESP -->|"Wi-Fi HTTP/WS"| DEV
     ESP -->|"pcm16 + seq"| INGEST
+    PASS -->|"120ms ADPCM WS"| INGEST
     OMI -->|"BLE 中继"| INGEST
     PLAUD -->|"Track A SDK"| PBRIDGE --> FSYNC
     PLAUD -->|"Track B 导出"| WATCH
@@ -74,7 +78,7 @@ flowchart LR
 ## 2. 分层设计与核心保证
 
 ### Layer 1：硬件采集与多端输入
-- **ESP32 参考固件**（[`firmware/esp32/`](../firmware/esp32/)）：16kHz / 16-bit / mono 持续采集，端侧 int16 RMS 静音门限过滤环境底噪；按键触发 `is_highlight=true`；`(session_id, seq)` 指数退避重试保证断网不丢片。
+- **ESP32 & FoloToy 参考固件**（[`firmware/esp32/`](../firmware/esp32/)、[`firmware/folotoy-ai-passport/`](../firmware/folotoy-ai-passport/)）：ESP32-S3 支持 16kHz / 16-bit / mono 持续采集与端侧 int16 RMS 静音门限；FoloToy AI Passport（ESP32-C3 无 PSRAM）通过 120ms 4:1 IMA-ADPCM 微帧直推降低内存占用至 `< 40 KB`，按键触发高光与即时刷新，断网以 `(session_id, seq)` 指数退避重试不丢片。
 - **Plaud & 第三方录音设备**：同时覆盖官方合作 SDK 整段拉取（Track A）与本地文件系统零门槛监听（Track B）。
 - **视频剪藏与可选 iPhone App**：`echobean://clip` 接收抖音/B站/小红书/YouTube 链接；`ios/` 为 0 付费 Capability 原生伴侣端。
 
@@ -87,9 +91,10 @@ flowchart LR
 
 ### Layer 3：音频净化与本地 ¥0 转录
 - 所有外部编码（`pcm16`、`opus`、`adpcm`、`m4a`、`wav` 等）经 `ffmpeg` 统一归一化至 16kHz mono WAV 并执行人声带通滤波。
-- 默认主力 **阿里 SenseVoiceSmall**（`sherpa-onnx` int8 量化，无需 GPU 且低发热，自带标点），并支持 `mlx-whisper`、`whisper-cli`、`faster-whisper` 以及 SiliconFlow / Groq / OpenAI 云端热切换。
+- 默认主力 **阿里 SenseVoiceSmall**（`sherpa-onnx` int8 量化，模型默认缓存于 `~/.cache/echooooo/models/`，无需 GPU 且低发热，自带标点），并支持 `mlx-whisper`、`whisper-cli`、`faster-whisper` 以及 SiliconFlow / Groq / OpenAI 云端热切换。
 
 ### Layer 4：AI 总结与多端知识沉淀
-- **Obsidian Vault**：生成带 YAML Frontmatter 与 `[[Clips/...]]` 双向链接的 `Daily/YYYY-MM-DD.md`、`Clips/`、`Sources/`，严格强制单文件 `< 100KB`。
-- **NotebookLM**：导出单文件日报（`EchoBean_YYYY-MM-DD.md`）与周期汇总（`EchoBean_Week_YYYY-Www.md`），可直接导入 NotebookLM。
-- **Google Drive 双模同步**：自动探测桌面盘挂载目录或 `rclone` 远端同步至云端 `EchoBean/`。
+- **配置与本地存储**：配置文件默认位于 `~/.config/echooooo/config.json`，运行库与音频切片位于 `~/.local/share/echooooo/`（向后兼容旧版 `~/.config/echobean/` 与 `~/.local/share/echobean/`）。
+- **Obsidian Vault**：默认输出至 `~/Documents/Obsidian Vault/Echooooo`，生成带 YAML Frontmatter 与 `[[Clips/...]]` 双向链接的 `Daily/YYYY-MM-DD.md`、`Clips/`、`Sources/`，严格强制单文件 `< 100KB`。
+- **NotebookLM**：默认输出至 `~/Documents/Echooooo/NotebookLM`，导出单文件日报与周期汇总，可直接导入 NotebookLM。
+- **Google Drive 双模同步**：自动探测桌面盘挂载目录或 `rclone` 远端同步至云端 `Echooooo/`。

@@ -47,28 +47,33 @@ Returns server & engine readiness:
   "asr_cloud_preset": "siliconflow",
   "yt_dlp_ready": true,
   "ffmpeg_ready": true,
-  "obsidian_dir": "~/Documents/Obsidian Vault/EchoBean",
-  "notebooklm_dir": "~/Documents/EchoBean/NotebookLM_Sources",
+  "obsidian_dir": "~/Documents/Obsidian Vault/Echooooo",
+  "notebooklm_dir": "~/Documents/Echooooo/NotebookLM",
   "cloud_dirs_detected": [],
   "sync_dirs": []
 }
 ```
 
 ### `GET /api/config` & `POST /api/config`
+Config file path: `~/.config/echooooo/config.json` (runtime data `~/.local/share/echooooo/`, model cache `~/.cache/echooooo/models/`; legacy `~/.config/echobean`, `~/.local/share/echobean`, `~/.cache/echobean/models` paths remain backward-compatible).
+
 Fields:
-- `obsidian_vault_dir` (default `~/Documents/Obsidian Vault/EchoBean`)
-- `notebooklm_dir` (default `~/Documents/EchoBean/NotebookLM_Sources`)
+- `obsidian_enabled` (bool, default `true`)
+- `obsidian_vault_dir` (default `~/Documents/Obsidian Vault/Echooooo`)
+- `notebooklm_dir` (default `~/Documents/Echooooo/NotebookLM`)
 - `sync_dirs` (list of strings, e.g. detected writable Google Drive or custom sync folders)
 - `gdrive_enabled` (bool, default `true`)
 - `gdrive_mode` (`auto` | `desktop` | `rclone` | `disabled`)
 - `gdrive_desktop_dir` (string, auto-detected or custom writable Drive folder)
 - `gdrive_rclone_remote` (string, e.g. `"gdrive-main:"`)
-- `gdrive_remote_folder` (string, default `"EchoBean"`)
+- `gdrive_remote_folder` (string, default `"Echooooo"`)
 - `asr_engine` (`auto` | `sensevoice` | `mlx-whisper` | `whisper-cli` | `faster-whisper`)
 - `asr_model` (path or model name)
+- `asr_language` (`zh-en` | `zh` | `en`, default `"zh-en"`)
 - `asr_mode` (`local` | `cloud`)
 - `asr_cloud_preset` (`siliconflow` | `groq` | `openai` | `custom`)
 - `asr_cloud_base_url`, `asr_cloud_model`, `asr_cloud_api_key` (masked as `"***"` on GET if set)
+- `audio_input_device` (string, preferred Mac microphone name or empty for system default)
 - `llm_provider` (`auto` | `dsh` | `openai_compat` | `offline`)
 - `llm_base_url`, `llm_model`, `llm_api_key` (masked as `"***"` on GET if set)
 - `pairing_token` (string)
@@ -84,9 +89,9 @@ Returns local SenseVoice model readiness, on-disk size, download progress, and r
 ```json
 {
   "ok": true,
-  "models_dir": "~/.cache/echobean/models",
+  "models_dir": "~/.cache/echooooo/models",
   "sensevoice_ready": true,
-  "sensevoice_dir": "~/.cache/echobean/models/sensevoice-small",
+  "sensevoice_dir": "~/.cache/echooooo/models/sensevoice-small",
   "model_size_mb": 228.4,
   "downloading": false,
   "progress_pct": 100.0,
@@ -117,9 +122,9 @@ Response (`200`):
   "started": true,
   "status": {
     "ok": true,
-    "models_dir": "~/.cache/echobean/models",
+    "models_dir": "~/.cache/echooooo/models",
     "sensevoice_ready": false,
-    "sensevoice_dir": "~/.cache/echobean/models/sensevoice-small",
+    "sensevoice_dir": "~/.cache/echooooo/models/sensevoice-small",
     "model_size_mb": 0.0,
     "downloading": true,
     "progress_pct": 12.5,
@@ -144,7 +149,7 @@ Registers or refreshes a hardware capture device:
 {
   "device_id": "esp32-s3-desk01",
   "vendor": "esp32",
-  "device_name": "EchoBean Desk Node",
+  "device_name": "Echooooo Desk Node",
   "firmware_version": "1.0.0",
   "battery_pct": 88,
   "storage_free_mb": 120.5,
@@ -162,7 +167,7 @@ Response (`200`):
   "device": {
     "device_id": "esp32-s3-desk01",
     "vendor": "esp32",
-    "device_name": "EchoBean Desk Node",
+    "device_name": "Echooooo Desk Node",
     "firmware_version": "1.0.0",
     "battery_pct": 88,
     "storage_free_mb": 120.5,
@@ -183,7 +188,7 @@ Request (all fields optional):
   "battery_pct": 87,
   "storage_free_mb": 120.0,
   "firmware_version": "1.0.0",
-  "device_name": "EchoBean Desk Node",
+  "device_name": "Echooooo Desk Node",
   "vendor": "esp32",
   "transport": "wifi",
   "ip_address": "192.168.1.42"
@@ -201,7 +206,7 @@ Response (`200`):
     {
       "device_id": "esp32-s3-desk01",
       "vendor": "esp32",
-      "device_name": "EchoBean Desk Node",
+      "device_name": "Echooooo Desk Node",
       "firmware_version": "1.0.0",
       "battery_pct": 87,
       "storage_free_mb": 120.0,
@@ -567,7 +572,7 @@ Response (`200`):
 Tests configured or override ASR / LLM backends and returns latency + diagnostics.
 
 ### `GET /api/gdrive/status` & `POST /api/gdrive/sync`
-Returns Google Drive Desktop / `rclone` status (`desktop_dirs` like `~/Library/CloudStorage/GoogleDrive-.../我的云端硬盘`) and syncs `Daily/` + `NotebookLM_Sources/` to cloud `EchoBean/`.
+Returns Google Drive Desktop / `rclone` status (`desktop_dirs` like `~/Library/CloudStorage/GoogleDrive-.../我的云端硬盘`) and syncs `Daily/` + `NotebookLM/` to cloud `Echooooo/`.
 
 ### `POST /api/notebooklm/export` (`application/json`)
 Request: `{"date": "YYYY-MM-DD", "days": 7}`
