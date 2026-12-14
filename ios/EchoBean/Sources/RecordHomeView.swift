@@ -33,7 +33,7 @@ struct RecordHomeView: View {
             return !isRecording
         }
         #endif
-        return !isRecording && !hasAnyTodayRecord && !onboardingDismissed
+        return !isRecording && !recorder.hasActiveSession && !hasAnyTodayRecord && !onboardingDismissed
     }
 
     var body: some View {
@@ -149,7 +149,7 @@ struct RecordHomeView: View {
                 Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
             )
 
-            Text(EchoBeanTheme.formatDuration(isRecording ? recorder.sessionElapsedSeconds : 0))
+            Text(EchoBeanTheme.formatDuration((isRecording || recorder.hasActiveSession) ? recorder.sessionElapsedSeconds : 0))
                 .font(.system(size: 56, weight: .light, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.primary)
@@ -185,7 +185,19 @@ struct RecordHomeView: View {
                 .lineLimit(1)
             }
 
-            if let error = recorder.lastErrorMessage {
+            if let statusNotice = recorder.audioStatusMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.caption.weight(.semibold))
+                    Text(statusNotice)
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(EchoBeanTheme.amber.opacity(0.12), in: Capsule())
+            } else if let error = recorder.lastErrorMessage {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(EchoBeanTheme.coral)
@@ -196,10 +208,13 @@ struct RecordHomeView: View {
     }
 
     private var statusDotColor: Color {
-        if !isRecording {
-            return .secondary.opacity(0.5)
+        if isRecording {
+            return recorder.isSpeechActive ? EchoBeanTheme.teal : EchoBeanTheme.amber
         }
-        return recorder.isSpeechActive ? EchoBeanTheme.teal : EchoBeanTheme.amber
+        if recorder.isWaitingForAudioResume || recorder.state == .pausedByInterruption {
+            return EchoBeanTheme.amber
+        }
+        return .secondary.opacity(0.5)
     }
 
     private var recordingStatusTitle: String {
@@ -207,6 +222,12 @@ struct RecordHomeView: View {
         case .recording:
             return recorder.isSpeechActive ? "正在听你说…" : "轻声待命中"
         case .pausedByInterruption:
+            if recorder.isWaitingForAudioResume {
+                return "等待其他应用释放声音…"
+            }
+            if recorder.lastErrorMessage != nil {
+                return "录音暂时中断"
+            }
             return "通话中断，点击红钮继续录音"
         case .idle, .pausedByUser:
             return "点击红钮开始录音"
