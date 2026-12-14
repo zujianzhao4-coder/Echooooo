@@ -18,5 +18,11 @@
   "llm_base_url": "https://api.deepseek.com/v1",
   "llm_model": "deepseek-chat",
   "llm_api_key": "",
-  "pairing_token": ""
+  "pairing_token": "",
+  "watch_folder_enabled": true,
+  "watch_folders": [],
+  "watch_folder_poll_sec": 5,
+  "plaud_client_id": "",
+  "plaud_api_key": "",
+  "plaud_api_base": "https://platform.plaud.cn/api"
 }

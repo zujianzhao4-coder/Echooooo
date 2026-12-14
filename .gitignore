@@ -4,9 +4,11 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+*.egg-info/
 
 # Local runtime data, audio, DB, and model weights
 /data/
+data/
 /logs/
 /work/
 /models/
@@ -16,6 +18,8 @@ __pycache__/
 *.mp4
 *.aiff
 *.aac
+*.pcm
+*.opus
 *.tmp
 *.db
 *.sqlite
@@ -26,6 +30,18 @@ __pycache__/
 *.npz
 *.safetensors
 *.mobileprovision
+
+# Embedded / PlatformIO firmware builds & local Wi-Fi/token config
+.pio/
+firmware/esp32/include/config.h
+
+# Closed-source partner SDK binaries & credentials (Plaud, etc.)
+PartnerConfig.xcconfig
+*.framework/
+*.framework
+*.xcframework/
+*.xcframework
+*.aar
 
 # Xcode / SwiftPM / Signing
 .build/
@@ -41,6 +57,7 @@ xcuserdata/
 .DS_Store
 dist/
 *.app/
+*.app
 *.ipa
 
 # Secrets & local configs
