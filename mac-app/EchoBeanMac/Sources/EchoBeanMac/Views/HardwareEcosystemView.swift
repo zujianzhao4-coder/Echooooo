@@ -57,12 +57,12 @@ struct HardwareEcosystemView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 14) {
                 headerBar
                 connectedDevicesSection
                 pluginGallerySection
             }
-            .padding(24)
+            .padding(20)
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
@@ -777,7 +777,7 @@ struct HardwareEcosystemView: View {
                     Button {
                         appState.copyToClipboard(webhookURL, label: "Webhook 地址")
                     } label: {
-                        Label("复制 Webhook 地址", systemImage: "link")
+                        Label("复制地址", systemImage: "link")
                             .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
