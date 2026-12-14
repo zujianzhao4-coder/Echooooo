@@ -141,7 +141,7 @@ enum SummaryMarkdownParser {
 
     static func buildMarkdown(from structured: SummaryStructured, date: String) -> String {
         var out: [String] = []
-        out.append("# 录音豆每日知识总结（\(date)）")
+        out.append("# Echooooo 每日知识总结（\(date)）")
 
         if !structured.overview.isEmpty {
             out.append("\n## 今日概览\n\(structured.overview)")
@@ -180,8 +180,127 @@ enum SummaryMarkdownParser {
         return out.joined(separator: "\n")
     }
 
+    /// Returns true for Whisper silence hallucinations, punctuation-only fragments, or dangling empty section headings.
+    static func isNoiseText(_ raw: String) -> Bool {
+        let cleaned = stripInlineMarkdown(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return true }
+
+        if cleaned.hasSuffix(":") || cleaned.hasSuffix("：") {
+            return true
+        }
+
+        let lower = cleaned.lowercased()
+        let emptyMarkers = [
+            "今日暂无", "暂无语音", "暂无视频", "暂无高光", "暂无内容", "暂无录音"
+        ]
+        if emptyMarkers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+
+        let strippedPunct = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines).union(.symbols))
+        if strippedPunct.isEmpty {
+            return true
+        }
+
+        let hallucinatedWords: Set<String> = [
+            "the", "you", "thank you", "thanks", "okay", "ok", "um", "uh", "hmm", "ah", "oh",
+            "a", "i", "it", "yes", "no", "bye", "嗯", "哦", "啊", "呃"
+        ]
+        if hallucinatedWords.contains(strippedPunct) {
+            return true
+        }
+
+        if strippedPunct.count == 1 && strippedPunct.unicodeScalars.allSatisfy({ $0.isASCII }) {
+            return true
+        }
+        return false
+    }
+
+    static func stripSilenceSavingsPhrase(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        let patterns = [
+            #"[，,、\s]*省电跳过静音\s*[^，,。）)]*"#,
+            #"[，,、\s]*省电跳过\s*[^，,。）)]*"#
+        ]
+        for pat in patterns {
+            text = text.replacingOccurrences(of: pat, with: "", options: .regularExpression)
+        }
+        text = text.replacingOccurrences(of: #"[（(]\s*[）)]"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"（\s*[，,]\s*"#, with: "（", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\s*[，,]\s*）"#, with: "）", options: .regularExpression)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func sanitize(_ structured: SummaryStructured) -> SummaryStructured {
+        let rawOverview = stripSilenceSavingsPhrase(stripInlineMarkdown(structured.overview))
+        let cleanOverview = isNoiseText(rawOverview) ? "" : rawOverview
+
+        var cleanKeyPoints: [String] = []
+        var seenPoints = Set<String>()
+        for pt in structured.keyPoints {
+            let cleaned = stripSilenceSavingsPhrase(stripInlineMarkdown(pt))
+            guard !isNoiseText(cleaned), !seenPoints.contains(cleaned) else { continue }
+            seenPoints.insert(cleaned)
+            cleanKeyPoints.append(cleaned)
+        }
+
+        var cleanTodos: [SummaryTodoItem] = []
+        var seenTodos = Set<String>()
+        for todo in structured.todos {
+            let cleaned = stripInlineMarkdown(todo.text)
+            guard !isNoiseText(cleaned), !seenTodos.contains(cleaned) else { continue }
+            seenTodos.insert(cleaned)
+            cleanTodos.append(SummaryTodoItem(text: cleaned, done: todo.done))
+        }
+
+        let cleanVideos: [SummaryVideoCard] = structured.videoCards.compactMap { card in
+            let title = stripInlineMarkdown(card.title)
+            let author = stripInlineMarkdown(card.author)
+            let takeaway = stripInlineMarkdown(card.takeaway)
+            if title.isEmpty && takeaway.isEmpty { return nil }
+            return SummaryVideoCard(
+                title: title,
+                author: author == "未知作者" ? "" : author,
+                platform: card.platform,
+                url: card.url,
+                takeaway: isNoiseText(takeaway) ? "" : takeaway
+            )
+        }
+
+        let cleanHighlights: [SummaryHighlightItem] = structured.highlights.compactMap { hl in
+            let note = stripInlineMarkdown(hl.note)
+            let transcript = stripInlineMarkdown(hl.transcript)
+            if isNoiseText(note) && isNoiseText(transcript) { return nil }
+            return SummaryHighlightItem(
+                time: hl.time,
+                note: isNoiseText(note) ? "" : note,
+                transcript: isNoiseText(transcript) ? "" : transcript
+            )
+        }
+
+        var cleanTags: [String] = []
+        for rawTag in structured.tags {
+            let normalized = rawTag.hasPrefix("#") ? rawTag : "#\(rawTag)"
+            let mapped = normalized.lowercased() == "#echobean" ? "#Echooooo" : normalized
+            if !mapped.isEmpty && !cleanTags.contains(mapped) {
+                cleanTags.append(mapped)
+            }
+        }
+
+        return SummaryStructured(
+            overview: cleanOverview,
+            keyPoints: cleanKeyPoints,
+            todos: cleanTodos,
+            videoCards: cleanVideos,
+            highlights: cleanHighlights,
+            tags: cleanTags
+        )
+    }
+
     /// Formats the daily summary into concise Feishu / Weekly-report ready prose.
-    static func buildFeishuReport(from structured: SummaryStructured, date: String, stats: DailyStats) -> String {
+    static func buildFeishuReport(from rawStructured: SummaryStructured, date: String, stats: DailyStats) -> String {
+        let structured = sanitize(rawStructured)
         var out: [String] = []
         out.append("【工作复盘｜\(date)】")
 
