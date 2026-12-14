@@ -46,6 +46,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     @Published private(set) var currentChunkHighlighted: Bool = false
     @Published private(set) var currentHighlightNote: String = ""
     @Published private(set) var lastErrorMessage: String?
+    @Published private(set) var audioStatusMessage: String?
+    @Published private(set) var isWaitingForAudioResume: Bool = false
 
     @Published private(set) var currentSessionId: String
     @Published var currentSessionTag: SessionTag {
@@ -129,9 +131,19 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     nonisolated(unsafe) private var vadSessionLabel: String
     nonisolated(unsafe) private var vadSessionElapsed: TimeInterval = 0
 
+    private static let conflictRetryDelaysNanoseconds: [UInt64] = [
+        600_000_000,   // 0.6s
+        1_800_000_000  // 1.8s
+    ]
+
     private var sessionNeedsCountIncrement = true
     private var wasRecordingBeforeInterruption = false
+    private var pendingAutoResumeOnConflict = false
+    private var conflictRetryAttempt = 0
+    nonisolated(unsafe) private var conflictRetryTask: Task<Void, Never>?
     private var isTapInstalled = false
+    private var installedInputSampleRate: Double = 0
+    private var installedInputChannelCount: AVAudioChannelCount = 0
     private var notificationTokens: [NSObjectProtocol] = []
 
     init(queueStore: SyncQueueStore, onChunkEnqueued: @escaping () -> Void) {
@@ -179,6 +191,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     deinit {
+        conflictRetryTask?.cancel()
         for token in notificationTokens {
             NotificationCenter.default.removeObserver(token)
         }
@@ -201,7 +214,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
     /// Starts a brand-new recording session today (finalizing any in-progress segment cleanly first).
     func startNewSession(tag: SessionTag? = nil) {
-        lastErrorMessage = nil
+        clearAudioConflictAndErrorState()
+        wasRecordingBeforeInterruption = false
         if let tag {
             currentSessionTag = tag
         }
@@ -237,11 +251,15 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     func startRecording() {
-        lastErrorMessage = nil
+        clearAudioConflictAndErrorState()
+        wasRecordingBeforeInterruption = false
         requestMicrophonePermissionIfNeeded { [weak self] granted in
             guard let self else { return }
             guard granted else {
-                self.lastErrorMessage = "请在系统设置中允许录音豆访问麦克风。"
+                self.lastErrorMessage = Self.friendlyAudioErrorMessage(
+                    for: NSError(domain: "EchoBean.Audio.Permission", code: -1),
+                    context: .permissionDenied
+                )
                 return
             }
             if !self.hasActiveSession {
@@ -256,6 +274,12 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     func pauseRecording(byUser: Bool = true) {
+        if byUser {
+            clearAudioConflictAndErrorState()
+            wasRecordingBeforeInterruption = false
+        } else {
+            cancelConflictRetryTask()
+        }
         stopEngineAndFlushActiveChunk()
         state = byUser ? .pausedByUser : .pausedByInterruption
         isSpeechActive = false
@@ -272,6 +296,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
     /// Stops recording, force-transcribes any captured audio (>= 0.4s), and ends the active session.
     func stopAndFinishSession() {
+        clearAudioConflictAndErrorState()
+        wasRecordingBeforeInterruption = false
         stopEngineAndFlushActiveChunk()
         state = .idle
         hasActiveSession = false
@@ -405,9 +431,9 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     private func configureAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
         #if compiler(>=6.2)
-        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+        let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker]
         #else
-        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+        let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .allowBluetooth, .defaultToSpeaker]
         #endif
         // Use `.default` mode instead of `.measurement` so iOS hardware AGC preserves handheld/desk speech clarity.
         try session.setCategory(.playAndRecord, mode: .default, options: options)
@@ -432,10 +458,10 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                 try audioEngine.start()
             }
             state = .recording
+            wasRecordingBeforeInterruption = false
+            clearAudioConflictAndErrorState()
         } catch {
-            lastErrorMessage = "启动录音引擎失败：\(error.localizedDescription)"
-            stopEngineAndFlushActiveChunk()
-            state = .idle
+            handleAudioConfigurationFailure(error, context: .startRecording)
         }
     }
 
@@ -448,11 +474,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw NSError(
-                domain: "EchoBean.Audio",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "麦克风输入格式不可用，请检查音频设备。"]
-            )
+            throw NSError(domain: "EchoBean.Audio", code: -1)
         }
 
         let targetFormat = targetPCMFormat
@@ -460,6 +482,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         vadQueue.sync {
             self.audioConverter = converter
         }
+        installedInputSampleRate = inputFormat.sampleRate
+        installedInputChannelCount = inputFormat.channelCount
 
         let bufferSize: AVAudioFrameCount = 2048
         inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: inputFormat) { [weak self] buffer, _ in
@@ -475,6 +499,11 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         if isTapInstalled {
             audioEngine.inputNode.removeTap(onBus: 0)
             isTapInstalled = false
+        }
+        installedInputSampleRate = 0
+        installedInputChannelCount = 0
+        vadQueue.sync {
+            self.audioConverter = nil
         }
         if audioEngine.isRunning {
             audioEngine.stop()
@@ -711,7 +740,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             activeChunkPreRollDuration = 0
             activeChunkWrittenDuration = 0
             Task { @MainActor [weak self] in
-                self?.lastErrorMessage = "准备录音文件失败：\(error.localizedDescription)"
+                self?.audioStatusMessage = nil
+                self?.lastErrorMessage = Self.friendlyAudioErrorMessage(for: error, context: .filePreparation)
             }
         }
     }
@@ -723,7 +753,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             activeChunkWrittenDuration += duration
         } catch {
             Task { @MainActor [weak self] in
-                self?.lastErrorMessage = "写入录音文件失败：\(error.localizedDescription)"
+                self?.audioStatusMessage = nil
+                self?.lastErrorMessage = Self.friendlyAudioErrorMessage(for: error, context: .fileWrite)
             }
         }
     }
@@ -807,7 +838,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             return true
         } catch {
             Task { @MainActor [weak self] in
-                self?.lastErrorMessage = "保存离线队列失败：\(error.localizedDescription)"
+                self?.audioStatusMessage = nil
+                self?.lastErrorMessage = Self.friendlyAudioErrorMessage(for: error, context: .queueSave)
             }
             return false
         }
@@ -929,7 +961,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             return true
         } catch {
             Task { @MainActor [weak self] in
-                self?.lastErrorMessage = "保存录音文件失败：\(error.localizedDescription)"
+                self?.audioStatusMessage = nil
+                self?.lastErrorMessage = Self.friendlyAudioErrorMessage(for: error, context: .queueSave)
             }
             return false
         }
@@ -965,7 +998,118 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         waveformSamples = next
     }
 
-    // MARK: - Interruption & Route Change Handling
+    // MARK: - Interruption, Foreground & Route Change Handling
+
+    /// Maps audio session / engine / storage errors to plain Chinese copy without OSStatus codes or jargon.
+    nonisolated static func friendlyAudioErrorMessage(
+        for error: Error,
+        context: AudioFailureContext = .startRecording
+    ) -> String {
+        AudioSessionRecoveryHelper.friendlyAudioErrorMessage(for: error, context: context)
+    }
+
+    private func clearAudioConflictAndErrorState(cancelRetry: Bool = true) {
+        if cancelRetry {
+            cancelConflictRetryTask()
+            conflictRetryAttempt = 0
+        }
+        pendingAutoResumeOnConflict = false
+        isWaitingForAudioResume = false
+        audioStatusMessage = nil
+        lastErrorMessage = nil
+    }
+
+    private func cancelConflictRetryTask() {
+        conflictRetryTask?.cancel()
+        conflictRetryTask = nil
+    }
+
+    private func enterAudioConflictPendingResume() {
+        stopEngineAndFlushActiveChunk()
+        state = .pausedByInterruption
+        isSpeechActive = false
+        currentDBFS = -60.0
+        currentChunkDuration = 0
+        currentSegmentElapsed = 0
+        currentChunkHighlighted = false
+        currentHighlightNote = ""
+        lastErrorMessage = nil
+        pendingAutoResumeOnConflict = true
+        isWaitingForAudioResume = true
+        audioStatusMessage = AudioSessionRecoveryHelper.conflictStatusMessage
+        scheduleNextConflictRetryIfNeeded()
+    }
+
+    private func scheduleNextConflictRetryIfNeeded() {
+        cancelConflictRetryTask()
+        guard conflictRetryAttempt < Self.conflictRetryDelaysNanoseconds.count else {
+            return
+        }
+        let delayNs = Self.conflictRetryDelaysNanoseconds[conflictRetryAttempt]
+        conflictRetryAttempt += 1
+
+        conflictRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self, !Task.isCancelled else { return }
+            guard self.pendingAutoResumeOnConflict, self.state == .pausedByInterruption else { return }
+            self.attemptAutoResume()
+        }
+    }
+
+    private func attemptAutoResume() {
+        guard state != .recording else {
+            clearAudioConflictAndErrorState()
+            return
+        }
+        requestMicrophonePermissionIfNeeded { [weak self] granted in
+            guard let self else { return }
+            guard granted else {
+                self.clearAudioConflictAndErrorState()
+                self.wasRecordingBeforeInterruption = false
+                self.state = .idle
+                self.lastErrorMessage = AudioSessionRecoveryHelper.friendlyAudioErrorMessage(
+                    for: .permissionDenied,
+                    context: .permissionDenied
+                )
+                return
+            }
+            if !self.hasActiveSession {
+                self.hasActiveSession = true
+                if self.sessionNeedsCountIncrement {
+                    self.incrementTodaySessionCount()
+                    self.sessionNeedsCountIncrement = false
+                }
+            }
+            self.configureAndStartEngine()
+        }
+    }
+
+    private func handleAudioConfigurationFailure(_ error: Error, context: AudioFailureContext) {
+        let kind = AudioSessionRecoveryHelper.classifyAudioSessionError(error)
+        if kind.isAudioConflict {
+            enterAudioConflictPendingResume()
+            return
+        }
+
+        let hadSessionProgress = hasActiveSession && sessionElapsedSeconds > 0
+        stopEngineAndFlushActiveChunk()
+        clearAudioConflictAndErrorState()
+        wasRecordingBeforeInterruption = false
+        isSpeechActive = false
+        currentDBFS = -60.0
+        currentChunkDuration = 0
+        currentSegmentElapsed = 0
+        currentChunkHighlighted = false
+        currentHighlightNote = ""
+
+        if hadSessionProgress {
+            state = .pausedByInterruption
+        } else {
+            state = .idle
+            hasActiveSession = false
+        }
+        lastErrorMessage = Self.friendlyAudioErrorMessage(for: error, context: context)
+    }
 
     private func observeAudioSessionNotifications() {
         let center = NotificationCenter.default
@@ -990,7 +1134,25 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             }
         }
 
-        notificationTokens = [interruptionToken, routeToken]
+        let foregroundToken = center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWillEnterForeground()
+            }
+        }
+
+        notificationTokens = [interruptionToken, routeToken, foregroundToken]
+    }
+
+    private func handleWillEnterForeground() {
+        guard state != .recording else { return }
+        guard pendingAutoResumeOnConflict || wasRecordingBeforeInterruption else { return }
+        conflictRetryAttempt = 0
+        wasRecordingBeforeInterruption = false
+        attemptAutoResume()
     }
 
     private func handleInterruption(_ notification: Notification) {
@@ -1002,18 +1164,27 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
         switch type {
         case .began:
-            wasRecordingBeforeInterruption = (state == .recording)
+            if state == .recording || pendingAutoResumeOnConflict {
+                wasRecordingBeforeInterruption = true
+            }
+            cancelConflictRetryTask()
+            pendingAutoResumeOnConflict = false
+            isWaitingForAudioResume = false
+            audioStatusMessage = nil
             if state == .recording {
                 pauseRecording(byUser: false)
             }
         case .ended:
             let optionsRaw = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
-            if wasRecordingBeforeInterruption && options.contains(.shouldResume) {
+            if pendingAutoResumeOnConflict {
+                conflictRetryAttempt = 0
                 wasRecordingBeforeInterruption = false
-                startRecording()
-            } else {
+                attemptAutoResume()
+            } else if wasRecordingBeforeInterruption && options.contains(.shouldResume) {
+                conflictRetryAttempt = 0
                 wasRecordingBeforeInterruption = false
+                attemptAutoResume()
             }
         @unknown default:
             break
@@ -1023,25 +1194,44 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     private func handleRouteChange(_ notification: Notification) {
         guard state == .recording else { return }
         guard let userInfo = notification.userInfo,
-              let reasonRaw = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
-              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else {
+              let reasonRaw = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt else {
             return
         }
 
-        switch reason {
-        case .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange, .override:
-            do {
-                try configureAudioSession()
-                try installInputTapIfNeeded()
-                if !audioEngine.isRunning {
-                    audioEngine.prepare()
-                    try audioEngine.start()
-                }
-            } catch {
-                lastErrorMessage = "音频设备切换后恢复失败：\(error.localizedDescription)"
+        // Ignore `.categoryChange`, `.override`, `.routeConfigurationChange`, and other non-hardware events.
+        guard !AudioSessionRecoveryHelper.isHarmlessRouteChange(reasonRawValue: reasonRaw) else {
+            return
+        }
+
+        let currentFormat = audioEngine.inputNode.outputFormat(forBus: 0)
+        let converterFormat = vadQueue.sync { audioConverter?.inputFormat }
+        let expectedSampleRate = converterFormat?.sampleRate ?? installedInputSampleRate
+        let expectedChannelCount = converterFormat?.channelCount ?? installedInputChannelCount
+
+        guard AudioSessionRecoveryHelper.needsAudioEngineReconfiguration(
+            isEngineRunning: audioEngine.isRunning,
+            isTapInstalled: isTapInstalled,
+            currentSampleRate: currentFormat.sampleRate,
+            currentChannelCount: currentFormat.channelCount,
+            converterSampleRate: expectedSampleRate > 0 ? expectedSampleRate : nil,
+            converterChannelCount: expectedChannelCount > 0 ? expectedChannelCount : nil
+        ) else {
+            // Engine is already running cleanly with the same input format; avoid needless session churn.
+            clearAudioConflictAndErrorState()
+            return
+        }
+
+        do {
+            try configureAudioSession()
+            if audioEngine.isRunning {
+                audioEngine.stop()
             }
-        default:
-            break
+            try installInputTapIfNeeded()
+            audioEngine.prepare()
+            try audioEngine.start()
+            clearAudioConflictAndErrorState()
+        } catch {
+            handleAudioConfigurationFailure(error, context: .routeChange)
         }
     }
 
