@@ -82,7 +82,7 @@ cp include/config.example.h include/config.h
 #define ECHOBEAN_HOST "192.168.1.100"   // 替换为 Echooooo Mac 端的局域网 IP
 #define ECHOBEAN_PORT 8765
 #define ECHOBEAN_DEVICE_ID "esp32-s3-desk01"
-#define ECHOBEAN_DEVICE_TOKEN ""        // 若 Mac 设置了配对口令则填入一致字符串
+#define ECHOBEAN_DEVICE_TOKEN ""        // 若 Mac ~/.config/echooooo/config.json 设置了 pairing_token 则填入一致字符串
 ```
 
 ### Step 2：编译并烧录固件
@@ -123,4 +123,4 @@ pio device monitor -b 115200
    - `WS /ws/ingest/stream`（及兼容别名 `WS /ws/ingest/esp32`）：发送 `{"type": "start", "device_type": "omi", "codec": "opus", "sample_rate": 16000, "channels": 1}` 后持续推送二进制帧。
 3. **设备注册**：BLE 中继可在设备连接时代表硬件调用 `POST /api/devices/register`（`vendor="omi"`，`transport="ble"`）以在 Echooooo Mac 端展示电量与在线状态。
 
-更多流式协议细节请参见 [`ESP32_PROTOCOL.md`](ESP32_PROTOCOL.md) 与 [`API_CONTRACT.md`](API_CONTRACT.md)。
+更多流式协议与无 PSRAM 硬件适配细节请参见 [`FOLOTOY_AI_PASSPORT.md`](FOLOTOY_AI_PASSPORT.md)、[`ESP32_PROTOCOL.md`](ESP32_PROTOCOL.md) 与 [`API_CONTRACT.md`](API_CONTRACT.md)。
