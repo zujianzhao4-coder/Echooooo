@@ -1,0 +1,222 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene-and-privacy:
+    name: Hygiene, Privacy & Config Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML for workflow validation
+        run: python -m pip install --no-cache-dir pyyaml
+
+      - name: Check zero closed-source binaries & secret configs tracked
+        run: |
+          python - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden_patterns = [
+              (re.compile(r"\.(xcframework|framework|aar|dmg|ipa|p12|mobileprovision|cer)(/|$)", re.IGNORECASE), "closed-source binary or signing artifact"),
+              (re.compile(r"(^|/)PartnerConfig\.xcconfig$"), "Plaud Partner credentials config"),
+              (re.compile(r"^firmware/.*/config\.h$"), "local firmware Wi-Fi/token config.h"),
+              (re.compile(r"^firmware/.*/sdkconfig(\.old)?$"), "local ESP-IDF sdkconfig"),
+              (re.compile(r"(^|/)\.env(\.[^/]+)?$"), "local .env secrets file"),
+          ]
+
+          violations = []
+          for path in tracked:
+              if path.endswith(".example"):
+                  continue
+              for regex, reason in forbidden_patterns:
+                  if regex.search(path):
+                      violations.append(f"{path}: {reason}")
+
+          if violations:
+              print("Forbidden tracked files detected:", file=sys.stderr)
+              for item in violations:
+                  print(f"  - {item}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Binary & config hygiene OK ({len(tracked)} tracked files checked).")
+          PY
+
+      - name: Scan for leaked local paths, emails, or API keys
+        run: |
+          python - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+
+          local_path_re = re.compile(r"(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)")
+          secret_re = re.compile(
+              r"(-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----|"
+              r"\bghp_[A-Za-z0-9]{20,}\b|\bgho_[A-Za-z0-9]{20,}\b|"
+              r"\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAIza[0-9A-Za-z_-]{35}\b|"
+              r"\bAKIA[0-9A-Z]{16}\b|\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b)"
+          )
+          email_re = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+          allowed_email_suffixes = (".png", ".jpg", ".jpeg", ".webp", ".svg")
+          allowed_test_pairs = {
+              ("alice", "gmail." + "com"),
+              ("bob", "gmail." + "com"),
+              ("test", "gmail." + "com"),
+              ("googledrive-alice", "gmail." + "com"),
+              ("googledrive-bob", "gmail." + "com"),
+              ("googledrive-test", "gmail." + "com"),
+              ("q", "e.od"),
+              ("t", "e.ho"),
+          }
+
+          findings = []
+          for rel in tracked:
+              p = pathlib.Path(rel)
+              if not p.is_file():
+                  continue
+              raw = p.read_bytes()
+              if b"\x00" in raw:
+                  continue
+              text = raw.decode("utf-8", errors="replace")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  if local_path_re.search(line):
+                      findings.append(f"{rel}:{lineno}: local user path leaked")
+                  if secret_re.search(line):
+                      findings.append(f"{rel}:{lineno}: potential API key or private key leaked")
+                  for match in email_re.finditer(line):
+                      addr = match.group(0)
+                      lower = addr.lower()
+                      if lower.endswith(allowed_email_suffixes):
+                          continue
+                      if lower.endswith("@example.com") or lower.endswith("@example.org"):
+                          continue
+                      local_part, domain_part = lower.split("@", 1)
+                      if rel.startswith("tests/") and (local_part, domain_part) in allowed_test_pairs:
+                          continue
+                      findings.append(f"{rel}:{lineno}: email address detected ({addr})")
+
+          if findings:
+              print("Privacy / secret scan failed:", file=sys.stderr)
+              for f in findings:
+                  print(f"  - {f}", file=sys.stderr)
+              sys.exit(1)
+          print("Privacy & secret scan passed with 0 leaks.")
+          PY
+
+      - name: Validate workflows, config.example.json & Python syntax
+        run: |
+          python - <<'PY'
+          import json
+          import pathlib
+          import yaml
+
+          for wf in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              yaml.safe_load(wf.read_text(encoding="utf-8"))
+              print(f"YAML OK: {wf}")
+
+          cfg = json.loads(pathlib.Path("config.example.json").read_text(encoding="utf-8"))
+          for secret_key in ("llm_api_key", "asr_cloud_api_key", "plaud_api_key", "pairing_token"):
+              assert cfg.get(secret_key, "") == "", f"{secret_key} must be empty in config.example.json"
+          print("config.example.json OK")
+          PY
+          python -m compileall -q backend adapters scripts tests
+
+  python-tests:
+    name: Python Backend Portable Tests (Ubuntu)
+    runs-on: ubuntu-latest
+    needs: hygiene-and-privacy
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir \
+            fastapi uvicorn httpx numpy sherpa-onnx onnxruntime \
+            pydantic python-multipart websockets yt-dlp pytest
+
+      - name: Import sanity check
+        run: |
+          python -c "import backend.server, backend.transcriber, backend.models_manager, adapters.plaud.plaud_bridge, adapters.watch_folder.watcher, scripts.simulate_hardware; print('Imports OK')"
+
+      - name: Run portable backend E2E tests
+        env:
+          ECHOBEAN_MODELS_DIR: ${{ runner.temp }}/empty-models
+        run: |
+          mkdir -p "$ECHOBEAN_MODELS_DIR"
+          pytest -v tests/test_backend_e2e.py -k "test_detect_cloud_dirs_resolves_writable_gdrive_subfolder or test_llm_test_endpoint_and_fallback_diagnostics or test_gdrive_status_and_dual_mode_sync or test_detect_lan_ip_skips_clash_fake_ip or test_share_payload_parser_and_4level_clip_fallbacks or test_device_registry_heartbeat_and_online_status or test_plaud_token_exchange_and_secret_masking or test_models_status_and_download_progress_and_bundled_binary or test_stage13_config_obsidian_toggle_and_asr_language_persistence or test_stage13_summary_quality_noise_and_orphan_cleanup"
+
+  macos-tests:
+    name: macOS SwiftPM & Backend Tests (arm64)
+    runs-on: macos-15
+    needs: hygiene-and-privacy
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure ffmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            brew install ffmpeg
+          fi
+          ffmpeg -version | head -n 2
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir \
+            fastapi uvicorn httpx numpy sherpa-onnx onnxruntime \
+            pydantic python-multipart websockets yt-dlp pytest
+
+      - name: Run iOS Core SwiftPM unit tests
+        run: swift test --package-path ios/EchoBeanCore
+
+      - name: Build macOS Echooooo SwiftPM target (release)
+        run: swift build --package-path mac-app/EchoBeanMac -c release
+
+      - name: Run portable backend E2E tests on macOS
+        env:
+          ECHOBEAN_MODELS_DIR: ${{ runner.temp }}/empty-models
+        run: |
+          mkdir -p "$ECHOBEAN_MODELS_DIR"
+          pytest -v tests/test_backend_e2e.py -k "test_detect_cloud_dirs_resolves_writable_gdrive_subfolder or test_llm_test_endpoint_and_fallback_diagnostics or test_gdrive_status_and_dual_mode_sync or test_detect_lan_ip_skips_clash_fake_ip or test_share_payload_parser_and_4level_clip_fallbacks or test_device_registry_heartbeat_and_online_status or test_plaud_token_exchange_and_secret_masking or test_models_status_and_download_progress_and_bundled_binary or test_stage13_config_obsidian_toggle_and_asr_language_persistence or test_stage13_summary_quality_noise_and_orphan_cleanup"

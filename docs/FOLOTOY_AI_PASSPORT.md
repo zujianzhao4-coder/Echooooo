@@ -47,7 +47,7 @@ Echooooo 已为开源透明铭牌硬件 [**FoloToy AI Passport**](https://github
 
 | 触发源 | 设备动作 / WebSocket 帧 | 服务端行为与响应 | 屏幕状态回调文本 |
 |---|---|---|---|
-| **电源键开机** | `POST /api/devices/register` (`vendor="esp32"`, `metadata={"board":"folotoy-ai-passport","codec":"es8311","psram_kb":0}`) | 在 Mac 端「硬件与第三方」卡片展示设备、电量与在线状态 | `已完成 0 段` |
+| **电源键开机** | `POST /api/devices/register` (`vendor="esp32"`, `metadata={"board":"folotoy-ai-passport","codec":"es8311","psram_kb":0}`) | 在 Mac 端「设备」卡片展示设备、电量与在线状态 | `已完成 0 段` |
 | **每 30s 定时** | 读取 CW2017 (`0x63`) SOC% → `POST /api/devices/{device_id}/heartbeat` | 更新 Mac 端电池百分比与心跳在线状态 | 刷新右上角电量显示 |
 | **OK 键（开始）** | 连接 `WS /ws/ingest/stream` 并发送 `start`（`codec="adpcm"`, `chunk_sec=15`, `sync=true`），随后持续推送 `960 B` 二进制帧 | 服务端按 `chunk_sec` 自动切片并转写 | `录音中` |
 | **UP 键（高光）** | 发送控制帧 `{"type": "highlight", "note": "passport_up_key"}` | 当前分片标记 `is_highlight=true`，返回 `{"ok": true, "event": "highlight_recorded"}` | 屏幕闪烁高光图标 |
@@ -70,9 +70,9 @@ idf.py menuconfig
 
 在 `Echooooo Configuration` 菜单中填写：
 - `Wi-Fi SSID` / `Wi-Fi Password`（2.4GHz 与 Mac 同局域网）
-- `Echooooo Server LAN IP`（Mac 端「连接与配对 / 硬件与第三方」面板展示的局域网 IP）
+- `Echooooo Server LAN IP`（Mac 端「设备 → 开发者接入」或「设置」面板展示的局域网 IP）
 - `Echooooo Server Port`（默认 `8765`）
-- `Optional Device Pairing Token`（若 Mac 端设置了配对口令，填入一致字符串）
+- `Optional Device Pairing Token`（若 Mac 端 `~/.config/echooooo/config.json` 或设置页配置了配对口令，填入一致字符串）
 
 编译、烧录并查看串口日志：
 
