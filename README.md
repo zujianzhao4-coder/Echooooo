@@ -1,8 +1,16 @@
-# 录音豆（EchoBean）
+# Echooooo
 
 > **ESP32 + Plaud + Any Audio Hardware → Local ¥0 SenseVoice ASR + DeepSeek Daily Digest → Obsidian / Google Drive / NotebookLM**
 
-一个面向开源硬件与本地 AI 工作流的个人声音与视频知识库套件：**硬件自由接入、本地零成本高精度转写、结构化日报提炼、自动落盘多端知识库**。
+**Echooooo** 是一个面向开源硬件与本地 AI 工作流的个人声音与视频知识库套件（本地代码仓库目录保留为 `echo-bean`）：**硬件自由接入、本地零成本高精度转写、结构化日报提炼、自动落盘多端知识库**。
+
+---
+
+## 产品设计原则（Product Philosophy）
+
+1. **主链路零卡点优先**：先把 Echooooo 核心路径（录音/采集 → 本地高精度转写 → 总结 → 知识同步）真实跑通、不卡死、不依赖复杂环境；
+2. **以产品经理视角做人体工学极简交互**：高频主动作触手可及，低频配置按需渐进展示，减少冗余选择与重复按钮；
+3. **面向终端用户零工程术语**：所有面向用户的主界面只用自然人话，把 `PCM/ADPCM/WebSocket/VAD/SDK/rclone` 等底层技术细节严格收纳到「开发者与高级设置」折叠层，让每个普通用户和客户都能 10 秒上手、好用爱用。
 
 ---
 
@@ -64,26 +72,28 @@ flowchart LR
 
 ## 3 步快速开始
 
-### Step 1：获取并启动 Mac 端服务（支持 `.dmg` 一键安装）
+### Step 1：获取并启动 Echooooo Mac 端服务（支持 `.dmg` 一键安装）
 
 - **方式 A：一键下载 `.dmg` 安装（陌生 Mac 双击即用，含 Gatekeeper 首次打开指引）**
-  1. 下载发行版 `录音豆.dmg` 并双击挂载，将 `录音豆.app` 拖入「应用程序（Applications）」。安装包内已自带精简 Python 运行时与离线转写引擎依赖，无需手动装环境；首次启动可在应用内通过模型管理向导一键下载 SenseVoice 语音模型（对应 `GET /api/models/status` / `POST /api/models/download`）。
+  1. 下载发行版 `Echooooo-macOS-arm64.dmg` 并双击挂载，将 `Echooooo.app` 拖入「应用程序」目录（如 `~/Applications/Echooooo.app` 或 `/Applications/Echooooo.app`）。安装包内已自带精简 Python 运行时与离线转写引擎依赖，无需手动装环境；首次启动可在应用内通过模型管理向导一键下载 SenseVoice 语音模型（对应 `GET /api/models/status` / `POST /api/models/download`）。
   2. **Gatekeeper 首次打开指引**（开源版采用 ad-hoc 签名，未购买 Apple 付费公证证书）：
-     - 若双击提示「无法验证开发者」或「无法打开」：右键（或按住 `Control` 点击）`录音豆.app` → 选择 **打开**；或进入 **系统设置 → 隐私与安全性** 底部点击 **仍要打开**。
+     - 若双击提示「无法验证开发者」或「无法打开」：右键（或按住 `Control` 点击）`Echooooo.app` → 选择 **打开**；或进入 **系统设置 → 隐私与安全性** 底部点击 **仍要打开**。
      - 也可直接在终端执行一行命令解除隔离属性后双击运行：
        ```bash
-       xattr -dr com.apple.quarantine /Applications/录音豆.app
+       xattr -dr com.apple.quarantine ~/Applications/Echooooo.app
        ```
 
 ```bash
 # 方式 B：直接运行本地 FastAPI 后端（默认监听 8765 并开启 Bonjour 发现）
 ~/miniforge3/bin/python -m backend
 
-# 方式 C：从源码编译并启动原生 macOS 双栏工作台（自动托管后端）
-bash mac-app/build_app.sh && open dist/录音豆.app
+# 方式 C：从源码编译并启动 Echooooo 原生 macOS 工作台（自动托管后端）
+bash mac-app/build_app.sh && open dist/Echooooo.app
 ```
 
-可选配置：复制 [`config.example.json`](config.example.json) 到 `~/.config/echobean/config.json`，按需调整 Obsidian Vault、NotebookLM 导出目录、Google Drive、Watch Folder、Plaud Partner 凭据或云端 ASR/DeepSeek 密钥。
+可选配置与向后兼容说明：
+- 本地仓库目录保留为 `echo-bean`；运行数据目录 `~/.local/share/echobean/`、配置文件 `~/.config/echobean/config.json`、离线模型缓存 `~/.cache/echobean/models/`、健康检查 `"service": "echobean-backend"` 以及 `echobean://` URL Scheme 均 100% 向后兼容，已有录音记录与 228MB SenseVoice 缓存零迁移成本。
+- 复制 [`config.example.json`](config.example.json) 到 `~/.config/echobean/config.json`，即可按需调整 Obsidian Vault、NotebookLM 导出目录、Google Drive、Watch Folder、Plaud Partner 凭据或云端 ASR/DeepSeek 密钥。
 
 ### Step 2：接入任意硬件或音频目录
 
@@ -123,13 +133,13 @@ swift test --package-path ios/EchoBeanCore
 ## 目录结构
 
 ```text
-echo-bean/
+echo-bean/                      # 本地代码仓库目录保留为 echo-bean（产品品牌：Echooooo）
 ├── firmware/
 │   ├── esp32/                  # PlatformIO + Arduino IDE 参考固件 (ESP32-S3 / XIAO PDM / ESP32)
 │   └── folotoy-ai-passport/    # ESP-IDF 组件与示例工程 (ESP32-C3 0-PSRAM + ES8311 + CW2017 + ST7789P3)
 ├── adapters/                   # 外部硬件适配层 (Plaud SDK 开源协议抽象 & WatchFolderService)
 ├── backend/                    # FastAPI + Bonjour + 可插拔 ASR + 设备注册 + 多端导出
-├── mac-app/                    # 原生 SwiftUI + AppKit Mac 伴侣工作台
+├── mac-app/                    # Echooooo 原生 SwiftUI + AppKit Mac 工作台
 ├── ios/                        # [Optional Companion App] iPhone 原生 SwiftUI 工程 (0 付费 Capability)
 ├── scripts/                    # simulate_hardware.py 硬件端到端模拟器
 ├── shortcuts/                  # iOS 快捷指令分享菜单入库指南
