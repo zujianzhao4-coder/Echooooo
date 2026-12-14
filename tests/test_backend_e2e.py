@@ -1524,3 +1524,545 @@ def test_force_transcribe_soft_speech_and_session_metadata(isolated_env: dict[st
         assert t_force["session_label"] == "手动分段测试"
         assert t_force["device_type"] == "ios"
 
+
+def _encode_raw_ima_adpcm(pcm_samples: Any) -> bytes:
+    """Encode signed 16-bit mono PCM samples into raw headerless IMA ADPCM (low nibble first)."""
+    from backend import transcriber
+
+    step_table = transcriber._IMA_STEP_TABLE
+    index_table = transcriber._IMA_INDEX_TABLE
+    predictor = 0
+    step_index = 0
+    out = bytearray()
+    low_nibble: int | None = None
+
+    for raw_sample in pcm_samples:
+        sample = int(raw_sample)
+        step = step_table[step_index]
+        diff = sample - predictor
+        nibble = 0
+        if diff < 0:
+            nibble = 8
+            diff = -diff
+        mask = 4
+        temp_step = step
+        for bit in (4, 2, 1):
+            if diff >= temp_step:
+                nibble |= bit
+                diff -= temp_step
+            temp_step >>= 1
+
+        delta = step >> 3
+        if nibble & 4:
+            delta += step
+        if nibble & 2:
+            delta += step >> 1
+        if nibble & 1:
+            delta += step >> 2
+        predictor = predictor - delta if (nibble & 8) else predictor + delta
+        predictor = max(-32768, min(32767, predictor))
+        step_index = max(0, min(88, step_index + index_table[nibble]))
+
+        if low_nibble is None:
+            low_nibble = nibble
+        else:
+            out.append((low_nibble & 0x0F) | ((nibble & 0x0F) << 4))
+            low_nibble = None
+
+    if low_nibble is not None:
+        out.append(low_nibble & 0x0F)
+    return bytes(out)
+
+
+def test_device_registry_heartbeat_and_online_status(isolated_env: dict[str, Path]) -> None:
+    """Verify POST /api/devices/register, heartbeat auto-upsert, and dynamic online calculation."""
+    from datetime import datetime, timedelta
+    from backend import storage
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        client.post("/api/config", json={"pairing_token": "dev-bus-token"})
+        headers = {"X-EchoBean-Token": "dev-bus-token"}
+
+        assert client.get("/api/devices").status_code == 401
+
+        # 1. Explicit registration
+        reg = client.post(
+            "/api/devices/register",
+            headers=headers,
+            json={
+                "device_id": "plaud-note-01",
+                "vendor": "plaud",
+                "device_name": "Plaud Note Pro",
+                "firmware_version": "v2.3.1",
+                "battery_pct": 88,
+                "storage_free_mb": 4096.5,
+                "transport": "wifi",
+                "ip_address": "192.168.1.42",
+                "metadata": {"serial": "PN-001"},
+            },
+        )
+        assert reg.status_code == 200, reg.text
+        dev = reg.json()["device"]
+        assert dev["device_id"] == "plaud-note-01"
+        assert dev["vendor"] == "plaud"
+        assert dev["battery_pct"] == 88
+        assert dev["online"] is True
+
+        # 2. Heartbeat auto-upserts an unseen device with sensible defaults
+        hb_new = client.post(
+            "/api/devices/omi-collar-99/heartbeat",
+            headers=headers,
+            json={"battery_pct": 72, "transport": "ble_relay"},
+        )
+        assert hb_new.status_code == 200, hb_new.text
+        omi_dev = hb_new.json()["device"]
+        assert omi_dev["vendor"] == "omi"
+        assert omi_dev["transport"] == "ble_relay"
+        assert omi_dev["battery_pct"] == 72
+        assert omi_dev["online"] is True
+
+        # 3. Backdate plaud-note-01 last_seen_at by 10 minutes -> offline under 180s window
+        stale_ts = (datetime.now().astimezone() - timedelta(minutes=10)).isoformat(timespec="seconds")
+        storage.upsert_device("plaud-note-01", last_seen_at=stale_ts)
+
+        listed = client.get("/api/devices", headers=headers)
+        assert listed.status_code == 200
+        body = listed.json()
+        assert body["ok"] is True
+        assert body["online_count"] == 1
+        by_id = {d["device_id"]: d for d in body["devices"]}
+        assert by_id["plaud-note-01"]["online"] is False
+        assert by_id["omi-collar-99"]["online"] is True
+
+        # 4. Subsequent heartbeat brings plaud-note-01 back online and updates metrics
+        hb_back = client.post(
+            "/api/devices/plaud-note-01/heartbeat",
+            headers=headers,
+            json={"battery_pct": 95, "storage_free_mb": 3500.0},
+        )
+        assert hb_back.status_code == 200
+        assert hb_back.json()["device"]["online"] is True
+        assert hb_back.json()["device"]["battery_pct"] == 95
+        assert client.get("/api/devices", headers=headers).json()["online_count"] == 2
+
+
+def test_plaud_ingest_file_adpcm_codec_and_ws_stream(isolated_env: dict[str, Path]) -> None:
+    """Verify POST /api/ingest/file idempotency/safe_to_delete, ADPCM codec, plaud_bridge, and WS /ws/ingest/stream."""
+    import wave
+    import numpy as np
+    from adapters.plaud import plaud_bridge
+
+    m4a_path = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="这是一段 Plaud 通话录音文件，测试无线快传幂等落盘。",
+    )
+    speech_wav = isolated_env["tmp"] / "adpcm_src.wav"
+    ima_wav = isolated_env["tmp"] / "adpcm_ima.wav"
+    ffmpeg_bin = asr.find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+    assert ffmpeg_bin
+    assert (
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(m4a_path), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(speech_wav)],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(speech_wav), "-c:a", "adpcm_ima_wav", str(ima_wav)],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    with wave.open(str(speech_wav), "rb") as wf:
+        pcm_samples = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+    raw_adpcm_bytes = _encode_raw_ima_adpcm(pcm_samples)
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        test_date = "2026-12-14"
+
+        # 1. POST /api/ingest/file with hardware_file_id & capture_mode=call
+        with m4a_path.open("rb") as fh:
+            r1 = client.post(
+                "/api/ingest/file?sync=1",
+                data={
+                    "hardware_file_id": "rec-20261214-001",
+                    "device_id": "plaud-note-01",
+                    "vendor": "plaud",
+                    "device_name": "Plaud Note",
+                    "recorded_at": f"{test_date}T11:20:00+08:00",
+                    "capture_mode": "call",
+                    "is_highlight": "true",
+                    "highlight_note": "客户电话会议",
+                },
+                files={"file": ("call_001.m4a", fh, "audio/mp4")},
+            )
+        assert r1.status_code == 200, r1.text
+        d1 = r1.json()
+        assert d1["ok"] is True
+        assert d1["segment_id"] == d1["task_id"]
+        assert d1["hardware_file_id"] == "rec-20261214-001"
+        assert d1["duplicate"] is False
+        assert d1["status"] == "done"
+        assert d1["capture_mode"] == "call"
+        assert d1["safe_to_delete"] is True
+        assert any(k in d1["transcript"] for k in ("通话", "录音", "文件", "无线", "测试")), d1["transcript"]
+
+        # Idempotent retry with same hardware_file_id
+        with m4a_path.open("rb") as fh:
+            r_dup = client.post(
+                "/api/ingest/file?sync=1",
+                data={
+                    "hardware_file_id": "rec-20261214-001",
+                    "device_id": "plaud-note-01",
+                    "vendor": "plaud",
+                    "capture_mode": "call",
+                },
+                files={"file": ("call_001.m4a", fh, "audio/mp4")},
+            )
+        assert r_dup.status_code == 200
+        dd = r_dup.json()
+        assert dd["duplicate"] is True
+        assert dd["task_id"] == d1["task_id"]
+        assert dd["safe_to_delete"] is True
+
+        # 2. plaud_bridge upload + cleanup ack verification
+        bridge_dir = isolated_env["tmp"] / "plaud_pulled"
+        bridge_dir.mkdir()
+        shutil.copy2(m4a_path, bridge_dir / "meeting_02.m4a")
+        ack_path = isolated_env["tmp"] / "cleanup_ack.json"
+        entries = plaud_bridge.discover_directory_entries(bridge_dir, device_id="plaud-note-01", capture_mode="ambient")
+        bridge_res = plaud_bridge.sync_plaud_recordings(
+            entries,
+            server_url="http://testserver",
+            sync=True,
+            cleanup_out=ack_path,
+            client=client,
+        )
+        assert bridge_res["ok"] is True
+        assert bridge_res["uploaded_count"] == 1
+        assert bridge_res["cleanup_ack_records"][0]["safe_to_delete"] is True
+        assert ack_path.is_file()
+
+        # 3. ADPCM WAV ingestion via POST /api/ingest/audio
+        with ima_wav.open("rb") as fh:
+            r_adpcm_wav = client.post(
+                "/api/ingest/audio?sync=1",
+                data={
+                    "device_type": "omi",
+                    "device_id": "omi-ble-01",
+                    "codec": "adpcm",
+                    "battery_pct": "81",
+                    "firmware_version": "1.2.0",
+                    "transport": "ble_relay",
+                    "recorded_at": f"{test_date}T11:25:00+08:00",
+                },
+                files={"file": ("omi_wav.adpcm", fh, "application/octet-stream")},
+            )
+        assert r_adpcm_wav.status_code == 200, r_adpcm_wav.text
+        assert r_adpcm_wav.json()["ok"] is True
+        assert r_adpcm_wav.json()["codec"] == "adpcm"
+        assert any(k in r_adpcm_wav.json()["transcript"] for k in ("通话", "录音", "文件", "无线", "测试"))
+
+        # 4. Raw headerless IMA ADPCM streaming over WS /ws/ingest/stream
+        with client.websocket_connect("/ws/ingest/stream") as ws:
+            ws.send_json(
+                {
+                    "type": "start",
+                    "device_type": "omi",
+                    "device_id": "omi-ble-01",
+                    "session_id": "stream-adpcm-1",
+                    "codec": "adpcm",
+                    "sample_rate": 16000,
+                    "channels": 1,
+                    "chunk_sec": 30,
+                    "transport": "ble_relay",
+                    "sync": True,
+                }
+            )
+            ready = ws.receive_json()
+            assert ready["ok"] is True and ready["event"] == "ready"
+            ws.send_bytes(raw_adpcm_bytes)
+            ws.send_json({"type": "flush"})
+            committed = ws.receive_json()
+            assert committed["ok"] is True
+            assert committed["event"] == "chunk_committed"
+            assert committed["codec"] == "adpcm"
+            assert any(k in committed["transcript"] for k in ("通话", "录音", "文件", "无线", "测试")), committed["transcript"]
+            ws.send_json({"type": "stop"})
+
+        # Device registry should have recorded ingests automatically (2 unique chunks on plaud-note-01, 2 on omi-ble-01)
+        devices = {d["device_id"]: d for d in client.get("/api/devices").json()["devices"]}
+        assert devices["plaud-note-01"]["chunks_ingested"] == 2
+        assert devices["omi-ble-01"]["chunks_ingested"] == 2
+        assert devices["omi-ble-01"]["transport"] == "ble_relay"
+        assert devices["omi-ble-01"]["battery_pct"] == 81
+
+
+def test_webhook_ingest_text_and_audio_url(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify POST /api/ingest/webhook supports text notes, mocked audio_url ASR, and validation."""
+    m4a_path = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="自动化工作流推送了一段外部语音消息。",
+    )
+    m4a_bytes = m4a_path.read_bytes()
+
+    class _FakeAudioResp:
+        status_code = 200
+        headers = {"content-type": "audio/mp4", "content-length": str(len(m4a_bytes))}
+        content = m4a_bytes
+
+        def raise_for_status(self) -> None:
+            return None
+
+    monkeypatch.setattr(server.httpx, "get", lambda *_args, **_kwargs: _FakeAudioResp())
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        test_date = "2026-12-14"
+
+        # 1. Empty payload rejected with 400
+        bad = client.post("/api/ingest/webhook", json={})
+        assert bad.status_code == 400
+
+        # 2. Text webhook creates done task + Obsidian note
+        txt_r = client.post(
+            "/api/ingest/webhook",
+            json={
+                "text": "会议结论：下周二发布 Stage 11 硬件总线。",
+                "title": "Raycast 速记推送",
+                "source_app": "raycast",
+                "note": "来自快捷键",
+                "recorded_at": f"{test_date}T13:00:00+08:00",
+            },
+        )
+        assert txt_r.status_code == 200, txt_r.text
+        td = txt_r.json()
+        assert td["ok"] is True
+        assert td["status"] == "done"
+        assert td["title"] == "Raycast 速记推送"
+        assert "Stage 11" in td["transcript"]
+        daily_md = (isolated_env["obsidian"] / "Daily" / f"{test_date}.md").read_text(encoding="utf-8")
+        assert "Raycast 速记推送" in daily_md
+
+        # 3. Audio URL webhook downloads & transcribes
+        aud_r = client.post(
+            "/api/ingest/webhook",
+            json={
+                "audio_url": "https://cdn.example.com/voice/note_01.m4a?token=abc",
+                "source_app": "shortcuts",
+                "recorded_at": f"{test_date}T13:05:00+08:00",
+                "sync": True,
+            },
+        )
+        assert aud_r.status_code == 200, aud_r.text
+        ad = aud_r.json()
+        assert ad["ok"] is True
+        assert ad["kind"] == "audio"
+        assert ad["status"] == "done"
+        assert any(k in ad["transcript"] for k in ("工作流", "外部", "语音", "消息")), ad["transcript"]
+
+        # 4. Clip URL webhook routes through video_clip pipeline
+        monkeypatch.setattr(
+            video_clip,
+            "clip_url",
+            lambda raw, **_kw: {
+                "title": "Webhook 剪藏测试",
+                "author": "EchoTester",
+                "platform": "web",
+                "source_url": "https://example.com/clip",
+                "transcript": "网页剪藏正文内容。",
+                "duration_sec": 0.0,
+                "note": _kw.get("note", ""),
+                "track": "web-article",
+                "asr_engine": None,
+            },
+        )
+        url_r = client.post(
+            "/api/ingest/webhook",
+            json={
+                "url": "https://example.com/clip",
+                "source_app": "n8n",
+                "recorded_at": f"{test_date}T13:10:00+08:00",
+                "sync": True,
+            },
+        )
+        assert url_r.status_code == 200, url_r.text
+        ud = url_r.json()
+        assert ud["ok"] is True
+        assert ud["kind"] == "clip"
+        assert ud["status"] == "done"
+        assert ud["title"] == "Webhook 剪藏测试"
+
+
+def test_plaud_token_exchange_and_secret_masking(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Plaud config masking, unconfigured guide response, and mocked OAuth token exchange."""
+    captured: dict[str, Any] = {}
+
+    class _FakeTokenResp:
+        status_code = 200
+        content = b'{"access_token":"plaud-oauth-tok-xyz","expires_in":3600}'
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"access_token": "plaud-oauth-tok-xyz", "expires_in": 3600, "token_type": "Bearer"}
+
+    def fake_post(url: str, *, json: Any = None, headers: Any = None, timeout: float = 10.0) -> _FakeTokenResp:
+        captured["url"] = url
+        captured["json"] = json
+        captured["headers"] = headers
+        return _FakeTokenResp()
+
+    monkeypatch.delenv("PLAUD_CLIENT_ID", raising=False)
+    monkeypatch.delenv("PLAUD_API_KEY", raising=False)
+    monkeypatch.setattr(server.httpx, "post", fake_post)
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        # 1. Unconfigured returns actionable setup guide with HTTP 200
+        unconf = client.post("/api/integrations/plaud/token", json={})
+        assert unconf.status_code == 200
+        ub = unconf.json()
+        assert ub["ok"] is False
+        assert ub["configured"] is False
+        assert ub["setup_guide"] == "docs/PLAUD_ADAPTER.md"
+        assert "自动监听文件夹" in ub["hint"]
+
+        # 2. Save Plaud credentials via POST /api/config and check masking + '***' preservation
+        upd = client.post(
+            "/api/config",
+            json={
+                "plaud_client_id": "plaud-cid-123",
+                "plaud_api_key": "plaud-secret-999",
+                "plaud_api_base": "https://mock.plaud.test/api/",
+            },
+        )
+        assert upd.status_code == 200
+        assert upd.json()["plaud_api_key"] == "***"
+        assert upd.json()["plaud_api_base"] == "https://mock.plaud.test/api"
+
+        pres = client.post("/api/config", json={"plaud_api_key": "***"})
+        assert pres.status_code == 200
+        assert pres.json()["plaud_api_key"] == "***"
+        assert config.load_config().plaud_api_key == "plaud-secret-999"
+
+        # 3. Configured token exchange hits {api_base}/oauth/token cleanly
+        tok = client.post("/api/integrations/plaud/token", json={})
+        assert tok.status_code == 200
+        tb = tok.json()
+        assert tb["ok"] is True
+        assert tb["configured"] is True
+        assert tb["access_token"] == "plaud-oauth-tok-xyz"
+        assert tb["expires_in"] == 3600
+        assert captured["url"] == "https://mock.plaud.test/api/oauth/token"
+        assert captured["json"]["client_id"] == "plaud-cid-123"
+        assert captured["json"]["client_secret"] == "plaud-secret-999"
+
+
+def test_watch_folder_real_chinese_asr_and_sha256_dedup(isolated_env: dict[str, Path]) -> None:
+    """Verify WatchFolderService config, real Chinese speech ASR, stability check, and SHA-256 deduplication."""
+    watch_dir = isolated_env["tmp"] / "PlaudDrop"
+    watch_dir.mkdir(parents=True)
+
+    m4a_path = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="录音笔导出的会议音频已经自动进入监听目录。",
+    )
+    dropped_file = watch_dir / "plaud_export_01.m4a"
+    shutil.copy2(m4a_path, dropped_file)
+    # Zero-byte incomplete file must be skipped cleanly
+    (watch_dir / "empty_pending.wav").write_bytes(b"")
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        # 1. Configure watch folder via PUT /api/watch-folder/config (also checks clamping of poll_sec)
+        cfg_r = client.put(
+            "/api/watch-folder/config",
+            json={"enabled": True, "folders": [str(watch_dir)], "poll_sec": 1},
+        )
+        assert cfg_r.status_code == 200, cfg_r.text
+        cb = cfg_r.json()
+        assert cb["ok"] is True
+        assert cb["enabled"] is True
+        assert cb["running"] is True
+        assert cb["poll_sec"] == 2
+        assert cb["folders"] == [str(watch_dir)]
+
+        # 2. Trigger immediate scan with sync=True -> real SenseVoice transcript
+        scan1 = client.post("/api/watch-folder/scan", json={"sync": True})
+        assert scan1.status_code == 200, scan1.text
+        s1 = scan1.json()
+        assert s1["ok"] is True
+        assert s1["ingested_count"] == 1
+        assert s1["skipped_count"] == 1  # empty_pending.wav skipped
+        assert len(s1["ingested_tasks"]) == 1
+        task_info = s1["ingested_tasks"][0]
+        assert task_info["status"] == "done"
+        assert any(k in task_info["transcript"] for k in ("录音", "会议", "音频", "监听", "导出")), task_info["transcript"]
+
+        # 3. Rescan (and even copy identical bytes under a new filename) -> SHA-256 deduplicates cleanly
+        shutil.copy2(dropped_file, watch_dir / "plaud_export_01_copy.m4a")
+        scan2 = client.post("/api/watch-folder/scan", json={"sync": True})
+        assert scan2.status_code == 200
+        s2 = scan2.json()
+        assert s2["ingested_count"] == 0
+        assert s2["skipped_count"] >= 2
+
+        # 4. Status reflects processed_count=1 and recent_files
+        st = client.get("/api/watch-folder/status")
+        assert st.status_code == 200
+        sb = st.json()
+        assert sb["ok"] is True
+        assert sb["processed_count"] == 1
+        assert len(sb["recent_files"]) == 1
+        assert sb["recent_files"][0]["file_name"] == "plaud_export_01.m4a"
+
+        # 5. Polling stability check skips freshly-written file on poll 1, ingests once stable on poll 2
+        from adapters.watch_folder.watcher import WatchFolderService
+
+        stable_dir = isolated_env["tmp"] / "StableCheck"
+        stable_dir.mkdir()
+        wav_file = stable_dir / "fresh_clip.wav"
+        ffmpeg_bin = asr.find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+        assert ffmpeg_bin
+        assert (
+            subprocess.run(
+                [ffmpeg_bin, "-y", "-i", str(m4a_path), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_file)],
+                capture_output=True,
+                check=False,
+            ).returncode
+            == 0
+        )
+        seen_hashes: set[str] = set()
+        ingested_calls: list[str] = []
+        poll_svc = WatchFolderService(
+            folders=[str(stable_dir)],
+            poll_sec=5,
+            enabled=True,
+            min_file_age_sec=60.0,
+            is_seen_callback=lambda sha, _cid: sha in seen_hashes,
+            mark_seen_callback=lambda **kw: seen_hashes.add(kw["file_sha256"]),
+            ingest_callback=lambda **kw: (ingested_calls.append(kw["filename"]), {"task_id": "t_1", "status": "done", "duplicate": False})[1],
+        )
+        p1 = poll_svc.scan_now(sync=False, skip_stability_check=False)
+        assert p1["ingested_count"] == 0
+        assert ingested_calls == []
+        p2 = poll_svc.scan_now(sync=False, skip_stability_check=False)
+        assert p2["ingested_count"] == 1
+        assert ingested_calls == ["fresh_clip.wav"]
+
+
