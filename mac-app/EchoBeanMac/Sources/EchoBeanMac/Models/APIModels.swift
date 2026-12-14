@@ -21,6 +21,12 @@ struct HealthResponse: Codable, Equatable {
     let notebooklmDir: String
     let cloudDirsDetected: [String]
     let syncDirs: [String]
+    let watchFolderEnabled: Bool
+    let watchFolders: [String]
+    let watchFolderPollSec: Int
+    let plaudClientId: String
+    let plaudApiKey: String
+    let plaudApiBase: String
 
     enum CodingKeys: String, CodingKey {
         case ok, service, version, port, hostname
@@ -37,6 +43,12 @@ struct HealthResponse: Codable, Equatable {
         case notebooklmDir = "notebooklm_dir"
         case cloudDirsDetected = "cloud_dirs_detected"
         case syncDirs = "sync_dirs"
+        case watchFolderEnabled = "watch_folder_enabled"
+        case watchFolders = "watch_folders"
+        case watchFolderPollSec = "watch_folder_poll_sec"
+        case plaudClientId = "plaud_client_id"
+        case plaudApiKey = "plaud_api_key"
+        case plaudApiBase = "plaud_api_base"
     }
 
     init(from decoder: Decoder) throws {
@@ -59,6 +71,12 @@ struct HealthResponse: Codable, Equatable {
         notebooklmDir = try c.decodeIfPresent(String.self, forKey: .notebooklmDir) ?? ""
         cloudDirsDetected = try c.decodeIfPresent([String].self, forKey: .cloudDirsDetected) ?? []
         syncDirs = try c.decodeIfPresent([String].self, forKey: .syncDirs) ?? []
+        watchFolderEnabled = try c.decodeIfPresent(Bool.self, forKey: .watchFolderEnabled) ?? false
+        watchFolders = try c.decodeIfPresent([String].self, forKey: .watchFolders) ?? []
+        watchFolderPollSec = try c.decodeIfPresent(Int.self, forKey: .watchFolderPollSec) ?? 10
+        plaudClientId = try c.decodeIfPresent(String.self, forKey: .plaudClientId) ?? ""
+        plaudApiKey = try c.decodeIfPresent(String.self, forKey: .plaudApiKey) ?? ""
+        plaudApiBase = try c.decodeIfPresent(String.self, forKey: .plaudApiBase) ?? ""
     }
 }
 
@@ -185,7 +203,7 @@ struct TaskItem: Codable, Identifiable, Equatable {
             return kind == "audio" ? "语音" : "网页"
         }
         if urlStr.contains("youtube.com") || urlStr.contains("youtu.be") { return "YouTube" }
-        if urlStr.contains("bilibili.com") || urlStr.contains("b23.tv") { return "Bilibili" }
+        if urlStr.contains("bilibili.com") || urlStr.contains("b23.tv") { return "B站" }
         if urlStr.contains("xiaohongshu.com") || urlStr.contains("xhslink.com") { return "小红书" }
         if urlStr.contains("douyin.com") || urlStr.contains("iesdouyin.com") { return "抖音" }
         if urlStr.contains("x.com") || urlStr.contains("twitter.com") { return "X" }
@@ -220,20 +238,19 @@ struct TaskItem: Codable, Identifiable, Equatable {
         return raw
     }
 
+    var sourceBadge: TaskSourceBadge? {
+        if let rawDevice = deviceType?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDevice.isEmpty {
+            return TaskSourceBadge.from(rawSource: rawDevice)
+        }
+        if let rawPlatform = platform?.trimmingCharacters(in: .whitespacesAndNewlines),
+           rawPlatform.lowercased() == "webhook" {
+            return TaskSourceBadge.from(rawSource: rawPlatform)
+        }
+        return nil
+    }
+
     var displayDeviceType: String? {
-        guard let raw = deviceType?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return nil
-        }
-        switch raw.lowercased() {
-        case "ios", "iphone":
-            return "iPhone"
-        case "esp32":
-            return "随身硬件"
-        case "mac", "mac_app", "macos":
-            return "Mac"
-        default:
-            return raw
-        }
+        sourceBadge?.label
     }
 
     var cleanedError: String? {
@@ -475,11 +492,53 @@ enum ASREngineCatalog {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lower {
         case "youtube": return "YouTube"
-        case "bilibili": return "Bilibili"
+        case "bilibili", "b站": return "B站"
         case "xiaohongshu", "xhs": return "小红书"
         case "douyin": return "抖音"
         case "x", "twitter": return "X"
+        case "webhook": return "Webhook"
         default: return raw
+        }
+    }
+}
+
+enum SourceBadgeTone: Equatable {
+    case indigo
+    case teal
+    case blue
+    case orange
+    case purple
+    case pink
+    case red
+    case gray
+}
+
+struct TaskSourceBadge: Equatable {
+    let label: String
+    let icon: String
+    let tone: SourceBadgeTone
+
+    static func from(rawSource: String) -> TaskSourceBadge {
+        let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "esp32":
+            return TaskSourceBadge(label: "ESP32", icon: "cpu", tone: .indigo)
+        case "omi":
+            return TaskSourceBadge(label: "Omi", icon: "dot.radiowaves.left.and.right", tone: .teal)
+        case "plaud":
+            return TaskSourceBadge(label: "Plaud", icon: "creditcard.fill", tone: .blue)
+        case "watch_folder":
+            return TaskSourceBadge(label: "监听文件夹", icon: "folder.badge.gearshape", tone: .orange)
+        case "mac_drop":
+            return TaskSourceBadge(label: "本地拖入", icon: "tray.and.arrow.down.fill", tone: .teal)
+        case "webhook":
+            return TaskSourceBadge(label: "Webhook", icon: "bolt.horizontal.fill", tone: .purple)
+        case "ios", "iphone":
+            return TaskSourceBadge(label: "iPhone", icon: "iphone", tone: .blue)
+        case "mac", "mac_app", "macos":
+            return TaskSourceBadge(label: "Mac", icon: "laptopcomputer", tone: .gray)
+        default:
+            return TaskSourceBadge(label: trimmed, icon: "externaldrive", tone: .gray)
         }
     }
 }
@@ -1058,6 +1117,12 @@ struct BackendConfig: Codable, Equatable {
     var llmModel: String
     var llmAPIKey: String?
     var pairingToken: String
+    var watchFolderEnabled: Bool?
+    var watchFolders: [String]?
+    var watchFolderPollSec: Int?
+    var plaudClientId: String?
+    var plaudApiKey: String?
+    var plaudApiBase: String?
 
     enum CodingKeys: String, CodingKey {
         case obsidianVaultDir = "obsidian_vault_dir"
@@ -1080,6 +1145,12 @@ struct BackendConfig: Codable, Equatable {
         case llmModel = "llm_model"
         case llmAPIKey = "llm_api_key"
         case pairingToken = "pairing_token"
+        case watchFolderEnabled = "watch_folder_enabled"
+        case watchFolders = "watch_folders"
+        case watchFolderPollSec = "watch_folder_poll_sec"
+        case plaudClientId = "plaud_client_id"
+        case plaudApiKey = "plaud_api_key"
+        case plaudApiBase = "plaud_api_base"
     }
 
     static let `default` = BackendConfig(
@@ -1102,7 +1173,13 @@ struct BackendConfig: Codable, Equatable {
         llmBaseURL: "",
         llmModel: "",
         llmAPIKey: nil,
-        pairingToken: ""
+        pairingToken: "",
+        watchFolderEnabled: false,
+        watchFolders: [],
+        watchFolderPollSec: 10,
+        plaudClientId: "",
+        plaudApiKey: nil,
+        plaudApiBase: ""
     )
 
     init(
@@ -1125,7 +1202,13 @@ struct BackendConfig: Codable, Equatable {
         llmBaseURL: String,
         llmModel: String,
         llmAPIKey: String?,
-        pairingToken: String
+        pairingToken: String,
+        watchFolderEnabled: Bool? = false,
+        watchFolders: [String]? = [],
+        watchFolderPollSec: Int? = 10,
+        plaudClientId: String? = "",
+        plaudApiKey: String? = nil,
+        plaudApiBase: String? = ""
     ) {
         self.obsidianVaultDir = obsidianVaultDir
         self.syncDirs = syncDirs
@@ -1147,6 +1230,12 @@ struct BackendConfig: Codable, Equatable {
         self.llmModel = llmModel
         self.llmAPIKey = llmAPIKey
         self.pairingToken = pairingToken
+        self.watchFolderEnabled = watchFolderEnabled
+        self.watchFolders = watchFolders
+        self.watchFolderPollSec = watchFolderPollSec
+        self.plaudClientId = plaudClientId
+        self.plaudApiKey = plaudApiKey
+        self.plaudApiBase = plaudApiBase
     }
 
     init(from decoder: Decoder) throws {
@@ -1171,5 +1260,337 @@ struct BackendConfig: Codable, Equatable {
         llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? ""
         llmAPIKey = try c.decodeIfPresent(String.self, forKey: .llmAPIKey)
         pairingToken = try c.decodeIfPresent(String.self, forKey: .pairingToken) ?? ""
+        watchFolderEnabled = try c.decodeIfPresent(Bool.self, forKey: .watchFolderEnabled)
+        watchFolders = try c.decodeIfPresent([String].self, forKey: .watchFolders)
+        watchFolderPollSec = try c.decodeIfPresent(Int.self, forKey: .watchFolderPollSec)
+        plaudClientId = try c.decodeIfPresent(String.self, forKey: .plaudClientId)
+        plaudApiKey = try c.decodeIfPresent(String.self, forKey: .plaudApiKey)
+        plaudApiBase = try c.decodeIfPresent(String.self, forKey: .plaudApiBase)
+    }
+}
+
+// MARK: - Stage 11 Hardware Bus, Watch Folder, Plaud & Audio File Ingest
+
+struct DevicesListResponse: Codable, Equatable {
+    let ok: Bool
+    let onlineCount: Int
+    let devices: [HardwareDeviceItem]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, devices
+        case onlineCount = "online_count"
+    }
+
+    init(ok: Bool = true, onlineCount: Int = 0, devices: [HardwareDeviceItem] = []) {
+        self.ok = ok
+        self.onlineCount = onlineCount
+        self.devices = devices
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        devices = try c.decodeIfPresent([HardwareDeviceItem].self, forKey: .devices) ?? []
+        onlineCount = try c.decodeIfPresent(Int.self, forKey: .onlineCount) ?? devices.filter(\.online).count
+    }
+}
+
+struct HardwareDeviceItem: Codable, Identifiable, Equatable {
+    var id: String { deviceId }
+    let deviceId: String
+    let vendor: String
+    let deviceName: String
+    let firmwareVersion: String
+    let batteryPct: Int?
+    let storageFreeMb: Double?
+    let transport: String
+    let ipAddress: String
+    let chunksIngested: Int
+    let lastSeenAt: String
+    let lastSyncAt: String?
+    let online: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case vendor, transport, online
+        case deviceId = "device_id"
+        case deviceName = "device_name"
+        case firmwareVersion = "firmware_version"
+        case batteryPct = "battery_pct"
+        case storageFreeMb = "storage_free_mb"
+        case ipAddress = "ip_address"
+        case chunksIngested = "chunks_ingested"
+        case lastSeenAt = "last_seen_at"
+        case lastSyncAt = "last_sync_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? UUID().uuidString
+        deviceId = decodedId
+        vendor = try c.decodeIfPresent(String.self, forKey: .vendor) ?? "generic"
+        let rawName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+        deviceName = rawName.isEmpty ? decodedId : rawName
+        firmwareVersion = try c.decodeIfPresent(String.self, forKey: .firmwareVersion) ?? ""
+        if let intBat = try? c.decodeIfPresent(Int.self, forKey: .batteryPct) {
+            batteryPct = intBat
+        } else if let dblBat = try? c.decodeIfPresent(Double.self, forKey: .batteryPct) {
+            batteryPct = Int(dblBat.rounded())
+        } else {
+            batteryPct = nil
+        }
+        storageFreeMb = try c.decodeIfPresent(Double.self, forKey: .storageFreeMb)
+        transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? ""
+        ipAddress = try c.decodeIfPresent(String.self, forKey: .ipAddress) ?? ""
+        chunksIngested = try c.decodeIfPresent(Int.self, forKey: .chunksIngested) ?? 0
+        lastSeenAt = try c.decodeIfPresent(String.self, forKey: .lastSeenAt) ?? ""
+        lastSyncAt = try c.decodeIfPresent(String.self, forKey: .lastSyncAt)
+        online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
+    }
+
+    var vendorDisplayName: String {
+        switch vendor.lowercased() {
+        case "esp32": return "ESP32 开源硬件"
+        case "omi": return "Omi 穿戴设备"
+        case "plaud": return "Plaud 录音卡"
+        case "watch_folder": return "监听文件夹"
+        case "mac_drop": return "本地拖入"
+        case "webhook": return "Webhook"
+        case "ios", "iphone": return "iPhone"
+        default: return "外部采集源"
+        }
+    }
+
+    var vendorIcon: String {
+        switch vendor.lowercased() {
+        case "esp32": return "cpu.fill"
+        case "omi": return "dot.radiowaves.left.and.right"
+        case "plaud": return "creditcard.fill"
+        case "watch_folder": return "folder.badge.gearshape"
+        case "mac_drop": return "tray.and.arrow.down.fill"
+        case "webhook": return "bolt.horizontal.fill"
+        case "ios", "iphone": return "iphone"
+        default: return "externaldrive.fill"
+        }
+    }
+
+    var batteryIconName: String {
+        guard let pct = batteryPct else { return "battery.100" }
+        switch pct {
+        case 85...: return "battery.100"
+        case 60..<85: return "battery.75"
+        case 35..<60: return "battery.50"
+        case 15..<35: return "battery.25"
+        default: return "battery.0"
+        }
+    }
+
+    var displaySyncTime: String {
+        EchoDateParser.formatLocalHHmm(from: lastSyncAt ?? lastSeenAt) ?? "--:--"
+    }
+}
+
+struct WatchFolderFileItem: Codable, Identifiable, Equatable {
+    var id: String { "\(path)|\(filename)|\(taskId ?? "")|\(ingestedAt ?? "")" }
+    let filename: String
+    let path: String
+    let taskId: String?
+    let status: String
+    let ingestedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case filename, path, status
+        case taskId = "task_id"
+        case ingestedAt = "ingested_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        filename = try c.decodeIfPresent(String.self, forKey: .filename) ?? ""
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "queued"
+        ingestedAt = try c.decodeIfPresent(String.self, forKey: .ingestedAt)
+    }
+
+    var displayStatusLabel: String {
+        switch status.lowercased() {
+        case "done", "completed": return "已完成"
+        case "queued", "pending": return "排队中"
+        case "processing", "running": return "转写中"
+        case "skipped", "duplicate": return "已跳过"
+        case "error", "failed": return "异常"
+        default: return status
+        }
+    }
+}
+
+struct WatchFolderStatus: Codable, Equatable {
+    let ok: Bool
+    let enabled: Bool
+    let running: Bool
+    let folders: [String]
+    let pollSec: Int
+    let processedCount: Int
+    let lastScanAt: String?
+    let lastError: String
+    let recentFiles: [WatchFolderFileItem]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, enabled, running, folders
+        case pollSec = "poll_sec"
+        case processedCount = "processed_count"
+        case lastScanAt = "last_scan_at"
+        case lastError = "last_error"
+        case recentFiles = "recent_files"
+    }
+
+    init(
+        ok: Bool = true,
+        enabled: Bool = false,
+        running: Bool = false,
+        folders: [String] = [],
+        pollSec: Int = 10,
+        processedCount: Int = 0,
+        lastScanAt: String? = nil,
+        lastError: String = "",
+        recentFiles: [WatchFolderFileItem] = []
+    ) {
+        self.ok = ok
+        self.enabled = enabled
+        self.running = running
+        self.folders = folders
+        self.pollSec = pollSec
+        self.processedCount = processedCount
+        self.lastScanAt = lastScanAt
+        self.lastError = lastError
+        self.recentFiles = recentFiles
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        folders = try c.decodeIfPresent([String].self, forKey: .folders) ?? []
+        pollSec = try c.decodeIfPresent(Int.self, forKey: .pollSec) ?? 10
+        processedCount = try c.decodeIfPresent(Int.self, forKey: .processedCount) ?? 0
+        lastScanAt = try c.decodeIfPresent(String.self, forKey: .lastScanAt)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError) ?? ""
+        recentFiles = try c.decodeIfPresent([WatchFolderFileItem].self, forKey: .recentFiles) ?? []
+    }
+}
+
+struct WatchFolderScanRequest: Codable {
+    let sync: Bool
+}
+
+struct WatchFolderScanResponse: Codable, Equatable {
+    let ok: Bool
+    let scannedFiles: Int
+    let ingestedCount: Int
+    let skippedCount: Int
+    let status: WatchFolderStatus?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, status
+        case scannedFiles = "scanned_files"
+        case ingestedCount = "ingested_count"
+        case skippedCount = "skipped_count"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        scannedFiles = try c.decodeIfPresent(Int.self, forKey: .scannedFiles) ?? 0
+        ingestedCount = try c.decodeIfPresent(Int.self, forKey: .ingestedCount) ?? 0
+        skippedCount = try c.decodeIfPresent(Int.self, forKey: .skippedCount) ?? 0
+        status = try c.decodeIfPresent(WatchFolderStatus.self, forKey: .status)
+    }
+}
+
+struct WatchFolderConfigRequest: Codable {
+    let enabled: Bool
+    let folders: [String]
+    let pollSec: Int
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, folders
+        case pollSec = "poll_sec"
+    }
+}
+
+struct PlaudTokenTestRequest: Codable {
+    let clientId: String?
+    let apiKey: String?
+
+    enum CodingKeys: String, CodingKey {
+        case clientId = "client_id"
+        case apiKey = "api_key"
+    }
+}
+
+struct PlaudTokenTestResponse: Codable, Equatable {
+    let ok: Bool
+    let configured: Bool
+    let error: String?
+    let setupGuide: String?
+    let hint: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, configured, error, hint
+        case setupGuide = "setup_guide"
+    }
+
+    init(ok: Bool, configured: Bool, error: String? = nil, setupGuide: String? = nil, hint: String? = nil) {
+        self.ok = ok
+        self.configured = configured
+        self.error = error
+        self.setupGuide = setupGuide
+        self.hint = hint
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        configured = try c.decodeIfPresent(Bool.self, forKey: .configured) ?? false
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        setupGuide = try c.decodeIfPresent(String.self, forKey: .setupGuide)
+        hint = try c.decodeIfPresent(String.self, forKey: .hint)
+    }
+}
+
+struct IngestFileResponse: Codable, Equatable {
+    let ok: Bool
+    let segmentId: String?
+    let taskId: String?
+    let hardwareFileId: String?
+    let duplicate: Bool
+    let status: String?
+    let captureMode: String?
+    let safeToDelete: Bool?
+    let transcript: String?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, duplicate, status, transcript, error
+        case segmentId = "segment_id"
+        case taskId = "task_id"
+        case hardwareFileId = "hardware_file_id"
+        case captureMode = "capture_mode"
+        case safeToDelete = "safe_to_delete"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        segmentId = try c.decodeIfPresent(String.self, forKey: .segmentId)
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
+        hardwareFileId = try c.decodeIfPresent(String.self, forKey: .hardwareFileId)
+        duplicate = try c.decodeIfPresent(Bool.self, forKey: .duplicate) ?? false
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        captureMode = try c.decodeIfPresent(String.self, forKey: .captureMode)
+        safeToDelete = try c.decodeIfPresent(Bool.self, forKey: .safeToDelete)
+        transcript = try c.decodeIfPresent(String.self, forKey: .transcript)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 }

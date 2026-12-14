@@ -5,6 +5,23 @@ enum EchoTheme {
     static let tealAccent = Color(red: 0.06, green: 0.58, blue: 0.56)
     static let amberHighlight = Color(red: 0.90, green: 0.60, blue: 0.12)
 
+    static let supportedAudioExtensions: Set<String> = [
+        "m4a", "mp3", "wav", "opus", "ogg", "aac", "flac"
+    ]
+
+    static func sourceColor(for tone: SourceBadgeTone) -> Color {
+        switch tone {
+        case .indigo: return indigoAccent
+        case .teal: return tealAccent
+        case .blue: return .blue
+        case .orange: return .orange
+        case .purple: return .purple
+        case .pink: return Color(red: 0.95, green: 0.36, blue: 0.55)
+        case .red: return .red
+        case .gray: return .secondary
+        }
+    }
+
     static let heroGradient = LinearGradient(
         colors: [
             Color(red: 0.08, green: 0.11, blue: 0.24),
