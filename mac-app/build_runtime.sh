@@ -168,7 +168,7 @@ for _ in $(seq 1 30); do
     cat "$TMP_DIR/smoke.log" >&2 || true
     exit 1
   fi
-  if curl -fsS "http://127.0.0.1:$SMOKE_PORT/api/health" >"$TMP_DIR/health.json" 2>/dev/null; then
+  if curl -fsS --noproxy '*' "http://127.0.0.1:$SMOKE_PORT/api/health" >"$TMP_DIR/health.json" 2>/dev/null; then
     READY=1
     break
   fi
