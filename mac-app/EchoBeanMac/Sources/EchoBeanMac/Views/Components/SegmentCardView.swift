@@ -47,9 +47,10 @@ struct SegmentCardView: View {
     private var platformColor: Color {
         switch task.displayPlatform {
         case "YouTube": return .red
-        case "Bilibili": return Color(red: 0.98, green: 0.45, blue: 0.60)
+        case "Bilibili", "B站": return Color(red: 0.95, green: 0.36, blue: 0.55)
         case "小红书": return Color(red: 0.95, green: 0.22, blue: 0.30)
         case "抖音": return .purple
+        case "Webhook": return .purple
         case "X": return .primary
         default: return task.kind == "clip" ? .purple : EchoTheme.tealAccent
         }
@@ -170,70 +171,100 @@ struct SegmentCardView: View {
     private var hasSecondaryMeta: Bool {
         let savedOk = (task.savedSilenceSec ?? 0) >= 1
         let sessionOk = task.displaySessionLabel != nil
-        let deviceOk = task.displayDeviceType != nil
-        return sessionOk || deviceOk || savedOk || !isDone || showDoneStatusPill
+        return sessionOk || savedOk || !isDone || showDoneStatusPill
+    }
+
+    private var shouldShowSourceBadge: Bool {
+        guard let badge = task.sourceBadge else { return false }
+        if task.kind == "clip" && task.displayPlatform == badge.label {
+            return false
+        }
+        return true
     }
 
     private var topMetadataRow: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 7) {
-                // Local time badge
-                Text(task.displayLocalTime)
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(EchoTheme.indigoAccent)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(EchoTheme.indigoAccent.opacity(0.11))
-                    .clipShape(Capsule(style: .continuous))
-
-                // Kind / Platform pill
-                HStack(spacing: 4) {
-                    Image(systemName: task.kind == "clip" ? "play.rectangle.fill" : (task.kind == "highlight" ? "star.fill" : "waveform"))
-                        .font(.caption2)
-                    Text(task.kind == "clip" ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "录音"))
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(platformColor)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(platformColor.opacity(0.10))
-                .clipShape(Capsule(style: .continuous))
-
-                // Duration capsule
-                if let dur = task.durationSec, dur > 0 {
-                    Text(EchoTheme.formatCompactDuration(dur))
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 6) {
+                FlowLayout(spacing: 6) {
+                    // Local time badge
+                    Text(task.displayLocalTime)
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(EchoTheme.indigoAccent)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 7)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Color.primary.opacity(0.05))
+                        .background(EchoTheme.indigoAccent.opacity(0.11))
                         .clipShape(Capsule(style: .continuous))
-                }
 
-                // Highlight star badge
-                if task.isHighlight {
-                    HStack(spacing: 3) {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 9))
-                        Text("高光")
-                            .font(.caption2.weight(.semibold))
+                    // Kind / Platform pill
+                    HStack(spacing: 4) {
+                        Image(systemName: task.kind == "clip" ? "play.rectangle.fill" : (task.kind == "highlight" ? "star.fill" : "waveform"))
+                            .font(.caption2)
+                        Text(task.kind == "clip" ? task.displayPlatform : (task.kind == "highlight" ? "高光" : "录音"))
+                            .font(.caption.weight(.medium))
                             .lineLimit(1)
                     }
                     .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(EchoTheme.amberHighlight)
-                    .padding(.horizontal, 7)
+                    .foregroundStyle(platformColor)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(EchoTheme.amberHighlight.opacity(0.14))
+                    .background(platformColor.opacity(0.10))
                     .clipShape(Capsule(style: .continuous))
-                }
 
-                Spacer(minLength: 4)
+                    // Color-coded Source Badge (ESP32 / Omi / Plaud / 监听文件夹 / 本地拖入 / Webhook / iPhone)
+                    if shouldShowSourceBadge, let badge = task.sourceBadge {
+                        let tint = EchoTheme.sourceColor(for: badge.tone)
+                        HStack(spacing: 3.5) {
+                            Image(systemName: badge.icon)
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(badge.label)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(tint.opacity(0.11))
+                        .clipShape(Capsule(style: .continuous))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(tint.opacity(0.24), lineWidth: 0.75)
+                        )
+                    }
+
+                    // Duration capsule
+                    if let dur = task.durationSec, dur > 0 {
+                        Text(EchoTheme.formatCompactDuration(dur))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.05))
+                            .clipShape(Capsule(style: .continuous))
+                    }
+
+                    // Highlight star badge
+                    if task.isHighlight {
+                        HStack(spacing: 3) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9))
+                            Text("高光")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(EchoTheme.amberHighlight)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(EchoTheme.amberHighlight.opacity(0.14))
+                        .clipShape(Capsule(style: .continuous))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 // Subtle hover/inline actions
                 HStack(spacing: 4) {
@@ -350,22 +381,6 @@ struct SegmentCardView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(EchoTheme.indigoAccent.opacity(0.09))
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    }
-
-                    if let deviceLabel = task.displayDeviceType {
-                        HStack(spacing: 3) {
-                            Image(systemName: deviceLabel == "随身硬件" ? "cpu" : "iphone")
-                                .font(.system(size: 9))
-                            Text(deviceLabel)
-                                .font(.caption2.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.05))
                         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
 

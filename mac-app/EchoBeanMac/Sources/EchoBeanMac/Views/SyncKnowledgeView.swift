@@ -10,9 +10,8 @@ struct SyncKnowledgeView: View {
     @State private var gdriveRcloneRemote: String = ""
     @State private var gdriveRemoteFolder: String = "EchoBean"
     @State private var didSyncGDriveDraft = false
-    @State private var showGDriveGuidePopover = false
-    @State private var showGDriveGuideDisclosure = false
-    @State private var showAdvancedSyncOptions = false
+    @State private var showGDriveAdvanced = false
+    @State private var showGDriveGuide = false
 
     private let gdriveModes: [(id: String, label: String)] = [
         ("auto", "自动选择最佳方式"),
@@ -51,6 +50,12 @@ struct SyncKnowledgeView: View {
         }
     }
 
+    private var effectiveGDriveDirToOpen: String? {
+        let trimmed = gdriveDesktopDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return detectedGDriveDesktopDirs.first
+    }
+
     private var detectedRcloneRemotes: [String] {
         appState.gdriveStatus?.rcloneRemotes ?? []
     }
@@ -71,14 +76,19 @@ struct SyncKnowledgeView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("笔记与云盘同步")
-                    .font(.title2.bold())
+            VStack(alignment: .leading, spacing: 20) {
+                headerBar
 
-                googleDriveSyncCard
-                obsidianCard
-                cloudSyncCard
-                notebookLMCard
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)],
+                    alignment: .leading,
+                    spacing: 16
+                ) {
+                    obsidianCard
+                    googleDriveCard
+                    notebookLMCard
+                    customSyncDirsCard
+                }
             }
             .padding(24)
         }
@@ -91,62 +101,160 @@ struct SyncKnowledgeView: View {
         }
     }
 
-    // MARK: - Google Drive Cloud Sync Card
+    // MARK: - Top Header
 
-    private var googleDriveSyncCard: some View {
-        EchoCard {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Label("Google Drive 云盘同步", systemImage: "externaldrive.badge.icloud")
-                        .font(.headline)
+    private var headerBar: some View {
+        HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("知识沉淀")
+                    .font(.title2.bold())
+                Text("多目标导出与云盘同步矩阵 · Obsidian 笔记库、Google Drive、NotebookLM 与自定义同步盘")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
 
-                    gdriveChannelStatusPills
+            Spacer(minLength: 8)
 
-                    Spacer()
-
-                    Button {
-                        Task { await appState.refreshGDriveStatus() }
-                    } label: {
-                        if appState.isRefreshingGDrive {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("检测中...")
-                            }
-                        } else {
-                            Label("检测云盘", systemImage: "antenna.radiowaves.left.and.right")
-                        }
+            Button {
+                Task { await appState.refreshGDriveStatus() }
+            } label: {
+                if appState.isRefreshingGDrive {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("检测中...")
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(appState.isRefreshingGDrive)
+                } else {
+                    Label("检测云盘通道", systemImage: "antenna.radiowaves.left.and.right")
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .frame(minHeight: 32)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(appState.isRefreshingGDrive)
+        }
+    }
+
+    // MARK: - Card 1: Obsidian Local Vault
+
+    private var obsidianCard: some View {
+        EchoCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "books.vertical.fill")
+                        .font(.headline)
+                        .foregroundStyle(EchoTheme.indigoAccent)
+                    Text("Obsidian 本地库")
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    StatusPill(
+                        text: obsidianPath.isEmpty ? "未配置" : "实时写入",
+                        color: obsidianPath.isEmpty ? .orange : .green
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
                 }
 
-                Divider()
+                Text("每天的录音全文、视频知识卡片与 AI 每日复盘会自动写成轻量 Markdown 笔记，方便在 Obsidian 中检索与关联。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(3)
 
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
-                    GridRow {
-                        Text("自动同步").foregroundStyle(.secondary)
-                        HStack(spacing: 12) {
-                            Toggle("开启云盘同步", isOn: $gdriveEnabled)
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
-                                .onChange(of: gdriveEnabled) { _, enabled in
-                                    if !enabled {
-                                        gdriveMode = "disabled"
-                                    } else if gdriveMode == "disabled" {
-                                        gdriveMode = "auto"
-                                    }
-                                }
-                            Text("每日笔记与学习包可一键同步到云端")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                pathBox(obsidianPath, label: "当前笔记目录")
+
+                Spacer(minLength: 0)
+
+                FlowLayout(spacing: 8) {
+                    Button {
+                        appState.openInFinder(obsidianPath)
+                    } label: {
+                        Label("打开目录", systemImage: "folder")
+                            .lineLimit(1)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(EchoTheme.indigoAccent)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
+                    .fixedSize(horizontal: true, vertical: false)
 
-                    GridRow {
-                        Text("电脑云盘目录").foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
+                    Button {
+                        appState.copyToClipboard(obsidianPath, label: "Obsidian 目录路径")
+                    } label: {
+                        Label("复制路径", systemImage: "doc.on.doc")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(obsidianPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    // MARK: - Card 2: Google Drive Dual-Mode
+
+    private var googleDriveCard: some View {
+        EchoCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "externaldrive.badge.icloud")
+                        .font(.headline)
+                        .foregroundStyle(.blue)
+                    Text("Google Drive 双模云盘")
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    gdriveChannelStatusPills
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                HStack(spacing: 10) {
+                    Toggle("开启云盘同步", isOn: $gdriveEnabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .onChange(of: gdriveEnabled) { _, enabled in
+                            if !enabled {
+                                gdriveMode = "disabled"
+                            } else if gdriveMode == "disabled" {
+                                gdriveMode = "auto"
+                            }
+                        }
+
+                    Spacer(minLength: 4)
+
+                    Text("目标文件夹：\(gdriveRemoteFolder)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                if let activeDir = effectiveGDriveDirToOpen {
+                    pathBox(activeDir, label: "桌面云盘挂载路径")
+                } else if !gdriveRcloneRemote.isEmpty {
+                    pathBox(gdriveRcloneRemote, label: "rclone 远程网盘")
+                } else {
+                    Text("支持桌面版 Google Drive 自动识别或命令行 rclone 远端同步。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                DisclosureGroup("目录选择与 rclone 高级配置", isExpanded: $showGDriveAdvanced) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("电脑云盘目录")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
                                 if !detectedGDriveDesktopDirs.isEmpty {
                                     Picker("", selection: $gdriveDesktopDir) {
                                         Text("自动选择检测到的云盘目录").tag("")
@@ -159,146 +267,399 @@ struct SyncKnowledgeView: View {
                                     }
                                     .labelsHidden()
                                 } else {
-                                    TextField("未检测到桌面云盘，可留空或手动选择文件夹", text: $gdriveDesktopDir)
+                                    TextField("留空或手动选择文件夹", text: $gdriveDesktopDir)
                                         .textFieldStyle(.roundedBorder)
                                 }
 
-                                Button("选择目录...") {
+                                Button("选择...") {
                                     chooseGDriveDesktopDir()
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                            }
-                            if !gdriveDesktopDir.isEmpty {
-                                Text(gdriveDesktopDir)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                                .fixedSize(horizontal: true, vertical: false)
                             }
                         }
-                    }
 
-                    GridRow {
-                        Text("云端目标文件夹").foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("云端目标文件夹")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                             TextField("EchoBean", text: $gdriveRemoteFolder)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 220)
-                            Text("每日笔记与学习包将存放在云盘的这个文件夹下")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
-                    }
-                }
-                .font(.callout)
 
-                DisclosureGroup("高级同步方式（多通道 / 远程网盘配置）", isExpanded: $showAdvancedSyncOptions) {
-                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
-                        GridRow {
-                            Text("同步方式").foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("同步通道模式")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                             Picker("", selection: $gdriveMode) {
                                 ForEach(gdriveModes, id: \.id) { mode in
                                     Text(mode.label).tag(mode.id)
                                 }
                             }
                             .labelsHidden()
-                            .frame(width: 250)
                             .onChange(of: gdriveMode) { _, newMode in
                                 gdriveEnabled = (newMode != "disabled")
                             }
                         }
 
-                        GridRow {
-                            Text("远程网盘名 (rclone)").foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("rclone 远程网盘名")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
                                 if !detectedRcloneRemotes.isEmpty {
                                     Picker("", selection: $gdriveRcloneRemote) {
-                                        Text("自动匹配 / 未指定").tag("")
+                                        Text("自动匹配").tag("")
                                         ForEach(detectedRcloneRemotes, id: \.self) { remote in
                                             Text(remote).tag(remote)
                                         }
-                                        if !gdriveRcloneRemote.isEmpty && !detectedRcloneRemotes.contains(gdriveRcloneRemote) {
-                                            Text(gdriveRcloneRemote).tag(gdriveRcloneRemote)
-                                        }
                                     }
                                     .labelsHidden()
-                                    .frame(width: 210)
+                                    .frame(width: 130)
                                 }
-
-                                TextField("输入或微调 remote 名称（如 gdrive-main:）", text: $gdriveRcloneRemote)
+                                TextField("如 gdrive-main:", text: $gdriveRcloneRemote)
                                     .textFieldStyle(.roundedBorder)
                             }
                         }
+
+                        if noGDriveChannelAvailable {
+                            DisclosureGroup("安装与授权指引", isExpanded: $showGDriveGuide) {
+                                gdriveSetupGuideContent
+                                    .padding(.top, 6)
+                            }
+                            .font(.caption.weight(.medium))
+                        }
                     }
-                    .font(.callout)
                     .padding(.top, 8)
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
 
-                HStack(spacing: 10) {
+                if let syncInfo = appState.lastGDriveSyncInfo {
+                    gdriveSyncResultBanner(syncInfo)
+                }
+
+                Spacer(minLength: 0)
+
+                FlowLayout(spacing: 8) {
                     Button {
                         Task { await saveAndSyncGDrive() }
                     } label: {
                         if appState.isSyncingGDrive {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 5) {
                                 ProgressView().controlSize(.small)
                                 Text("同步中...")
+                                    .lineLimit(1)
                             }
                         } else {
-                            Label("立即同步到 Google Drive", systemImage: "icloud.and.arrow.up.fill")
+                            Label("立即同步", systemImage: "icloud.and.arrow.up.fill")
+                                .lineLimit(1)
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(EchoTheme.indigoAccent)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(appState.isSyncingGDrive || appState.isSavingConfig || !gdriveEnabled || gdriveMode == "disabled")
 
                     Button {
                         Task { await saveGDriveConfig() }
                     } label: {
-                        if appState.isSavingConfig {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label(isGDriveConfigDirty ? "保存云盘配置*" : "保存云盘配置", systemImage: "checkmark.circle")
-                        }
+                        Label(isGDriveConfigDirty ? "保存配置*" : "保存配置", systemImage: "checkmark.circle")
+                            .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(appState.isSavingConfig)
 
-                    Spacer()
-
-                    if noGDriveChannelAvailable {
+                    if let dir = effectiveGDriveDirToOpen {
                         Button {
-                            showGDriveGuidePopover.toggle()
+                            appState.openInFinder(dir)
                         } label: {
-                            Label("配置 / 授权指引", systemImage: "questionmark.circle.fill")
+                            Label("打开目录", systemImage: "folder")
+                                .lineLimit(1)
                         }
                         .buttonStyle(.bordered)
-                        .tint(.orange)
-                        .popover(isPresented: $showGDriveGuidePopover, arrowEdge: .bottom) {
-                            gdriveSetupGuideContent
-                                .frame(width: 440)
-                                .padding(16)
+                        .controlSize(.regular)
+                        .frame(minHeight: 32)
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else {
+                        Button {
+                            appState.openURL("https://www.google.com/drive/download/")
+                        } label: {
+                            Label("下载桌面端", systemImage: "arrow.down.circle")
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                        .frame(minHeight: 32)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    // MARK: - Card 3: NotebookLM Learning Pack
+
+    private var notebookLMCard: some View {
+        EchoCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "doc.zipper")
+                        .font(.headline)
+                        .foregroundStyle(EchoTheme.tealAccent)
+                    Text("NotebookLM 学习包")
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    StatusPill(text: "可直接导入", color: EchoTheme.tealAccent)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Text("将近 7 天的录音全文、视频知识与每日复盘整合打包为结构化资料文件，拖拽进 NotebookLM 即可生成播客与问答。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(3)
+
+                pathBox(notebookLMPath, label: "导出目标目录")
+
+                if let exportInfo = appState.lastExportInfo {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("最近导出 \(exportInfo.files.count) 个文件")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(EchoTheme.tealAccent)
+                        ForEach(exportInfo.files.prefix(3), id: \.self) { file in
+                            Text("• \(file)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(EchoTheme.tealAccent.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                Spacer(minLength: 0)
+
+                FlowLayout(spacing: 8) {
+                    Button {
+                        Task { await appState.exportNotebookLM(days: 7) }
+                    } label: {
+                        if appState.isExportingNotebookLM {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.small)
+                                Text("导出中...")
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            Label("导出近 7 天", systemImage: "square.and.arrow.up")
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(EchoTheme.tealAccent)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(appState.isExportingNotebookLM)
+
+                    Button {
+                        appState.openInFinder(notebookLMPath)
+                    } label: {
+                        Label("打开目录", systemImage: "folder")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    Button {
+                        appState.openURL("https://notebooklm.google.com/")
+                    } label: {
+                        Label("打开网页", systemImage: "safari")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    // MARK: - Card 4: Custom Sync Directories
+
+    private var customSyncDirsCard: some View {
+        EchoCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "icloud.and.arrow.up")
+                        .font(.headline)
+                        .foregroundStyle(.purple)
+                    Text("自定义同步目录")
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    StatusPill(
+                        text: "已启用 \(activeSyncDirs.count) 个",
+                        color: activeSyncDirs.isEmpty ? .secondary : .green
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Text("可绑定 iCloud Drive、Dropbox、坚果云或移动硬盘目录，每次整理每日笔记时同步备份。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(3)
+
+                if !detectedCloudDirs.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("自动发现的云盘目录")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(detectedCloudDirs.prefix(3), id: \.self) { dir in
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.icloud.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                                Text(dir)
+                                    .font(.caption2.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                if !activeSyncDirs.contains(dir) {
+                                    Button("启用") {
+                                        var updated = appState.config
+                                        updated.syncDirs.append(dir)
+                                        Task { await appState.saveConfig(updated, newAPIKey: nil) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                } else {
+                                    Text("已启用")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.green)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.035))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
                     }
                 }
 
-                if noGDriveChannelAvailable {
-                    DisclosureGroup("配置 / 授权指引（当前未检测到可用 Google Drive 通道）", isExpanded: $showGDriveGuideDisclosure) {
-                        gdriveSetupGuideContent
-                            .padding(.top, 8)
+                if activeSyncDirs.isEmpty {
+                    Text("尚未添加自定义同步目录，点击下方「添加目录」选择电脑文件夹。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.035))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(activeSyncDirs, id: \.self) { dir in
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(EchoTheme.tealAccent)
+                                Text(dir)
+                                    .font(.caption.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                                Spacer(minLength: 4)
+                                Button {
+                                    appState.openInFinder(dir)
+                                } label: {
+                                    Image(systemName: "arrow.up.forward.square")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("在访达中打开")
+
+                                Button(role: .destructive) {
+                                    Task { await appState.removeSyncDir(dir) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("移除此同步目录")
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.035))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
                     }
-                    .font(.callout.weight(.medium))
-                    .padding(12)
-                    .background(Color.orange.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
 
-                if let syncInfo = appState.lastGDriveSyncInfo {
-                    gdriveSyncResultBanner(syncInfo)
+                Spacer(minLength: 0)
+
+                FlowLayout(spacing: 8) {
+                    Button {
+                        Task { await appState.addSyncDirViaPanel() }
+                    } label: {
+                        Label("添加目录", systemImage: "folder.badge.plus")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    if let firstDir = activeSyncDirs.first {
+                        Button {
+                            appState.openInFinder(firstDir)
+                        } label: {
+                            Label("打开目录", systemImage: "folder")
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                        .frame(minHeight: 32)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func pathBox(_ path: String, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(path.isEmpty ? "尚未配置" : path)
+                .font(.caption.monospaced())
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.04))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 
@@ -307,94 +668,56 @@ struct SyncKnowledgeView: View {
         if let status = appState.gdriveStatus {
             if !status.desktopAvailable && !status.rcloneAvailable {
                 StatusPill(text: "未连接", color: .orange, icon: "exclamationmark.triangle.fill")
+            } else if status.desktopAvailable && status.rcloneAvailable {
+                StatusPill(text: "双通道就绪", color: .green, icon: "checkmark.icloud.fill")
+            } else if status.desktopAvailable {
+                StatusPill(text: "桌面盘就绪", color: .green, icon: "checkmark.icloud.fill")
             } else {
-                if status.desktopAvailable {
-                    StatusPill(text: "电脑云盘已连接", color: .green, icon: "checkmark.icloud.fill")
-                }
-                if status.rcloneAvailable {
-                    StatusPill(text: "远程网盘已连接", color: EchoTheme.tealAccent, icon: "cloud.fill")
-                }
+                StatusPill(text: "rclone 就绪", color: EchoTheme.tealAccent, icon: "cloud.fill")
             }
         } else {
-            StatusPill(text: "未连接", color: .secondary, icon: "icloud.slash")
+            StatusPill(text: "未检测", color: .secondary, icon: "icloud.slash")
         }
     }
 
     private var gdriveSetupGuideContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             if let hint = appState.gdriveStatus?.setupHint, !hint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(hint)
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundStyle(.primary)
-                    .padding(8)
+                    .padding(7)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.primary.opacity(0.05))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
             }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("通道 A：Google Drive 桌面同步盘（推荐）")
-                    .font(.caption.weight(.semibold))
-                Text("安装并登录 Google Drive for Desktop 后，云盘会自动挂载在 ~/Library/CloudStorage/GoogleDrive-*。点击「检测通道」即可自动识别。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button("前往下载 Google Drive Desktop") {
-                    appState.openURL("https://www.google.com/drive/download/")
-                }
-                .buttonStyle(.link)
-                .font(.caption)
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("通道 B：rclone 命令行远端授权")
-                    .font(.caption.weight(.semibold))
-                Text("1. 安装 rclone：brew install rclone\n2. 运行 rclone config 新建 type = drive 的远端（如 gdrive-main）并完成浏览器 OAuth 授权。\n3. 回到本页点击「检测通道」，选择对应 remote 后即可一键同步。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-            }
+            Text("通道 A：安装并登录 Google Drive Desktop，云盘会自动挂载在 ~/Library/CloudStorage/GoogleDrive-*。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text("通道 B：brew install rclone 后执行 rclone config 新建 drive 远端完成 OAuth 授权。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
     }
 
     private func gdriveSyncResultBanner(_ syncInfo: GDriveSyncResponse) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
                 Image(systemName: syncInfo.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .foregroundStyle(syncInfo.ok ? .green : .red)
                 Text(syncInfo.ok
-                     ? "同步成功（共同步 \(syncInfo.syncedFiles.count) 个文件）"
+                     ? "同步成功（\(syncInfo.syncedFiles.count) 个文件）"
                      : "同步未完全成功")
-                    .font(.callout.weight(.medium))
-                Spacer()
+                    .font(.caption.weight(.medium))
             }
-
-            if !syncInfo.syncedFiles.isEmpty {
-                ForEach(syncInfo.syncedFiles.prefix(8), id: \.self) { file in
-                    Text("• \(file)")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                if syncInfo.syncedFiles.count > 8 {
-                    Text("... 以及另外 \(syncInfo.syncedFiles.count - 8) 个文件")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if !syncInfo.errors.isEmpty {
-                ForEach(syncInfo.errors, id: \.self) { err in
-                    Text("错误：\(err)")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
-                }
+            if let err = syncInfo.errors.first {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
             }
         }
-        .padding(10)
+        .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background((syncInfo.ok ? Color.green : Color.red).opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -446,235 +769,6 @@ struct SyncKnowledgeView: View {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             gdriveDesktopDir = url.path
-        }
-    }
-
-    private var obsidianCard: some View {
-        EchoCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Label("本地笔记目录（Obsidian）", systemImage: "books.vertical.fill")
-                        .font(.headline)
-                    Spacer()
-                    Button {
-                        appState.openInFinder(obsidianPath)
-                    } label: {
-                        Label("打开笔记目录", systemImage: "folder")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(EchoTheme.indigoAccent)
-                }
-
-                Text(obsidianPath)
-                    .font(.system(.callout, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.04))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                Text("每天的录音全文、收藏视频与每日总结都会自动保存成轻量的 Markdown 笔记，方便在 Obsidian 或其他笔记软件中直接查看和关联。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var cloudSyncCard: some View {
-        EchoCard {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Label("其他同步文件夹（iCloud / Dropbox / 坚果云等）", systemImage: "icloud.and.arrow.up")
-                        .font(.headline)
-                    Spacer()
-                    Button {
-                        Task { await appState.addSyncDirViaPanel() }
-                    } label: {
-                        Label("添加同步目录...", systemImage: "plus")
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                // Auto-detected Google Drive / CloudStorage
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("自动检测到的电脑云盘目录")
-                        .font(.subheadline.weight(.medium))
-
-                    if detectedCloudDirs.isEmpty {
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: "externaldrive.badge.icloud")
-                                .font(.title2)
-                                .foregroundStyle(.orange)
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("暂未检测到已登录的 Google Drive 电脑版")
-                                    .font(.callout.weight(.medium))
-                                Text("安装并登录 Google Drive 电脑版后，会自动同步每日笔记与学习包；也可以直接点击下方「手动选择同步目录」绑定 iCloud、坚果云或任意文件夹。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                HStack(spacing: 10) {
-                                    Button("前往下载 Google Drive Desktop") {
-                                        appState.openURL("https://www.google.com/drive/download/")
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.orange)
-                                    .controlSize(.small)
-
-                                    Button("手动选择同步目录...") {
-                                        Task { await appState.addSyncDirViaPanel() }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    } else {
-                        ForEach(detectedCloudDirs, id: \.self) { dir in
-                            HStack {
-                                Image(systemName: "checkmark.icloud.fill")
-                                    .foregroundStyle(.green)
-                                Text(dir)
-                                    .font(.caption.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer()
-                                if !activeSyncDirs.contains(dir) {
-                                    Button("启用同步") {
-                                        var updated = appState.config
-                                        updated.syncDirs.append(dir)
-                                        Task { await appState.saveConfig(updated, newAPIKey: nil) }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                } else {
-                                    StatusPill(text: "已启用", color: .green)
-                                }
-                            }
-                            .padding(8)
-                            .background(Color.primary.opacity(0.035))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
-
-                Divider()
-
-                // Custom active sync_dirs
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("已配置同步目标 (\(activeSyncDirs.count))")
-                        .font(.subheadline.weight(.medium))
-
-                    if activeSyncDirs.isEmpty {
-                        Text("尚未添加自定义同步目录，点击右上角「添加同步目录...」可绑定 iCloud / Dropbox / 坚果云或移动硬盘。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(activeSyncDirs, id: \.self) { dir in
-                            HStack {
-                                Image(systemName: "folder.fill")
-                                    .foregroundStyle(EchoTheme.tealAccent)
-                                Text(dir)
-                                    .font(.caption.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .textSelection(.enabled)
-                                Spacer()
-                                Button {
-                                    appState.openInFinder(dir)
-                                } label: {
-                                    Image(systemName: "arrow.up.forward.square")
-                                }
-                                .buttonStyle(.borderless)
-                                .help("在 Finder 中打开")
-
-                                Button(role: .destructive) {
-                                    Task { await appState.removeSyncDir(dir) }
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.borderless)
-                                .help("移除此同步目录")
-                            }
-                            .padding(8)
-                            .background(Color.primary.opacity(0.035))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var notebookLMCard: some View {
-        EchoCard {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Label("学习资料包（NotebookLM）", systemImage: "doc.zipper")
-                        .font(.headline)
-                    Spacer()
-                    StatusPill(text: "可直接导入 NotebookLM", color: EchoTheme.tealAccent)
-                }
-
-                Text(notebookLMPath)
-                    .font(.system(.callout, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.04))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                HStack(spacing: 12) {
-                    Button {
-                        Task { await appState.exportNotebookLM(days: 7) }
-                    } label: {
-                        if appState.isExportingNotebookLM {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("正在导出...")
-                            }
-                        } else {
-                            Label("一键导出近 7 天学习包", systemImage: "square.and.arrow.up")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(EchoTheme.tealAccent)
-                    .disabled(appState.isExportingNotebookLM)
-
-                    Button {
-                        appState.openInFinder(notebookLMPath)
-                    } label: {
-                        Label("打开学习包目录", systemImage: "folder")
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button {
-                        appState.openURL("https://notebooklm.google.com/")
-                    } label: {
-                        Label("打开 NotebookLM 网页", systemImage: "safari")
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                if let exportInfo = appState.lastExportInfo {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("最近导出目录：\(exportInfo.exportDir)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                        ForEach(exportInfo.files, id: \.self) { file in
-                            Text("• \(file)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(EchoTheme.tealAccent.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-            }
         }
     }
 }

@@ -154,6 +154,192 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         try await request(path: "/api/config", method: "POST", token: token, body: config)
     }
 
+    // MARK: - Stage 11 Hardware Bus, Watch Folder, Plaud & File Ingest
+
+    func fetchDevices(token: String = "") async throws -> DevicesListResponse {
+        try await request(path: "/api/devices", method: "GET", token: token, body: Optional<String>.none)
+    }
+
+    func fetchWatchFolderStatus(token: String = "") async throws -> WatchFolderStatus {
+        try await request(path: "/api/watch-folder/status", method: "GET", token: token, body: Optional<String>.none)
+    }
+
+    func scanWatchFolders(sync: Bool = false, token: String = "") async throws -> WatchFolderScanResponse {
+        let payload = WatchFolderScanRequest(sync: sync)
+        return try await request(path: "/api/watch-folder/scan", method: "POST", token: token, body: payload, timeout: 60)
+    }
+
+    func updateWatchFolderConfig(
+        enabled: Bool,
+        folders: [String],
+        pollSec: Int = 10,
+        token: String = ""
+    ) async throws -> WatchFolderStatus {
+        let payload = WatchFolderConfigRequest(enabled: enabled, folders: folders, pollSec: pollSec)
+        return try await request(path: "/api/watch-folder/config", method: "PUT", token: token, body: payload)
+    }
+
+    func testPlaudToken(clientId: String?, apiKey: String?, token: String = "") async throws -> PlaudTokenTestResponse {
+        let cleanClientId = clientId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanApiKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = PlaudTokenTestRequest(
+            clientId: (cleanClientId?.isEmpty == false) ? cleanClientId : nil,
+            apiKey: (cleanApiKey?.isEmpty == false && cleanApiKey != "***") ? cleanApiKey : nil
+        )
+        return try await request(path: "/api/integrations/plaud/token", method: "POST", token: token, body: payload, timeout: 30)
+    }
+
+    func ingestAudioFile(
+        fileURL: URL,
+        vendor: String = "mac_drop",
+        deviceId: String = "mac-dragdrop",
+        deviceName: String? = nil,
+        captureMode: String = "ambient",
+        sync: Bool = false,
+        token: String = ""
+    ) async throws -> IngestFileResponse {
+        let accessed = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                fileURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let fileData = try Data(contentsOf: fileURL)
+        let filename = fileURL.lastPathComponent.isEmpty ? "audio.m4a" : fileURL.lastPathComponent
+        let ext = fileURL.pathExtension.lowercased()
+        let mimeType = Self.audioMimeType(for: ext)
+
+        let iso = ISO8601DateFormatter()
+        iso.timeZone = TimeZone.current
+        iso.formatOptions = [.withInternetDateTime]
+        let recordedAt = iso.string(from: Date())
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? Int64(fileData.count)
+        let hardwareFileId = "\(vendor)_\(UUID().uuidString.prefix(12))_\(fileSize)"
+        let resolvedDeviceName = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? deviceName!
+            : (Host.current().localizedName ?? "Mac")
+
+        var components = URLComponents(url: baseURL.appendingPathComponent("/api/ingest/file"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "sync", value: sync ? "1" : "0")]
+        guard let url = components?.url else { throw APIError.invalidURL }
+
+        let fields: [(String, String)] = [
+            ("hardware_file_id", hardwareFileId),
+            ("device_id", deviceId),
+            ("vendor", vendor),
+            ("device_name", resolvedDeviceName),
+            ("recorded_at", recordedAt),
+            ("capture_mode", captureMode),
+            ("is_highlight", "false"),
+            ("highlight_note", "")
+        ]
+
+        do {
+            return try await performMultipart(
+                url: url,
+                fields: fields,
+                fileField: "file",
+                filename: filename,
+                mimeType: mimeType,
+                fileData: fileData,
+                token: token,
+                timeout: 120
+            )
+        } catch APIError.httpError(let code, _) where code == 404 {
+            // Graceful fallback when connected to an older Stage 10 backend without /api/ingest/file
+            var legacyComponents = URLComponents(url: baseURL.appendingPathComponent("/api/ingest/audio"), resolvingAgainstBaseURL: false)
+            legacyComponents?.queryItems = [URLQueryItem(name: "sync", value: sync ? "1" : "0")]
+            guard let legacyURL = legacyComponents?.url else { throw APIError.invalidURL }
+            let legacyFields: [(String, String)] = [
+                ("device_type", vendor),
+                ("device_id", deviceId),
+                ("device_name", resolvedDeviceName),
+                ("codec", ext.isEmpty ? "m4a" : ext),
+                ("recorded_at", recordedAt),
+                ("is_highlight", "false")
+            ]
+            return try await performMultipart(
+                url: legacyURL,
+                fields: legacyFields,
+                fileField: "file",
+                filename: filename,
+                mimeType: mimeType,
+                fileData: fileData,
+                token: token,
+                timeout: 120
+            )
+        }
+    }
+
+    private static func audioMimeType(for ext: String) -> String {
+        switch ext {
+        case "m4a", "aac": return "audio/mp4"
+        case "mp3": return "audio/mpeg"
+        case "wav": return "audio/wav"
+        case "ogg": return "audio/ogg"
+        case "opus": return "audio/opus"
+        case "flac": return "audio/flac"
+        default: return "application/octet-stream"
+        }
+    }
+
+    private func performMultipart<Response: Decodable>(
+        url: URL,
+        fields: [(String, String)],
+        fileField: String,
+        filename: String,
+        mimeType: String,
+        fileData: Data,
+        token: String,
+        timeout: TimeInterval = 120
+    ) async throws -> Response {
+        let boundary = "EchoBeanBoundary-\(UUID().uuidString)"
+        var body = Data()
+        for (name, value) in fields {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        let safeFilename = filename.replacingOccurrences(of: "\"", with: "_")
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"\(fileField)\"; filename=\"\(safeFilename)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
+        body.append(fileData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            req.setValue(token, forHTTPHeaderField: "X-EchoBean-Token")
+        }
+        req.httpBody = body
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            throw APIError.networkError(error)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.httpError(statusCode: -1, message: "非 HTTP 响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            throw APIError.httpError(statusCode: http.statusCode, message: ErrorMessageCleaner.clean(text) ?? text)
+        }
+        do {
+            return try JSONDecoder().decode(Response.self, from: data)
+        } catch {
+            throw APIError.decodingError(error)
+        }
+    }
+
     // MARK: - Segment Audio, Retranscribe & Delete
 
     func segmentAudioURL(segmentId: String) -> URL? {
