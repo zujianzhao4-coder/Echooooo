@@ -18,10 +18,16 @@
   `echobean://highlight?note=<optional_encoded_note>`
 
 ## 3. Authentication
-- Optional local pairing token via header `X-EchoBean-Token: <token>` (or query `?token=...`).
-- If `pairing_token` is empty in server config (or `token_required=0`), requests on LAN/loopback are accepted without token. If set, both iOS and Mac UI pass `X-EchoBean-Token`.
+- Optional local pairing / device token via any of:
+  - Header `X-EchoBean-Token: <token>`
+  - Header `X-Device-Token: <token>`
+  - Header `Authorization: Bearer <token>`
+  - Query parameter `?token=<token>`
+- If `pairing_token` is empty in server config (or `token_required=0`), requests on LAN/loopback are accepted without token. When set, iOS, Mac UI, ESP32 firmware, and hardware bridges must supply a valid token.
 
-## 4. Backend REST Endpoints (`http://<host>:<port>`)
+---
+
+## 4. Core Health & Configuration Endpoints (`http://<host>:<port>`)
 
 ### `GET /api/health`
 Returns server & engine readiness:
@@ -34,19 +40,133 @@ Returns server & engine readiness:
   "lan_ip": "192.168.x.x",
   "hostname": "MacBookPro.local",
   "pairing_url": "echobean://pair?host=192.168.x.x&port=8765&token=...&name=...",
-  "asr_engine": "whisper-cli",
+  "asr_mode": "local",
+  "asr_engine": "sensevoice",
   "asr_ready": true,
-  "asr_model": "ggml-small.bin",
+  "asr_model": "sensevoice-small",
+  "asr_cloud_preset": "siliconflow",
   "yt_dlp_ready": true,
   "ffmpeg_ready": true,
   "obsidian_dir": "~/Documents/Obsidian Vault/EchoBean",
-  "notebooklm_dir": "~/Workspace/echo-bean/data/NotebookLM_Sources",
+  "notebooklm_dir": "~/Documents/EchoBean/NotebookLM_Sources",
   "cloud_dirs_detected": [],
   "sync_dirs": []
 }
 ```
 
+### `GET /api/config` & `POST /api/config`
+Fields:
+- `obsidian_vault_dir` (default `~/Documents/Obsidian Vault/EchoBean`)
+- `notebooklm_dir` (default `~/Documents/EchoBean/NotebookLM_Sources`)
+- `sync_dirs` (list of strings, e.g. detected writable Google Drive or custom sync folders)
+- `gdrive_enabled` (bool, default `true`)
+- `gdrive_mode` (`auto` | `desktop` | `rclone` | `disabled`)
+- `gdrive_desktop_dir` (string, auto-detected or custom writable Drive folder)
+- `gdrive_rclone_remote` (string, e.g. `"gdrive-main:"`)
+- `gdrive_remote_folder` (string, default `"EchoBean"`)
+- `asr_engine` (`auto` | `sensevoice` | `mlx-whisper` | `whisper-cli` | `faster-whisper`)
+- `asr_model` (path or model name)
+- `asr_mode` (`local` | `cloud`)
+- `asr_cloud_preset` (`siliconflow` | `groq` | `openai` | `custom`)
+- `asr_cloud_base_url`, `asr_cloud_model`, `asr_cloud_api_key` (masked as `"***"` on GET if set)
+- `llm_provider` (`auto` | `dsh` | `openai_compat` | `offline`)
+- `llm_base_url`, `llm_model`, `llm_api_key` (masked as `"***"` on GET if set)
+- `pairing_token` (string)
+- `watch_folder_enabled` (bool, default `true`)
+- `watch_folders` (list of folder path strings, default `[]`)
+- `watch_folder_poll_sec` (int, default `5`, valid range `2..300`)
+- `plaud_client_id` (string, default `""`)
+- `plaud_api_key` (string, default `""`, masked as `"***"` on GET if set)
+- `plaud_api_base` (string, default `"https://platform.plaud.cn/api"`)
+
+---
+
+## 5. Hardware Device Registry
+
+### `POST /api/devices/register` (`application/json`)
+Registers or refreshes a hardware capture device:
+```json
+{
+  "device_id": "esp32-s3-desk01",
+  "vendor": "esp32",
+  "device_name": "EchoBean Desk Node",
+  "firmware_version": "1.0.0",
+  "battery_pct": 88,
+  "storage_free_mb": 120.5,
+  "transport": "wifi",
+  "ip_address": "192.168.1.42",
+  "metadata": {}
+}
+```
+Supported `vendor` values: `esp32` | `plaud` | `omi` | `watch_folder` (optional fields: `firmware_version`, `battery_pct`, `storage_free_mb`, `transport`, `ip_address`, `metadata`).
+
+Response (`200`):
+```json
+{
+  "ok": true,
+  "device": {
+    "device_id": "esp32-s3-desk01",
+    "vendor": "esp32",
+    "device_name": "EchoBean Desk Node",
+    "firmware_version": "1.0.0",
+    "battery_pct": 88,
+    "storage_free_mb": 120.5,
+    "transport": "wifi",
+    "ip_address": "192.168.1.42",
+    "chunks_ingested": 0,
+    "last_seen_at": "2026-12-14T14:00:00+08:00",
+    "last_sync_at": null,
+    "online": true
+  }
+}
+```
+
+### `POST /api/devices/{device_id}/heartbeat` (`application/json`)
+Request (all fields optional):
+```json
+{
+  "battery_pct": 87,
+  "storage_free_mb": 120.0,
+  "firmware_version": "1.0.0",
+  "device_name": "EchoBean Desk Node",
+  "vendor": "esp32",
+  "transport": "wifi",
+  "ip_address": "192.168.1.42"
+}
+```
+Response (`200`): `{"ok": true, "device": { ... }}`
+
+### `GET /api/devices`
+Response (`200`):
+```json
+{
+  "ok": true,
+  "online_count": 1,
+  "devices": [
+    {
+      "device_id": "esp32-s3-desk01",
+      "vendor": "esp32",
+      "device_name": "EchoBean Desk Node",
+      "firmware_version": "1.0.0",
+      "battery_pct": 87,
+      "storage_free_mb": 120.0,
+      "transport": "wifi",
+      "ip_address": "192.168.1.42",
+      "chunks_ingested": 12,
+      "last_seen_at": "2026-12-14T14:05:00+08:00",
+      "last_sync_at": "2026-12-14T14:04:45+08:00",
+      "online": true
+    }
+  ]
+}
+```
+
+---
+
+## 6. Audio & Hardware Ingestion Endpoints
+
 ### `POST /api/audio/upload` (`multipart/form-data`)
+iOS companion upload endpoint:
 - `file`: binary `.m4a` / `.wav` / `.aac`
 - `chunk_id`: string (UUID, idempotent key)
 - `recorded_at`: ISO-8601 timestamp string
@@ -59,6 +179,7 @@ Returns server & engine readiness:
 - `session_label`: string (optional, human-readable session label)
 - `force_transcribe`: `"true"` | `"false"` (optional; bypasses pre-enhancement low-energy silence gate for manual recordings)
 - Query param `?sync=1` (optional, default `0` for background queue; if `1`, awaits ASR completion before returning)
+
 Response (`200`):
 ```json
 {
@@ -70,6 +191,196 @@ Response (`200`):
   "transcript": ""
 }
 ```
+
+### `POST /api/ingest/audio` (`multipart/form-data`)
+Unified chunk/streaming audio ingestion endpoint for ESP32, Omi, and custom hardware:
+- `file`: binary audio payload (`pcm16` raw s16le, `opus`, `adpcm`, `wav`, `m4a`, etc.)
+- `device_type`: `"esp32"` | `"omi"` | `"ios"` | `"mac"` | `"custom"` (default `"esp32"`)
+- `device_id`: hardware identifier string
+- `device_name`: friendly name (optional)
+- `session_id`: recording session identifier (optional)
+- `session_label`: human-readable session label (optional)
+- `seq`: integer sequence string (combined with `session_id` for idempotent retry)
+- `chunk_id`: explicit idempotent key (optional; synthesized from `device_type`+`device_id`+`session_id`+`seq` if omitted)
+- `codec`: `"pcm16"` | `"opus"` | `"adpcm"` | `"wav"` | `"m4a"` (default `"m4a"`)
+- `sample_rate`: integer string (`8000`–`48000`, default `"16000"`)
+- `channels`: `"1"` | `"2"` (default `"1"`)
+- `recorded_at`: ISO-8601 timestamp (optional)
+- `duration_sec`: float string (optional)
+- `saved_silence_sec`: float string (optional)
+- `is_highlight`: `"true"` | `"false"` (default `"false"`)
+- `highlight_note`: string (optional)
+- `force_transcribe`: `"true"` | `"false"` (optional)
+- Query param `?sync=1` (optional, default `0`)
+
+Response (`200`):
+```json
+{
+  "ok": true,
+  "chunk_id": "esp32_sim-esp32-s3-01_s01_seq1",
+  "task_id": "audio_...",
+  "status": "done",
+  "duplicate": false,
+  "transcript": "...",
+  "device_type": "esp32",
+  "device_id": "sim-esp32-s3-01",
+  "session_id": "s01",
+  "session_label": "",
+  "seq": 1,
+  "codec": "pcm16"
+}
+```
+
+### `WS /ws/ingest/stream` (alias `WS /ws/ingest/esp32`)
+Streaming WebSocket audio ingestion:
+- Auth via header `X-Device-Token` / `X-EchoBean-Token` / `Authorization: Bearer ...` or query `?token=...`.
+- Text control frames:
+  - `{"type": "start", "device_type": "esp32", "device_id": "...", "session_id": "...", "codec": "pcm16", "sample_rate": 16000, "channels": 1, "chunk_sec": 15, "sync": true}`
+  - `{"type": "flush"}` / `{"type": "commit"}`
+  - `{"type": "stop"}`
+- Binary frames: raw audio bytes accumulated up to `chunk_sec` and automatically committed to ASR pipeline.
+
+### `POST /api/ingest/file` (`multipart/form-data`, optional `?sync=1`)
+Full-file hardware sync endpoint with `safe_to_delete` acknowledgement (used by Plaud SDK bridge and portable recorders):
+- `file`: full audio file (`.m4a` / `.wav` / `.mp3` / `.opus` / `.aac`)
+- `hardware_file_id`: unique hardware file identifier (idempotent key)
+- `device_id`: hardware device ID
+- `vendor`: vendor identifier (default `"plaud"`)
+- `device_name`: friendly device name
+- `recorded_at`: ISO-8601 timestamp string
+- `capture_mode`: `"ambient"` | `"call"`
+- `is_highlight`: `"true"` | `"false"`
+- `highlight_note`: string (optional)
+
+Response (`200`):
+```json
+{
+  "ok": true,
+  "segment_id": "audio_abc123def456",
+  "task_id": "audio_abc123def456",
+  "hardware_file_id": "plaud_hw_001",
+  "duplicate": false,
+  "status": "done",
+  "capture_mode": "call",
+  "safe_to_delete": true,
+  "transcript": "...",
+  "error": null
+}
+```
+
+### `POST /api/ingest/webhook` (`application/json`)
+Generic webhook ingestion for external automation, audio URLs, video links, or text notes:
+Request (fields optional depending on source payload):
+```json
+{
+  "audio_url": "https://example.com/audio.m4a",
+  "url": "https://www.youtube.com/watch?v=...",
+  "text": "Optional direct note or transcript snippet",
+  "title": "External Webhook Note",
+  "source_app": "webhook",
+  "device_id": "external-bridge-01",
+  "note": "",
+  "recorded_at": "2026-12-14T14:15:00+08:00",
+  "sync": false
+}
+```
+Response (`200`):
+```json
+{
+  "ok": true,
+  "task_id": "...",
+  "kind": "audio|clip|highlight",
+  "status": "queued|done"
+}
+```
+
+---
+
+## 7. Integrations & Watch Folder Endpoints
+
+### `POST /api/integrations/plaud/token` (`application/json`, optional body)
+Partner token proxy for `Plaud-AI/plaud-sdk-public` integrations:
+Request (all fields optional; falls back to `plaud_client_id`, `plaud_api_key`, `plaud_api_base` in config):
+```json
+{
+  "client_id": "...",
+  "api_key": "...",
+  "api_base": "https://platform.plaud.cn/api"
+}
+```
+Response (`200`, when unconfigured):
+```json
+{
+  "ok": false,
+  "configured": false,
+  "error": "Plaud partner credentials not configured",
+  "setup_guide": "docs/PLAUD_ADAPTER.md",
+  "hint": "..."
+}
+```
+Response (`200`, on success):
+```json
+{
+  "ok": true,
+  "configured": true,
+  "access_token": "...",
+  "expires_in": 3600
+}
+```
+
+### `GET /api/watch-folder/status`
+Returns Watch Folder monitor state and recent ingested files:
+```json
+{
+  "ok": true,
+  "enabled": true,
+  "running": true,
+  "folders": ["~/Documents/PlaudExports"],
+  "poll_sec": 5,
+  "processed_count": 3,
+  "last_scan_at": "2026-12-14T14:20:00+08:00",
+  "last_error": "",
+  "recent_files": [
+    {
+      "filename": "meeting.m4a",
+      "path": "~/Documents/PlaudExports/meeting.m4a",
+      "task_id": "audio_...",
+      "status": "done",
+      "ingested_at": "2026-12-14T14:19:58+08:00"
+    }
+  ]
+}
+```
+
+### `PUT /api/watch-folder/config` (`application/json`)
+Request (partial update supported):
+```json
+{
+  "enabled": true,
+  "folders": ["~/Documents/PlaudExports"],
+  "poll_sec": 5
+}
+```
+Response (`200`): Updated status object (same schema as `GET /api/watch-folder/status` with `"ok": true`).
+
+### `POST /api/watch-folder/scan` (`application/json`, optional body)
+Triggers an immediate scan across configured folders with SHA-256 deduplication:
+Request (optional): `{"sync": true}`
+Response (`200`):
+```json
+{
+  "ok": true,
+  "scanned_files": 1,
+  "ingested_count": 1,
+  "skipped_count": 0,
+  "ingested_tasks": [],
+  "status": { ... }
+}
+```
+
+---
+
+## 8. Video Clip, Highlight, Tasks, Daily Summary & Sync Endpoints
 
 ### `POST /api/clip` (`application/json`)
 Request:
@@ -196,45 +507,11 @@ Response (`200`):
 }
 ```
 
-### `POST /api/llm/test` (`application/json`)
-Request (all fields optional; falls back to saved config):
-`{"provider": "auto|dsh|openai_compat|offline", "base_url": "...", "model": "...", "api_key": "..."}`
-Response (`200`):
-```json
-{
-  "ok": true,
-  "llm_backend": "dsh",
-  "reply": "连接正常",
-  "latency_ms": 2840,
-  "error": ""
-}
-```
+### `POST /api/asr/test` & `POST /api/llm/test` (`application/json`)
+Tests configured or override ASR / LLM backends and returns latency + diagnostics.
 
-### `GET /api/gdrive/status`
-Response (`200`):
-```json
-{
-  "desktop_available": true,
-  "desktop_dirs": ["/Users/.../Library/CloudStorage/GoogleDrive-.../我的云端硬盘"],
-  "rclone_available": true,
-  "rclone_remotes": ["gdrive-main:"],
-  "active_mode": "both",
-  "remote_folder": "EchoBean",
-  "setup_hint": ""
-}
-```
-
-### `POST /api/gdrive/sync` (`application/json`)
-Request: `{"date": "YYYY-MM-DD", "mode": "auto|desktop|rclone"}` (optional)
-Response (`200`):
-```json
-{
-  "ok": true,
-  "mode": "desktop+rclone",
-  "synced_files": ["..."],
-  "errors": []
-}
-```
+### `GET /api/gdrive/status` & `POST /api/gdrive/sync`
+Returns Google Drive Desktop / `rclone` status (`desktop_dirs` like `~/Library/CloudStorage/GoogleDrive-.../我的云端硬盘`) and syncs `Daily/` + `NotebookLM_Sources/` to cloud `EchoBean/`.
 
 ### `POST /api/notebooklm/export` (`application/json`)
 Request: `{"date": "YYYY-MM-DD", "days": 7}`
@@ -246,19 +523,3 @@ Response (`200`):
   "files": ["..."]
 }
 ```
-
-### `GET /api/config` & `POST /api/config`
-Fields:
-- `obsidian_vault_dir` (default `$HOME/Documents/Obsidian Vault/EchoBean`)
-- `sync_dirs` (list of strings, e.g. detected writable `GoogleDrive-*/我的云端硬盘` or custom folders)
-- `notebooklm_dir` (default `$HOME/Documents/EchoBean/NotebookLM_Sources`)
-- `gdrive_enabled` (bool, default `true`)
-- `gdrive_mode` (`auto` | `desktop` | `rclone` | `disabled`)
-- `gdrive_desktop_dir` (string, auto-detected or custom writable Drive folder)
-- `gdrive_rclone_remote` (string, e.g. `"gdrive-main:"`)
-- `gdrive_remote_folder` (string, default `"EchoBean"`)
-- `asr_engine` (`auto` | `sensevoice` | `mlx-whisper` | `whisper-cli` | `faster-whisper`)
-- `asr_model` (path or model name)
-- `llm_provider` (`auto` | `dsh` | `openai_compat` | `offline`)
-- `llm_base_url`, `llm_model`, `llm_api_key` (masked as `"***"` on GET if set)
-- `pairing_token`
