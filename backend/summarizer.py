@@ -46,6 +46,48 @@ _TOPIC_KEYWORDS = [
 ]
 
 
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_NON_ALNUM_CJK_RE = re.compile(r"[\W_]+")
+_LEADING_TIME_STAR_RE = re.compile(r"^(?:(?:\d{2}:\d{2}|--:--)\s+)?(?:⭐\s*)?")
+_CJK_NOISE_FILLERS = frozenset(
+    {"嗯", "嗯嗯", "啊", "啊啊", "哦", "哦哦", "呃", "呃呃", "额", "哈哈", "呵", "呵呵", "咳", "喂", "哎", "唉", "嘛", "呢", "吧"}
+)
+
+
+def _is_trivial_noise_transcript(text: str) -> bool:
+    """Return True for empty text, punctuation-only fragments, or tiny ASR noise artifacts."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    stripped_alnum = _NON_ALNUM_CJK_RE.sub("", cleaned)
+    if not stripped_alnum:
+        return True
+    if not _CJK_CHAR_RE.search(stripped_alnum):
+        return len(stripped_alnum) <= 4
+    if len(stripped_alnum) <= 1:
+        return True
+    return stripped_alnum in _CJK_NOISE_FILLERS
+
+
+def _format_daily_overview(stats: dict[str, Any]) -> str:
+    """Format daily counts into concise plain language without hardware/VAD jargon."""
+    audio_chunks = int(stats.get("audio_chunks", 0) or 0)
+    speech_sec = float(stats.get("speech_sec", 0) or 0)
+    clips_count = int(stats.get("clips_count", 0) or 0)
+    highlights_count = int(stats.get("highlights_count", 0) or 0)
+
+    parts: list[str] = []
+    if audio_chunks > 0:
+        parts.append(f"录音 {audio_chunks} 段（共 {int(round(speech_sec))} 秒）")
+    if clips_count > 0:
+        parts.append(f"收藏 {clips_count} 条")
+    if highlights_count > 0:
+        parts.append(f"重点 {highlights_count} 条")
+    if not parts:
+        return "暂无录音或收藏记录。"
+    return "｜".join(parts)
+
+
 def _extract_time_label(created_at: str) -> str:
     if not created_at or not created_at.strip():
         return "--:--"
@@ -95,12 +137,8 @@ def offline_structured_summary(
     clip_tasks = [t for t in tasks if t["kind"] == "clip"]
     highlight_tasks = [t for t in tasks if t["is_highlight"] or t["kind"] == "highlight"]
 
-    lines: list[str] = [f"## {date_str} 录音豆每日总结", ""]
-    lines.append(
-        f"- **今日统计**：录音 {stats.get('audio_chunks', 0)} 段（有效语音 {stats.get('speech_sec', 0)}s，"
-        f"省电跳过静音 {stats.get('saved_silence_sec', 0)}s）｜视频剪藏 {stats.get('clips_count', 0)} 条｜"
-        f"高光标记 {stats.get('highlights_count', 0)} 条"
-    )
+    lines: list[str] = [f"## {date_str} Echooooo 每日总结", ""]
+    lines.append(_format_daily_overview(stats))
     lines.append("")
 
     # 1. 核心对话与待办
@@ -111,16 +149,20 @@ def offline_structured_summary(
         for item in todos:
             lines.append(f"- [ ] {item}")
         lines.append("")
-    if audio_tasks:
+    meaningful_audio = [
+        t for t in audio_tasks
+        if not _is_trivial_noise_transcript(t.get("transcript") or "")
+    ]
+    if meaningful_audio:
         lines.append("**对话要点：**")
-        for t in audio_tasks:
+        for t in meaningful_audio:
             hhmm = _extract_time_label(t.get("created_at", ""))
-            text = (t.get("transcript") or "").strip() or "（暂无转写文本）"
+            text = (t.get("transcript") or "").strip()
             snippet = text if len(text) <= 220 else text[:217] + "..."
             prefix = "⭐ " if t.get("is_highlight") else ""
             lines.append(f"- `{hhmm}` {prefix}{snippet}")
     elif not todos:
-        lines.append("- 今日暂无语音对话记录。")
+        lines.append("- 今日暂无有效语音对话记录。")
     lines.append("")
 
     # 2. 视频知识卡片
@@ -147,15 +189,20 @@ def offline_structured_summary(
 
     # 3. 个人灵感与高光打标
     lines.append("### 个人灵感与高光打标")
-    if highlight_tasks:
-        for h in highlight_tasks:
-            hhmm = _extract_time_label(h.get("created_at", ""))
-            note = (h.get("highlight_note") or "").strip()
-            transcript = (h.get("transcript") or "").strip()
-            content = note if note and note == transcript else (
-                f"{note} — {transcript}".strip(" —") if note and transcript else (note or transcript or "高光打标")
-            )
-            lines.append(f"- `{hhmm}` {content}")
+    highlight_lines: list[str] = []
+    for h in highlight_tasks:
+        hhmm = _extract_time_label(h.get("created_at", ""))
+        note = (h.get("highlight_note") or "").strip()
+        raw_transcript = (h.get("transcript") or "").strip()
+        transcript = "" if _is_trivial_noise_transcript(raw_transcript) else raw_transcript
+        if h.get("kind") == "highlight" and not note and not transcript:
+            continue
+        content = note if note and note == transcript else (
+            f"{note} — {transcript}".strip(" —") if note and transcript else (note or transcript or "高光打标")
+        )
+        highlight_lines.append(f"- `{hhmm}` {content}")
+    if highlight_lines:
+        lines.extend(highlight_lines)
     else:
         lines.append("- 今日暂无高光打标。")
     lines.append("")
@@ -211,19 +258,8 @@ def parse_summary_structured(
         if clean_line:
             overview = clean_line
             break
-    if not overview:
-        audio_chunks = stats.get("audio_chunks", 0)
-        speech_sec = stats.get("speech_sec", 0)
-        saved_silence = stats.get("saved_silence_sec", 0)
-        clips_count = stats.get("clips_count", 0)
-        highlights_count = stats.get("highlights_count", 0)
-        if audio_chunks == 0 and clips_count == 0 and highlights_count == 0:
-            overview = "暂无语音或剪藏记录。"
-        else:
-            overview = (
-                f"录音 {audio_chunks} 段（有效语音 {speech_sec}s，省电跳过静音 {saved_silence}s），"
-                f"视频剪藏 {clips_count} 条，高光标记 {highlights_count} 条。"
-            )
+    if not overview or "省电跳过静音" in overview or "VAD" in overview:
+        overview = _format_daily_overview(stats)
 
     # Helper to find matching section lines
     def _section_lines(*keywords: str) -> list[str]:
@@ -253,7 +289,13 @@ def parse_summary_structured(
         bm = _BULLET_RE.match(raw_line)
         if bm:
             pt = _strip_md_inline(bm.group(1))
-            if pt and "今日暂无" not in pt and "暂无语音" not in pt:
+            if (
+                pt
+                and "今日暂无" not in pt
+                and "暂无语音" not in pt
+                and not pt.endswith((":", "："))
+                and not _is_trivial_noise_transcript(_LEADING_TIME_STAR_RE.sub("", pt))
+            ):
                 key_points.append(pt)
 
     if not todos:
@@ -265,10 +307,11 @@ def parse_summary_structured(
     if not key_points:
         for t in audio_tasks:
             text = (t.get("transcript") or "").strip()
-            if text:
-                hhmm = _extract_time_label(t.get("created_at", ""))
-                snippet = text if len(text) <= 220 else text[:217] + "..."
-                key_points.append(f"{hhmm} {snippet}")
+            if _is_trivial_noise_transcript(text):
+                continue
+            hhmm = _extract_time_label(t.get("created_at", ""))
+            snippet = text if len(text) <= 220 else text[:217] + "..."
+            key_points.append(f"{hhmm} {snippet}")
 
     # 3. Video cards
     clip_lines = _section_lines("视频", "剪藏")
@@ -356,10 +399,9 @@ def parse_summary_structured(
 
 def _build_llm_prompt(date_str: str, tasks: list[dict[str, Any]], stats: dict[str, Any]) -> str:
     sections: list[str] = [
-        f"请为 {date_str} 的 EchoBean（录音豆）记录生成一份结构化中文每日知识总结（Markdown 格式）。",
+        f"请为 {date_str} 的 Echooooo 记录生成一份结构化中文每日知识总结（Markdown 格式）。",
         "重要要求：请直接输出最终 Markdown 文本本身，不要尝试写入文件或调用任何工具，也不要附带开场白或解释。",
-        f"今日统计：录音 {stats.get('audio_chunks', 0)} 段，有效语音 {stats.get('speech_sec', 0)}s，"
-        f"节省静音 {stats.get('saved_silence_sec', 0)}s，视频剪藏 {stats.get('clips_count', 0)} 条，高光 {stats.get('highlights_count', 0)} 条。",
+        f"今日记录：{_format_daily_overview(stats)}",
         "",
         "请严格包含以下 4 个小节标题（使用 ###）：",
         "1. ### 核心对话与待办（提炼关键讨论结论与可执行待办 `- [ ] ...`）",
@@ -373,9 +415,15 @@ def _build_llm_prompt(date_str: str, tasks: list[dict[str, Any]], stats: dict[st
         hhmm = _extract_time_label(t.get("created_at", ""))
         kind = t.get("kind")
         if kind == "audio":
+            transcript = (t.get("transcript") or "").strip()
+            note = (t.get("highlight_note") or "").strip()
+            if _is_trivial_noise_transcript(transcript):
+                if note:
+                    sections.append(f"- [高光 {hhmm}] {note}")
+                continue
             hl = " [高光]" if t.get("is_highlight") else ""
-            note = f" (备注: {t['highlight_note']})" if t.get("highlight_note") else ""
-            sections.append(f"- [语音 {hhmm}{hl}{note}] {t.get('transcript', '')}")
+            note_str = f" (备注: {note})" if note else ""
+            sections.append(f"- [语音 {hhmm}{hl}{note_str}] {transcript}")
         elif kind == "clip":
             sections.append(
                 f"- [视频 {hhmm}] 标题: {t.get('title', '')} | 作者: {t.get('author', '')} | "
@@ -383,7 +431,10 @@ def _build_llm_prompt(date_str: str, tasks: list[dict[str, Any]], stats: dict[st
                 f"  内容: {(t.get('transcript') or '')[:1500]}"
             )
         elif kind == "highlight":
-            sections.append(f"- [高光 {hhmm}] {t.get('highlight_note', '')}")
+            note = (t.get("highlight_note") or t.get("transcript") or "").strip()
+            if not note:
+                continue
+            sections.append(f"- [高光 {hhmm}] {note}")
     return "\n".join(sections)
 
 
@@ -423,7 +474,7 @@ def _call_openai_compat(prompt: str, cfg: EchoBeanConfig) -> str:
         "messages": [
             {
                 "role": "system",
-                "content": "你是 EchoBean（录音豆）的个人知识库整理助手，擅长把语音转写和视频剪藏提炼为清晰、准确的中文 Markdown 笔记。",
+                "content": "你是 Echooooo 的个人知识库整理助手，擅长把语音转写和视频剪藏提炼为清晰、准确的中文 Markdown 笔记。",
             },
             {"role": "user", "content": prompt},
         ],

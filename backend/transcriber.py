@@ -282,8 +282,13 @@ class ASRProvider(ABC):
         raise NotImplementedError
 
 
-def _get_sensevoice_recognizer(model_path: Path, tokens_path: Path) -> Any:
-    key = (str(model_path), str(tokens_path))
+def _resolve_asr_language(cfg: EchoBeanConfig) -> str:
+    lang = (getattr(cfg, "asr_language", "zh-en") or "zh-en").strip().lower()
+    return lang if lang in ("zh", "en", "zh-en") else "zh-en"
+
+
+def _get_sensevoice_recognizer(model_path: Path, tokens_path: Path, language: str = "auto") -> Any:
+    key = (str(model_path), str(tokens_path), language)
     with _SENSEVOICE_LOCK:
         cached = _SENSEVOICE_CACHE.get(key)
         if cached is not None:
@@ -294,6 +299,7 @@ def _get_sensevoice_recognizer(model_path: Path, tokens_path: Path) -> Any:
             model=str(model_path),
             tokens=str(tokens_path),
             num_threads=4,
+            language=language,
             use_itn=True,
             provider="cpu",
         )
@@ -326,7 +332,9 @@ class SenseVoiceLocalProvider(ASRProvider):
                 f"SenseVoice model not found at {sv_dir}/ (model.int8.onnx + tokens.txt)"
             )
         model_path, tokens_path = resolved
-        recognizer = _get_sensevoice_recognizer(model_path, tokens_path)
+        lang = _resolve_asr_language(cfg)
+        sv_lang = "auto" if lang == "zh-en" else lang
+        recognizer = _get_sensevoice_recognizer(model_path, tokens_path, language=sv_lang)
 
         with wave.open(str(wav_path), "rb") as wf:
             sample_rate = wf.getframerate() or 16000
@@ -387,17 +395,20 @@ class MLXWhisperLocalProvider(ASRProvider):
         import mlx_whisper  # type: ignore
 
         repo = resolve_mlx_whisper_model(cfg.asr_model)
+        lang = _resolve_asr_language(cfg)
+        mlx_kwargs: dict[str, Any] = {
+            "path_or_hf_repo": repo,
+            "condition_on_previous_text": False,
+            "no_speech_threshold": 0.6,
+            "compression_ratio_threshold": 2.2,
+            "logprob_threshold": -0.8,
+        }
+        if lang in ("zh", "en"):
+            mlx_kwargs["language"] = lang
+        if lang == "zh":
+            mlx_kwargs["initial_prompt"] = CHINESE_PROMPT
         with _MLX_LOCK:
-            result = mlx_whisper.transcribe(
-                str(wav_path),
-                path_or_hf_repo=repo,
-                language="zh",
-                initial_prompt=CHINESE_PROMPT,
-                condition_on_previous_text=False,
-                no_speech_threshold=0.6,
-                compression_ratio_threshold=2.2,
-                logprob_threshold=-0.8,
-            )
+            result = mlx_whisper.transcribe(str(wav_path), **mlx_kwargs)
         text = (result.get("text") or "").strip() if isinstance(result, dict) else str(result).strip()
         return text, _display_model_name(repo)
 
@@ -429,19 +440,22 @@ class WhisperCppLocalProvider(ASRProvider):
                 "Whisper ggml model not found (checked ~/.cache/echobean/models/ and ~/Desktop/whisper/models/)"
             )
 
+        lang = _resolve_asr_language(cfg)
+        whisper_lang = "auto" if lang == "zh-en" else lang
+        cmd = [
+            whisper_cli,
+            "-m",
+            str(model_path),
+            "-f",
+            str(wav_path),
+            "-l",
+            whisper_lang,
+            "-nt",
+        ]
+        if lang == "zh":
+            cmd.extend(["--prompt", CHINESE_PROMPT])
         proc = subprocess.run(
-            [
-                whisper_cli,
-                "-m",
-                str(model_path),
-                "-f",
-                str(wav_path),
-                "-l",
-                "zh",
-                "-nt",
-                "--prompt",
-                CHINESE_PROMPT,
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=300,
@@ -472,11 +486,13 @@ class FasterWhisperLocalProvider(ASRProvider):
 
         model_name = cfg.asr_model or "small"
         model = WhisperModel(model_name, device="cpu", compute_type="int8")
-        segments, _ = model.transcribe(
-            str(wav_path),
-            language="zh",
-            initial_prompt=CHINESE_PROMPT,
-        )
+        lang = _resolve_asr_language(cfg)
+        fw_kwargs: dict[str, Any] = {}
+        if lang in ("zh", "en"):
+            fw_kwargs["language"] = lang
+        if lang == "zh":
+            fw_kwargs["initial_prompt"] = CHINESE_PROMPT
+        segments, _ = model.transcribe(str(wav_path), **fw_kwargs)
         text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         return text, model_name
 
@@ -505,11 +521,13 @@ class OpenAICompatCloudASRProvider(ASRProvider):
 
         url = f"{base_url}/audio/transcriptions"
         headers = {"Authorization": f"Bearer {api_key}"}
+        lang = _resolve_asr_language(cfg)
         data = {
             "model": model,
-            "language": "zh",
             "response_format": "json",
         }
+        if lang in ("zh", "en"):
+            data["language"] = lang
         with wav_path.open("rb") as fh:
             files = {"file": (wav_path.name, fh, "audio/wav")}
             resp = httpx.post(url, data=data, files=files, headers=headers, timeout=60.0)

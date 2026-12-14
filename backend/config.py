@@ -43,6 +43,7 @@ def resolve_path(raw: str | Path) -> Path:
 _GDRIVE_SUBFOLDERS = ("我的云端硬盘", "My Drive")
 _VALID_GDRIVE_MODES = ("auto", "desktop", "rclone", "disabled")
 _VALID_ASR_MODES = ("local", "cloud")
+_VALID_ASR_LANGUAGES = ("zh-en", "zh", "en")
 
 
 def get_cloud_storage_root() -> Path:
@@ -90,6 +91,7 @@ def detect_cloud_dirs() -> list[str]:
 
 @dataclass
 class EchoBeanConfig:
+    obsidian_enabled: bool = True
     obsidian_vault_dir: str = field(
         default_factory=lambda: str(Path.home() / "Documents" / "Obsidian Vault" / "EchoBean")
     )
@@ -104,11 +106,13 @@ class EchoBeanConfig:
     gdrive_remote_folder: str = "EchoBean"
     asr_engine: str = "auto"
     asr_model: str = ""
+    asr_language: str = "zh-en"
     asr_mode: str = "local"
     asr_cloud_preset: str = "siliconflow"
     asr_cloud_base_url: str = "https://api.siliconflow.cn/v1"
     asr_cloud_model: str = "FunAudioLLM/SenseVoiceSmall"
     asr_cloud_api_key: str = ""
+    audio_input_device: str = ""
     llm_provider: str = "auto"
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
@@ -154,6 +158,9 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
     raw_asr_mode = str(raw.get("asr_mode") or defaults.asr_mode).strip().lower()
     asr_mode = raw_asr_mode if raw_asr_mode in _VALID_ASR_MODES else defaults.asr_mode
 
+    raw_asr_lang = str(raw.get("asr_language") or defaults.asr_language).strip().lower()
+    asr_language = raw_asr_lang if raw_asr_lang in _VALID_ASR_LANGUAGES else defaults.asr_language
+
     watch_folders_raw = raw.get("watch_folders", defaults.watch_folders)
     if isinstance(watch_folders_raw, list):
         watch_folders = list(dict.fromkeys(str(x).strip() for x in watch_folders_raw if str(x).strip()))
@@ -167,6 +174,7 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         poll_sec = defaults.watch_folder_poll_sec
 
     return EchoBeanConfig(
+        obsidian_enabled=_coerce_bool(raw.get("obsidian_enabled"), defaults.obsidian_enabled),
         obsidian_vault_dir=str(raw.get("obsidian_vault_dir") or defaults.obsidian_vault_dir),
         notebooklm_dir=str(raw.get("notebooklm_dir") or defaults.notebooklm_dir),
         sync_dirs=sync_dirs,
@@ -182,6 +190,7 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         or defaults.gdrive_remote_folder,
         asr_engine=str(raw.get("asr_engine") or defaults.asr_engine),
         asr_model=str(raw.get("asr_model") if raw.get("asr_model") is not None else defaults.asr_model),
+        asr_language=asr_language,
         asr_mode=asr_mode,
         asr_cloud_preset=str(raw.get("asr_cloud_preset") or defaults.asr_cloud_preset).strip().lower(),
         asr_cloud_base_url=str(
@@ -193,6 +202,9 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         asr_cloud_api_key=str(
             raw.get("asr_cloud_api_key") if raw.get("asr_cloud_api_key") is not None else defaults.asr_cloud_api_key
         ),
+        audio_input_device=str(
+            raw.get("audio_input_device") if raw.get("audio_input_device") is not None else defaults.audio_input_device
+        ).strip(),
         llm_provider=str(raw.get("llm_provider") or defaults.llm_provider),
         llm_base_url=str(raw.get("llm_base_url") or defaults.llm_base_url),
         llm_model=str(raw.get("llm_model") or defaults.llm_model),

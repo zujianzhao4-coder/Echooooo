@@ -439,6 +439,7 @@ class NotebookLMExportRequest(BaseModel):
 
 
 class ConfigPatchRequest(BaseModel):
+    obsidian_enabled: bool | None = None
     obsidian_vault_dir: str | None = None
     notebooklm_dir: str | None = None
     sync_dirs: list[str] | None = None
@@ -449,11 +450,13 @@ class ConfigPatchRequest(BaseModel):
     gdrive_remote_folder: str | None = None
     asr_engine: str | None = None
     asr_model: str | None = None
+    asr_language: str | None = None
     asr_mode: str | None = None
     asr_cloud_preset: str | None = None
     asr_cloud_base_url: str | None = None
     asr_cloud_model: str | None = None
     asr_cloud_api_key: str | None = None
+    audio_input_device: str | None = None
     llm_provider: str | None = None
     llm_base_url: str | None = None
     llm_model: str | None = None

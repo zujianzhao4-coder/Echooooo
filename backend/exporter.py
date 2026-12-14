@@ -122,6 +122,8 @@ def build_transcript_markdown(date_str: str, tasks: list[dict[str, Any]]) -> str
 def export_clip_note(task: dict[str, Any], cfg: EchoBeanConfig | None = None) -> list[str]:
     """Write individual video clip note to Clips/YYYY-MM-DD_<safe_slug>.md and mirror to sync_dirs."""
     cfg = cfg or load_config()
+    if not cfg.obsidian_enabled:
+        return []
     vault_dir = resolve_path(cfg.obsidian_vault_dir)
     rel = clip_relpath(task)
     dest = vault_dir / rel
@@ -171,6 +173,8 @@ def export_daily_obsidian(
 ) -> tuple[str, list[str]]:
     """Write Daily/YYYY-MM-DD.md in Obsidian Vault (plus clip notes) and mirror to sync_dirs."""
     cfg = cfg or load_config()
+    if not cfg.obsidian_enabled:
+        return "", []
     vault_dir = resolve_path(cfg.obsidian_vault_dir)
     rel = f"Daily/{date_str}.md"
     dest = vault_dir / rel
@@ -192,7 +196,7 @@ def export_daily_obsidian(
         f"highlights_count: {stats.get('highlights_count', 0)}",
         "---",
         "",
-        f"# EchoBean 日报 · {date_str}",
+        f"# Echooooo 日报 · {date_str}",
         "",
         summary_markdown.strip() if summary_markdown.strip() else "_尚未生成 AI 总结_",
         "",
@@ -218,7 +222,7 @@ def export_daily_obsidian(
             f"daily_note: \"[[Daily/{date_str}]]\"",
             "---",
             "",
-            f"# EchoBean 原始信源索引 · {date_str}",
+            f"# Echooooo 原始信源索引 · {date_str}",
             "",
             f"- 所属日报：[[Daily/{date_str}|{date_str} 日报]]",
             "",
@@ -241,11 +245,12 @@ def _format_notebooklm_day_section(
     stats: dict[str, Any],
     summary_markdown: str | None,
 ) -> str:
+    speech_sec = int(round(float(stats.get("speech_sec", 0) or 0)))
     lines: list[str] = [
-        f"# EchoBean 知识源 · {date_str}",
+        f"# Echooooo 知识源 · {date_str}",
         "",
-        f"- 语音切片：{stats.get('audio_chunks', 0)} 条 | 有效语音：{stats.get('speech_sec', 0)}s | "
-        f"视频剪藏：{stats.get('clips_count', 0)} 条 | 高光：{stats.get('highlights_count', 0)} 条",
+        f"- 录音：{stats.get('audio_chunks', 0)} 段（共 {speech_sec} 秒） | "
+        f"收藏：{stats.get('clips_count', 0)} 条 | 重点：{stats.get('highlights_count', 0)} 条",
         "",
     ]
     if summary_markdown and summary_markdown.strip():
