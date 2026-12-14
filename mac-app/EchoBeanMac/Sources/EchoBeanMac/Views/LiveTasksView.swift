@@ -58,11 +58,15 @@ struct LiveTasksView: View {
                                 audioPlayer: audioPlayer,
                                 isRetranscribing: appState.retranscribingIds.contains(task.id),
                                 isDeleting: appState.deletingIds.contains(task.id),
+                                isHighlighted: appState.isTaskHighlighted(task),
                                 showDoneStatusPill: true,
                                 onTogglePlay: { appState.toggleAudioPlayback(for: task) },
                                 onSeek: { time in audioPlayer.seek(segmentId: task.id, to: time) },
                                 onRetranscribe: { engine in
                                     Task { await appState.retranscribeSegment(task.id, engine: engine) }
+                                },
+                                onToggleHighlight: {
+                                    appState.toggleHighlight(for: task)
                                 },
                                 onDelete: {
                                     Task { await appState.deleteSegment(task.id) }
@@ -201,7 +205,7 @@ struct LiveTasksView: View {
             Text("还没有记录")
                 .font(.headline)
                 .foregroundStyle(.secondary)
-            Text("用手机录音豆录一段话，或在上方粘贴视频与文章链接，转写和整理结果会实时显示在这里。")
+            Text("用手机 Echooooo 录一段话，或在上方粘贴视频与文章链接，转写和整理结果会实时显示在这里。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a high-aesthetic macOS .iconset for EchoBean (录音豆)."""
+"""Generate a high-aesthetic macOS .iconset for Echooooo."""
 
 import math
 import os

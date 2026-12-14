@@ -3,23 +3,42 @@ import UniformTypeIdentifiers
 
 struct MainWindowView: View {
     @ObservedObject var appState: AppState
-    @State private var showConnectionDetails = false
     @State private var isDropTargeted = false
+
+    private var shouldShowBackendWarningBar: Bool {
+        guard !appState.processManager.runState.isRunning, appState.health == nil else {
+            return false
+        }
+        if case .starting = appState.processManager.runState {
+            return false
+        }
+        return true
+    }
 
     var body: some View {
         NavigationSplitView {
             sidebar
         } detail: {
             ZStack(alignment: .bottomTrailing) {
-                detailContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    if shouldShowBackendWarningBar {
+                        backendWarningBar
+                    }
+
+                    detailContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
 
                 if isDropTargeted {
                     globalAudioDropOverlay
                 }
 
-                if appState.isUploadingAudioFile || appState.banner != nil {
+                if appState.isUploadingAudioFile || appState.isUploadingRecording || appState.banner != nil {
                     VStack(alignment: .trailing, spacing: 8) {
+                        if appState.isUploadingRecording {
+                            uploadingToast("正在整理刚才的录音并转为文字...")
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                         if appState.isUploadingAudioFile {
                             uploadingToast(appState.uploadingFileProgressText ?? "正在上传并转写音频...")
                                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -34,6 +53,7 @@ struct MainWindowView: View {
             }
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.banner)
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.isUploadingAudioFile)
+            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.isUploadingRecording)
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                 handleGlobalAudioDrop(providers)
             }
@@ -47,6 +67,25 @@ struct MainWindowView: View {
                 .opacity(0.001)
                 .accessibilityHidden(true)
             )
+            .alert(
+                "无法使用麦克风",
+                isPresented: Binding(
+                    get: { appState.micAlertMessage != nil },
+                    set: { if !$0 { appState.micAlertMessage = nil } }
+                )
+            ) {
+                if appState.micAlertNeedsSystemSettings {
+                    Button("打开系统设置") {
+                        appState.audioRecorder.openMicrophonePrivacySettings()
+                        appState.micAlertMessage = nil
+                    }
+                }
+                Button("好的", role: .cancel) {
+                    appState.micAlertMessage = nil
+                }
+            } message: {
+                Text(appState.micAlertMessage ?? "")
+            }
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 960, minHeight: 660)
@@ -56,51 +95,42 @@ struct MainWindowView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .fill(EchoTheme.heroGradient)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 30, height: 30)
                     Image(systemName: "waveform")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white)
                 }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("录音豆 EchoBean")
-                        .font(.headline)
-                    Text("随身录音与智能笔记")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Text("Echooooo")
+                    .font(.system(size: 16, weight: .bold, design: .rounded))
                 Spacer()
             }
             .padding(.horizontal, 14)
-            .padding(.top, 14)
+            .padding(.top, 16)
             .padding(.bottom, 10)
 
             List(MainTab.allCases, selection: $appState.selectedTab) { tab in
                 NavigationLink(value: tab) {
                     HStack(spacing: 10) {
                         Image(systemName: tab.icon)
-                            .font(.body)
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(appState.selectedTab == tab ? EchoTheme.indigoAccent : .secondary)
-                            .frame(width: 22)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(tab.rawValue)
-                                    .font(.body.weight(.medium))
-                                if tab == .hardware && appState.devicesOnlineCount > 0 {
-                                    Text("\(appState.devicesOnlineCount)")
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Color.green)
-                                        .clipShape(Capsule())
-                                }
-                            }
-                            Text(tab.subtitle)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
+                            .frame(width: 20)
+
+                        Text(tab.rawValue)
+                            .font(.system(size: 14, weight: .medium))
+
+                        Spacer(minLength: 4)
+
+                        if tab == .devices && appState.devicesOnlineCount > 0 {
+                            Text("\(appState.devicesOnlineCount)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.green)
+                                .clipShape(Capsule())
                         }
                     }
                     .padding(.vertical, 4)
@@ -108,174 +138,46 @@ struct MainWindowView: View {
                 }
             }
             .listStyle(.sidebar)
-
-            Divider()
-
-            sidebarStatusFooter
-                .padding(12)
         }
-        .navigationSplitViewColumnWidth(min: 205, ideal: 235, max: 265)
+        .navigationSplitViewColumnWidth(min: 180, ideal: 205, max: 235)
     }
 
-    private var sidebarStatusFooter: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(appState.processManager.runState.isRunning ? Color.green : Color.orange)
-                    .frame(width: 8, height: 8)
-                Text(appState.processManager.runState.label)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                Spacer()
-                if appState.processManager.runState.isRunning {
-                    Button {
-                        Task { await appState.processManager.restartBackend() }
-                    } label: {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                    .help("重启服务")
-
-                    if case .runningManaged = appState.processManager.runState {
-                        Button {
-                            appState.processManager.stopBackend()
-                        } label: {
-                            Image(systemName: "stop.circle")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("停止服务")
-                    }
-                } else {
-                    Button {
-                        Task { await appState.processManager.startBackend() }
-                    } label: {
-                        Label("启动", systemImage: "play.fill")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                    .tint(EchoTheme.tealAccent)
+    private var backendWarningBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+            Text("本地转录服务暂未运行，请点击右侧按钮尝试恢复")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+            Spacer()
+            Button("修复") {
+                Task {
+                    await appState.processManager.restartBackend()
+                    await appState.refreshAll(loadConfig: true)
                 }
             }
-
-            HStack(spacing: 6) {
-                Button {
-                    showConnectionDetails.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "info.circle")
-                            .font(.caption2)
-                        Text("连接详情")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("查看本机与局域网连接地址")
-                .popover(isPresented: $showConnectionDetails, arrowEdge: .top) {
-                    connectionDetailsPopover
-                }
-
-                Spacer()
-            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-    }
-
-    private var connectionDetailsPopover: some View {
-        let localAddr = "http://127.0.0.1:\(appState.processManager.port)"
-        let lanAddr = appState.health.map { "http://\($0.lanIP):\($0.port)" }
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(appState.processManager.runState.isRunning ? Color.green : Color.orange)
-                    .frame(width: 8, height: 8)
-                Text(appState.processManager.runState.detailLabel)
-                    .font(.subheadline.weight(.semibold))
-            }
-
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+        .background(Color.yellow.opacity(0.16))
+        .overlay(alignment: .bottom) {
             Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("本机连接地址")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Text(localAddr)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                    Spacer()
-                    Button {
-                        appState.copyToClipboard(localAddr, label: "本机地址")
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-
-            if let lanAddr {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("手机局域网地址")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    HStack {
-                        Text(lanAddr)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
-                        Spacer()
-                        Button {
-                            appState.copyToClipboard(lanAddr, label: "局域网地址")
-                        } label: {
-                            Image(systemName: "doc.on.doc")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-            }
-
-            HStack {
-                Button("手机扫码配对") {
-                    showConnectionDetails = false
-                    appState.openSettingsPairing()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(EchoTheme.indigoAccent)
-
-                Spacer()
-
-                Button("硬件与接入") {
-                    showConnectionDetails = false
-                    appState.selectedTab = .hardware
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
         }
-        .padding(14)
-        .frame(width: 280)
     }
 
     @ViewBuilder
     private var detailContent: some View {
         switch appState.selectedTab {
-        case .workbench:
+        case .records:
             WorkbenchView(appState: appState)
-        case .hardware:
+        case .devices:
             HardwareEcosystemView(appState: appState)
-        case .knowledge:
+        case .sync:
             SyncKnowledgeView(appState: appState)
         case .settings:
             SetupSettingsView(appState: appState)

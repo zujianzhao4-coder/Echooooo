@@ -1,21 +1,21 @@
-# EchoBean (录音豆) macOS 原生客户端
+# Echooooo macOS 原生客户端
 
-基于 **SwiftUI + AppKit + CoreImage + Network** 构建的原生 macOS 14+ 桌面控制台与菜单栏常驻应用（`录音豆.app`）。
+基于 **SwiftUI + AppKit + AVFoundation + CoreImage + Network** 构建的原生 macOS 14+ 桌面客户端与菜单栏应用（`Echooooo.app`）。
 
 ## 目录结构
 
 - `EchoBeanMac/`：SwiftPM 工程（不依赖 Xcode.app，CommandLineTools 即可编译）
-- `generate_icon.py`：生成高分辨率渐变压克力声波豆角图标（`.iconset`）
+- `generate_icon.py`：生成高分辨率渐变压克力声波图标（`.iconset`）
 - `build_runtime.sh`：在隔离临时虚拟环境中通过 PyInstaller 与 `imageio-ffmpeg` 构建自包含 `dist/backend-runtime/`（零 `/opt/homebrew` 依赖）
-- `build_app.sh`：编译 release 二进制、生成 `AppIcon.icns`、可选嵌入 `backend-runtime`（`--standalone`）、组装 `dist/录音豆.app` 并执行 ad-hoc 签名
-- `build_dmg.sh`：串联 `build_runtime.sh` + `build_app.sh --standalone` 并通过 `hdiutil` 生成可分发安装包 `dist/EchoBean-macOS-arm64.dmg`
+- `build_app.sh`：编译 release 二进制、生成 `AppIcon.icns`、可选嵌入 `backend-runtime`（`--standalone`）、组装 `dist/Echooooo.app` 并执行 ad-hoc 签名
+- `build_dmg.sh`：串联 `build_runtime.sh` + `build_app.sh --standalone` 并通过 `hdiutil` 生成可分发安装包 `dist/Echooooo-macOS-arm64.dmg`
 
 ## 主要功能模块
 
-- **工作台**：首次启动本地免费语音模型引导下载卡片（SenseVoiceSmall ~228 MB）；多来源时间线（录音、视频剪藏、高光、FoloToy / ESP32 / Omi / Plaud / 监听文件夹 / 本地拖入 / Webhook）、支持全局拖拽音频文件转写与实时上传进度提示、后台任务自动轮询刷新、`Cmd+K` 快速搜索、`Cmd+N` 快速剪藏、`Cmd+R` 刷新，以及「今日工作复盘 / 单条精读」双画布。
-- **硬件与第三方**：突出展示 **FoloToy AI Passport (ESP32-C3)** 卡片（无 PSRAM · ES8311 · 4:1 ADPCM 小帧实时推流 · CW2017 电量遥测 · 物理三键交互）；实时查看已接入设备在线状态与电量；提供 ESP32 / Omi 局域网与 WebSocket 地址、Plaud 双轨接入（免资质目录监听 + Partner SDK）、自动监听文件夹管理与即时扫描，以及 Webhook 推送地址与一键测试 curl 生成。
-- **知识沉淀**：统一管理 Obsidian 本地库、Google Drive 双模云盘、NotebookLM 近 7 天学习包导出与自定义同步目录。
-- **设置**：配置本机 / 云端 ASR 识别引擎、DeepSeek / OpenAI 兼容总结大模型、存储路径、可选 iOS 扫码配对与实时服务日志。
+- **记录**：原生麦克风实时录音并自动转为文字；支持每日时间步进切换、窗口拖拽导入音频（`.m4a`/`.mp3`/`.wav`/`.opus`/`.ogg`/`.aac`/`.flac`）、`⌘K` 搜索、`⌘V` 链接快捷收藏，以及「今日总结 / 单条详情」双视图与导出。
+- **设备**：统一管理已连接的随身录音器、Plaud 录音卡与自动同步文件夹，支持三步向导快捷添加设备，并在底部折叠区提供开发者硬件接入信息。
+- **同步**：统一管理 Obsidian、Google Drive 与自定义同步文件夹自动备份，支持近 7 天资料一键导出到 NotebookLM。
+- **设置**：通用与本机麦克风选择、本机离线或云端增强转写、AI 总结服务商配置、本地存储隐私位置与可选 iPhone 扫码配对，全部更改自动保存生效。
 
 ## 编译与打包
 
@@ -27,11 +27,11 @@ bash mac-app/build_app.sh
 bash mac-app/build_dmg.sh
 ```
 
-默认输出路径为仓库根目录 `dist/录音豆.app` 与 `dist/EchoBean-macOS-arm64.dmg`，也可通过参数或环境变量自定义输出路径：
+默认输出路径为仓库根目录 `dist/Echooooo.app` 与 `dist/Echooooo-macOS-arm64.dmg`，也可通过参数或环境变量自定义输出路径：
 
 ```bash
-bash mac-app/build_app.sh /Applications/录音豆.app
-bash mac-app/build_app.sh --standalone /tmp/录音豆.app
+bash mac-app/build_app.sh /Applications/Echooooo.app
+bash mac-app/build_app.sh --standalone /tmp/Echooooo.app
 ```
 
 ## 运行说明

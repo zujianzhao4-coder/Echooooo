@@ -40,7 +40,7 @@ USAGE
   esac
 done
 
-OUTPUT_APP="${POSITIONAL_OUTPUT:-${ECHOBEAN_APP_OUTPUT:-$REPO_ROOT/dist/录音豆.app}}"
+OUTPUT_APP="${POSITIONAL_OUTPUT:-${ECHOBEAN_APP_OUTPUT:-$REPO_ROOT/dist/Echooooo.app}}"
 OUTPUT_DIR="$(dirname "$OUTPUT_APP")"
 
 EMBED_RUNTIME=0
@@ -122,7 +122,7 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>录音豆</string>
+    <string>Echooooo</string>
     <key>CFBundleExecutable</key>
     <string>EchoBeanMac</string>
     <key>CFBundleIconFile</key>
@@ -132,7 +132,7 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>录音豆</string>
+    <string>Echooooo</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -150,7 +150,9 @@ ${REPO_PLIST_BLOCK}
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>录音豆需要访问局域网以发现 iPhone 端设备并连接本地转录服务。</string>
+    <string>Echooooo 需要访问局域网以发现 iPhone 端设备并连接本地转录服务。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Echooooo 需要使用您的麦克风来录制本地语音并自动转为文字笔记。</string>
 </dict>
 </plist>
 PLIST
