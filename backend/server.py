@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from adapters.watch_folder.watcher import WatchFolderService
-from backend import __version__, asr, exporter, google_drive_sync, storage, summarizer, transcriber, video_clip
+from backend import __version__, asr, exporter, google_drive_sync, models_manager, storage, summarizer, transcriber, video_clip
 from backend.config import (
     SECRET_MASK,
     EchoBeanConfig,
@@ -287,7 +287,7 @@ def _process_audio_task(
         _refresh_daily_obsidian(updated["date_str"])
         return updated
     except Exception as exc:
-        failed = storage.update_task(task_id, status="error", error=str(exc))
+        failed = storage.update_task(task_id, status="error", error=_sanitize_error_message(exc))
         return failed or task
 
 
@@ -325,8 +325,32 @@ def _process_clip_task(task_id: str) -> dict[str, Any]:
         _refresh_daily_obsidian(updated["date_str"])
         return updated
     except Exception as exc:
-        failed = storage.update_task(task_id, status="error", error=str(exc))
+        failed = storage.update_task(task_id, status="error", error=_sanitize_error_message(exc))
         return failed or task
+
+
+def _sanitize_error_message(err: Any, max_len: int = 240) -> str:
+    """Return a concise user-facing error message without raw internal stack traces."""
+    raw = str(err or "").strip()
+    if not raw:
+        return "处理失败"
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    cleaned_lines: list[str] = []
+    skip_tb = False
+    for line in lines:
+        if line.lower().startswith("traceback (most recent call last):"):
+            skip_tb = True
+            continue
+        if skip_tb:
+            if line.startswith(('File "', "File '")) or line.startswith("^") or line.startswith("~"):
+                continue
+            skip_tb = False
+        if re.match(r'^File ["\'].*["\'], line \d+, in ', line):
+            continue
+        cleaned_lines.append(line)
+    msg = " ".join(cleaned_lines) if cleaned_lines else lines[-1]
+    msg = re.sub(r"\s+", " ", msg).strip()
+    return msg[:max_len]
 
 
 def _parse_bool(raw: str) -> bool:
@@ -494,6 +518,11 @@ class WatchFolderConfigRequest(BaseModel):
     poll_sec: int | None = None
 
 
+class ModelDownloadRequest(BaseModel):
+    force: bool = False
+    sync: bool = False
+
+
 def get_watch_folder_service() -> WatchFolderService:
     global _WATCH_SERVICE
     with _WATCH_SERVICE_LOCK:
@@ -623,6 +652,7 @@ def _ingest_audio_bytes(
     is_highlight: bool = False,
     highlight_note: str = "",
     device_type: str = "ios",
+    vendor: str | None = None,
     device_id: str = "",
     device_name: str = "",
     session_id: str = "",
@@ -666,30 +696,44 @@ def _ingest_audio_bytes(
             with tempfile.TemporaryDirectory(prefix="echobean_ingest_") as tmpdir:
                 tmp_ext = "pcm" if clean_codec == "pcm16" else clean_codec
                 tmp_in = Path(tmpdir) / f"in.{tmp_ext}"
+                tmp_out = Path(tmpdir) / "out.wav"
                 tmp_in.write_bytes(raw_bytes)
                 if clean_codec == "pcm16":
                     transcriber.convert_pcm16_to_wav16k(
                         tmp_in,
-                        dest_path,
+                        tmp_out,
                         sample_rate=sample_rate,
                         channels=channels,
                     )
                 elif clean_codec == "adpcm":
                     transcriber.convert_adpcm_to_wav16k(
                         tmp_in,
-                        dest_path,
+                        tmp_out,
                         sample_rate=sample_rate,
                         channels=channels,
                     )
                 else:
-                    transcriber.convert_to_wav16k(tmp_in, dest_path)
+                    transcriber.convert_to_wav16k(tmp_in, tmp_out)
+                if not tmp_out.is_file() or tmp_out.stat().st_size <= 0:
+                    raise RuntimeError("Audio conversion produced empty WAV output")
+                tmp_dest = audio_dir / f"{stem}.wav.tmp.{uuid.uuid4().hex[:6]}"
+                try:
+                    tmp_dest.write_bytes(tmp_out.read_bytes())
+                    tmp_dest.replace(dest_path)
+                finally:
+                    tmp_dest.unlink(missing_ok=True)
     else:
         orig_suffix = Path(filename or f"audio.{clean_codec}").suffix.lower() or f".{clean_codec}"
         if orig_suffix not in (".m4a", ".wav", ".aac", ".mp3", ".ogg", ".flac", ".caf", ".aiff"):
             orig_suffix = f".{clean_codec}"
         dest_path = audio_dir / f"{stem}{orig_suffix}"
         if not dest_path.exists():
-            dest_path.write_bytes(raw_bytes)
+            tmp_dest = audio_dir / f"{stem}{orig_suffix}.tmp.{uuid.uuid4().hex[:6]}"
+            try:
+                tmp_dest.write_bytes(raw_bytes)
+                tmp_dest.replace(dest_path)
+            finally:
+                tmp_dest.unlink(missing_ok=True)
 
     effective_device_name = device_name.strip() or (
         f"{device_type}:{device_id}" if device_id.strip() else device_type
@@ -723,9 +767,10 @@ def _ingest_audio_bytes(
 
     clean_dev_id = device_id.strip()
     if record_device and clean_dev_id:
+        eff_vendor = vendor if vendor is not None else device_type
         storage.record_device_ingest(
             clean_dev_id,
-            vendor=device_type,
+            vendor=eff_vendor,
             device_name=device_name.strip() or None,
             transport=transport.strip() or None,
             firmware_version=firmware_version.strip() or None,
@@ -744,6 +789,8 @@ def _ingest_audio_bytes(
             "status": task["status"],
             "duplicate": True,
             "transcript": task["transcript"],
+            "is_highlight": bool(task["is_highlight"]),
+            "highlight_note": task["highlight_note"],
             "device_type": device_type,
             "device_id": device_id,
             "session_id": session_id,
@@ -762,6 +809,8 @@ def _ingest_audio_bytes(
             "status": updated["status"],
             "duplicate": False,
             "transcript": updated["transcript"],
+            "is_highlight": bool(updated["is_highlight"]),
+            "highlight_note": updated["highlight_note"],
             "device_type": device_type,
             "device_id": device_id,
             "session_id": session_id,
@@ -780,6 +829,8 @@ def _ingest_audio_bytes(
         "status": "queued",
         "duplicate": False,
         "transcript": "",
+        "is_highlight": bool(is_highlight),
+        "highlight_note": highlight_note,
         "device_type": device_type,
         "device_id": device_id,
         "session_id": session_id,
@@ -805,7 +856,10 @@ async def api_audio_upload(
     force_transcribe: str = Form("false"),
     sync: int = Query(0),
 ) -> dict[str, Any]:
-    raw_bytes = await file.read()
+    try:
+        raw_bytes = await file.read()
+    finally:
+        await file.close()
     return _ingest_audio_bytes(
         raw_bytes=raw_bytes,
         chunk_id=chunk_id,
@@ -849,7 +903,10 @@ async def api_ingest_audio(
     force_transcribe: str = Form("false"),
     sync: int = Query(0),
 ) -> dict[str, Any]:
-    raw_bytes = await file.read()
+    try:
+        raw_bytes = await file.read()
+    finally:
+        await file.close()
     clean_type = re.sub(r"[^a-z0-9_-]+", "", device_type.strip().lower()) or "custom"
     clean_dev = device_id.strip()
     clean_sess = session_id.strip()
@@ -918,9 +975,13 @@ async def api_ingest_file(
     transport: str = Form("wifi"),
     firmware_version: str = Form(""),
     battery_pct: str = Form(""),
+    codec: str = Form(""),
     sync: int = Query(0),
 ) -> dict[str, Any]:
-    raw_bytes = await file.read()
+    try:
+        raw_bytes = await file.read()
+    finally:
+        await file.close()
     clean_vendor = re.sub(r"[^a-z0-9_-]+", "", vendor.strip().lower()) or "plaud"
     clean_dev = device_id.strip()
     clean_hw_id = hardware_file_id.strip()
@@ -932,25 +993,50 @@ async def api_ingest_file(
     else:
         effective_chunk_id = f"hw_{clean_vendor}_{clean_dev or 'node'}_{uuid.uuid4().hex[:12]}"
 
-    res = _ingest_audio_bytes(
-        raw_bytes=raw_bytes,
-        chunk_id=effective_chunk_id,
-        filename=file.filename or "recording.m4a",
-        recorded_at=recorded_at,
-        is_highlight=_parse_bool(is_highlight),
-        highlight_note=highlight_note,
-        device_type=clean_vendor,
-        device_id=clean_dev,
-        device_name=device_name,
-        hardware_file_id=clean_hw_id,
-        capture_mode=clean_mode,
-        battery_pct=_parse_opt_int(battery_pct),
-        firmware_version=firmware_version.strip(),
-        transport=transport.strip() or "wifi",
-        ip_address=_client_ip_from_request(request),
-        sync=(sync == 1),
-    )
+    inferred_codec = codec.strip().lower()
+    orig_filename = file.filename or ""
+    if not inferred_codec and not Path(orig_filename).suffix:
+        ctype = (file.content_type or "").split(";")[0].strip().lower()
+        inferred_codec = _AUDIO_EXT_BY_CONTENT_TYPE.get(ctype, "")
+
+    try:
+        res = _ingest_audio_bytes(
+            raw_bytes=raw_bytes,
+            chunk_id=effective_chunk_id,
+            filename=orig_filename or f"recording.{inferred_codec or 'm4a'}",
+            codec=inferred_codec,
+            recorded_at=recorded_at,
+            is_highlight=_parse_bool(is_highlight),
+            highlight_note=highlight_note,
+            device_type=clean_vendor,
+            device_id=clean_dev,
+            device_name=device_name,
+            hardware_file_id=clean_hw_id,
+            capture_mode=clean_mode,
+            battery_pct=_parse_opt_int(battery_pct),
+            firmware_version=firmware_version.strip(),
+            transport=transport.strip() or "wifi",
+            ip_address=_client_ip_from_request(request),
+            sync=(sync == 1),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return {
+            "ok": False,
+            "segment_id": "",
+            "task_id": "",
+            "hardware_file_id": clean_hw_id,
+            "duplicate": False,
+            "status": "error",
+            "capture_mode": clean_mode,
+            "safe_to_delete": False,
+            "transcript": "",
+            "error": _sanitize_error_message(exc),
+        }
+
     safe_to_delete = bool(res.get("audio_saved"))
+    raw_err = res.get("error")
     return {
         "ok": bool(res.get("ok", True)) and safe_to_delete,
         "segment_id": res["task_id"],
@@ -961,7 +1047,7 @@ async def api_ingest_file(
         "capture_mode": clean_mode,
         "safe_to_delete": safe_to_delete,
         "transcript": res.get("transcript", ""),
-        "error": res.get("error"),
+        "error": _sanitize_error_message(raw_err) if raw_err else None,
     }
 
 
@@ -1114,7 +1200,13 @@ async def _handle_ws_ingest(
             return
 
     await websocket.accept()
+    ws_client_ip = (
+        websocket.client.host
+        if (websocket.client and websocket.client.host not in ("", "testclient"))
+        else ""
+    )
     device_type = default_device_type
+    vendor = default_device_type if default_device_type != "generic" else ""
     device_id = default_device_id
     device_name = ""
     firmware_version = ""
@@ -1129,15 +1221,22 @@ async def _handle_ws_ingest(
     sync_mode = True
     seq = 0
     buf = bytearray()
+    pending_highlight = False
+    pending_highlight_note = ""
 
     def _flush_buffer(reason: str) -> dict[str, Any] | None:
-        nonlocal seq, buf
+        nonlocal seq, buf, pending_highlight, pending_highlight_note
         if not buf:
             return None
         payload = bytes(buf)
         buf.clear()
+        is_hl = pending_highlight
+        hl_note = pending_highlight_note
+        pending_highlight = False
+        pending_highlight_note = ""
         seq += 1
         chunk_id = f"{device_type}_{device_id}_{session_id}_seq{seq}"
+        eff_vendor = vendor or (device_type if device_type != "generic" else None)
         res = _ingest_audio_bytes(
             raw_bytes=payload,
             chunk_id=chunk_id,
@@ -1145,7 +1244,10 @@ async def _handle_ws_ingest(
             codec=codec,
             sample_rate=sample_rate,
             channels=channels,
+            is_highlight=is_hl,
+            highlight_note=hl_note,
             device_type=device_type,
+            vendor=eff_vendor,
             device_id=device_id,
             device_name=device_name,
             session_id=session_id,
@@ -1154,6 +1256,7 @@ async def _handle_ws_ingest(
             battery_pct=battery_pct,
             firmware_version=firmware_version,
             transport=transport,
+            ip_address=ws_client_ip,
             sync=sync_mode,
         )
         res["event"] = "chunk_committed"
@@ -1171,10 +1274,22 @@ async def _handle_ws_ingest(
                 except json.JSONDecodeError:
                     await websocket.send_json({"ok": False, "error": "Invalid JSON control frame"})
                     continue
+                if not isinstance(ctrl, dict):
+                    await websocket.send_json({"ok": False, "error": "Control frame must be a JSON object"})
+                    continue
                 mtype = str(ctrl.get("type") or "").strip().lower()
                 if mtype == "start":
-                    device_type = str(ctrl.get("device_type") or device_type).strip().lower() or default_device_type
-                    device_id = str(ctrl.get("device_id") or device_id).strip() or default_device_id
+                    raw_vendor = str(ctrl.get("vendor") or "").strip().lower()
+                    device_type = (
+                        str(ctrl.get("device_type") or raw_vendor or device_type).strip().lower()
+                        or default_device_type
+                    )
+                    if raw_vendor:
+                        vendor = raw_vendor
+                    elif device_type and device_type != "generic":
+                        vendor = device_type
+                    raw_dev_id = str(ctrl.get("device_id") or "").strip()
+                    device_id = raw_dev_id or device_id or default_device_id
                     device_name = str(ctrl.get("device_name") or device_name).strip()
                     firmware_version = str(ctrl.get("firmware_version") or firmware_version).strip()
                     if "battery_pct" in ctrl:
@@ -1183,11 +1298,63 @@ async def _handle_ws_ingest(
                     session_id = str(ctrl.get("session_id") or session_id).strip() or session_id
                     session_label = str(ctrl.get("session_label") or session_label).strip()
                     codec = str(ctrl.get("codec") or codec).strip().lower() or "pcm16"
-                    sample_rate = max(8000, min(48000, int(ctrl.get("sample_rate") or sample_rate)))
-                    channels = max(1, min(2, int(ctrl.get("channels") or channels)))
-                    chunk_sec = max(1.0, min(300.0, float(ctrl.get("chunk_sec") or chunk_sec)))
+                    parsed_sr = _parse_opt_int(ctrl.get("sample_rate"))
+                    if parsed_sr is not None:
+                        sample_rate = max(8000, min(48000, parsed_sr))
+                    parsed_ch = _parse_opt_int(ctrl.get("channels"))
+                    if parsed_ch is not None:
+                        channels = max(1, min(2, parsed_ch))
+                    if ctrl.get("chunk_sec") is not None:
+                        parsed_chunk_sec = _parse_float(str(ctrl.get("chunk_sec")))
+                        if parsed_chunk_sec > 0:
+                            chunk_sec = max(1.0, min(300.0, parsed_chunk_sec))
                     sync_mode = bool(ctrl.get("sync", sync_mode))
+                    if raw_dev_id:
+                        eff_vendor = vendor or (device_type if device_type != "generic" else None)
+                        storage.touch_device_heartbeat(
+                            device_id,
+                            vendor=eff_vendor,
+                            device_name=device_name or None,
+                            firmware_version=firmware_version or None,
+                            battery_pct=battery_pct,
+                            transport=transport,
+                            ip_address=ws_client_ip or None,
+                        )
                     await websocket.send_json({"ok": True, "event": "ready", "session_id": session_id})
+                elif mtype == "highlight":
+                    note = str(ctrl.get("note") or "").strip()
+                    if buf:
+                        pending_highlight = True
+                        if note:
+                            if pending_highlight_note and note not in pending_highlight_note:
+                                pending_highlight_note = f"{pending_highlight_note}; {note}"
+                            else:
+                                pending_highlight_note = note
+                        await websocket.send_json({"ok": True, "event": "highlight_recorded", "note": note})
+                    else:
+                        hl_task = storage.create_highlight_task(timestamp=None, note=note)
+                        _refresh_daily_obsidian(hl_task["date_str"])
+                        await websocket.send_json(
+                            {
+                                "ok": True,
+                                "event": "highlight_recorded",
+                                "note": note,
+                                "task_id": hl_task["id"],
+                            }
+                        )
+                elif mtype in ("ping", "heartbeat"):
+                    if device_id:
+                        eff_vendor = vendor or (device_type if device_type != "generic" else None)
+                        storage.touch_device_heartbeat(
+                            device_id,
+                            vendor=eff_vendor,
+                            device_name=device_name or None,
+                            firmware_version=firmware_version or None,
+                            battery_pct=battery_pct,
+                            transport=transport,
+                            ip_address=ws_client_ip or None,
+                        )
+                    await websocket.send_json({"ok": True, "event": "pong"})
                 elif mtype in ("flush", "commit"):
                     out = _flush_buffer("flush")
                     await websocket.send_json(out or {"ok": True, "event": "empty"})
@@ -1330,6 +1497,7 @@ _AUDIO_MEDIA_TYPES = {
     ".mp3": "audio/mpeg",
     ".aac": "audio/aac",
     ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
     ".flac": "audio/flac",
     ".caf": "audio/x-caf",
     ".aiff": "audio/aiff",
@@ -1758,3 +1926,18 @@ def api_watch_folder_config(body: WatchFolderConfigRequest) -> dict[str, Any]:
     updated = update_config(patch)
     svc = _reload_watch_folder_service(updated)
     return {"ok": True, **svc.get_status()}
+
+
+@app.get("/api/models/status", dependencies=[Depends(require_token)])
+def api_models_status() -> dict[str, Any]:
+    return models_manager.get_models_status()
+
+
+@app.post("/api/models/download", dependencies=[Depends(require_token)])
+def api_models_download(
+    body: ModelDownloadRequest | None = Body(default=None),
+    sync: int = Query(0),
+) -> dict[str, Any]:
+    req = body or ModelDownloadRequest()
+    eff_sync = (sync == 1) or bool(req.sync)
+    return models_manager.start_sensevoice_download(force=bool(req.force), sync=eff_sync)
