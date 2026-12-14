@@ -1,6 +1,6 @@
-# EchoBean ESP32 & 外部硬件录音板接入协议（V1）
+# Echooooo ESP32 & 外部硬件录音板接入协议（V1）
 
-EchoBean 后端已内置统一音频采集入口，兼容 **Wi-Fi HTTP 直传**（`POST /api/ingest/audio`）与 **WebSocket 流式分片**（`WS /ws/ingest/esp32`），复用同一套 `ffmpeg` 归一化、静音拦截、高精度 ASR 转录与知识库沉淀流水线。
+Echooooo 后端已内置统一音频采集入口，兼容 **Wi-Fi HTTP 直传**（`POST /api/ingest/audio`）与 **WebSocket 流式分片**（`WS /ws/ingest/esp32`），复用同一套 `ffmpeg` 归一化、静音拦截、高精度 ASR 转录与知识库沉淀流水线。
 
 ---
 
@@ -120,6 +120,6 @@ bool uploadPcm16Chunk(const String& hostIp, uint16_t port,
 ## 3. Omi 类 BLE 穿戴设备经 iPhone 中继架构
 
 无 Wi-Fi 场景（例如佩戴式 ESP32-S3 + INMP441 麦克风）：
-1. **ESP32-S3 BLE GATT Notify**：将 Opus / PCM16 帧通过 BLE Notify 推给 iPhone 端 EchoBean App（低功耗蓝牙连接比全天候 Wi-Fi 更省电）。
+1. **ESP32-S3 BLE GATT Notify**：将 Opus / PCM16 帧通过 BLE Notify 推给 iPhone 端 Echooooo App（低功耗蓝牙连接比全天候 Wi-Fi 更省电）。
 2. **iPhone 中继入队**：iPhone 收到后按 15~300 秒攒成切片进入本地 `SyncQueueStore`（离线持久化，零数据丢失）。
 3. **局域网回流 Mac**：回到 Wi-Fi 环境后经 Bonjour（`_echobean._tcp`）调用 `POST /api/ingest/audio`（带 `device_type=esp32`、`session_id`、`seq`）自动沉淀到 Obsidian / 云盘 / NotebookLM。

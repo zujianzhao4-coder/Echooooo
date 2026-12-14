@@ -1,6 +1,6 @@
 # FoloToy AI Passport 硬件深度适配指南（ESP32-C3 · 0 PSRAM）
 
-EchoBean 已为开源透明铭牌硬件 [**FoloToy AI Passport**](https://github.com/FoloToy/ai-passport) 提供原生 ESP-IDF 组件与参考工程（[`firmware/folotoy-ai-passport/`](../firmware/folotoy-ai-passport/)），针对其 **ESP32-C3 + 8MB Flash + 无 PSRAM** 架构进行了极低内存流式改造：**端侧零大缓存、120ms 微帧实时 4:1 IMA-ADPCM 压缩、WebSocket 持续推流、GPIO0 三键高光打标与 CW2017 电量遥测**。
+Echooooo 已为开源透明铭牌硬件 [**FoloToy AI Passport**](https://github.com/FoloToy/ai-passport) 提供原生 ESP-IDF 组件与参考工程（[`firmware/folotoy-ai-passport/`](../firmware/folotoy-ai-passport/)），针对其 **ESP32-C3 + 8MB Flash + 无 PSRAM** 架构进行了极低内存流式改造：**端侧零大缓存、120ms 微帧实时 4:1 IMA-ADPCM 压缩、WebSocket 持续推流、GPIO0 三键高光打标与 CW2017 电量遥测**。
 
 ---
 
@@ -68,10 +68,10 @@ idf.py set-target esp32c3
 idf.py menuconfig
 ```
 
-在 `EchoBean Configuration` 菜单中填写：
+在 `Echooooo Configuration` 菜单中填写：
 - `Wi-Fi SSID` / `Wi-Fi Password`（2.4GHz 与 Mac 同局域网）
-- `EchoBean Server LAN IP`（Mac 端「连接与配对 / 硬件与第三方」面板展示的局域网 IP）
-- `EchoBean Server Port`（默认 `8765`）
+- `Echooooo Server LAN IP`（Mac 端「连接与配对 / 硬件与第三方」面板展示的局域网 IP）
+- `Echooooo Server Port`（默认 `8765`）
 - `Optional Device Pairing Token`（若 Mac 端设置了配对口令，填入一致字符串）
 
 编译、烧录并查看串口日志：
@@ -98,7 +98,7 @@ idf.py build flash monitor
 无需刷机或连接实体 FoloToy AI Passport，即可使用仓库自带模拟器在 Mac 上完整验证设备注册、CW2017 电量心跳、`120ms` 4:1 IMA-ADPCM 流式推流、`UP` 键高光与 `DOWN` 键 `flush` 中文转写全链路：
 
 ```bash
-# 1. 先确保 EchoBean 后端或 录音豆.app 已在 8765 端口运行
+# 1. 先确保 Echooooo 后端或 Echooooo.app 已在 8765 端口运行
 ~/miniforge3/bin/python -m backend
 
 # 2. 运行 FoloToy AI Passport 硬件模拟验收
