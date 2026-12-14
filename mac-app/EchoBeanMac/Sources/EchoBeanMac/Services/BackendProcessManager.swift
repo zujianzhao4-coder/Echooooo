@@ -51,6 +51,7 @@ final class BackendProcessManager: ObservableObject {
     @Published var runState: BackendRunState = .stopped
     @Published var logs: [LogEntry] = []
     @Published var resolvedRepoPath: String?
+    @Published private(set) var isBundledRuntimeAvailable: Bool = false
     @Published var customRepoPath: String {
         didSet {
             UserDefaults.standard.set(customRepoPath, forKey: Self.customRepoDefaultsKey)
@@ -82,9 +83,21 @@ final class BackendProcessManager: ObservableObject {
         refreshResolvedRepoPath()
     }
 
-    // MARK: - Repo & Python Discovery
+    // MARK: - Bundled Runtime, Repo & Python Discovery
+
+    func findBundledRuntimeExecutable() -> URL? {
+        guard let resourceURL = Bundle.main.resourceURL else { return nil }
+        let execURL = resourceURL
+            .appendingPathComponent("backend-runtime", isDirectory: true)
+            .appendingPathComponent("echobean-backend", isDirectory: false)
+        if FileManager.default.isExecutableFile(atPath: execURL.path) {
+            return execURL
+        }
+        return nil
+    }
 
     func refreshResolvedRepoPath() {
+        isBundledRuntimeAvailable = (findBundledRuntimeExecutable() != nil)
         resolvedRepoPath = findRepoRoot()
     }
 
@@ -249,7 +262,7 @@ final class BackendProcessManager: ObservableObject {
 
         refreshResolvedRepoPath()
 
-        // Clean up any stale leftover EchoBean `python -m backend` processes squatting on 8765..8775
+        // Clean up any stale leftover `echobean-backend` or `python -m backend` processes squatting on 8765..8775
         await cleanupStaleEchoBeanProcesses(ports: 8765...8775)
 
         // Re-check fixed port; only fall back to 8766...8785 if held by an unrelated third-party app
@@ -263,41 +276,62 @@ final class BackendProcessManager: ObservableObject {
         }
         setActivePort(targetPort)
 
-        guard let repoRoot = resolvedRepoPath else {
-            let msg = "未找到 EchoBean backend 目录，请在「设置」中选择仓库路径"
-            runState = .error(msg)
-            appendLog(stream: "ERR", text: msg)
-            return
-        }
-
-        guard let pythonPath = resolvePythonExecutable(repoRoot: repoRoot) else {
-            let msg = "未找到 Python 解释器（需要 .venv/bin/python 或 ~/miniforge3/bin/python）"
-            runState = .error(msg)
-            appendLog(stream: "ERR", text: msg)
-            return
-        }
-
-        intentionallyStopped = false
-        runState = .starting
-        appendLog(stream: "SYS", text: "正在启动后端：\(pythonPath) -m backend (目录: \(repoRoot))")
-
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: pythonPath)
-        process.arguments = ["-m", "backend"]
-        process.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
-
         var env = ProcessInfo.processInfo.environment
-        let existingPythonPath = env["PYTHONPATH"] ?? ""
-        env["PYTHONPATH"] = existingPythonPath.isEmpty ? repoRoot : "\(repoRoot):\(existingPythonPath)"
         env["PYTHONUNBUFFERED"] = "1"
         env["ECHOBEAN_PORT"] = String(port)
         env["LANG"] = "en_US.UTF-8"
         env["LC_ALL"] = "en_US.UTF-8"
 
-        // Finder-launched GUI apps lack Homebrew, ~/.local/bin (dsh), & miniforge paths; inject them cleanly
         let homeBin = ("~/miniforge3/bin" as NSString).expandingTildeInPath
         let localBin = ("~/.local/bin" as NSString).expandingTildeInPath
-        let extraPaths = [homeBin, localBin, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        var extraPaths: [String] = []
+
+        if let bundledExec = findBundledRuntimeExecutable() {
+            let bundledRuntimeDir = bundledExec.deletingLastPathComponent()
+            let bundledBinDir = bundledRuntimeDir.appendingPathComponent("bin", isDirectory: true)
+            process.executableURL = bundledExec
+            process.arguments = []
+            process.currentDirectoryURL = bundledRuntimeDir
+
+            env["ECHOBEAN_RUNTIME_MODE"] = "bundled"
+            env["ECHOBEAN_BUNDLED_BIN_DIR"] = bundledBinDir.path
+            extraPaths.append(bundledBinDir.path)
+
+            intentionallyStopped = false
+            runState = .starting
+            appendLog(stream: "SYS", text: "正在启动内置后端运行时：\(bundledExec.path)")
+        } else {
+            guard let repoRoot = resolvedRepoPath else {
+                let msg = "未找到 EchoBean backend 目录，请在「设置」中选择仓库路径"
+                runState = .error(msg)
+                appendLog(stream: "ERR", text: msg)
+                return
+            }
+
+            guard let pythonPath = resolvePythonExecutable(repoRoot: repoRoot) else {
+                let msg = "未找到 Python 解释器（需要 .venv/bin/python 或 ~/miniforge3/bin/python）"
+                runState = .error(msg)
+                appendLog(stream: "ERR", text: msg)
+                return
+            }
+
+            process.executableURL = URL(fileURLWithPath: pythonPath)
+            process.arguments = ["-m", "backend"]
+            process.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
+
+            let existingPythonPath = env["PYTHONPATH"] ?? ""
+            env["PYTHONPATH"] = existingPythonPath.isEmpty ? repoRoot : "\(repoRoot):\(existingPythonPath)"
+            env["ECHOBEAN_RUNTIME_MODE"] = "repo"
+            extraPaths.append(homeBin)
+
+            intentionallyStopped = false
+            runState = .starting
+            appendLog(stream: "SYS", text: "正在启动后端：\(pythonPath) -m backend (目录: \(repoRoot))")
+        }
+
+        // Finder-launched GUI apps lack bundled bin, Homebrew, ~/.local/bin, & miniforge paths; prepend cleanly
+        extraPaths.append(contentsOf: [localBin, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"])
         let currentPath = env["PATH"] ?? ""
         let combinedPath = (extraPaths + currentPath.split(separator: ":").map(String.init))
             .reduce(into: [String]()) { acc, item in
@@ -338,8 +372,8 @@ final class BackendProcessManager: ObservableObject {
             self.childProcess = process
             appendLog(stream: "SYS", text: "已拉起进程 PID \(process.processIdentifier)，等待 /api/health 就绪...")
 
-            // Wait up to 8 seconds for health endpoint
-            for _ in 0..<16 {
+            // Wait up to 15 seconds for health endpoint (PyInstaller cold start can take a few seconds)
+            for _ in 0..<30 {
                 if process.isRunning == false { break }
                 if await probeHealthOnce() {
                     runState = .runningManaged
@@ -376,9 +410,10 @@ final class BackendProcessManager: ObservableObject {
             proc.terminate()
             // Wait briefly for graceful shutdown; escalate to SIGKILL if stuck
             let pid = proc.processIdentifier
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if proc.isRunning {
-                    kill(pid, SIGKILL)
+                    Darwin.kill(pid, SIGKILL)
                 }
             }
         }
@@ -429,6 +464,7 @@ final class BackendProcessManager: ObservableObject {
         let portSpec = "\(ports.lowerBound)-\(ports.upperBound)"
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let knownRepo = resolvedRepoPath?.lowercased()
+        let knownBundledDir = findBundledRuntimeExecutable()?.deletingLastPathComponent().path.lowercased()
 
         let candidates: [(pid: pid_t, cmd: String, cwd: String)] = await Task.detached(priority: .utility) {
             let pids = Self.queryListeningPIDs(portSpec: portSpec)
@@ -436,7 +472,12 @@ final class BackendProcessManager: ObservableObject {
             for pid in pids where pid > 0 && pid != currentPID {
                 let cmd = Self.queryProcessCommand(pid: pid)
                 let cwd = Self.queryProcessCwd(pid: pid)
-                if Self.isStaleEchoBeanProcess(command: cmd, cwd: cwd, knownRepoLowercased: knownRepo) {
+                if Self.isStaleEchoBeanProcess(
+                    command: cmd,
+                    cwd: cwd,
+                    knownRepoLowercased: knownRepo,
+                    knownBundledDirLowercased: knownBundledDir
+                ) {
                     matched.append((pid, cmd, cwd))
                 }
             }
@@ -457,6 +498,16 @@ final class BackendProcessManager: ObservableObject {
             if !anyAlive { break }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
+
+        let survivors = pidsToWait.filter { Darwin.kill($0, 0) == 0 }
+        if !survivors.isEmpty {
+            for pid in survivors {
+                appendLog(stream: "SYS", text: "强制终止未响应的残留后端进程 PID \(pid)")
+                Darwin.kill(pid, SIGKILL)
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+
         // Allow kernel socket teardown a short moment
         try? await Task.sleep(nanoseconds: 100_000_000)
     }
@@ -529,20 +580,35 @@ final class BackendProcessManager: ObservableObject {
     nonisolated private static func isStaleEchoBeanProcess(
         command: String,
         cwd: String,
-        knownRepoLowercased: String?
+        knownRepoLowercased: String?,
+        knownBundledDirLowercased: String?
     ) -> Bool {
         let trimmedCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCmd.isEmpty else { return false }
 
-        // Require `-m backend` as a distinct module invocation
+        let lowerCmd = trimmedCmd.lowercased()
+        let lowerCwd = cwd.lowercased()
+
+        // Match standalone bundled `echobean-backend` processes regardless of bundle location
+        let isBundledBinary = trimmedCmd.range(
+            of: #"(?:^|/|\s)echobean-backend(?:\s|$)"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+        if isBundledBinary {
+            return true
+        }
+        if let bundledDir = knownBundledDirLowercased, !bundledDir.isEmpty,
+           lowerCmd.contains(bundledDir) || lowerCwd == bundledDir {
+            return true
+        }
+
+        // Require `-m backend` as a distinct module invocation for repo-based python runs
         let hasModuleBackend = trimmedCmd.range(
             of: #"(?:^|\s)-m\s+backend(?:\s|$)"#,
             options: .regularExpression
         ) != nil
         guard hasModuleBackend else { return false }
 
-        let lowerCmd = trimmedCmd.lowercased()
-        let lowerCwd = cwd.lowercased()
         let matchesEchoBeanPath = lowerCwd.contains("echo-bean") || lowerCmd.contains("echo-bean")
         let matchesKnownRepo = knownRepoLowercased.map { !$0.isEmpty && (lowerCwd == $0 || lowerCmd.contains($0)) } ?? false
         return matchesEchoBeanPath || matchesKnownRepo

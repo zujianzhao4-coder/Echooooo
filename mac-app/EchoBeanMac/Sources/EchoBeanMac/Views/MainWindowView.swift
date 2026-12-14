@@ -18,13 +18,22 @@ struct MainWindowView: View {
                     globalAudioDropOverlay
                 }
 
-                if let banner = appState.banner {
-                    bannerToast(banner)
-                        .padding(20)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                if appState.isUploadingAudioFile || appState.banner != nil {
+                    VStack(alignment: .trailing, spacing: 8) {
+                        if appState.isUploadingAudioFile {
+                            uploadingToast(appState.uploadingFileProgressText ?? "正在上传并转写音频...")
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        if let banner = appState.banner {
+                            bannerToast(banner)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .padding(20)
                 }
             }
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.banner)
+            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.isUploadingAudioFile)
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                 handleGlobalAudioDrop(providers)
             }
@@ -105,7 +114,7 @@ struct MainWindowView: View {
             sidebarStatusFooter
                 .padding(12)
         }
-        .navigationSplitViewColumnWidth(min: 225, ideal: 245, max: 270)
+        .navigationSplitViewColumnWidth(min: 205, ideal: 235, max: 265)
     }
 
     private var sidebarStatusFooter: some View {
@@ -175,7 +184,11 @@ struct MainWindowView: View {
         }
         .padding(10)
         .background(Color.primary.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 
     private var connectionDetailsPopover: some View {
@@ -338,6 +351,27 @@ struct MainWindowView: View {
                 continuation.resume(returning: nil)
             }
         }
+    }
+
+    private func uploadingToast(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text(message)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.regularMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(EchoTheme.indigoAccent.opacity(0.35), lineWidth: 1)
+        )
     }
 
     private func bannerToast(_ banner: BannerNotice) -> some View {

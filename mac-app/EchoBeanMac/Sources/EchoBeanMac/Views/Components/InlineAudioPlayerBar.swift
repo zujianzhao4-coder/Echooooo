@@ -117,7 +117,8 @@ struct InlineAudioPlayerBar: View {
             .frame(height: 18)
 
             Text("\(EchoTheme.formatPlaybackTime(effectiveCurrentTime)) / \(EchoTheme.formatPlaybackTime(effectiveDuration))")
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
                 .foregroundStyle(isCurrent ? .primary : .secondary)
                 .fixedSize()
         }
@@ -129,7 +130,7 @@ struct InlineAudioPlayerBar: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(isCurrent ? EchoTheme.indigoAccent.opacity(0.22) : Color.primary.opacity(0.06), lineWidth: 0.75)
+                .strokeBorder(isCurrent ? EchoTheme.indigoAccent.opacity(0.25) : Color.primary.opacity(0.08), lineWidth: 1)
         )
     }
 }

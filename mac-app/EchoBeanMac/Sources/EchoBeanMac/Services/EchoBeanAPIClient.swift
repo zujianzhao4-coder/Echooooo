@@ -11,11 +11,25 @@ enum APIError: LocalizedError {
         case .invalidURL:
             return "无效的服务地址"
         case .httpError(let code, let msg):
-            return "服务返回 HTTP \(code): \(msg)"
-        case .decodingError(let err):
-            return "响应数据解析失败: \(err.localizedDescription)"
+            let cleaned = ErrorMessageCleaner.clean(msg) ?? ""
+            if cleaned.isEmpty {
+                return "服务暂时无法处理该请求（HTTP \(code)）"
+            }
+            return cleaned
+        case .decodingError:
+            return "服务返回数据格式暂时无法解析，请刷新或检查版本"
         case .networkError(let err):
-            return "网络请求失败: \(err.localizedDescription)"
+            if let urlErr = err as? URLError {
+                switch urlErr.code {
+                case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost:
+                    return "无法连接本地录音豆服务，请确认后端正在运行"
+                case .timedOut:
+                    return "请求响应超时，请稍后再试"
+                default:
+                    break
+                }
+            }
+            return ErrorMessageCleaner.clean(err.localizedDescription) ?? "网络请求失败，请检查服务连接"
         }
     }
 }
@@ -47,6 +61,17 @@ final class EchoBeanAPIClient: @unchecked Sendable {
 
     func fetchHealth(token: String = "") async throws -> HealthResponse {
         try await request(path: "/api/health", method: "GET", token: token, body: Optional<String>.none)
+    }
+
+    // MARK: - Stage 12 Model Auto-Init
+
+    func fetchModelStatus(token: String = "") async throws -> ModelStatusResponse {
+        try await request(path: "/api/models/status", method: "GET", token: token, body: Optional<String>.none)
+    }
+
+    func startModelDownload(force: Bool = false, token: String = "") async throws -> ModelDownloadResponse {
+        let payload = ModelDownloadRequest(force: force)
+        return try await request(path: "/api/models/download", method: "POST", token: token, body: payload, timeout: 30)
     }
 
     func fetchTasks(date: String, limit: Int = 50, token: String = "") async throws -> TasksResponse {
