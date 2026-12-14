@@ -12,8 +12,15 @@ from typing import Any, Callable
 from backend import storage
 from backend.config import resolve_path
 
-SUPPORTED_AUDIO_EXTENSIONS = (".m4a", ".mp3", ".wav", ".opus", ".ogg")
+SUPPORTED_AUDIO_EXTENSIONS = (".m4a", ".mp3", ".wav", ".opus", ".ogg", ".aac", ".flac")
 _IGNORED_SUFFIXES = (".tmp", ".part", ".crdownload", ".download")
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def compute_file_sha256(file_path: Path) -> str:
@@ -44,7 +51,7 @@ class WatchFolderService:
         ingest_callback: Callable[..., dict[str, Any]] | None = None,
         is_seen_callback: Callable[[str, str], bool] | None = None,
         mark_seen_callback: Callable[..., None] | None = None,
-        min_file_age_sec: float = 1.5,
+        min_file_age_sec: float = 0.8,
     ) -> None:
         self._state_lock = threading.RLock()
         self._scan_lock = threading.Lock()
@@ -65,6 +72,7 @@ class WatchFolderService:
         self._recent_files: list[dict[str, Any]] = []
         self._last_error: str | None = None
         self._pending_sizes: dict[str, tuple[int, int]] = {}
+        self._has_pending_files: bool = False
 
     @staticmethod
     def _normalize_folders(folders: list[str]) -> list[str]:
@@ -136,7 +144,10 @@ class WatchFolderService:
                 except Exception as exc:
                     with self._state_lock:
                         self._last_error = str(exc)
-            if self._stop_event.wait(timeout=poll_interval):
+            with self._state_lock:
+                has_pending = self._has_pending_files
+            wait_sec = min(poll_interval, 0.25) if has_pending else poll_interval
+            if self._stop_event.wait(timeout=wait_sec):
                 break
 
     def _is_already_seen(self, sha256: str, chunk_id: str) -> bool:
@@ -202,7 +213,7 @@ class WatchFolderService:
                     candidates.append((folder_path, item))
             except OSError:
                 continue
-        candidates.sort(key=lambda pair: (pair[1].stat().st_mtime if pair[1].exists() else 0.0, str(pair[1])))
+        candidates.sort(key=lambda pair: (_safe_mtime(pair[1]), str(pair[1])))
         return candidates
 
     def scan_now(
@@ -226,6 +237,7 @@ class WatchFolderService:
             ingested_tasks: list[dict[str, Any]] = []
             errors: list[str] = []
 
+            seen_candidates: set[str] = set()
             for folder_path, file_path in self._collect_candidate_files(folders):
                 try:
                     st = file_path.stat()
@@ -238,6 +250,7 @@ class WatchFolderService:
                     continue
 
                 file_key = str(file_path)
+                seen_candidates.add(file_key)
                 if not skip_stability_check:
                     sig = (st.st_size, st.st_mtime_ns)
                     prev = self._pending_sizes.get(file_key)
@@ -311,9 +324,13 @@ class WatchFolderService:
                 except Exception as exc:
                     errors.append(f"{file_path.name}: {exc}")
 
+            for stale_key in [k for k in self._pending_sizes if k not in seen_candidates]:
+                self._pending_sizes.pop(stale_key, None)
+
             with self._state_lock:
                 self._last_scan_at = storage.now_iso()
                 self._last_error = "; ".join(errors[:5]) if errors else None
+                self._has_pending_files = bool(self._pending_sizes)
 
             return {
                 "scanned_files": scanned_files,

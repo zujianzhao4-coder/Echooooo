@@ -9,6 +9,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -96,11 +97,30 @@ _HALLUCINATION_PATTERNS = (
 
 
 def _cache_models_dir() -> Path:
+    env_dir = os.environ.get("ECHOBEAN_MODELS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
     return Path.home() / ".cache" / "echobean" / "models"
 
 
 def find_binary(name: str, extra_paths: tuple[str, ...] = ()) -> str | None:
-    """Locate a CLI binary on PATH or common Homebrew locations."""
+    """Locate a CLI binary, preferring bundled runtime binaries before PATH/Homebrew."""
+    bundled_dirs: list[Path] = []
+    env_bin_dir = os.environ.get("ECHOBEAN_BUNDLED_BIN_DIR", "").strip()
+    if env_bin_dir:
+        for part in env_bin_dir.split(os.pathsep):
+            clean_part = part.strip()
+            if clean_part:
+                bundled_dirs.append(Path(clean_part).expanduser())
+
+    exe_parent = Path(sys.executable).parent
+    bundled_dirs.extend([exe_parent / "bin", exe_parent])
+
+    for directory in bundled_dirs:
+        candidate = directory / name
+        if candidate.is_file():
+            return str(candidate)
+
     found = shutil.which(name)
     if found:
         return found
@@ -147,12 +167,15 @@ def resolve_sensevoice_model(configured_model: str = "") -> tuple[Path, Path] | 
         if not folder.is_dir():
             continue
         tok = folder / "tokens.txt"
-        if not tok.is_file():
+        try:
+            if not tok.is_file() or tok.stat().st_size <= 0:
+                continue
+            for model_name in ("model.int8.onnx", "model.onnx"):
+                model_path = folder / model_name
+                if model_path.is_file() and model_path.stat().st_size > 0:
+                    return model_path, tok
+        except OSError:
             continue
-        for model_name in ("model.int8.onnx", "model.onnx"):
-            model_path = folder / model_name
-            if model_path.is_file():
-                return model_path, tok
     return None
 
 
@@ -298,8 +321,9 @@ class SenseVoiceLocalProvider(ASRProvider):
         explicit = normalize_engine_name(cfg.asr_engine) == "sensevoice"
         resolved = resolve_sensevoice_model(cfg.asr_model if explicit else "")
         if resolved is None:
+            sv_dir = _cache_models_dir() / "sensevoice-small"
             raise RuntimeError(
-                "SenseVoice model not found at ~/.cache/echobean/models/sensevoice-small/ (model.int8.onnx + tokens.txt)"
+                f"SenseVoice model not found at {sv_dir}/ (model.int8.onnx + tokens.txt)"
             )
         model_path, tokens_path = resolved
         recognizer = _get_sensevoice_recognizer(model_path, tokens_path)
