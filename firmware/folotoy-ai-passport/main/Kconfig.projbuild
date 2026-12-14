@@ -1,10 +1,10 @@
-menu "EchoBean Configuration"
+menu "Echooooo Configuration"
 
     config ECHOBEAN_WIFI_SSID
         string "Wi-Fi SSID"
         default "YourWiFiSSID"
         help
-            2.4GHz Wi-Fi SSID on the same LAN as your EchoBean Mac backend.
+            2.4GHz Wi-Fi SSID on the same LAN as your Echooooo Mac backend.
 
     config ECHOBEAN_WIFI_PASS
         string "Wi-Fi Password"
@@ -13,17 +13,17 @@ menu "EchoBean Configuration"
             Wi-Fi password (WPA2/WPA3).
 
     config ECHOBEAN_SERVER_HOST
-        string "EchoBean Server LAN IP"
+        string "Echooooo Server LAN IP"
         default "192.168.1.100"
         help
-            LAN IP address of the Mac running EchoBean backend.
+            LAN IP address of the Mac running Echooooo backend.
 
     config ECHOBEAN_SERVER_PORT
-        int "EchoBean Server Port"
+        int "Echooooo Server Port"
         default 8765
         range 1 65535
         help
-            EchoBean backend HTTP/WebSocket port (default 8765).
+            Echooooo backend HTTP/WebSocket port (default 8765).
 
     config ECHOBEAN_DEVICE_ID
         string "Device ID"
@@ -35,13 +35,13 @@ menu "EchoBean Configuration"
         string "Device Display Name"
         default "FoloToy AI Passport"
         help
-            Human-readable device name shown in EchoBean Mac UI.
+            Human-readable device name shown in Echooooo Mac UI.
 
     config ECHOBEAN_DEVICE_TOKEN
         string "Optional Device Pairing Token"
         default ""
         help
-            Optional token sent in X-Device-Token header when pairing_token is configured on EchoBean.
+            Optional token sent in X-Device-Token header when pairing_token is configured on Echooooo.
 
     config ECHOBEAN_CHUNK_SEC
         int "Stream Chunk Window (seconds)"

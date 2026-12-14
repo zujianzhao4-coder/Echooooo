@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "app_name": "EchoBean (录音豆)",
+  "app_name": "Echooooo",
   "url_scheme": "echobean",
   "requires_paid_developer_account": false,
   "requires_app_group": false,
   "shortcuts": [
     {
       "id": "echobean_share_clip",
-      "display_name": "存入录音豆",
-      "description": "从 iOS 分享表单接收视频链接或分享口令文本，URL 编码后通过 echobean://clip 传入录音豆并同步至 Mac。",
+      "display_name": "存入 Echooooo",
+      "description": "从 iOS 分享表单接收视频链接或分享口令文本，URL 编码后通过 echobean://clip 传入 Echooooo 并同步至 Mac。",
       "show_in_share_sheet": true,
       "accepted_input_types": [
         "URL",
@@ -43,7 +43,7 @@
     },
     {
       "id": "echobean_quick_highlight",
-      "display_name": "录音豆高光打标",
+      "display_name": "Echooooo 高光打标",
       "description": "快速触发高光打标，可通过行动按钮、锁屏小组件或背面轻点调用。",
       "show_in_share_sheet": false,
       "actions": [

@@ -1,6 +1,6 @@
-# EchoBean Firmware — FoloToy AI Passport (ESP32-C3, 0 PSRAM)
+# Echooooo Firmware — FoloToy AI Passport (ESP32-C3, 0 PSRAM)
 
-ESP-IDF component and reference application adapting **FoloToy AI Passport** (`ESP32-C3`, `8MB Flash`, **NO PSRAM**) for real-time EchoBean audio capture and knowledge-base ingestion.
+ESP-IDF component and reference application adapting **FoloToy AI Passport** (`ESP32-C3`, `8MB Flash`, **NO PSRAM**) for real-time Echooooo audio capture and knowledge-base ingestion.
 
 ## Hardware Specifications
 
@@ -26,7 +26,7 @@ Unlike `firmware/esp32/` (which buffers 15s PCM chunks in ESP32-S3 PSRAM), this 
 ```bash
 cd firmware/folotoy-ai-passport
 idf.py set-target esp32c3
-idf.py menuconfig   # Configure Wi-Fi SSID/Password and EchoBean Mac LAN IP under "EchoBean Configuration"
+idf.py menuconfig   # Configure Wi-Fi SSID/Password and Echooooo Mac LAN IP under "Echooooo Configuration"
 idf.py build flash monitor
 ```
 
