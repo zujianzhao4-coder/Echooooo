@@ -2443,4 +2443,202 @@ def test_ingest_file_formats_temp_cleanup_and_sanitized_errors(isolated_env: dic
         fast_svc.stop()
 
 
+def test_stage13_config_obsidian_toggle_and_asr_language_persistence(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Stage 13 config fields, obsidian_enabled=False export skip, and ASR language mapping."""
+    from backend import exporter, transcriber
+
+    test_date = "2026-12-14"
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        # Default values
+        init_cfg = client.get("/api/config").json()
+        assert init_cfg["obsidian_enabled"] is True
+        assert init_cfg["asr_language"] == "zh-en"
+        assert init_cfg["audio_input_device"] == ""
+
+        # Persist obsidian_enabled=False, asr_language, and audio_input_device
+        patch_resp = client.post(
+            "/api/config",
+            json={
+                "obsidian_enabled": False,
+                "asr_language": "en",
+                "audio_input_device": "MacBook Pro Microphone",
+            },
+        )
+        assert patch_resp.status_code == 200
+        patched = patch_resp.json()
+        assert patched["obsidian_enabled"] is False
+        assert patched["asr_language"] == "en"
+        assert patched["audio_input_device"] == "MacBook Pro Microphone"
+
+        persisted = client.get("/api/config").json()
+        assert persisted["obsidian_enabled"] is False
+        assert persisted["asr_language"] == "en"
+        assert persisted["audio_input_device"] == "MacBook Pro Microphone"
+
+        # Invalid asr_language falls back cleanly to zh-en
+        bad_lang = client.post("/api/config", json={"asr_language": "invalid-lang"}).json()
+        assert bad_lang["asr_language"] == "zh-en"
+
+        # Create a webhook clip + highlight + summarize with obsidian_enabled=False
+        wh_resp = client.post(
+            "/api/ingest/webhook",
+            json={
+                "title": "Obsidian 开关关闭测试",
+                "text": "关闭 Obsidian 写入时不落盘 Markdown 文件。",
+                "recorded_at": f"{test_date}T11:00:00+08:00",
+            },
+        )
+        assert wh_resp.status_code == 200 and wh_resp.json()["ok"] is True
+
+        sum_resp = client.post("/api/summarize", json={"date": test_date, "provider": "offline"})
+        assert sum_resp.status_code == 200
+        assert sum_resp.json()["written_paths"] == []
+
+        assert not (isolated_env["obsidian"] / "Daily" / f"{test_date}.md").exists()
+        assert not (isolated_env["obsidian"] / "Sources" / f"{test_date}_Sources.md").exists()
+        assert not list((isolated_env["obsidian"] / "Clips").glob("*")) if (isolated_env["obsidian"] / "Clips").exists() else True
+        assert not (isolated_env["sync"] / "EchoBean" / "Daily" / f"{test_date}.md").exists()
+
+        # NotebookLM export remains independent of obsidian_enabled
+        nlm_resp = client.post("/api/notebooklm/export", json={"date": test_date, "days": 7})
+        assert nlm_resp.status_code == 200 and nlm_resp.json()["ok"] is True
+        assert (isolated_env["notebooklm"] / f"EchoBean_{test_date}.md").is_file()
+
+        # Re-enabling obsidian_enabled writes Obsidian vault + sync_dirs cleanly
+        client.post("/api/config", json={"obsidian_enabled": True})
+        sum_on = client.post("/api/summarize", json={"date": test_date, "provider": "offline"})
+        assert sum_on.status_code == 200
+        assert (isolated_env["obsidian"] / "Daily" / f"{test_date}.md").is_file()
+        assert (isolated_env["sync"] / "EchoBean" / "Daily" / f"{test_date}.md").is_file()
+
+        # Direct exporter guard check
+        disabled_cfg = config.EchoBeanConfig(
+            obsidian_enabled=False,
+            obsidian_vault_dir=str(isolated_env["obsidian"] / "DisabledVault"),
+        )
+        daily_p, written = exporter.export_daily_obsidian(test_date, [], {"audio_chunks": 0}, "", cfg=disabled_cfg)
+        assert daily_p == "" and written == []
+        assert not (isolated_env["obsidian"] / "DisabledVault").exists()
+        assert exporter.export_clip_note({"id": "c1", "title": "Skip", "date_str": test_date}, cfg=disabled_cfg) == []
+
+    # Verify transcriber language mapping across providers
+    seen_cloud_data: list[dict[str, Any]] = []
+
+    def fake_cloud_post(url: str, data: dict[str, Any] | None = None, **_kw: Any) -> Any:
+        seen_cloud_data.append(dict(data or {}))
+
+        class _R:
+            headers = {"content-type": "application/json"}
+            text = '{"text":"hello"}'
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return {"text": "hello"}
+
+        return _R()
+
+    monkeypatch.setattr(transcriber.httpx, "post", fake_cloud_post)
+    wav_stub = isolated_env["tmp"] / "stub.wav"
+    wav_stub.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00")
+    cloud_p = transcriber.OpenAICompatCloudASRProvider()
+    for lang_val in ("zh-en", "zh", "en"):
+        cloud_p.transcribe_wav(
+            wav_stub,
+            config.EchoBeanConfig(asr_language=lang_val, asr_cloud_api_key="k", asr_cloud_model="m"),
+        )
+    assert "language" not in seen_cloud_data[0]
+    assert seen_cloud_data[1]["language"] == "zh"
+    assert seen_cloud_data[2]["language"] == "en"
+
+
+def test_stage13_summary_quality_noise_and_orphan_cleanup() -> None:
+    """Verify jargon removal, trivial noise filtering, prompt hygiene, and orphan heading cleanup."""
+    assert summarizer._is_trivial_noise_transcript("") is True
+    assert summarizer._is_trivial_noise_transcript("...") is True
+    assert summarizer._is_trivial_noise_transcript("The.") is True
+    assert summarizer._is_trivial_noise_transcript("You") is True
+    assert summarizer._is_trivial_noise_transcript("嗯") is True
+    assert summarizer._is_trivial_noise_transcript("今天下午开产品评审会。") is False
+
+    tasks = [
+        {
+            "id": "a_noise",
+            "kind": "audio",
+            "transcript": "The.",
+            "created_at": "2026-12-14T09:00:00+08:00",
+            "is_highlight": False,
+            "highlight_note": "",
+        },
+        {
+            "id": "a_real",
+            "kind": "audio",
+            "transcript": "记得周三前完成 Echooooo 桌面端打包测试。",
+            "created_at": "2026-12-14T10:15:00+08:00",
+            "is_highlight": False,
+            "highlight_note": "",
+        },
+        {
+            "id": "hl_empty",
+            "kind": "highlight",
+            "transcript": "",
+            "highlight_note": "",
+            "created_at": "2026-12-14T10:30:00+08:00",
+            "is_highlight": True,
+        },
+    ]
+    stats = {
+        "audio_chunks": 2,
+        "speech_sec": 12.4,
+        "saved_silence_sec": 45.0,
+        "clips_count": 0,
+        "highlights_count": 0,
+    }
+
+    # 1. Offline summary & overview must not contain hardware/VAD jargon or noise transcripts
+    offline_md = summarizer.offline_structured_summary("2026-12-14", tasks, stats)
+    assert "省电跳过" not in offline_md
+    assert "VAD" not in offline_md
+    assert "切片" not in offline_md
+    assert "录音 2 段（共 12 秒）" in offline_md
+    assert "09:00" not in offline_md
+    assert "The." not in offline_md
+
+    # 2. LLM prompt excludes empty highlights, trivial noise audio, and silence-saved jargon
+    prompt = summarizer._build_llm_prompt("2026-12-14", tasks, stats)
+    assert "节省静音" not in prompt
+    assert "省电跳过" not in prompt
+    assert "[语音 09:00]" not in prompt
+    assert "[高光 10:30]" not in prompt
+    assert "10:15" in prompt
+
+    # 3. parse_summary_structured strips orphan colon-only lines and noise from both MD and fallback key_points
+    orphan_md = """## 2026-12-14 Echooooo 每日总结
+
+### 核心对话与待办
+- 可执行待办：
+- 对话要点：
+- 核心待办：
+- 09:00 The.
+- [ ] 完成测试
+"""
+    parsed = summarizer.parse_summary_structured(orphan_md, [tasks[0]], stats)
+    assert parsed["key_points"] == []
+    assert parsed["todos"] == [{"text": "完成测试", "done": False}]
+    assert "省电跳过" not in parsed["overview"]
+    assert "VAD" not in parsed["overview"]
+
+    # Empty summary_markdown triggers fallback key_points over audio_tasks, skipping "The."
+    fallback_parsed = summarizer.parse_summary_structured("", tasks, stats)
+    assert len(fallback_parsed["key_points"]) == 1
+    assert "Echooooo 桌面端打包测试" in fallback_parsed["key_points"][0]
+    assert all("The." not in kp for kp in fallback_parsed["key_points"])
+
+
 
