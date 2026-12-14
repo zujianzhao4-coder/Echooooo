@@ -642,6 +642,92 @@ def convert_pcm16_to_wav16k(
         raise RuntimeError(f"ffmpeg pcm16 conversion failed: {err}")
 
 
+_IMA_INDEX_TABLE = (-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8)
+_IMA_STEP_TABLE = (
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+    724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+    3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+)
+
+
+def _decode_raw_ima_adpcm_to_pcm16(raw_bytes: bytes, *, low_nibble_first: bool = True) -> bytes:
+    """Decode raw 4-bit IMA/DVI ADPCM nibbles into signed 16-bit little-endian PCM bytes."""
+    if not raw_bytes:
+        return b""
+    predictor = 0
+    step_index = 0
+    shifts = (0, 4) if low_nibble_first else (4, 0)
+    out = np.empty(len(raw_bytes) * 2, dtype=np.int16)
+    idx = 0
+    for byte in raw_bytes:
+        for shift in shifts:
+            nibble = (byte >> shift) & 0x0F
+            step = _IMA_STEP_TABLE[step_index]
+            diff = step >> 3
+            if nibble & 4:
+                diff += step
+            if nibble & 2:
+                diff += step >> 1
+            if nibble & 1:
+                diff += step >> 2
+            predictor = predictor - diff if (nibble & 8) else predictor + diff
+            if predictor > 32767:
+                predictor = 32767
+            elif predictor < -32768:
+                predictor = -32768
+            step_index += _IMA_INDEX_TABLE[nibble]
+            if step_index < 0:
+                step_index = 0
+            elif step_index > 88:
+                step_index = 88
+            out[idx] = predictor
+            idx += 1
+    return out.tobytes()
+
+
+def convert_adpcm_to_wav16k(
+    adpcm_path: Path,
+    output_wav: Path,
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+) -> None:
+    """Convert WAV-wrapped ADPCM or raw headerless IMA ADPCM into standard 16kHz mono WAV."""
+    raw = adpcm_path.read_bytes()
+    if not raw:
+        raise RuntimeError("ADPCM input payload is empty")
+
+    # 1. Containerized ADPCM (e.g. RIFF/WAVE adpcm_ima_wav / adpcm_ms, QuickTime IMA)
+    is_container = (
+        raw.startswith((b"RIFF", b"FORM", b"OggS", b"fLaC"))
+        or (len(raw) >= 8 and raw[4:8] == b"ftyp")
+    )
+    if is_container:
+        convert_to_wav16k(adpcm_path, output_wav)
+        return
+
+    # 2. Try ffmpeg directly first in case another container holds ADPCM, else decode raw IMA nibbles -> pcm16 -> ffmpeg
+    try:
+        convert_to_wav16k(adpcm_path, output_wav)
+        return
+    except RuntimeError:
+        pass
+
+    pcm_bytes = _decode_raw_ima_adpcm_to_pcm16(raw, low_nibble_first=True)
+    with tempfile.TemporaryDirectory(prefix="echobean_adpcm_") as tmpdir:
+        pcm_tmp = Path(tmpdir) / "decoded.pcm"
+        pcm_tmp.write_bytes(pcm_bytes)
+        convert_pcm16_to_wav16k(
+            pcm_tmp,
+            output_wav,
+            sample_rate=sample_rate,
+            channels=channels,
+        )
+
+
 def convert_to_wav16k(input_path: Path, output_wav: Path) -> None:
     """Convert incoming audio to 16kHz mono 16-bit PCM WAV using ffmpeg."""
     ffmpeg_bin = find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))

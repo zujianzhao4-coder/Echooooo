@@ -13,6 +13,7 @@ from backend.transcriber import (  # noqa: F401
     SenseVoiceLocalProvider,
     WhisperCppLocalProvider,
     clean_transcript,
+    convert_adpcm_to_wav16k,
     convert_pcm16_to_wav16k,
     convert_to_wav16k,
     enhance_wav16k,

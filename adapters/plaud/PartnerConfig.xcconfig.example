@@ -1,0 +1,8 @@
+// EchoBean Plaud Partner SDK Configuration Template
+// Copy this file to PartnerConfig.xcconfig (gitignored) and fill in real credentials.
+// NEVER commit real PLAUD_CLIENT_ID or PLAUD_API_KEY values.
+
+PLAUD_CLIENT_ID = your_plaud_partner_client_id
+PLAUD_API_KEY = your_plaud_partner_api_key
+PLAUD_API_BASE = https:/$()/platform.plaud.cn/api
+ECHOBEAN_BACKEND_URL = http:/$()/127.0.0.1:8765
