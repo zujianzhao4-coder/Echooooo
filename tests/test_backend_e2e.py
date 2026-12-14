@@ -497,7 +497,7 @@ def test_detect_cloud_dirs_resolves_writable_gdrive_subfolder(
             cfg_json = cfg_resp.json()
             assert cfg_json["gdrive_enabled"] is True
             assert cfg_json["gdrive_mode"] == "auto"
-            assert cfg_json["gdrive_remote_folder"] == "EchoBean"
+            assert cfg_json["gdrive_remote_folder"] == "Echooooo"
             assert str(sub1) in cfg_json["cloud_dirs_detected"]
     finally:
         gd1.chmod(0o700)
@@ -659,7 +659,7 @@ def test_gdrive_status_and_dual_mode_sync(
             assert st["rclone_available"] is True
             assert st["rclone_remotes"] == ["gdrive-main:", "ugreen:"]
             assert st["active_mode"] == "both"
-            assert st["remote_folder"] == "EchoBean"
+            assert st["remote_folder"] == "Echooooo"
             assert st["setup_hint"] == ""
 
             # Create daily note + highlight + NotebookLM export (should auto-sync Desktop files)
@@ -670,9 +670,9 @@ def test_gdrive_status_and_dual_mode_sync(
             nlm_r = client.post("/api/notebooklm/export", json={"date": test_date, "days": 7})
             assert nlm_r.status_code == 200
 
-            assert (gd_drive / "EchoBean" / "Daily" / f"{test_date}.md").is_file()
-            assert (gd_drive / "EchoBean" / "Sources" / f"{test_date}_Sources.md").is_file()
-            assert (gd_drive / "EchoBean" / "NotebookLM_Sources" / f"EchoBean_{test_date}.md").is_file()
+            assert (gd_drive / "Echooooo" / "Daily" / f"{test_date}.md").is_file()
+            assert (gd_drive / "Echooooo" / "Sources" / f"{test_date}_Sources.md").is_file()
+            assert (gd_drive / "Echooooo" / "NotebookLM_Sources" / f"EchoBean_{test_date}.md").is_file()
 
             # Explicit dual-mode sync via POST /api/gdrive/sync
             rclone_calls.clear()
@@ -682,13 +682,13 @@ def test_gdrive_status_and_dual_mode_sync(
             assert sr["ok"] is True
             assert sr["mode"] == "desktop+rclone"
             assert sr["errors"] == []
-            assert any("gdrive-main:EchoBean/Daily" in item for item in sr["synced_files"])
-            assert any("gdrive-main:EchoBean/NotebookLM_Sources" in item for item in sr["synced_files"])
+            assert any("gdrive-main:Echooooo/Daily" in item for item in sr["synced_files"])
+            assert any("gdrive-main:Echooooo/NotebookLM_Sources" in item for item in sr["synced_files"])
 
             copy_cmds = [c for c in rclone_calls if len(c) > 1 and c[1] == "copy"]
-            assert any(c[3] == "gdrive-main:EchoBean/Daily" for c in copy_cmds)
-            assert any(c[3] == "gdrive-main:EchoBean/Sources" for c in copy_cmds)
-            assert any(c[3] == "gdrive-main:EchoBean/NotebookLM_Sources" for c in copy_cmds)
+            assert any(c[3] == "gdrive-main:Echooooo/Daily" for c in copy_cmds)
+            assert any(c[3] == "gdrive-main:Echooooo/Sources" for c in copy_cmds)
+            assert any(c[3] == "gdrive-main:Echooooo/NotebookLM_Sources" for c in copy_cmds)
 
             # Verify rclone error handling surfaces concise error without crashing
             def fake_rclone_fail(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -2639,6 +2639,242 @@ def test_stage13_summary_quality_noise_and_orphan_cleanup() -> None:
     assert len(fallback_parsed["key_points"]) == 1
     assert "Echooooo 桌面端打包测试" in fallback_parsed["key_points"][0]
     assert all("The." not in kp for kp in fallback_parsed["key_points"])
+
+
+def test_stage14_echooooo_default_paths_and_data_dir_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Stage 14 Echooooo defaults and zero-loss legacy ~/.local/share/echobean fallback."""
+    monkeypatch.delenv("ECHOBEAN_DATA_DIR", raising=False)
+    monkeypatch.delenv("ECHOBEAN_CONFIG", raising=False)
+
+    fresh_home = tmp_path / "fresh_home"
+    fresh_home.mkdir()
+    monkeypatch.setenv("HOME", str(fresh_home))
+
+    # 1. Without ~/Documents/Obsidian Vault -> ~/Documents/Echooooo
+    cfg_no_vault = config.EchoBeanConfig()
+    assert cfg_no_vault.obsidian_vault_dir == str(fresh_home / "Documents" / "Echooooo")
+    assert cfg_no_vault.notebooklm_dir == str(fresh_home / "Documents" / "Echooooo" / "NotebookLM")
+    assert cfg_no_vault.gdrive_remote_folder == "Echooooo"
+    assert google_drive_sync.get_gdrive_status(config.EchoBeanConfig(gdrive_remote_folder=""))["remote_folder"] == "Echooooo"
+
+    # 2. With ~/Documents/Obsidian Vault -> ~/Documents/Obsidian Vault/Echooooo
+    (fresh_home / "Documents" / "Obsidian Vault").mkdir(parents=True)
+    cfg_with_vault = config.EchoBeanConfig()
+    assert cfg_with_vault.obsidian_vault_dir == str(fresh_home / "Documents" / "Obsidian Vault" / "Echooooo")
+    assert cfg_with_vault.notebooklm_dir == str(fresh_home / "Documents" / "Echooooo" / "NotebookLM")
+    assert cfg_with_vault.gdrive_remote_folder == "Echooooo"
+
+    # 3. Fresh data_dir and config_path prefer echooooo
+    assert config.get_config_path() == fresh_home / ".config" / "echooooo" / "config.json"
+    assert config.get_data_dir() == fresh_home / ".local" / "share" / "echooooo"
+    assert (fresh_home / ".local" / "share" / "echooooo").is_dir()
+
+    # 4. Legacy ~/.local/share/echobean with existing DB is reused safely when echooooo does not exist
+    legacy_home = tmp_path / "legacy_home"
+    legacy_data = legacy_home / ".local" / "share" / "echobean"
+    legacy_data.mkdir(parents=True)
+    (legacy_data / "echobean.db").write_bytes(b"sqlite-legacy-db")
+    monkeypatch.setenv("HOME", str(legacy_home))
+
+    assert config.get_data_dir() == legacy_data
+    assert (legacy_data / "echobean.db").read_bytes() == b"sqlite-legacy-db"
+    assert not (legacy_home / ".local" / "share" / "echooooo").exists()
+
+
+def test_stage14_legacy_obsidian_and_config_non_destructive_migration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify non-destructive config.json + Obsidian EchoBean->Echooooo + NotebookLM migration."""
+    monkeypatch.delenv("ECHOBEAN_DATA_DIR", raising=False)
+    monkeypatch.delenv("ECHOBEAN_CONFIG", raising=False)
+
+    # Scenario A: Fresh target directory (Obsidian Vault/Echooooo does not exist yet)
+    home_a = tmp_path / "home_a"
+    legacy_vault_a = home_a / "Documents" / "Obsidian Vault" / "EchoBean"
+    (legacy_vault_a / "Daily").mkdir(parents=True)
+    (legacy_vault_a / "Clips").mkdir(parents=True)
+    (legacy_vault_a / "Daily" / "2026-12-10.md").write_text("legacy daily note", encoding="utf-8")
+    (legacy_vault_a / "Clips" / "2026-12-10_clip.md").write_text("legacy clip note", encoding="utf-8")
+
+    legacy_nlm_a = home_a / "Documents" / "EchoBean" / "NotebookLM_Sources"
+    legacy_nlm_a.mkdir(parents=True)
+    (legacy_nlm_a / "EchoBean_2026-12-10.md").write_text("legacy nlm daily", encoding="utf-8")
+
+    legacy_cfg_a = home_a / ".config" / "echobean" / "config.json"
+    legacy_cfg_a.parent.mkdir(parents=True)
+    legacy_payload_a = {
+        "obsidian_vault_dir": str(legacy_vault_a),
+        "notebooklm_dir": str(legacy_nlm_a),
+        "gdrive_remote_folder": "EchoBean",
+        "llm_api_key": "sk-legacy-preserve",
+    }
+    legacy_cfg_a.write_text(json.dumps(legacy_payload_a, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(home_a))
+    loaded_a = config.load_config()
+
+    new_cfg_a = home_a / ".config" / "echooooo" / "config.json"
+    new_vault_a = home_a / "Documents" / "Obsidian Vault" / "Echooooo"
+    new_nlm_a = home_a / "Documents" / "Echooooo" / "NotebookLM"
+    assert new_cfg_a.is_file()
+    # Original legacy config.json remains untouched as backup
+    assert json.loads(legacy_cfg_a.read_text(encoding="utf-8")) == legacy_payload_a
+    assert loaded_a.obsidian_vault_dir == str(new_vault_a)
+    assert loaded_a.notebooklm_dir == str(new_nlm_a)
+    assert loaded_a.gdrive_remote_folder == "Echooooo"
+    assert loaded_a.llm_api_key == "sk-legacy-preserve"
+    assert (new_vault_a / "Daily" / "2026-12-10.md").read_text(encoding="utf-8") == "legacy daily note"
+    assert (new_vault_a / "Clips" / "2026-12-10_clip.md").read_text(encoding="utf-8") == "legacy clip note"
+    assert (new_nlm_a / "EchoBean_2026-12-10.md").read_text(encoding="utf-8") == "legacy nlm daily"
+
+    # Scenario B: Destination already exists with a conflicting file -> zero overwrite & zero data loss
+    home_b = tmp_path / "home_b"
+    legacy_vault_b = home_b / "Documents" / "Obsidian Vault" / "EchoBean"
+    (legacy_vault_b / "Daily").mkdir(parents=True)
+    (legacy_vault_b / "Daily" / "2026-12-09.md").write_text("unique legacy daily", encoding="utf-8")
+    (legacy_vault_b / "Daily" / "2026-12-10.md").write_text("legacy conflicting daily", encoding="utf-8")
+
+    target_vault_b = home_b / "Documents" / "Obsidian Vault" / "Echooooo"
+    (target_vault_b / "Daily").mkdir(parents=True)
+    (target_vault_b / "Daily" / "2026-12-10.md").write_text("existing destination daily", encoding="utf-8")
+
+    legacy_nlm_b = home_b / "Documents" / "EchoBean" / "NotebookLM_Sources"
+    legacy_nlm_b.mkdir(parents=True)
+    (legacy_nlm_b / "EchoBean_2026-12-09.md").write_text("unique legacy nlm", encoding="utf-8")
+    (legacy_nlm_b / "EchoBean_2026-12-10.md").write_text("legacy conflicting nlm", encoding="utf-8")
+
+    target_nlm_b = home_b / "Documents" / "Echooooo" / "NotebookLM"
+    target_nlm_b.mkdir(parents=True)
+    (target_nlm_b / "EchoBean_2026-12-10.md").write_text("existing destination nlm", encoding="utf-8")
+
+    legacy_cfg_b = home_b / ".config" / "echobean" / "config.json"
+    legacy_cfg_b.parent.mkdir(parents=True)
+    legacy_cfg_b.write_text(
+        json.dumps(
+            {
+                "obsidian_vault_dir": str(legacy_vault_b),
+                "notebooklm_dir": str(legacy_nlm_b),
+                "gdrive_remote_folder": "EchoBean",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HOME", str(home_b))
+    loaded_b = config.load_config()
+
+    assert loaded_b.obsidian_vault_dir == str(target_vault_b)
+    assert loaded_b.notebooklm_dir == str(target_nlm_b)
+    assert loaded_b.gdrive_remote_folder == "Echooooo"
+    assert (target_vault_b / "Daily" / "2026-12-09.md").read_text(encoding="utf-8") == "unique legacy daily"
+    assert (target_vault_b / "Daily" / "2026-12-10.md").read_text(encoding="utf-8") == "existing destination daily"
+    assert (legacy_vault_b / "Daily" / "2026-12-10.md").read_text(encoding="utf-8") == "legacy conflicting daily"
+    assert (target_nlm_b / "EchoBean_2026-12-09.md").read_text(encoding="utf-8") == "unique legacy nlm"
+    assert (target_nlm_b / "EchoBean_2026-12-10.md").read_text(encoding="utf-8") == "existing destination nlm"
+
+    # Reloading config is idempotent and persisted on disk
+    persisted_raw_b = json.loads((home_b / ".config" / "echooooo" / "config.json").read_text(encoding="utf-8"))
+    assert persisted_raw_b["obsidian_vault_dir"] == str(target_vault_b)
+    assert persisted_raw_b["notebooklm_dir"] == str(target_nlm_b)
+    assert persisted_raw_b["gdrive_remote_folder"] == "Echooooo"
+    assert config.load_config().obsidian_vault_dir == str(target_vault_b)
+
+    # Scenario C: Legacy Obsidian Vault/EchoBean folder did not exist on disk -> path upgrades cleanly
+    home_c = tmp_path / "home_c"
+    cfg_c = home_c / ".config" / "echooooo" / "config.json"
+    cfg_c.parent.mkdir(parents=True)
+    cfg_c.write_text(
+        json.dumps({"obsidian_vault_dir": str(home_c / "Documents" / "Obsidian Vault" / "EchoBean")}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home_c))
+    loaded_c = config.load_config()
+    assert loaded_c.obsidian_vault_dir == str(home_c / "Documents" / "Obsidian Vault" / "Echooooo")
+    assert not (home_c / "Documents" / "Obsidian Vault" / "Echooooo").exists()
+
+    # Scenario D: Nested ~/Documents/EchoBean + ~/Documents/EchoBean/NotebookLM_Sources migrate cleanly
+    home_d = tmp_path / "home_d"
+    nested_vault = home_d / "Documents" / "EchoBean"
+    (nested_vault / "Daily").mkdir(parents=True)
+    (nested_vault / "Daily" / "2026-12-11.md").write_text("nested daily", encoding="utf-8")
+    nested_nlm = nested_vault / "NotebookLM_Sources"
+    nested_nlm.mkdir(parents=True)
+    (nested_nlm / "EchoBean_2026-12-11.md").write_text("nested nlm", encoding="utf-8")
+    cfg_d = home_d / ".config" / "echobean" / "config.json"
+    cfg_d.parent.mkdir(parents=True)
+    cfg_d.write_text(
+        json.dumps(
+            {
+                "obsidian_vault_dir": str(nested_vault),
+                "notebooklm_dir": str(nested_nlm),
+                "gdrive_remote_folder": "EchoBean",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home_d))
+    loaded_d = config.load_config()
+    assert loaded_d.obsidian_vault_dir == str(home_d / "Documents" / "Echooooo")
+    assert loaded_d.notebooklm_dir == str(home_d / "Documents" / "Echooooo" / "NotebookLM")
+    assert (home_d / "Documents" / "Echooooo" / "Daily" / "2026-12-11.md").read_text(encoding="utf-8") == "nested daily"
+    assert (home_d / "Documents" / "Echooooo" / "NotebookLM" / "EchoBean_2026-12-11.md").read_text(encoding="utf-8") == "nested nlm"
+
+
+def test_stage14_legacy_sensevoice_model_cache_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify legacy ~/.cache/echobean/models/sensevoice-small is reused with sensevoice_ready=True."""
+    from backend import models_manager, transcriber
+
+    model_home = tmp_path / "model_home"
+    model_home.mkdir()
+    data_dir = tmp_path / "model_data"
+    data_dir.mkdir()
+
+    monkeypatch.setenv("HOME", str(model_home))
+    monkeypatch.setenv("ECHOBEAN_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("ECHOBEAN_CONFIG", raising=False)
+    monkeypatch.delenv("ECHOBEAN_MODELS_DIR", raising=False)
+    monkeypatch.setenv("ECHOBEAN_DISABLE_BONJOUR", "1")
+    monkeypatch.setenv("ECHOBEAN_DISABLE_RCLONE", "1")
+
+    echooooo_models = model_home / ".cache" / "echooooo" / "models"
+    legacy_models = model_home / ".cache" / "echobean" / "models"
+
+    # 1. No models yet -> defaults to echooooo cache path and sensevoice_ready == False
+    assert transcriber._cache_models_dir() == echooooo_models
+    assert models_manager.get_models_status()["sensevoice_ready"] is False
+
+    # 2. Existing legacy ~/.cache/echobean/models/sensevoice-small -> reused with sensevoice_ready == True
+    legacy_sv = legacy_models / "sensevoice-small"
+    legacy_sv.mkdir(parents=True)
+    (legacy_sv / "model.int8.onnx").write_bytes(b"legacy-sensevoice-onnx-bytes")
+    (legacy_sv / "tokens.txt").write_text("0 <blk>\n1 test\n", encoding="utf-8")
+
+    assert transcriber._cache_models_dir() == legacy_models
+    status = models_manager.get_models_status()
+    assert status["models_dir"] == str(legacy_models)
+    assert status["sensevoice_ready"] is True
+
+    with TestClient(server.app) as client:
+        api_st = client.get("/api/models/status")
+        assert api_st.status_code == 200
+        assert api_st.json()["sensevoice_ready"] is True
+        assert api_st.json()["models_dir"] == str(legacy_models)
+
+    # 3. Once echooooo cache has model.int8.onnx, it takes precedence over legacy cache
+    echooooo_sv = echooooo_models / "sensevoice-small"
+    echooooo_sv.mkdir(parents=True)
+    (echooooo_sv / "model.int8.onnx").write_bytes(b"echooooo-sensevoice-onnx-bytes")
+    (echooooo_sv / "tokens.txt").write_text("0 <blk>\n1 test\n", encoding="utf-8")
+    assert transcriber._cache_models_dir() == echooooo_models
+    assert models_manager.get_models_status()["sensevoice_ready"] is True
 
 
 

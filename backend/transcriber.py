@@ -100,7 +100,13 @@ def _cache_models_dir() -> Path:
     env_dir = os.environ.get("ECHOBEAN_MODELS_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
-    return Path.home() / ".cache" / "echobean" / "models"
+    echooooo_dir = Path.home() / ".cache" / "echooooo" / "models"
+    legacy_dir = Path.home() / ".cache" / "echobean" / "models"
+    if (echooooo_dir / "sensevoice-small" / "model.int8.onnx").is_file():
+        return echooooo_dir
+    if (legacy_dir / "sensevoice-small" / "model.int8.onnx").is_file():
+        return legacy_dir
+    return echooooo_dir
 
 
 def find_binary(name: str, extra_paths: tuple[str, ...] = ()) -> str | None:
@@ -219,8 +225,14 @@ def resolve_whisper_model(configured_model: str = "") -> Path | None:
         "ggml-small.bin",
         "ggml-base.bin",
     )
-    # Prefer ~/.cache/echobean/models over ~/Desktop/whisper/models to avoid macOS TCC Desktop prompts
-    for folder in (cache_models, desktop_models):
+    # Prefer ~/.cache/echooooo/models over ~/Desktop/whisper/models to avoid macOS TCC Desktop prompts
+    search_folders = [cache_models]
+    if not os.environ.get("ECHOBEAN_MODELS_DIR", "").strip():
+        legacy_models = Path.home() / ".cache" / "echobean" / "models"
+        if legacy_models not in search_folders:
+            search_folders.append(legacy_models)
+    search_folders.append(desktop_models)
+    for folder in search_folders:
         if not folder.is_dir():
             continue
         turbo_bins = sorted(folder.glob("ggml-large-v3-turbo*.bin"))
@@ -437,7 +449,7 @@ class WhisperCppLocalProvider(ASRProvider):
         model_path = resolve_whisper_model(cfg.asr_model if explicit else "")
         if not model_path:
             raise RuntimeError(
-                "Whisper ggml model not found (checked ~/.cache/echobean/models/ and ~/Desktop/whisper/models/)"
+                "Whisper ggml model not found (checked ~/.cache/echooooo/models/ and ~/Desktop/whisper/models/)"
             )
 
         lang = _resolve_asr_language(cfg)
