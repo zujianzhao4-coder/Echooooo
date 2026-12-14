@@ -169,14 +169,30 @@ struct WorkbenchView: View {
         appState.daily?.stats ?? .empty
     }
 
+    private var shouldShowModelInitBanner: Bool {
+        guard appState.health != nil,
+              let status = appState.modelStatus,
+              !status.sensevoiceReady else {
+            return false
+        }
+        return (appState.health?.asrMode ?? "local").lowercased() == "local"
+    }
+
     // MARK: - Body
 
     var body: some View {
         VStack(spacing: 0) {
             minimalistHeaderBar
-                .padding(.horizontal, 22)
-                .padding(.vertical, 14)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
                 .background(.bar)
+
+            if shouldShowModelInitBanner, let modelStatus = appState.modelStatus {
+                firstRunModelInitBanner(modelStatus)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+                    .background(.bar)
+            }
 
             if llmFallbackError != nil {
                 HStack(spacing: 8) {
@@ -190,10 +206,10 @@ struct WorkbenchView: View {
                         appState.selectedTab = .settings
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                     .fixedSize(horizontal: true, vertical: false)
                 }
-                .padding(.horizontal, 22)
+                .padding(.horizontal, 20)
                 .padding(.vertical, 7)
                 .background(Color.orange.opacity(0.10))
             }
@@ -202,10 +218,10 @@ struct WorkbenchView: View {
 
             HSplitView {
                 timelinePane
-                    .frame(minWidth: 420, idealWidth: 490, maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 340, idealWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
 
                 summaryCanvasPane
-                    .frame(minWidth: 420, idealWidth: 530, maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 340, idealWidth: 470, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -247,137 +263,323 @@ struct WorkbenchView: View {
         }
     }
 
-    // MARK: - Top Minimalist Header Bar
+    // MARK: - First-Run Model Auto-Init Banner
 
-    private var minimalistHeaderBar: some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 9) {
-                    PulsingStatusDot(isOnline: appState.processManager.runState.isRunning)
+    private func firstRunModelInitBanner(_ status: ModelStatusResponse) -> some View {
+        let isBusy = status.downloading || appState.isStartingModelDownload
+        let clampedProgress = min(max(status.progressPct / 100.0, 0), 1)
+        let totalBytes = status.totalBytes > 0 ? status.totalBytes : Int64(228 * 1024 * 1024)
+        let cleanedError = ErrorMessageCleaner.clean(status.error)
 
-                    Text(EchoTheme.friendlyDateTitle(appState.selectedDate))
-                        .font(.system(size: 18, weight: .bold, design: .rounded))
-
-                    // Active High-Accuracy ASR Badge
-                    HStack(spacing: 5) {
-                        Image(systemName: "waveform.and.mic")
-                            .font(.caption2.weight(.semibold))
-                        Text(activeASRBadge.label)
-                            .font(.caption.weight(.semibold))
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(EchoTheme.indigoAccent.opacity(0.14))
+                        .frame(width: 32, height: 32)
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(EchoTheme.indigoAccent)
                     }
-                    .foregroundStyle(activeASRBadge.ready ? EchoTheme.tealAccent : .orange)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-                    .background((activeASRBadge.ready ? EchoTheme.tealAccent : Color.orange).opacity(0.12))
-                    .clipShape(Capsule(style: .continuous))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder((activeASRBadge.ready ? EchoTheme.tealAccent : Color.orange).opacity(0.25), lineWidth: 0.75)
-                    )
                 }
 
-                // Today's stats pills
-                HStack(spacing: 8) {
-                    statMicroPill(
-                        icon: "mic.fill",
-                        text: "录音 \(stats.audioChunks) 条 · \(EchoTheme.formatSeconds(stats.speechSec))",
-                        tint: EchoTheme.indigoAccent
-                    )
-                    statMicroPill(
-                        icon: "bolt.fill",
-                        text: "省电跳过 \(EchoTheme.formatSeconds(stats.savedSilenceSec))",
-                        tint: EchoTheme.tealAccent
-                    )
-                    statMicroPill(
-                        icon: "play.rectangle.fill",
-                        text: "视频 \(stats.clipsCount)",
-                        tint: .purple
-                    )
-                    if stats.highlightsCount > 0 {
-                        statMicroPill(
-                            icon: "star.fill",
-                            text: "高光 \(stats.highlightsCount)",
-                            tint: EchoTheme.amberHighlight
-                        )
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("首次准备本地免费语音模型 (~228 MB)")
+                            .font(.subheadline.weight(.semibold))
+                        if isBusy {
+                            StatusPill(
+                                text: String(format: "%.0f%%", status.progressPct),
+                                color: EchoTheme.indigoAccent,
+                                icon: "arrow.down"
+                            )
+                            .monospacedDigit()
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+
+                    Text("下载一次到本地缓存目录（~/.cache/echobean/models/），即可离线 ¥0 免费高精度转写语音，不产生云端费用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 8)
+            }
+
+            if isBusy {
+                VStack(alignment: .leading, spacing: 5) {
+                    ProgressView(value: clampedProgress)
+                        .progressViewStyle(.linear)
+                        .tint(EchoTheme.indigoAccent)
+
+                    HStack(spacing: 8) {
+                        Text("\(formatMegabytes(status.downloadedBytes)) / \(formatMegabytes(totalBytes)) (\(Int(status.progressPct.rounded()))%)")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        if !status.currentFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("· \(status.currentFile)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer()
                     }
                 }
             }
 
-            Spacer(minLength: 8)
-
-            HStack(spacing: 8) {
-                if appState.selectedDate != EchoTheme.todayString() {
-                    Button("回到今天") {
-                        appState.selectedDate = EchoTheme.todayString()
-                        Task { await appState.refreshAll() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+            if !isBusy, let cleanedError, !cleanedError.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Text(cleanedError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
 
-                DatePicker(
-                    "日期",
-                    selection: $selectedDateObj,
-                    displayedComponents: [.date]
-                )
-                .labelsHidden()
-                .datePickerStyle(.compact)
-                .onChange(of: selectedDateObj) { _, newValue in
-                    let f = DateFormatter()
-                    f.dateFormat = "yyyy-MM-dd"
-                    let str = f.string(from: newValue)
-                    if str != appState.selectedDate {
-                        appState.selectedDate = str
-                        Task { await appState.refreshAll() }
-                    }
-                }
-
+            FlowLayout(spacing: 8) {
                 Button {
-                    Task { await appState.refreshAll() }
+                    Task { await appState.startSenseVoiceModelDownload(force: false) }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .disabled(appState.isLoadingRefresh)
-                .help("刷新今日时间线与总结")
-
-                Button {
-                    Task { await appState.syncGDriveNow() }
-                } label: {
-                    if appState.isSyncingGDrive {
+                    if isBusy {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
-                            Text("同步中")
+                            Text("正在下载并初始化...")
                                 .lineLimit(1)
                         }
                     } else {
-                        Label("同步云盘", systemImage: "icloud.and.arrow.up")
-                            .lineLimit(1)
-                    }
-                }
-                .buttonStyle(.bordered)
-                .fixedSize(horizontal: true, vertical: false)
-                .disabled(appState.isSyncingGDrive)
-
-                Button {
-                    Task { await appState.summarizeToday() }
-                } label: {
-                    if appState.isSummarizing {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("提炼中...")
-                                .lineLimit(1)
-                        }
-                    } else {
-                        Label("立即总结", systemImage: "sparkles")
-                            .lineLimit(1)
+                        Label(
+                            cleanedError != nil ? "重试下载并初始化（¥0 免费运行）" : "一键下载并初始化（¥0 免费运行）",
+                            systemImage: "arrow.down.circle.fill"
+                        )
+                        .lineLimit(1)
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(EchoTheme.indigoAccent)
+                .controlSize(.regular)
+                .frame(minHeight: 32)
                 .fixedSize(horizontal: true, vertical: false)
-                .disabled(appState.isSummarizing)
+                .disabled(isBusy)
+
+                Button {
+                    appState.selectedTab = .settings
+                } label: {
+                    Label("改用云端接口免下载", systemImage: "cloud")
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .frame(minHeight: 32)
+                .fixedSize(horizontal: true, vertical: false)
             }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(EchoTheme.indigoAccent.opacity(0.045))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(EchoTheme.indigoAccent.opacity(0.26), lineWidth: 1)
+        )
+    }
+
+    private func formatMegabytes(_ bytes: Int64) -> String {
+        let mb = max(0, Double(bytes)) / (1024.0 * 1024.0)
+        return String(format: "%.1f MB", mb)
+    }
+
+    // MARK: - Top Minimalist Header Bar
+
+    private var minimalistHeaderBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 14) {
+                headerTitleAndStatsBlock
+                Spacer(minLength: 8)
+                headerActionButtonsRow
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    headerTitleRow
+                    Spacer(minLength: 8)
+                    headerActionButtonsRow
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                headerStatsRow
+            }
+        }
+    }
+
+    private var headerTitleAndStatsBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            headerTitleRow
+            headerStatsRow
+        }
+    }
+
+    private var headerTitleRow: some View {
+        HStack(spacing: 9) {
+            PulsingStatusDot(isOnline: appState.processManager.runState.isRunning)
+
+            Text(EchoTheme.friendlyDateTitle(appState.selectedDate))
+                .font(.system(size: 18, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+            // Active High-Accuracy ASR Badge
+            HStack(spacing: 5) {
+                Image(systemName: "waveform.and.mic")
+                    .font(.caption2.weight(.semibold))
+                Text(activeASRBadge.label)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(activeASRBadge.ready ? EchoTheme.tealAccent : .orange)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .background((activeASRBadge.ready ? EchoTheme.tealAccent : Color.orange).opacity(0.12))
+            .clipShape(Capsule(style: .continuous))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder((activeASRBadge.ready ? EchoTheme.tealAccent : Color.orange).opacity(0.25), lineWidth: 1)
+            )
+        }
+    }
+
+    private var headerStatsRow: some View {
+        FlowLayout(spacing: 6) {
+            statMicroPill(
+                icon: "mic.fill",
+                text: "录音 \(stats.audioChunks) 条 · \(EchoTheme.formatSeconds(stats.speechSec))",
+                tint: EchoTheme.indigoAccent
+            )
+            statMicroPill(
+                icon: "bolt.fill",
+                text: "省电跳过 \(EchoTheme.formatSeconds(stats.savedSilenceSec))",
+                tint: EchoTheme.tealAccent
+            )
+            statMicroPill(
+                icon: "play.rectangle.fill",
+                text: "视频 \(stats.clipsCount)",
+                tint: .purple
+            )
+            if stats.highlightsCount > 0 {
+                statMicroPill(
+                    icon: "star.fill",
+                    text: "高光 \(stats.highlightsCount)",
+                    tint: EchoTheme.amberHighlight
+                )
+            }
+        }
+    }
+
+    private var headerActionButtonsRow: some View {
+        HStack(spacing: 8) {
+            if appState.selectedDate != EchoTheme.todayString() {
+                Button("回到今天") {
+                    appState.selectedDate = EchoTheme.todayString()
+                    Task { await appState.refreshAll() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .frame(minHeight: 32)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            DatePicker(
+                "日期",
+                selection: $selectedDateObj,
+                displayedComponents: [.date]
+            )
+            .labelsHidden()
+            .datePickerStyle(.compact)
+            .frame(minHeight: 32)
+            .onChange(of: selectedDateObj) { _, newValue in
+                let f = DateFormatter()
+                f.dateFormat = "yyyy-MM-dd"
+                let str = f.string(from: newValue)
+                if str != appState.selectedDate {
+                    appState.selectedDate = str
+                    Task { await appState.refreshAll() }
+                }
+            }
+
+            Button {
+                Task { await appState.refreshAll() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .frame(minWidth: 32, minHeight: 32)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(appState.isLoadingRefresh)
+            .help("刷新今日时间线与总结")
+
+            Button {
+                Task { await appState.syncGDriveNow() }
+            } label: {
+                if appState.isSyncingGDrive {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("同步中")
+                            .lineLimit(1)
+                    }
+                } else {
+                    Label("同步云盘", systemImage: "icloud.and.arrow.up")
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .frame(minHeight: 32)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(appState.isSyncingGDrive)
+
+            Button {
+                Task { await appState.summarizeToday() }
+            } label: {
+                if appState.isSummarizing {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("提炼中...")
+                            .lineLimit(1)
+                    }
+                } else {
+                    Label("立即总结", systemImage: "sparkles")
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(EchoTheme.indigoAccent)
+            .controlSize(.regular)
+            .frame(minHeight: 32)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(appState.isSummarizing)
         }
     }
 
@@ -388,8 +590,11 @@ struct WorkbenchView: View {
                 .foregroundStyle(tint)
             Text(text)
                 .font(.caption.weight(.medium))
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(Color.primary.opacity(0.045))
@@ -433,13 +638,16 @@ struct WorkbenchView: View {
 
                 // Filter Pills
                 HStack(spacing: 6) {
-                    ForEach(WorkbenchFilter.allCases) { filter in
-                        filterPill(filter)
+                    FlowLayout(spacing: 6) {
+                        ForEach(WorkbenchFilter.allCases) { filter in
+                            filterPill(filter)
+                        }
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     Text("\(filteredTasks.count) 条记录")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 // Session Pills (only shown when multiple distinct session labels exist)
@@ -499,7 +707,7 @@ struct WorkbenchView: View {
     }
 
     private var quickClipStrip: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 Image(systemName: "link.badge.plus")
                     .font(.caption.weight(.semibold))
@@ -511,82 +719,58 @@ struct WorkbenchView: View {
                 Spacer(minLength: 4)
             }
 
-            HStack(spacing: 6) {
+            ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) {
-                    TextField("粘贴分享文案或视频链接，回车收录... (⌘N)", text: $quickClipInput)
-                        .textFieldStyle(.plain)
-                        .font(.callout)
-                        .focused($focusedField, equals: .quickClip)
-                        .onSubmit { submitQuickClip() }
-
-                    if !quickClipInput.isEmpty {
-                        Button {
-                            quickClipInput = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(Color(nsColor: .textBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                )
-
-                if !quickClipInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button {
-                        submitQuickClip()
-                    } label: {
-                        if appState.isSubmittingClip {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("收录", systemImage: "paperplane.fill")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .tint(EchoTheme.indigoAccent)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .disabled(appState.isSubmittingClip)
+                    quickClipTextField
+                        .frame(minWidth: 210)
+                    quickClipSubmitButton
+                    quickClipPasteButton
+                    quickClipImportButton
                 }
 
-                Button {
-                    pasteAndSubmitQuickClip()
-                } label: {
-                    Label("粘贴剪藏", systemImage: "doc.on.clipboard")
-                        .font(.caption.weight(.semibold))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        quickClipTextField
+                        quickClipSubmitButton
+                    }
+                    FlowLayout(spacing: 6) {
+                        quickClipPasteButton
+                        quickClipImportButton
+                    }
+                }
+            }
+
+            if appState.isUploadingAudioFile {
+                HStack(spacing: 7) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.8)
+                    Text(appState.uploadingFileProgressText ?? "正在上传并转写音频...")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(EchoTheme.indigoAccent)
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-                .disabled(appState.isSubmittingClip)
-                .help("读取剪贴板中的链接或分享文案并直接提交")
-
-                Button {
-                    Task { await appState.pickAndUploadAudioFiles() }
-                } label: {
-                    if appState.isUploadingAudioFile {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label("导入音频", systemImage: "tray.and.arrow.down")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                    }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(EchoTheme.indigoAccent.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            } else if appState.hasActiveProcessingTasks {
+                HStack(spacing: 7) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.75)
+                    Text("有录音或收藏正在后台转写处理，完成后将自动刷新结果")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-                .disabled(appState.isUploadingAudioFile)
-                .help("选择本地音频文件（或直接拖入窗口）自动转写")
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(EchoTheme.tealAccent.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
 
             if let preview = ShareTextExtractor.extract(from: quickClipInput) {
@@ -621,8 +805,101 @@ struct WorkbenchView: View {
         .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(EchoTheme.indigoAccent.opacity(0.16), lineWidth: 1)
+                .strokeBorder(EchoTheme.indigoAccent.opacity(0.18), lineWidth: 1)
         )
+    }
+
+    private var quickClipTextField: some View {
+        HStack(spacing: 6) {
+            TextField("粘贴分享文案或视频链接，回车收录... (⌘N)", text: $quickClipInput)
+                .textFieldStyle(.plain)
+                .font(.callout)
+                .focused($focusedField, equals: .quickClip)
+                .onSubmit { submitQuickClip() }
+
+            if !quickClipInput.isEmpty {
+                Button {
+                    quickClipInput = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var quickClipSubmitButton: some View {
+        if !quickClipInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Button {
+                submitQuickClip()
+            } label: {
+                if appState.isSubmittingClip {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Label("收录", systemImage: "paperplane.fill")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .frame(minHeight: 28)
+            .tint(EchoTheme.indigoAccent)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(appState.isSubmittingClip)
+        }
+    }
+
+    private var quickClipPasteButton: some View {
+        Button {
+            pasteAndSubmitQuickClip()
+        } label: {
+            Label("粘贴剪藏", systemImage: "doc.on.clipboard")
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .frame(minHeight: 28)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(appState.isSubmittingClip)
+        .help("读取剪贴板中的链接或分享文案并直接提交")
+    }
+
+    private var quickClipImportButton: some View {
+        Button {
+            Task { await appState.pickAndUploadAudioFiles() }
+        } label: {
+            if appState.isUploadingAudioFile {
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.small)
+                    Text("上传中")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+            } else {
+                Label("导入音频", systemImage: "tray.and.arrow.down")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .frame(minHeight: 28)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(appState.isUploadingAudioFile)
+        .help("选择本地音频文件（或直接拖入窗口）自动转写")
     }
 
     private func sessionFilterPill(label: String?, title: String) -> some View {
@@ -647,7 +924,7 @@ struct WorkbenchView: View {
             .clipShape(Capsule(style: .continuous))
             .overlay(
                 Capsule(style: .continuous)
-                    .strokeBorder(isSelected ? EchoTheme.tealAccent.opacity(0.35) : Color.primary.opacity(0.08), lineWidth: 0.75)
+                    .strokeBorder(isSelected ? EchoTheme.tealAccent.opacity(0.35) : Color.primary.opacity(0.08), lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -664,15 +941,18 @@ struct WorkbenchView: View {
             HStack(spacing: 4) {
                 Text(filter.rawValue)
                     .font(.caption.weight(isSelected ? .semibold : .medium))
+                    .lineLimit(1)
                 if count > 0 {
                     Text("\(count)")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10, weight: .semibold))
+                        .monospacedDigit()
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.08))
                         .clipShape(Capsule())
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(isSelected ? .white : .primary)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
@@ -680,7 +960,7 @@ struct WorkbenchView: View {
             .clipShape(Capsule(style: .continuous))
             .overlay(
                 Capsule(style: .continuous)
-                    .strokeBorder(isSelected ? Color.clear : Color.primary.opacity(0.08), lineWidth: 0.75)
+                    .strokeBorder(isSelected ? Color.clear : Color.primary.opacity(0.08), lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -878,9 +1158,10 @@ struct WorkbenchView: View {
 
                 if canvasMode == .dailyReview {
                     StatusPill(text: llmBadgeInfo.text, color: llmBadgeInfo.color, icon: llmBadgeInfo.icon)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 if canvasMode == .dailyReview {
                     if !resolvedSummary.isEmpty {
@@ -889,15 +1170,19 @@ struct WorkbenchView: View {
                         } label: {
                             Label("复制发飞书", systemImage: "doc.on.doc.fill")
                                 .font(.caption.weight(.medium))
+                                .lineLimit(1)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .frame(minHeight: 28)
+                        .fixedSize(horizontal: true, vertical: false)
                         .tint(EchoTheme.indigoAccent)
                     }
                 } else if let selected = effectiveSelectedTask {
                     Text(selected.displayLocalTime)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .padding(.horizontal, 18)
@@ -1149,7 +1434,7 @@ struct WorkbenchView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.purple.opacity(0.14), lineWidth: 0.75)
+                            .strokeBorder(Color.purple.opacity(0.16), lineWidth: 1)
                     )
                 }
             }
@@ -1251,7 +1536,7 @@ struct WorkbenchView: View {
                         .clipShape(Capsule(style: .continuous))
                         .overlay(
                             Capsule(style: .continuous)
-                                .strokeBorder(EchoTheme.indigoAccent.opacity(0.20), lineWidth: 0.75)
+                                .strokeBorder(EchoTheme.indigoAccent.opacity(0.20), lineWidth: 1)
                         )
                 }
             }
@@ -1301,6 +1586,9 @@ struct WorkbenchView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(EchoTheme.indigoAccent)
+            .controlSize(.regular)
+            .frame(minHeight: 32)
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(appState.isSummarizing)
             Spacer()
         }
@@ -1308,72 +1596,98 @@ struct WorkbenchView: View {
     }
 
     private var bottomCanvasToolbar: some View {
-        HStack(spacing: 10) {
-            Button {
-                copyFeishuReport()
-            } label: {
-                Label("发飞书", systemImage: "text.badge.checkmark")
-                    .lineLimit(1)
+        let obsidianTarget = appState.daily?.obsidianDailyPath ?? appState.health?.obsidianDir ?? appState.config.obsidianVaultDir
+        let notebookDir = appState.daily?.notebooklmDailyPath ?? appState.health?.notebooklmDir ?? appState.config.notebooklmDir
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                feishuCopyToolbarButton
+                fullMarkdownCopyToolbarButton
+                Spacer(minLength: 4)
+                openNotesToolbarButton(obsidianTarget: obsidianTarget)
+                exportNotebookLMToolbarButton(notebookDir: notebookDir)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .tint(EchoTheme.indigoAccent)
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(resolvedSummary.isEmpty)
 
-            Button {
-                let md = rawMarkdownForCopy
-                if !md.isEmpty {
-                    appState.copyToClipboard(md, label: "全文笔记")
-                }
-            } label: {
-                Label("复制全文", systemImage: "doc.on.doc")
-                    .lineLimit(1)
+            FlowLayout(spacing: 8) {
+                feishuCopyToolbarButton
+                fullMarkdownCopyToolbarButton
+                openNotesToolbarButton(obsidianTarget: obsidianTarget)
+                exportNotebookLMToolbarButton(notebookDir: notebookDir)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(rawMarkdownForCopy.isEmpty)
+        }
+    }
 
-            Spacer(minLength: 4)
+    private var feishuCopyToolbarButton: some View {
+        Button {
+            copyFeishuReport()
+        } label: {
+            Label("发飞书", systemImage: "text.badge.checkmark")
+                .lineLimit(1)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .frame(minHeight: 32)
+        .tint(EchoTheme.indigoAccent)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(resolvedSummary.isEmpty)
+    }
 
-            let obsidianTarget = appState.daily?.obsidianDailyPath ?? appState.health?.obsidianDir ?? appState.config.obsidianVaultDir
-            Button {
-                appState.openInFinder(obsidianTarget)
-            } label: {
-                Label("打开笔记", systemImage: "book.closed")
-                    .lineLimit(1)
+    private var fullMarkdownCopyToolbarButton: some View {
+        Button {
+            let md = rawMarkdownForCopy
+            if !md.isEmpty {
+                appState.copyToClipboard(md, label: "全文笔记")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .fixedSize(horizontal: true, vertical: false)
-            .help("在访达中打开今日笔记文件")
+        } label: {
+            Label("复制全文", systemImage: "doc.on.doc")
+                .lineLimit(1)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .frame(minHeight: 32)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(rawMarkdownForCopy.isEmpty)
+    }
 
-            let notebookDir = appState.daily?.notebooklmDailyPath ?? appState.health?.notebooklmDir ?? appState.config.notebooklmDir
-            Button {
-                Task {
-                    await appState.exportNotebookLM(days: 7)
-                    let target = appState.lastExportInfo?.exportDir ?? notebookDir
-                    appState.openInFinder(target)
-                }
-            } label: {
-                if appState.isExportingNotebookLM {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.small)
-                        Text("导出中...")
-                            .lineLimit(1)
-                    }
-                } else {
-                    Label("导出学习包", systemImage: "square.and.arrow.up")
+    private func openNotesToolbarButton(obsidianTarget: String) -> some View {
+        Button {
+            appState.openInFinder(obsidianTarget)
+        } label: {
+            Label("打开笔记", systemImage: "book.closed")
+                .lineLimit(1)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .frame(minHeight: 32)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("在访达中打开今日笔记文件")
+    }
+
+    private func exportNotebookLMToolbarButton(notebookDir: String) -> some View {
+        Button {
+            Task {
+                await appState.exportNotebookLM(days: 7)
+                let target = appState.lastExportInfo?.exportDir ?? notebookDir
+                appState.openInFinder(target)
+            }
+        } label: {
+            if appState.isExportingNotebookLM {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.small)
+                    Text("导出中...")
                         .lineLimit(1)
                 }
+            } else {
+                Label("导出学习包", systemImage: "square.and.arrow.up")
+                    .lineLimit(1)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(appState.isExportingNotebookLM)
-            .help("一键导出近 7 天学习包并在访达中打开")
         }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .frame(minHeight: 32)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(appState.isExportingNotebookLM)
+        .help("一键导出近 7 天学习包并在访达中打开")
     }
 
     // MARK: - Single-Item Deep Read Canvas
@@ -1395,7 +1709,8 @@ struct WorkbenchView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 8) {
                             Text(task.displayLocalTime)
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 12, weight: .semibold))
+                                .monospacedDigit()
                                 .foregroundStyle(EchoTheme.indigoAccent)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
@@ -1414,7 +1729,8 @@ struct WorkbenchView: View {
 
                             if let dur = task.durationSec, dur > 0 {
                                 Text(EchoTheme.formatCompactDuration(dur))
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)

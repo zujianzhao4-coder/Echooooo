@@ -246,6 +246,10 @@ struct SyncKnowledgeView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.orange.opacity(0.08))
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.orange.opacity(0.20), lineWidth: 1)
+                        )
                 }
 
                 DisclosureGroup("目录选择与 rclone 高级配置", isExpanded: $showGDriveAdvanced) {
@@ -720,7 +724,11 @@ struct SyncKnowledgeView: View {
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background((syncInfo.ok ? Color.green : Color.red).opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder((syncInfo.ok ? Color.green : Color.red).opacity(0.22), lineWidth: 1)
+        )
     }
 
     private func syncGDriveDraftFromConfig() {

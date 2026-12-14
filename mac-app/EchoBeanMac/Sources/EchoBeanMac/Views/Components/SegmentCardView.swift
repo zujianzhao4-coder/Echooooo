@@ -18,6 +18,7 @@ struct SegmentCardView: View {
     @State private var showDeleteConfirm = false
     @State private var isExpanded = false
     @State private var isHovered = false
+    @State private var hoveredAction: String? = nil
 
     private var isDone: Bool {
         let s = task.status.lowercased()
@@ -70,22 +71,28 @@ struct SegmentCardView: View {
             topMetadataRow
 
             if let note = task.highlightNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
-                HStack(spacing: 7) {
+                HStack(alignment: .center, spacing: 8) {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(EchoTheme.amberHighlight)
-                        .frame(width: 3, height: 16)
+                        .frame(width: 3)
+                        .padding(.vertical, 2)
                     Image(systemName: "star.fill")
                         .font(.caption2)
                         .foregroundStyle(EchoTheme.amberHighlight)
                     Text(SummaryMarkdownParser.stripInlineMarkdown(note))
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(EchoTheme.amberHighlight.opacity(0.09))
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(EchoTheme.amberHighlight.opacity(0.22), lineWidth: 1)
+                )
             }
 
             if task.hasAudio {
@@ -188,7 +195,8 @@ struct SegmentCardView: View {
                 FlowLayout(spacing: 6) {
                     // Local time badge
                     Text(task.displayLocalTime)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 12, weight: .semibold))
+                        .monospacedDigit()
                         .foregroundStyle(EchoTheme.indigoAccent)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -230,14 +238,15 @@ struct SegmentCardView: View {
                         .clipShape(Capsule(style: .continuous))
                         .overlay(
                             Capsule(style: .continuous)
-                                .strokeBorder(tint.opacity(0.24), lineWidth: 0.75)
+                                .strokeBorder(tint.opacity(0.24), lineWidth: 1)
                         )
                     }
 
                     // Duration capsule
                     if let dur = task.durationSec, dur > 0 {
                         Text(EchoTheme.formatCompactDuration(dur))
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -274,11 +283,16 @@ struct SegmentCardView: View {
                         } label: {
                             Image(systemName: "doc.on.doc")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(hoveredAction == "copy" ? .primary : .secondary)
                                 .frame(width: 24, height: 24)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(hoveredAction == "copy" ? Color.primary.opacity(0.08) : Color.clear)
+                                )
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .onHover { hoveredAction = $0 ? "copy" : (hoveredAction == "copy" ? nil : hoveredAction) }
                         .help("复制文字")
                     }
 
@@ -300,13 +314,14 @@ struct SegmentCardView: View {
                                         .lineLimit(1)
                                 }
                                 .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(isErrorStatus ? Color.red : Color.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(isErrorStatus ? Color.red.opacity(0.10) : Color.primary.opacity(0.05))
+                                .foregroundStyle(isErrorStatus ? Color.red : (hoveredAction == "retry" ? Color.primary : Color.secondary))
+                                .padding(.horizontal, 7)
+                                .frame(height: 24)
+                                .background(isErrorStatus ? Color.red.opacity(0.10) : Color.primary.opacity(hoveredAction == "retry" ? 0.09 : 0.05))
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .onHover { hoveredAction = $0 ? "retry" : (hoveredAction == "retry" ? nil : hoveredAction) }
                             .help("重试解析该链接")
                             .accessibilityLabel("重试解析")
                         }
@@ -332,14 +347,15 @@ struct SegmentCardView: View {
                                         .lineLimit(1)
                                 }
                                 .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(Color.primary.opacity(0.05))
+                                .foregroundStyle(hoveredAction == "retranscribe" ? .primary : .secondary)
+                                .padding(.horizontal, 7)
+                                .frame(height: 24)
+                                .background(Color.primary.opacity(hoveredAction == "retranscribe" ? 0.09 : 0.05))
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             }
                             .menuStyle(.borderlessButton)
                             .fixedSize()
+                            .onHover { hoveredAction = $0 ? "retranscribe" : (hoveredAction == "retranscribe" ? nil : hoveredAction) }
                             .help("选择转写方式并重新识别")
                         }
                     }
@@ -355,11 +371,16 @@ struct SegmentCardView: View {
                         } label: {
                             Image(systemName: "trash")
                                 .font(.caption)
-                                .foregroundStyle(isHovered ? .red.opacity(0.85) : .secondary.opacity(0.7))
+                                .foregroundStyle((hoveredAction == "delete" || isHovered) ? .red.opacity(0.9) : .secondary.opacity(0.7))
                                 .frame(width: 24, height: 24)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(hoveredAction == "delete" ? Color.red.opacity(0.10) : Color.clear)
+                                )
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .onHover { hoveredAction = $0 ? "delete" : (hoveredAction == "delete" ? nil : hoveredAction) }
                         .help("删除此记录")
                     }
                 }
@@ -387,6 +408,7 @@ struct SegmentCardView: View {
                     if let saved = task.savedSilenceSec, saved >= 1 {
                         Text("省电跳过 \(EchoTheme.formatCompactDuration(saved))")
                             .font(.caption2.weight(.medium))
+                            .monospacedDigit()
                             .foregroundStyle(EchoTheme.tealAccent)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)

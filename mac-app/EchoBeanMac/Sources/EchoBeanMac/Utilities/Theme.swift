@@ -204,7 +204,7 @@ struct StatusPill: View {
         )
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(color.opacity(0.22), lineWidth: 0.75)
+                .strokeBorder(color.opacity(0.24), lineWidth: 1)
         )
     }
 }

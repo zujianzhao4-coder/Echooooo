@@ -27,6 +27,7 @@ struct HealthResponse: Codable, Equatable {
     let plaudClientId: String
     let plaudApiKey: String
     let plaudApiBase: String
+    let runtimeMode: String?
 
     enum CodingKeys: String, CodingKey {
         case ok, service, version, port, hostname
@@ -49,6 +50,7 @@ struct HealthResponse: Codable, Equatable {
         case plaudClientId = "plaud_client_id"
         case plaudApiKey = "plaud_api_key"
         case plaudApiBase = "plaud_api_base"
+        case runtimeMode = "runtime_mode"
     }
 
     init(from decoder: Decoder) throws {
@@ -77,6 +79,7 @@ struct HealthResponse: Codable, Equatable {
         plaudClientId = try c.decodeIfPresent(String.self, forKey: .plaudClientId) ?? ""
         plaudApiKey = try c.decodeIfPresent(String.self, forKey: .plaudApiKey) ?? ""
         plaudApiBase = try c.decodeIfPresent(String.self, forKey: .plaudApiBase) ?? ""
+        runtimeMode = try c.decodeIfPresent(String.self, forKey: .runtimeMode)
     }
 }
 
@@ -289,17 +292,37 @@ enum ErrorMessageCleaner {
         // Strip Python tracebacks to the final exception message
         var candidate: String
         if lines.contains(where: { $0.hasPrefix("Traceback (most recent call last)") || $0.hasPrefix("File \"") }) {
-            candidate = lines.last ?? lines[0]
+            let nonTraceLines = lines.filter { !$0.hasPrefix("Traceback (most recent call last)") && !$0.hasPrefix("File \"") }
+            candidate = nonTraceLines.last ?? lines.last ?? lines[0]
         } else if let errorLine = lines.first(where: { $0.hasPrefix("ERROR:") || $0.hasPrefix("Error:") }) {
             candidate = errorLine
         } else {
             candidate = lines[0]
         }
 
-        for prefix in ["ERROR:", "Error:", "yt-dlp:", "RuntimeError:", "ValueError:", "Exception:"] {
+        for prefix in [
+            "ERROR:", "Error:", "yt-dlp:", "RuntimeError:", "ValueError:",
+            "Exception:", "OSError:", "TimeoutError:", "httpx.ConnectError:",
+            "httpx.ReadTimeout:", "httpx.ConnectTimeout:", "sqlite3.OperationalError:"
+        ] {
             if candidate.hasPrefix(prefix) {
                 candidate = String(candidate.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
+        }
+
+        // Normalize common low-level transport errors into concise Chinese copy
+        let lower = candidate.lowercased()
+        if lower.contains("connection refused") || lower.contains("could not connect to the server") || lower.contains("failed to establish a new connection") {
+            return "无法连接到目标服务，请确认服务已启动或网络正常"
+        }
+        if lower.contains("timed out") || lower.contains("request timeout") || lower.contains("readtimeout") {
+            return "请求响应超时，请检查网络或稍后重试"
+        }
+        if lower.contains("invalid or missing echobean pairing token") {
+            return "设备配对安全口令校验未通过，请在「设置」确认口令配置"
+        }
+        if lower == "internal server error" {
+            return "服务内部处理异常，请稍后重试"
         }
 
         if candidate.isEmpty {
@@ -521,7 +544,9 @@ struct TaskSourceBadge: Equatable {
     static func from(rawSource: String) -> TaskSourceBadge {
         let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
         switch trimmed.lowercased() {
-        case "esp32":
+        case "folotoy", "folotoy_passport", "ai_passport":
+            return TaskSourceBadge(label: "FoloToy", icon: "cpu.fill", tone: .indigo)
+        case "esp32", "esp32c3", "esp32-c3", "esp32s3", "esp32-s3":
             return TaskSourceBadge(label: "ESP32", icon: "cpu", tone: .indigo)
         case "omi":
             return TaskSourceBadge(label: "Omi", icon: "dot.radiowaves.left.and.right", tone: .teal)
@@ -779,7 +804,7 @@ struct SummaryStructured: Codable, Equatable {
 struct DailyResponse: Codable, Equatable {
     let date: String
     let stats: DailyStats
-    let tasks: [TaskItem]
+    var tasks: [TaskItem]
     let transcriptMarkdown: String
     let summaryMarkdown: String
     let summaryStructured: SummaryStructured?
@@ -1349,7 +1374,8 @@ struct HardwareDeviceItem: Codable, Identifiable, Equatable {
 
     var vendorDisplayName: String {
         switch vendor.lowercased() {
-        case "esp32": return "ESP32 开源硬件"
+        case "folotoy", "folotoy_passport", "ai_passport": return "FoloToy AI Passport"
+        case "esp32", "esp32c3", "esp32-c3", "esp32s3", "esp32-s3": return "ESP32 开源硬件"
         case "omi": return "Omi 穿戴设备"
         case "plaud": return "Plaud 录音卡"
         case "watch_folder": return "监听文件夹"
@@ -1362,7 +1388,8 @@ struct HardwareDeviceItem: Codable, Identifiable, Equatable {
 
     var vendorIcon: String {
         switch vendor.lowercased() {
-        case "esp32": return "cpu.fill"
+        case "folotoy", "folotoy_passport", "ai_passport", "esp32", "esp32c3", "esp32-c3", "esp32s3", "esp32-s3":
+            return "cpu.fill"
         case "omi": return "dot.radiowaves.left.and.right"
         case "plaud": return "creditcard.fill"
         case "watch_folder": return "folder.badge.gearshape"
@@ -1592,5 +1619,120 @@ struct IngestFileResponse: Codable, Equatable {
         safeToDelete = try c.decodeIfPresent(Bool.self, forKey: .safeToDelete)
         transcript = try c.decodeIfPresent(String.self, forKey: .transcript)
         error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+// MARK: - Stage 12 First-Run Model Auto-Init (/api/models/status & /api/models/download)
+
+struct ModelStatusResponse: Codable, Equatable {
+    let ok: Bool
+    let modelsDir: String
+    let sensevoiceReady: Bool
+    let sensevoiceDir: String
+    let modelSizeMb: Double
+    let downloading: Bool
+    let progressPct: Double
+    let downloadedBytes: Int64
+    let totalBytes: Int64
+    let currentFile: String
+    let sourceURL: String
+    let error: String
+    let ffmpegReady: Bool
+    let runtimeMode: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok, downloading, error
+        case modelsDir = "models_dir"
+        case sensevoiceReady = "sensevoice_ready"
+        case sensevoiceDir = "sensevoice_dir"
+        case modelSizeMb = "model_size_mb"
+        case progressPct = "progress_pct"
+        case downloadedBytes = "downloaded_bytes"
+        case totalBytes = "total_bytes"
+        case currentFile = "current_file"
+        case sourceURL = "source_url"
+        case ffmpegReady = "ffmpeg_ready"
+        case runtimeMode = "runtime_mode"
+    }
+
+    init(
+        ok: Bool = true,
+        modelsDir: String = "",
+        sensevoiceReady: Bool = false,
+        sensevoiceDir: String = "",
+        modelSizeMb: Double = 228.0,
+        downloading: Bool = false,
+        progressPct: Double = 0.0,
+        downloadedBytes: Int64 = 0,
+        totalBytes: Int64 = 0,
+        currentFile: String = "",
+        sourceURL: String = "",
+        error: String = "",
+        ffmpegReady: Bool = false,
+        runtimeMode: String = ""
+    ) {
+        self.ok = ok
+        self.modelsDir = modelsDir
+        self.sensevoiceReady = sensevoiceReady
+        self.sensevoiceDir = sensevoiceDir
+        self.modelSizeMb = modelSizeMb
+        self.downloading = downloading
+        self.progressPct = progressPct
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.currentFile = currentFile
+        self.sourceURL = sourceURL
+        self.error = error
+        self.ffmpegReady = ffmpegReady
+        self.runtimeMode = runtimeMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        modelsDir = try c.decodeIfPresent(String.self, forKey: .modelsDir) ?? ""
+        sensevoiceReady = try c.decodeIfPresent(Bool.self, forKey: .sensevoiceReady) ?? false
+        sensevoiceDir = try c.decodeIfPresent(String.self, forKey: .sensevoiceDir) ?? ""
+        modelSizeMb = try c.decodeIfPresent(Double.self, forKey: .modelSizeMb) ?? 0.0
+        downloading = try c.decodeIfPresent(Bool.self, forKey: .downloading) ?? false
+        progressPct = try c.decodeIfPresent(Double.self, forKey: .progressPct) ?? 0.0
+        downloadedBytes = try c.decodeIfPresent(Int64.self, forKey: .downloadedBytes) ?? 0
+        totalBytes = try c.decodeIfPresent(Int64.self, forKey: .totalBytes) ?? 0
+        currentFile = try c.decodeIfPresent(String.self, forKey: .currentFile) ?? ""
+        sourceURL = try c.decodeIfPresent(String.self, forKey: .sourceURL) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        ffmpegReady = try c.decodeIfPresent(Bool.self, forKey: .ffmpegReady) ?? false
+        runtimeMode = try c.decodeIfPresent(String.self, forKey: .runtimeMode) ?? ""
+    }
+}
+
+struct ModelDownloadRequest: Codable {
+    let force: Bool
+}
+
+struct ModelDownloadResponse: Codable, Equatable {
+    let ok: Bool
+    let started: Bool
+    let message: String
+    let error: String
+    let status: ModelStatusResponse?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, started, message, error, status
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        started = try c.decodeIfPresent(Bool.self, forKey: .started) ?? false
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        if let nested = try c.decodeIfPresent(ModelStatusResponse.self, forKey: .status) {
+            status = nested
+        } else if let direct = try? ModelStatusResponse(from: decoder) {
+            status = direct
+        } else {
+            status = nil
+        }
     }
 }
