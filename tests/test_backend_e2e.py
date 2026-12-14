@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -2064,5 +2065,382 @@ def test_watch_folder_real_chinese_asr_and_sha256_dedup(isolated_env: dict[str, 
         p2 = poll_svc.scan_now(sync=False, skip_stability_check=False)
         assert p2["ingested_count"] == 1
         assert ingested_calls == ["fresh_clip.wav"]
+
+
+def test_models_status_and_download_progress_and_bundled_binary(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify bundled binary priority, /api/models/status, and atomic mirror /api/models/download."""
+    from contextlib import contextmanager
+    from backend import models_manager, transcriber
+
+    custom_models = isolated_env["tmp"] / "custom_models"
+    bundled_bin = isolated_env["tmp"] / "bundled_bin"
+    bundled_bin.mkdir(parents=True)
+    bundled_ffmpeg = bundled_bin / "ffmpeg"
+    bundled_ffmpeg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    bundled_ffmpeg.chmod(0o755)
+
+    # 1. Verify ECHOBEAN_BUNDLED_BIN_DIR takes precedence over PATH and Homebrew
+    monkeypatch.setenv("ECHOBEAN_BUNDLED_BIN_DIR", str(bundled_bin))
+    assert asr.find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",)) == str(bundled_ffmpeg)
+
+    # 1b. Verify frozen __main__.main() calls multiprocessing.freeze_support() and passes FastAPI app object
+    import multiprocessing
+    import uvicorn
+    from backend import __main__ as backend_main
+
+    called: dict[str, Any] = {}
+    monkeypatch.setattr(backend_main.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(multiprocessing, "freeze_support", lambda: called.setdefault("freeze_support", True))
+    monkeypatch.setattr(
+        uvicorn,
+        "run",
+        lambda app_arg, **kw: called.update({"app_arg": app_arg, "kw": kw}),
+    )
+    backend_main.main()
+    assert called.get("freeze_support") is True
+    assert called.get("app_arg") is server.app
+    monkeypatch.setattr(backend_main.sys, "frozen", False, raising=False)
+
+    # 2. Verify Path(sys.executable).parent / "bin" also takes precedence when ECHOBEAN_BUNDLED_BIN_DIR is unset
+    rt_dir = isolated_env["tmp"] / "backend-runtime"
+    (rt_dir / "bin").mkdir(parents=True)
+    rt_ffmpeg = rt_dir / "bin" / "ffmpeg"
+    rt_ffmpeg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    rt_ffmpeg.chmod(0o755)
+    monkeypatch.delenv("ECHOBEAN_BUNDLED_BIN_DIR", raising=False)
+    monkeypatch.setattr(transcriber.sys, "executable", str(rt_dir / "echobean-backend"))
+    assert asr.find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",)) == str(rt_ffmpeg)
+
+    # Restore bundled dir for status check + runtime_mode
+    monkeypatch.setenv("ECHOBEAN_BUNDLED_BIN_DIR", str(bundled_bin))
+    monkeypatch.setenv("ECHOBEAN_MODELS_DIR", str(custom_models))
+    monkeypatch.setenv("ECHOBEAN_RUNTIME_MODE", "bundled")
+
+    tokens_payload = b"0 0\n1 <unk>\n2 test\n" * 16
+    model_chunks = [b"A" * 1024, b"B" * 1024, b"C" * 1024, b"D" * 1024]
+    model_payload = b"".join(model_chunks)
+    seen_urls: list[str] = []
+    mid_stream_snapshots: list[dict[str, Any]] = []
+    sv_dir = custom_models / "sensevoice-small"
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        client.post("/api/config", json={"pairing_token": "model-token-12"})
+        headers = {"X-EchoBean-Token": "model-token-12"}
+
+        # Auth enforced on both model endpoints
+        assert client.get("/api/models/status").status_code == 401
+        assert client.post("/api/models/download").status_code == 401
+
+        st0_r = client.get("/api/models/status", headers=headers)
+        assert st0_r.status_code == 200, st0_r.text
+        st0 = st0_r.json()
+        assert st0["ok"] is True
+        assert st0["models_dir"] == str(custom_models)
+        assert st0["sensevoice_dir"] == str(sv_dir)
+        assert st0["sensevoice_ready"] is False
+        assert st0["model_size_mb"] == 228.5
+        assert st0["downloading"] is False
+        assert st0["progress_pct"] == 0.0
+        assert st0["downloaded_bytes"] == 0
+        assert st0["total_bytes"] == 239549735
+        assert st0["ffmpeg_ready"] is True
+        assert st0["runtime_mode"] == "bundled"
+
+        class _FakeStreamResp:
+            def __init__(self, url: str, data: bytes, chunks: list[bytes]) -> None:
+                self.url = url
+                self.status_code = 200
+                self.headers = {"content-length": str(len(data))}
+                self._chunks = chunks
+                self._is_model = url.endswith("model.int8.onnx")
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_bytes(self, chunk_size: int = 65536):
+                for idx, chunk in enumerate(self._chunks):
+                    yield chunk
+                    if self._is_model and idx == 1:
+                        snap = models_manager.get_models_status()
+                        snap["_tmp_exists"] = (sv_dir / "model.int8.onnx.tmp").is_file()
+                        snap["_final_exists"] = (sv_dir / "model.int8.onnx").is_file()
+                        mid_stream_snapshots.append(snap)
+
+        @contextmanager
+        def fake_httpx_stream(method: str, url: str, **_kwargs: Any):
+            assert method == "GET"
+            seen_urls.append(url)
+            if "hf-mirror.com" in url and url.endswith("tokens.txt"):
+                raise httpx.ConnectError("Primary mirror unreachable")
+            if url.endswith("tokens.txt"):
+                yield _FakeStreamResp(url, tokens_payload, [tokens_payload])
+            elif url.endswith("model.int8.onnx"):
+                yield _FakeStreamResp(url, model_payload, model_chunks)
+            else:
+                raise AssertionError(f"Unexpected URL: {url}")
+
+        monkeypatch.setattr(models_manager.httpx, "stream", fake_httpx_stream)
+
+        dl1 = client.post("/api/models/download?sync=1", headers=headers)
+        assert dl1.status_code == 200, dl1.text
+        d1 = dl1.json()
+        assert d1["ok"] is True
+        assert d1["already_ready"] is False
+        assert d1["started"] is True
+        assert d1["status"]["sensevoice_ready"] is True
+        assert d1["status"]["downloading"] is False
+        assert d1["status"]["progress_pct"] == 100.0
+        assert d1["status"]["downloaded_bytes"] == len(tokens_payload) + len(model_payload)
+        assert d1["status"]["total_bytes"] == len(tokens_payload) + len(model_payload)
+        assert d1["status"]["error"] == ""
+
+        # Mirror fallback + atomic .tmp write + mid-stream live progress verified
+        assert any("hf-mirror.com" in u and u.endswith("tokens.txt") for u in seen_urls)
+        assert any("huggingface.co" in u and u.endswith("tokens.txt") for u in seen_urls)
+        assert len(mid_stream_snapshots) == 1
+        mid = mid_stream_snapshots[0]
+        assert mid["downloading"] is True
+        assert mid["current_file"] == "model.int8.onnx"
+        assert 0.0 < mid["progress_pct"] < 100.0
+        assert mid["_tmp_exists"] is True
+        assert mid["_final_exists"] is False
+
+        assert (sv_dir / "tokens.txt").read_bytes() == tokens_payload
+        assert (sv_dir / "model.int8.onnx").read_bytes() == model_payload
+        assert not (sv_dir / "tokens.txt.tmp").exists()
+        assert not (sv_dir / "model.int8.onnx.tmp").exists()
+
+        # Subsequent status check shows ready and actual size
+        st1 = client.get("/api/models/status", headers=headers).json()
+        assert st1["sensevoice_ready"] is True
+        assert st1["model_size_mb"] > 0
+
+        # Calling download again without force skips cleanly
+        dl_dup = client.post("/api/models/download", headers=headers, json={})
+        assert dl_dup.status_code == 200
+        assert dl_dup.json()["already_ready"] is True
+        assert dl_dup.json()["started"] is False
+
+        # Calling async background download with force=True succeeds cleanly
+        dl_async = client.post("/api/models/download", headers=headers, json={"force": True, "sync": False})
+        assert dl_async.status_code == 200
+        assert dl_async.json()["started"] is True
+        deadline = time.monotonic() + 5.0
+        final_st = dl_async.json()["status"]
+        while time.monotonic() < deadline:
+            final_st = client.get("/api/models/status", headers=headers).json()
+            if not final_st["downloading"]:
+                break
+            time.sleep(0.05)
+        assert final_st["downloading"] is False
+        assert final_st["sensevoice_ready"] is True
+        assert final_st["progress_pct"] == 100.0
+
+
+def test_ws_ingest_folotoy_adpcm_small_frames_and_highlight_control(isolated_env: dict[str, Path]) -> None:
+    """Verify FoloToy AI Passport 120ms IMA-ADPCM streaming, WS highlight control frames, and real SenseVoice ASR."""
+    import wave
+    import numpy as np
+
+    m4a_path = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="这是一个测试，请标记当前重点对话内容。",
+    )
+    speech_wav = isolated_env["tmp"] / "folotoy_src.wav"
+    ffmpeg_bin = asr.find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+    assert ffmpeg_bin
+    assert (
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(m4a_path), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(speech_wav)],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    with wave.open(str(speech_wav), "rb") as wf:
+        pcm_samples = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+    raw_adpcm_bytes = _encode_raw_ima_adpcm(pcm_samples)
+    # 120ms at 16kHz 4-bit IMA-ADPCM = 1920 samples = 960 bytes per WS binary frame
+    frame_bytes = 960
+    frames = [raw_adpcm_bytes[i : i + frame_bytes] for i in range(0, len(raw_adpcm_bytes), frame_bytes)]
+    assert len(frames) >= 5
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        client.post("/api/config", json={"pairing_token": "passport-tok"})
+        headers = {"X-EchoBean-Token": "passport-tok"}
+
+        with client.websocket_connect("/ws/ingest/stream?token=passport-tok") as ws:
+            ws.send_json(
+                {
+                    "type": "start",
+                    "device_type": "folotoy",
+                    "vendor": "folotoy",
+                    "device_id": "folotoy-passport-01",
+                    "device_name": "FoloToy AI Passport",
+                    "firmware_version": "v1.4.2",
+                    "battery_pct": 91,
+                    "session_id": "passport-sess-1",
+                    "codec": "adpcm",
+                    "sample_rate": 16000,
+                    "channels": 1,
+                    "chunk_sec": 30,
+                    "transport": "wifi",
+                    "sync": True,
+                }
+            )
+            ready = ws.receive_json()
+            assert ready["ok"] is True and ready["event"] == "ready"
+
+            # Device registry must reflect heartbeat/online status immediately on start frame
+            devs_before = {d["device_id"]: d for d in client.get("/api/devices", headers=headers).json()["devices"]}
+            assert "folotoy-passport-01" in devs_before
+            assert devs_before["folotoy-passport-01"]["vendor"] == "folotoy"
+            assert devs_before["folotoy-passport-01"]["online"] is True
+            assert devs_before["folotoy-passport-01"]["battery_pct"] == 91
+
+            # Empty-buffer highlight records immediately without waiting for audio bytes
+            ws.send_json({"type": "highlight", "note": "Idle bookmark"})
+            hl_empty = ws.receive_json()
+            assert hl_empty["ok"] is True
+            assert hl_empty["event"] == "highlight_recorded"
+            assert hl_empty["note"] == "Idle bookmark"
+            assert hl_empty.get("task_id")
+
+            # Stream small 120ms IMA-ADPCM frames
+            for frame in frames:
+                ws.send_bytes(frame)
+
+            # Hardware UP-key highlight while audio is buffered marks the buffered chunk
+            ws.send_json({"type": "highlight", "note": "Passport key"})
+            hl_buf = ws.receive_json()
+            assert hl_buf["ok"] is True
+            assert hl_buf["event"] == "highlight_recorded"
+            assert hl_buf["note"] == "Passport key"
+
+            ws.send_json({"type": "flush"})
+            committed = ws.receive_json()
+            assert committed["ok"] is True
+            assert committed["event"] == "chunk_committed"
+            assert committed["codec"] == "adpcm"
+            assert committed["is_highlight"] is True
+            assert committed["highlight_note"] == "Passport key"
+            assert any(k in committed["transcript"] for k in ("测试", "标记", "重点", "对话", "内容")), committed["transcript"]
+
+            ws.send_json({"type": "stop"})
+            stopped = ws.receive_json()
+            assert stopped["ok"] is True and stopped["event"] == "stopped"
+
+        tasks = client.get("/api/tasks", headers=headers).json()["tasks"]
+        hl_audio = next(t for t in tasks if t["id"] == committed["task_id"])
+        assert hl_audio["is_highlight"] is True
+        assert hl_audio["highlight_note"] == "Passport key"
+        assert hl_audio["device_type"] == "folotoy"
+        assert hl_audio["device_id"] == "folotoy-passport-01"
+
+        devs_after = {d["device_id"]: d for d in client.get("/api/devices", headers=headers).json()["devices"]}
+        assert devs_after["folotoy-passport-01"]["chunks_ingested"] == 1
+        assert devs_after["folotoy-passport-01"]["vendor"] == "folotoy"
+
+
+def test_ingest_file_formats_temp_cleanup_and_sanitized_errors(isolated_env: dict[str, Path]) -> None:
+    """Verify /api/ingest/file handles multiple codecs cleanly, cleans up temp files, and sanitizes errors."""
+    m4a_path = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="多种音频格式上传测试，确保临时文件自动清理。",
+    )
+    ffmpeg_bin = asr.find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+    assert ffmpeg_bin
+
+    format_specs = [
+        ("sample.m4a", "audio/mp4", ["-c:a", "aac"]),
+        ("sample.mp3", "audio/mpeg", ["-c:a", "libmp3lame"]),
+        ("sample.wav", "audio/wav", ["-c:a", "pcm_s16le"]),
+        ("sample.ogg", "audio/ogg", ["-c:a", "libvorbis"]),
+        ("sample.opus", "audio/opus", ["-c:a", "libopus"]),
+        ("sample.aac", "audio/aac", ["-c:a", "aac"]),
+        ("sample.flac", "audio/flac", ["-c:a", "flac"]),
+    ]
+    sample_files: list[tuple[str, str, Path]] = []
+    for fname, mime, codec_args in format_specs:
+        out_p = isolated_env["tmp"] / fname
+        proc = subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(m4a_path), "-ar", "16000", "-ac", "1", *codec_args, str(out_p)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and out_p.is_file():
+            sample_files.append((fname, mime, out_p))
+    assert len(sample_files) >= 5
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        for idx, (fname, mime, path) in enumerate(sample_files):
+            with path.open("rb") as fh:
+                resp = client.post(
+                    "/api/ingest/file?sync=1",
+                    data={"hardware_file_id": f"fmt-{idx}", "device_id": "plaud-fmt-01", "vendor": "plaud"},
+                    files={"file": (fname, fh, mime)},
+                )
+            assert resp.status_code == 200, f"{fname}: {resp.text}"
+            body = resp.json()
+            assert body["ok"] is True, f"{fname}: {body}"
+            assert body["safe_to_delete"] is True
+            assert body["status"] == "done"
+
+        # Corrupt .opus upload must fail cleanly without raw traceback and leave no .tmp files
+        bad_resp = client.post(
+            "/api/ingest/file?sync=1",
+            data={"hardware_file_id": "fmt-bad-opus", "device_id": "plaud-fmt-01", "vendor": "plaud"},
+            files={"file": ("corrupt.opus", b"not-a-valid-opus-stream", "audio/opus")},
+        )
+        assert bad_resp.status_code == 200
+        bad = bad_resp.json()
+        assert bad["ok"] is False
+        assert bad["safe_to_delete"] is False
+        assert bad["status"] == "error"
+        assert bad["error"]
+        assert "Traceback" not in bad["error"]
+        assert 'File "' not in bad["error"]
+
+        audio_dir = isolated_env["data"] / "audio"
+        leftover_tmps = [p for p in audio_dir.iterdir() if ".tmp" in p.name]
+        assert leftover_tmps == []
+
+    # Background WatchFolderService fast-cycles 0.25s on freshly dropped files instead of stalling full poll_sec
+    from adapters.watch_folder.watcher import WatchFolderService
+
+    fast_dir = isolated_env["tmp"] / "FastWatch"
+    fast_dir.mkdir()
+    shutil.copy2(m4a_path, fast_dir / "dropped_fast.m4a")
+    fast_done = threading.Event()
+    fast_seen: set[str] = set()
+    fast_files: list[str] = []
+
+    def _fast_ingest(**kw: Any) -> dict[str, Any]:
+        fast_files.append(kw["filename"])
+        fast_done.set()
+        return {"task_id": "t_fast", "status": "done", "duplicate": False}
+
+    fast_svc = WatchFolderService(
+        folders=[str(fast_dir)],
+        poll_sec=10,
+        enabled=True,
+        is_seen_callback=lambda sha, _cid: sha in fast_seen,
+        mark_seen_callback=lambda **kw: fast_seen.add(kw["file_sha256"]),
+        ingest_callback=_fast_ingest,
+    )
+    fast_svc.start()
+    try:
+        assert fast_done.wait(timeout=2.0), "Background WatchFolderService stalled instead of fast-stabilizing"
+        assert fast_files == ["dropped_fast.m4a"]
+    finally:
+        fast_svc.stop()
+
 
 

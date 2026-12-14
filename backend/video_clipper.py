@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 
 from backend import asr
-from backend.config import EchoBeanConfig, load_config
+from backend.config import EchoBeanConfig, get_data_dir, load_config
 
 SUBTITLE_LANGS = "zh-Hans,zh,zh-CN,en"
 _TIMESTAMP_RE = re.compile(r"\d{2}:\d{2}(?::\d{2})?[.,]\d{3}\s*-->\s*\d{2}:\d{2}(?::\d{2})?[.,]\d{3}")
@@ -268,6 +268,7 @@ def _resolve_cookies_file() -> Path | None:
     if env_path:
         candidates.append(Path(env_path).expanduser())
     candidates.append(Path.home() / ".config" / "echobean" / "cookies.txt")
+    candidates.append(get_data_dir() / "cookies.txt")
     for p in candidates:
         if p.is_file():
             return p
@@ -459,9 +460,12 @@ def _run_ytdlp_extraction(
             return None, (proc1.stderr or proc1.stdout or "").strip()
 
         # Track 2: Audio-only low-bitrate fallback + local ASR
+        ffmpeg_bin = asr.find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
+        ffmpeg_args = ["--ffmpeg-location", str(Path(ffmpeg_bin).parent)] if ffmpeg_bin else []
         track2_cmd = [
             yt_dlp,
             *cookie_args,
+            *ffmpeg_args,
             "-f",
             "bestaudio",
             "-x",

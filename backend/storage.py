@@ -664,7 +664,7 @@ def count_watch_folder_seen() -> int:
             return int(row["cnt"]) if row is not None else 0
 
 
-_VALID_VENDORS = ("esp32", "omi", "plaud", "watch_folder", "ios", "generic")
+_VALID_VENDORS = ("esp32", "omi", "plaud", "folotoy", "watch_folder", "ios", "generic")
 _VALID_TRANSPORTS = ("wifi", "ble_relay", "usb", "folder")
 
 
@@ -682,6 +682,8 @@ def _normalize_vendor(vendor: str | None, device_id: str = "") -> str:
             return "plaud"
         if "omi" in clean:
             return "omi"
+        if "folotoy" in clean or "passport" in clean:
+            return "folotoy"
         return clean or "generic"
     dev_low = device_id.strip().lower()
     if "plaud" in dev_low:
@@ -690,6 +692,8 @@ def _normalize_vendor(vendor: str | None, device_id: str = "") -> str:
         return "esp32"
     if "omi" in dev_low:
         return "omi"
+    if "folotoy" in dev_low or "passport" in dev_low:
+        return "folotoy"
     if "watch" in dev_low:
         return "watch_folder"
     if "iphone" in dev_low or "ios" in dev_low:
