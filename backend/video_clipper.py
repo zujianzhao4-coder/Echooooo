@@ -267,6 +267,7 @@ def _resolve_cookies_file() -> Path | None:
     candidates: list[Path] = []
     if env_path:
         candidates.append(Path(env_path).expanduser())
+    candidates.append(Path.home() / ".config" / "echooooo" / "cookies.txt")
     candidates.append(Path.home() / ".config" / "echobean" / "cookies.txt")
     candidates.append(get_data_dir() / "cookies.txt")
     for p in candidates:

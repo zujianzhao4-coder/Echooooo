@@ -139,7 +139,7 @@ def get_gdrive_status(cfg: EchoBeanConfig) -> dict[str, Any]:
         rclone_remotes = [configured_remote] + rclone_remotes
     rclone_usable = rclone_available and len(rclone_remotes) > 0
 
-    remote_folder = (cfg.gdrive_remote_folder or "EchoBean").strip().strip("/") or "EchoBean"
+    remote_folder = (cfg.gdrive_remote_folder or "Echooooo").strip().strip("/") or "Echooooo"
     mode = (cfg.gdrive_mode or "auto").strip().lower()
 
     if not cfg.gdrive_enabled or mode == "disabled":
@@ -313,7 +313,7 @@ def sync_to_google_drive(
     date_str: str | None = None,
     mode_override: str | None = None,
 ) -> dict[str, Any]:
-    """Sync EchoBean Obsidian and NotebookLM files via Desktop Drive and/or rclone."""
+    """Sync Echooooo Obsidian and NotebookLM files via Desktop Drive and/or rclone."""
     req_mode = (mode_override or cfg.gdrive_mode or "auto").strip().lower()
     if (not cfg.gdrive_enabled and mode_override is None) or req_mode == "disabled":
         return {
