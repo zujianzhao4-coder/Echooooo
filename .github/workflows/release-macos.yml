@@ -1,0 +1,71 @@
+name: Release macOS DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag label for manual build artifact"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-macos:
+    name: Build Echooooo-macOS-arm64.dmg
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner architecture
+        run: |
+          ARCH="$(uname -m)"
+          echo "Runner architecture: $ARCH"
+          if [[ "$ARCH" != "arm64" ]]; then
+            echo "Warning: expected arm64 macos-latest runner, got $ARCH"
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Prepare build virtualenv with Pillow for icon generation
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install --no-cache-dir pillow
+
+      - name: Build self-contained Echooooo.app and DMG
+        run: bash mac-app/build_dmg.sh
+
+      - name: Verify app signature and generate SHA-256 checksum
+        run: |
+          codesign --verify --deep --strict dist/Echooooo.app
+          cd dist
+          shasum -a 256 Echooooo-macOS-arm64.dmg > Echooooo-macOS-arm64.dmg.sha256
+          cat Echooooo-macOS-arm64.dmg.sha256
+          ls -lh Echooooo-macOS-arm64.dmg Echooooo-macOS-arm64.dmg.sha256
+
+      - name: Upload DMG and checksum workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Echooooo-macOS-arm64-${{ inputs.release_tag || github.ref_name }}
+          path: |
+            dist/Echooooo-macOS-arm64.dmg
+            dist/Echooooo-macOS-arm64.dmg.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/Echooooo-macOS-arm64.dmg
+            dist/Echooooo-macOS-arm64.dmg.sha256

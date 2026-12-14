@@ -1,52 +1,119 @@
+<div align="center">
+
 # Echooooo
 
-> **ESP32 + Plaud + Any Audio Hardware → Local ¥0 SenseVoice ASR + DeepSeek Daily Digest → Obsidian / Google Drive / NotebookLM**
+**开源硬件自由接入 · 本地 ¥0 SenseVoice 高精度转写 · DeepSeek 每日知识沉淀**
 
-**Echooooo** 是一个面向开源硬件与本地 AI 工作流的个人声音与视频知识库套件（本地代码仓库目录保留为 `echo-bean`）：**硬件自由接入、本地零成本高精度转写、结构化日报提炼、自动落盘多端知识库**。
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20ESP32%20%7C%20Plaud%20%7C%20FoloToy-111827.svg)](#硬件生态矩阵hardware-ecosystem)
+[![CI](https://github.com/your-org/Echooooo/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+[![Download DMG](https://img.shields.io/badge/Releases-Echooooo--macOS--arm64.dmg-4f46e5.svg)](https://github.com/your-org/Echooooo/releases/latest)
+
+[30 秒上手](#-30-秒下载-dmg-上手quickstart) · [界面预览](#-产品截图预览preview) · [硬件生态](#-硬件生态矩阵hardware-ecosystem) · [系统架构](#-系统架构architecture) · [开发者指南](#-开发者构建与贡献指南)
+
+</div>
+
+**Echooooo** 是一个面向普通用户与开源硬件玩家的本地优先（Local-First）个人声音与视频知识库桌面应用（仓库目录保留 `echo-bean`）：将 Mac 麦克风、音频文件、随身录音卡、ESP32 / FoloToy 开源硬件以及视频/网页剪藏统一沉淀为结构化日报，并自动同步至 **Obsidian**、**Google Drive** 与 **NotebookLM**。
 
 ---
 
-## 产品设计原则（Product Philosophy）
+## 📸 产品截图预览（Preview）
 
-1. **主链路零卡点优先**：先把 Echooooo 核心路径（录音/采集 → 本地高精度转写 → 总结 → 知识同步）真实跑通、不卡死、不依赖复杂环境；
-2. **以产品经理视角做人体工学极简交互**：高频主动作触手可及，低频配置按需渐进展示，减少冗余选择与重复按钮；
-3. **面向终端用户零工程术语**：所有面向用户的主界面只用自然人话，把 `PCM/ADPCM/WebSocket/VAD/SDK/rclone` 等底层技术细节严格收纳到「开发者与高级设置」折叠层，让每个普通用户和客户都能 10 秒上手、好用爱用。
+| 记录（Records · 录音 / 拖拽 / 日报） | 设备（Devices · 硬件接入与自动同步） |
+| :---: | :---: |
+| ![Echooooo 记录视图](docs/assets/preview_records.png) | ![Echooooo 设备视图](docs/assets/preview_devices.png) |
+| **同步（Sync · Obsidian / 云盘 / NotebookLM）** | **设置（Settings · 离线转写 / AI 总结 / 隐私）** |
+| ![Echooooo 同步视图](docs/assets/preview_sync.png) | ![Echooooo 设置视图](docs/assets/preview_settings.png) |
 
 ---
 
-## 系统架构
+## ⚡ 30 秒下载 `.dmg` 上手（Quickstart）
+
+### 1. 下载并安装 `Echooooo.app`
+1. 前往 [**Releases**](https://github.com/your-org/Echooooo/releases/latest) 下载最新的 `Echooooo-macOS-arm64.dmg`（Apple Silicon 原生构建，内嵌独立 Python 运行时与 `ffmpeg`，**无需预先安装 Homebrew / Conda**）。
+2. 双击挂载 `.dmg` 镜像，将 **`Echooooo.app`** 拖入 **`Applications`（应用程序）** 文件夹。
+
+### 2. Gatekeeper 首次打开（1 步放行）
+开源分发版本采用 ad-hoc 本地签名（未绑定付费 Apple 公证证书）。首次打开若系统提示无法验证开发者：
+- **图形界面**：在「应用程序」中 **右键点击（或按住 `Control` 点击）`Echooooo.app` → 选择「打开」**；或在 **系统设置 → 隐私与安全性** 底部点击 **「仍要打开」**。
+- **终端一行命令**：
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/Echooooo.app
+  ```
+
+### 3. 跟随 3 步新手引导完成初始化（Welcome Wizard）
+首次启动 `Echooooo.app` 将自动弹出 3 步新手引导（后续随时可在 **「设置 → 高级设置 → 重新打开新手引导」** 重开）：
+
+1. **Step 1 · 选择笔记保存位置**：自动探测本机 Obsidian Vault（默认 `~/Documents/Obsidian Vault/Echooooo`），未检测到时默认保存至 `~/Documents/Echooooo`，一键确认或点击「更改位置」。
+2. **Step 2 · 准备免费本地语音识别**：自动检测本地离线语音模型；未下载时支持一键下载 SenseVoiceSmall 模型（约 `228 MB`，`¥0` 完全本地离线运行）并展示实时进度条，或选择「改用云端密钥跳过下载」。
+3. **Step 3 · 3 秒试录体验**：点击麦克风试录一句话即可实时查看转写结果，点击 **「开始使用 Echooooo」** 正式进入主界面。
+
+<details>
+<summary>默认数据目录、配置文件与旧版本兼容说明</summary>
+
+- **Obsidian Vault**：`~/Documents/Obsidian Vault/Echooooo`（输出 `Daily/`、`Clips/`、`Sources/`，单文件严格 `< 100 KB`）
+- **NotebookLM 导出目录**：`~/Documents/Echooooo/NotebookLM`
+- **Google Drive 云端目录**：`Echooooo`（支持 Google Drive 桌面盘自动探测与 `rclone` 双模同步）
+- **配置与本地缓存**：`~/.config/echooooo/config.json`、`~/.local/share/echooooo/`、`~/.cache/echooooo/models/`
+- **配置模板**：可参考 [`config.example.json`](config.example.json) 按需自定义。
+- **向后兼容**：同时兼容旧版 `~/.config/echobean/`、`~/.local/share/echobean/`、`~/.cache/echobean/models/`、`echobean://` URL Scheme 以及 `_echobean._tcp` Bonjour 服务发现，已有录音记录与模型缓存零迁移成本。
+
+</details>
+
+---
+
+## 🧩 硬件生态矩阵（Hardware Ecosystem）
+
+| 接入方式 | 代表设备 / 来源 | 传输与去重机制 | 文档与入口 |
+|---|---|---|---|
+| **Mac 原生麦克风** | MacBook / 外接麦克风（`AVAudioEngine`） | 本地实时录音、波形电平展示、一键高光标记 | [`mac-app/`](mac-app/) |
+| **全局音频拖拽导入** | `.m4a` / `.mp3` / `.wav` / `.opus` / `.ogg` / `.aac` / `.flac` | 窗口任意位置拖入自动归一化并进入转写队列 | [`mac-app/README.md`](mac-app/README.md) |
+| **Watch Folder 自动监听** | 录音笔导出目录 / 网盘同步文件夹 | `WatchFolderService` 稳定性检查 + 文件 **SHA-256** 内容去重 | [`docs/PLAUD_ADAPTER.md`](docs/PLAUD_ADAPTER.md) |
+| **FoloToy AI Passport** | `ESP32-C3`（8MB Flash，**0 KB PSRAM**，ES8311 + CW2017 + ST7789P3） | 120ms 微帧（`960 B`）4:1 IMA-ADPCM 直推 `WS /ws/ingest/stream`（`< 40 KB` RAM）+ `GPIO0` 三键高光/刷新 | [`firmware/folotoy-ai-passport/`](firmware/folotoy-ai-passport/) · [`docs/FOLOTOY_AI_PASSPORT.md`](docs/FOLOTOY_AI_PASSPORT.md) |
+| **ESP32-S3 / XIAO Sense** | `ESP32-S3 + INMP441` / `XIAO ESP32S3 Sense` / `ESP32`（¥25–¥60） | Wi-Fi `POST /api/ingest/audio` + `(session_id, seq)` 幂等重试 + 端侧 RMS 静音过滤 + 按键高光 | [`firmware/esp32/`](firmware/esp32/) · [`docs/ESP32_HARDWARE.md`](docs/ESP32_HARDWARE.md) |
+| **Plaud Note / NotePin** | Track A 合作 SDK Bridge / Track B 导出目录 | `POST /api/integrations/plaud/token` + `POST /api/ingest/file`（`hardware_file_id` + `safe_to_delete` 确认） | [`adapters/plaud/`](adapters/plaud/) · [`docs/PLAUD_ADAPTER.md`](docs/PLAUD_ADAPTER.md) |
+| **Webhook 与双轨剪藏** | Raycast / n8n / 抖音 / B站 / YouTube / 小红书 / 网页 | `POST /api/ingest/webhook` 与 `echobean://clip`（字幕优先，无字幕抽音频本地转写，图文直提） | [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) · [`shortcuts/EchoBean_Share_Guide.md`](shortcuts/EchoBean_Share_Guide.md) |
+| **Omi BLE & iPhone 伴侣端** | `BasedHardware/omi` BLE 穿戴 / 可选 iPhone App（0 付费 Capability） | BLE Opus 帧中继至 `WS /ws/ingest/stream`；iPhone 端支持 Bonjour `_echobean._tcp` 自动回传 | [`docs/ESP32_PROTOCOL.md`](docs/ESP32_PROTOCOL.md) · [`ios/`](ios/) |
+
+---
+
+## 🧭 产品设计原则（Product Philosophy）
+
+1. **主链路零卡点优先**：先把核心路径（录音/采集 → 本地高精度转写 → 结构化总结 → 知识库沉淀）真实跑通、不卡死、不依赖复杂外部环境。
+2. **以产品经理视角做人体工学极简交互**：高频主动作（录音、拖拽导入、每日总结、一键同步）触手可及，低频配置按需渐进展示，消除冗余选择与重复按钮。
+3. **面向终端用户零工程术语**：主界面只使用自然语言表达，将 `PCM / ADPCM / WebSocket / VAD / SDK / rclone` 等底层实现细节严格收敛至「开发者与高级设置」折叠层。
+
+---
+
+## 🏗 系统架构（Architecture）
 
 ```mermaid
 flowchart LR
-    subgraph HW["硬件与多端采集"]
-        ESP["ESP32-S3 / XIAO Sense (I2S / PDM + RMS VAD)"]
-        PASSPORT["FoloToy AI Passport (ESP32-C3 0-PSRAM, ES8311 + ADPCM)"]
-        OMI["Omi / BLE 可穿戴 (Opus 中继)"]
-        PLAUD["Plaud Note / NotePin (SDK / 导出文件)"]
-        WF["录音笔 / 本地音频目录 (Watch Folder)"]
-        CLIP["抖音 / B站 / YouTube / 小红书 (echobean://clip)"]
-        IOS["iPhone Companion App (可选, 0付费Capability)"]
+    subgraph L1["硬件与多端采集"]
+        MIC["Mac 原生麦克风 & 音频拖拽"]
+        PASSPORT["FoloToy AI Passport (ESP32-C3 0-PSRAM)"]
+        ESP["ESP32-S3 / XIAO Sense (I2S / PDM)"]
+        PLAUD["Plaud Note / NotePin & Watch Folder"]
+        CLIP["Webhook & 视频/网页剪藏 (echobean://clip)"]
     end
 
-    subgraph CORE["Mac 本地后端 (FastAPI + Bonjour)"]
-        API["统一采集与设备管理 (/api/devices/*, /api/ingest/*, /ws/ingest/stream)"]
-        ASR["本地 ¥0 转录 (SenseVoiceSmall / MLX Whisper / whisper-cli) 或云端 API"]
-        LLM["DeepSeek 日报总结 (dsh / API / 离线兜底)"]
+    subgraph L2["Mac 本地后端 (FastAPI + Bonjour)"]
+        API["统一接入总线 (/api/devices/*, /api/ingest/*, /ws/ingest/stream)"]
+        ASR["本地 ¥0 转写 (SenseVoiceSmall int8 / MLX Whisper) 或云端 API"]
+        LLM["DeepSeek 结构化日报 (dsh / OpenAI-Compat / 离线兜底)"]
     end
 
-    subgraph KB["个人知识库沉淀"]
+    subgraph L3["个人知识库沉淀"]
         OBS["Obsidian Vault (Daily / Clips / Sources, < 100KB)"]
-        GDRV["Google Drive 双模同步 (Desktop + rclone)"]
-        NLM["NotebookLM (日/周高信噪比单文件)"]
+        NLM["NotebookLM (日/周单文件导出)"]
+        GDRV["Google Drive 双模同步 (Desktop + rclone -> Echooooo/)"]
     end
 
-    ESP --> API
+    MIC --> API
     PASSPORT --> API
-    OMI --> API
+    ESP --> API
     PLAUD --> API
-    WF --> API
     CLIP --> API
-    IOS --> API
     API --> ASR --> LLM
     LLM --> OBS
     LLM --> NLM
@@ -54,103 +121,73 @@ flowchart LR
     NLM --> GDRV
 ```
 
----
-
-## 硬件与数据源支持矩阵
-
-| 接入方式 | 典型设备 / 来源 | 传输协议与去重机制 | 文档与入口 |
-|---|---|---|---|
-| **ESP32-S3 + INMP441 / XIAO PDM** | ¥25–¥60 自组领夹或桌面节点 | Wi-Fi `POST /api/ingest/audio` + `(session_id, seq)` 幂等；端侧 RMS 静音过滤 + 按键高光 | [`firmware/esp32/`](firmware/esp32/) · [`docs/ESP32_HARDWARE.md`](docs/ESP32_HARDWARE.md) |
-| **FoloToy AI Passport (ESP32-C3 无 PSRAM)** | FoloToy AI Passport 透明铭牌（8MB Flash + ES8311 + CW2017 + ST7789P3） | 120ms 微帧 4:1 IMA-ADPCM (`960B`) 直推 `WS /ws/ingest/stream`（<40KB RAM）+ `GPIO0` 三键高光/刷新 + CW2017 电量 | [`firmware/folotoy-ai-passport/`](firmware/folotoy-ai-passport/) · [`docs/FOLOTOY_AI_PASSPORT.md`](docs/FOLOTOY_AI_PASSPORT.md) |
-| **Omi / BLE 穿戴硬件** | `BasedHardware/omi` 类 BLE 设备 | BLE Opus 帧中继至 `WS /ws/ingest/stream` 或 `POST /api/ingest/audio` (`codec=opus`) | [`docs/ESP32_HARDWARE.md`](docs/ESP32_HARDWARE.md) · [`docs/ESP32_PROTOCOL.md`](docs/ESP32_PROTOCOL.md) |
-| **Plaud SDK / Bridge (Track A)** | Plaud Note / NotePin（合作开发） | `POST /api/integrations/plaud/token` + `POST /api/ingest/file` (`hardware_file_id` + `safe_to_delete` 确认) | [`docs/PLAUD_ADAPTER.md`](docs/PLAUD_ADAPTER.md) |
-| **Watch Folder (Track B / 零资质)** | Plaud 导出目录 / USB 录音笔 / 网盘同步文件夹 | `WatchFolderService` 轮询 + 文件 **SHA-256** 内容去重 | [`docs/PLAUD_ADAPTER.md`](docs/PLAUD_ADAPTER.md) |
-| **双轨视频剪藏** | 抖音、B站、YouTube、小红书、网页 | `echobean://clip` → `yt-dlp` 字幕优先，无字幕抽音频本地转录 | [`shortcuts/EchoBean_Share_Guide.md`](shortcuts/EchoBean_Share_Guide.md) |
-| **iOS App `[Optional Companion App]`** | iPhone（个人免费 Apple ID 可直装） | 0 付费 Capability + Bonjour `_echobean._tcp` 自动同步 | [`ios/`](ios/) |
+更完整的分层设计与接口约定请阅读 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md)。
 
 ---
 
-## 3 步快速开始
-
-### Step 1：获取并启动 Echooooo Mac 端服务（支持 `.dmg` 一键安装）
-
-- **方式 A：一键下载 `.dmg` 安装（陌生 Mac 双击即用，含 Gatekeeper 首次打开指引）**
-  1. 下载发行版 `Echooooo-macOS-arm64.dmg` 并双击挂载，将 `Echooooo.app` 拖入「应用程序」目录（如 `~/Applications/Echooooo.app` 或 `/Applications/Echooooo.app`）。安装包内已自带精简 Python 运行时与离线转写引擎依赖，无需手动装环境；首次启动可在应用内通过模型管理向导一键下载 SenseVoice 语音模型（对应 `GET /api/models/status` / `POST /api/models/download`）。
-  2. **Gatekeeper 首次打开指引**（开源版采用 ad-hoc 签名，未购买 Apple 付费公证证书）：
-     - 若双击提示「无法验证开发者」或「无法打开」：右键（或按住 `Control` 点击）`Echooooo.app` → 选择 **打开**；或进入 **系统设置 → 隐私与安全性** 底部点击 **仍要打开**。
-     - 也可直接在终端执行一行命令解除隔离属性后双击运行：
-       ```bash
-       xattr -dr com.apple.quarantine ~/Applications/Echooooo.app
-       ```
-
-```bash
-# 方式 B：直接运行本地 FastAPI 后端（默认监听 8765 并开启 Bonjour 发现）
-~/miniforge3/bin/python -m backend
-
-# 方式 C：从源码编译并启动 Echooooo 原生 macOS 工作台（自动托管后端）
-bash mac-app/build_app.sh && open dist/Echooooo.app
-```
-
-可选配置与向后兼容说明：
-- 本地仓库目录保留为 `echo-bean`；运行数据目录 `~/.local/share/echobean/`、配置文件 `~/.config/echobean/config.json`、离线模型缓存 `~/.cache/echobean/models/`、健康检查 `"service": "echobean-backend"` 以及 `echobean://` URL Scheme 均 100% 向后兼容，已有录音记录与 228MB SenseVoice 缓存零迁移成本。
-- 复制 [`config.example.json`](config.example.json) 到 `~/.config/echobean/config.json`，即可按需调整 Obsidian Vault、NotebookLM 导出目录、Google Drive、Watch Folder、Plaud Partner 凭据或云端 ASR/DeepSeek 密钥。
-
-### Step 2：接入任意硬件或音频目录
-
-- **FoloToy AI Passport (ESP32-C3 无 PSRAM)**：在 `firmware/folotoy-ai-passport/` 执行 `idf.py set-target esp32c3 && idf.py menuconfig` 配置 Wi-Fi 与 Mac IP 后 `idf.py build flash monitor`。专为 0 PSRAM 优化的 120ms IMA-ADPCM 微帧推流（<40KB RAM），`OK` 键启停录音、`UP` 键高光打标、`DOWN` 键立即提交转写（详见 [`docs/FOLOTOY_AI_PASSPORT.md`](docs/FOLOTOY_AI_PASSPORT.md)）。
-- **ESP32-S3 / XIAO Sense 开源录音节点**：复制 `firmware/esp32/include/config.example.h` 为 `config.h`，填入 Wi-Fi 与 Mac 局域网 IP 后执行 `pio run -e esp32s3_inmp441 -t upload`（详见 [`docs/ESP32_HARDWARE.md`](docs/ESP32_HARDWARE.md)）。
-- **Plaud / USB 录音笔 / 个人导出目录**：在 Mac 端或通过 `PUT /api/watch-folder/config` 添加监听目录即可自动同步（详见 [`docs/PLAUD_ADAPTER.md`](docs/PLAUD_ADAPTER.md)）。
-- **iPhone `[Optional Companion App]`**：打开 `ios/EchoBean.xcodeproj` 选个人免费 Apple ID (`Personal Team`) 按 `Cmd + R` 安装，全程 **0 付费 Capability**（`EchoBean.entitlements` 为空），支持 SideStore / AltStore 7 天免线续签。
-
-### Step 3：自动转写与知识库沉淀
-
-- **本地 ¥0 ASR**：主力采用 **阿里 SenseVoiceSmall**（`sherpa-onnx` int8 推理，低发热自带中文标点），前置 `ffmpeg` 人声滤波归一化与 3 层防幻觉拦截；支持热切换 `mlx-whisper`、`whisper-cli` 或 SiliconFlow / Groq / OpenAI 兼容网关。
-- **每日 AI 总结**：优先调用 `dsh` / DeepSeek API 生成结构化日报，并保留离线结构化总结兜底。
-- **多端导出**：自动生成 Obsidian `Daily/`、`Clips/`、`Sources/`（单文件 `< 100KB`）、NotebookLM 日/周单文件，并支持 Google Drive 桌面盘 + `rclone` 双模同步。
-
----
-
-## 硬件端到端模拟与测试验收
-
-无需实体开发板即可在本地一键验证 ESP32 分片幂等、Plaud `safe_to_delete` 整段同步与 Watch Folder SHA-256 去重：
-
-```bash
-# 1. 运行硬件端到端模拟器（自动合成中文语音并验证 ESP32/FoloToy/Plaud/WatchFolder 全链路）
-python3 scripts/simulate_hardware.py --mode all
-
-# 单独验证 FoloToy AI Passport（120ms 4:1 IMA-ADPCM WS 推流 + UP 高光 + DOWN flush）
-python3 scripts/simulate_hardware.py --mode folotoy
-
-# 2. 后端集成测试（真实中文语音合成 -> 本地 ASR -> 视频剪藏 -> Obsidian & NotebookLM 导出）
-~/miniforge3/bin/python -m pytest -v tests/test_backend_e2e.py
-
-# 3. iOS 核心包单测（VAD / URL Scheme / 离线队列）
-swift test --package-path ios/EchoBeanCore
-```
-
----
-
-## 目录结构
+## 📁 项目目录结构（Project Layout）
 
 ```text
-echo-bean/                      # 本地代码仓库目录保留为 echo-bean（产品品牌：Echooooo）
+echo-bean/                              # 本地代码仓库目录（产品品牌：Echooooo）
+├── .github/
+│   ├── ISSUE_TEMPLATE/                 # Bug 反馈与功能建议模板
+│   └── workflows/                      # ci.yml（隐私/Python/macOS 测试）与 release-macos.yml（标签自动发版）
+├── adapters/
+│   ├── plaud/                          # Plaud SDK 开源协议抽象 & plaud_bridge.py（零闭源二进制）
+│   └── watch_folder/                   # WatchFolderService（稳定检测 + SHA-256 去重）
+├── backend/                            # FastAPI + Bonjour + 可插拔 ASR + 设备注册 + 多端导出
+├── docs/                               # 架构、API 契约、硬件指南与预览截图 assets/
 ├── firmware/
-│   ├── esp32/                  # PlatformIO + Arduino IDE 参考固件 (ESP32-S3 / XIAO PDM / ESP32)
-│   └── folotoy-ai-passport/    # ESP-IDF 组件与示例工程 (ESP32-C3 0-PSRAM + ES8311 + CW2017 + ST7789P3)
-├── adapters/                   # 外部硬件适配层 (Plaud SDK 开源协议抽象 & WatchFolderService)
-├── backend/                    # FastAPI + Bonjour + 可插拔 ASR + 设备注册 + 多端导出
-├── mac-app/                    # Echooooo 原生 SwiftUI + AppKit Mac 工作台
-├── ios/                        # [Optional Companion App] iPhone 原生 SwiftUI 工程 (0 付费 Capability)
-├── scripts/                    # simulate_hardware.py 硬件端到端模拟器
-├── shortcuts/                  # iOS 快捷指令分享菜单入库指南
-├── docs/                       # ARCHITECTURE.md / API_CONTRACT.md / ESP32_HARDWARE.md / FOLOTOY_AI_PASSPORT.md / PLAUD_ADAPTER.md
-├── tests/                      # 后端端到端测试
-├── config.example.json         # 配置文件模板
-└── LICENSE                     # MIT 开源协议
+│   ├── esp32/                          # PlatformIO / Arduino IDE 固件（ESP32-S3 / XIAO PDM / ESP32）
+│   └── folotoy-ai-passport/            # ESP-IDF 0-PSRAM 120ms ADPCM 组件与示例工程
+├── ios/                                # [可选伴侣端] iPhone 原生 SwiftUI 工程 + EchoBeanCore SwiftPM 单测
+├── mac-app/                            # Echooooo 原生 SwiftUI + AppKit 工作台与 .dmg 打包脚本
+├── scripts/                            # simulate_hardware.py 硬件端到端模拟器
+├── shortcuts/                          # iOS 快捷指令分享菜单一键入库指南
+├── tests/                              # 后端端到端集成测试
+├── CHANGELOG.md                        # 版本变更日志
+├── CONTRIBUTING.md                     # 开发环境、提交规范与贡献指南
+├── SECURITY.md                         # 本地隐私保障与漏洞披露策略
+├── config.example.json                 # 配置文件模板
+└── LICENSE                             # MIT 开源协议
 ```
 
 ---
 
-## 开源协议与第三方 SDK 边界声明
+## 🛠 开发者构建与贡献指南
 
-本项目基于 [**MIT License**](LICENSE) 开源。为严格遵守第三方厂商许可协议，闭源商业 SDK 二进制包（如 Plaud Partner `.framework` / `.xcframework` / `.aar`）**不包含在本仓库中**；仓库仅提供开源协议接口与配置模板，详见 [`docs/PLAUD_ADAPTER.md`](docs/PLAUD_ADAPTER.md)。
+### 从源码启动与打包
+
+```bash
+# 1. 直接运行本地 FastAPI 后端（监听 8765 并开启 Bonjour 发现）
+~/miniforge3/bin/python -m backend
+
+# 2. 编译开发版 Echooooo.app 并启动
+bash mac-app/build_app.sh && open dist/Echooooo.app
+
+# 3. 构建完全自包含的发布版 .dmg（内嵌 PyInstaller 运行时与独立 ffmpeg）
+bash mac-app/build_dmg.sh
+```
+
+### 硬件端到端模拟与自动化测试
+
+```bash
+# 1. 硬件端到端全链路模拟（自动合成语音并校验 ESP32 / FoloToy / Plaud / Watch Folder）
+python3 scripts/simulate_hardware.py --mode all
+python3 scripts/simulate_hardware.py --mode folotoy
+
+# 2. 后端端到端集成测试
+~/miniforge3/bin/python -m pytest -v tests/test_backend_e2e.py
+
+# 3. iOS Core SwiftPM 单元测试 & Mac App 编译检查
+swift test --package-path ios/EchoBeanCore
+swift build --package-path mac-app/EchoBeanMac -c release
+```
+
+欢迎提交 Issue 或 Pull Request！提交前请先阅读 [**贡献指南 (CONTRIBUTING.md)**](CONTRIBUTING.md)、[**变更日志 (CHANGELOG.md)**](CHANGELOG.md) 与 [**安全策略 (SECURITY.md)**](SECURITY.md)。
+
+---
+
+## 📜 开源协议与第三方 SDK 边界声明
+
+本项目基于 [**MIT License**](LICENSE) 开源。为严格遵守第三方厂商许可协议，闭源商业 SDK 二进制包（如 Plaud Partner `.framework` / `.xcframework` / `.aar`）以及个人 API 密钥、本地路径等敏感信息**严禁提交至本仓库**；仓库仅提供开源协议抽象与配置模板，详见 [`docs/PLAUD_ADAPTER.md`](docs/PLAUD_ADAPTER.md) 与 [`SECURITY.md`](SECURITY.md)。
