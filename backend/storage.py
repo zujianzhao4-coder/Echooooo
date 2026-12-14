@@ -120,6 +120,33 @@ def init_db() -> None:
                     summary_structured_json TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS devices (
+                    device_id TEXT PRIMARY KEY,
+                    vendor TEXT NOT NULL,
+                    device_name TEXT NOT NULL,
+                    firmware_version TEXT NOT NULL DEFAULT '',
+                    battery_pct INTEGER,
+                    storage_free_mb REAL,
+                    transport TEXT NOT NULL DEFAULT 'wifi',
+                    ip_address TEXT NOT NULL DEFAULT '',
+                    chunks_ingested INTEGER NOT NULL DEFAULT 0,
+                    last_seen_at TEXT NOT NULL,
+                    last_sync_at TEXT,
+                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS idx_devices_last_seen ON devices(last_seen_at);
+
+                CREATE TABLE IF NOT EXISTS watch_folder_seen (
+                    file_sha256 TEXT PRIMARY KEY,
+                    file_path TEXT NOT NULL,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    chunk_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    processed_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_watch_seen_chunk ON watch_folder_seen(chunk_id);
                 """
             )
             cols = {
@@ -188,6 +215,9 @@ def task_to_api_dict(task: dict[str, Any]) -> dict[str, Any]:
         "session_id": meta.get("session_id") or "",
         "session_label": meta.get("session_label") or "",
         "device_type": meta.get("device_type") or (task.get("device_name") or ""),
+        "device_id": meta.get("device_id") or "",
+        "hardware_file_id": meta.get("hardware_file_id") or "",
+        "capture_mode": meta.get("capture_mode") or "",
         "created_at": _normalize_local_iso(task.get("created_at")),
         "error": task["error"],
     }
@@ -502,3 +532,430 @@ def delete_daily_summary(date_str: str) -> None:
     with _DB_LOCK:
         with _connect() as conn:
             conn.execute("DELETE FROM daily_summaries WHERE date_str = ?", (date_str,))
+
+
+def create_webhook_note_task(
+    *,
+    title: str,
+    transcript: str,
+    source_app: str = "webhook",
+    url: str = "",
+    note: str = "",
+    device_id: str = "",
+    recorded_at: str | None = None,
+    metadata_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create an immediate done clip/note task from an external webhook text payload."""
+    init_db()
+    with _DB_LOCK:
+        ts = _normalize_local_iso(recorded_at)
+        date_str = parse_date_str(ts)
+        task_id = f"clip_{uuid.uuid4().hex[:12]}"
+        now = now_iso()
+        clean_source = (source_app or "webhook").strip() or "webhook"
+        eff_title = (title or "").strip() or f"外部推送笔记 {format_hhmm(ts)}"
+        meta: dict[str, Any] = {
+            "clip_id": uuid.uuid4().hex[:12],
+            "note": note or "",
+            "device_type": clean_source,
+            "device_id": device_id or "",
+        }
+        if metadata_extra:
+            meta.update({k: v for k, v in metadata_extra.items() if v is not None})
+        with _connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, kind, status, chunk_id, title, source_url, source_app,
+                    author, platform, transcript, audio_path, duration_sec,
+                    saved_silence_sec, is_highlight, highlight_note, device_name,
+                    date_str, created_at, updated_at, metadata_json, error
+                ) VALUES (?, 'clip', 'done', NULL, ?, ?, ?, NULL, ?, ?, NULL, 0.0, 0.0, 0, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    task_id,
+                    eff_title,
+                    url.strip() or None,
+                    clean_source,
+                    clean_source,
+                    transcript,
+                    note or "",
+                    device_id or clean_source,
+                    date_str,
+                    ts,
+                    now,
+                    json.dumps(meta, ensure_ascii=False),
+                ),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return _row_to_task(row)
+
+
+def has_chunk_id(chunk_id: str) -> bool:
+    """Return True if a task with this chunk_id already exists in SQLite."""
+    clean = chunk_id.strip()
+    if not clean:
+        return False
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            row = conn.execute("SELECT 1 FROM tasks WHERE chunk_id = ?", (clean,)).fetchone()
+            return row is not None
+
+
+def is_watch_file_seen(file_sha256: str) -> bool:
+    """Return True if a watch-folder file SHA-256 has already been processed."""
+    clean = file_sha256.strip().lower()
+    if not clean:
+        return False
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM watch_folder_seen WHERE file_sha256 = ?",
+                (clean,),
+            ).fetchone()
+            return row is not None
+
+
+def mark_watch_file_seen(
+    *,
+    file_sha256: str,
+    file_path: str,
+    file_size: int,
+    mtime_ns: int,
+    chunk_id: str,
+    task_id: str = "",
+) -> None:
+    """Record a processed watch-folder file SHA-256 so it is never re-ingested."""
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO watch_folder_seen (
+                    file_sha256, file_path, file_size, mtime_ns, chunk_id, task_id, processed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_sha256) DO UPDATE SET
+                    file_path = excluded.file_path,
+                    file_size = excluded.file_size,
+                    mtime_ns = excluded.mtime_ns,
+                    chunk_id = excluded.chunk_id,
+                    task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE watch_folder_seen.task_id END,
+                    processed_at = excluded.processed_at
+                """,
+                (
+                    file_sha256.strip().lower(),
+                    file_path,
+                    int(file_size),
+                    int(mtime_ns),
+                    chunk_id,
+                    task_id,
+                    now_iso(),
+                ),
+            )
+
+
+def count_watch_folder_seen() -> int:
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM watch_folder_seen").fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+
+_VALID_VENDORS = ("esp32", "omi", "plaud", "watch_folder", "ios", "generic")
+_VALID_TRANSPORTS = ("wifi", "ble_relay", "usb", "folder")
+
+
+def _normalize_vendor(vendor: str | None, device_id: str = "") -> str:
+    raw = (vendor or "").strip().lower()
+    if raw:
+        clean = re.sub(r"[^a-z0-9_-]+", "", raw)
+        aliases = {"custom": "generic", "other": "generic", "unknown": "generic", "watch": "watch_folder"}
+        clean = aliases.get(clean, clean)
+        if clean in _VALID_VENDORS:
+            return clean
+        if "esp32" in clean:
+            return "esp32"
+        if "plaud" in clean:
+            return "plaud"
+        if "omi" in clean:
+            return "omi"
+        return clean or "generic"
+    dev_low = device_id.strip().lower()
+    if "plaud" in dev_low:
+        return "plaud"
+    if "esp32" in dev_low:
+        return "esp32"
+    if "omi" in dev_low:
+        return "omi"
+    if "watch" in dev_low:
+        return "watch_folder"
+    if "iphone" in dev_low or "ios" in dev_low:
+        return "ios"
+    return "generic"
+
+
+def _normalize_transport(transport: str | None, vendor: str = "generic") -> str:
+    raw = (transport or "").strip().lower()
+    if raw:
+        clean = re.sub(r"[^a-z0-9_-]+", "", raw)
+        aliases = {"ble": "ble_relay", "watch_folder": "folder"}
+        clean = aliases.get(clean, clean)
+        if clean in _VALID_TRANSPORTS:
+            return clean
+        return clean or ("folder" if vendor == "watch_folder" else "wifi")
+    if vendor == "watch_folder":
+        return "folder"
+    if vendor == "omi":
+        return "ble_relay"
+    return "wifi"
+
+
+def _is_device_online(last_seen_at: str | None, online_window_sec: int = 180) -> bool:
+    dt = _parse_iso_to_local(last_seen_at)
+    if dt is None:
+        return False
+    delta_sec = (datetime.now().astimezone() - dt).total_seconds()
+    return delta_sec <= max(1, int(online_window_sec))
+
+
+def _row_to_device(row: sqlite3.Row, *, online_window_sec: int = 180) -> dict[str, Any]:
+    try:
+        meta = json.loads(row["metadata_json"] or "{}")
+    except json.JSONDecodeError:
+        meta = {}
+    last_seen = _normalize_local_iso(row["last_seen_at"])
+    last_sync = _normalize_local_iso(row["last_sync_at"]) if row["last_sync_at"] else None
+    return {
+        "device_id": row["device_id"],
+        "vendor": row["vendor"],
+        "device_name": row["device_name"],
+        "firmware_version": row["firmware_version"] or "",
+        "battery_pct": row["battery_pct"],
+        "storage_free_mb": float(row["storage_free_mb"]) if row["storage_free_mb"] is not None else None,
+        "transport": row["transport"],
+        "ip_address": row["ip_address"] or "",
+        "chunks_ingested": int(row["chunks_ingested"] or 0),
+        "last_seen_at": last_seen,
+        "last_sync_at": last_sync,
+        "online": _is_device_online(last_seen, online_window_sec=online_window_sec),
+        "metadata": meta if isinstance(meta, dict) else {},
+    }
+
+
+def upsert_device(
+    device_id: str,
+    *,
+    vendor: str | None = None,
+    device_name: str | None = None,
+    firmware_version: str | None = None,
+    battery_pct: int | None = None,
+    storage_free_mb: float | None = None,
+    transport: str | None = None,
+    ip_address: str | None = None,
+    last_seen_at: str | None = None,
+    last_sync_at: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    online_window_sec: int = 180,
+) -> dict[str, Any]:
+    """Register or update a hardware device record."""
+    clean_id = device_id.strip()
+    if not clean_id:
+        raise ValueError("device_id is required")
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM devices WHERE device_id = ?", (clean_id,)
+            ).fetchone()
+            eff_seen = _normalize_local_iso(last_seen_at) if last_seen_at else now_iso()
+            eff_sync = _normalize_local_iso(last_sync_at) if last_sync_at else None
+            eff_batt = max(0, min(100, int(battery_pct))) if battery_pct is not None else None
+            eff_storage = max(0.0, float(storage_free_mb)) if storage_free_mb is not None else None
+
+            if existing is None:
+                eff_vendor = _normalize_vendor(vendor, clean_id)
+                eff_name = (device_name or "").strip() or clean_id
+                eff_fw = (firmware_version or "").strip()
+                eff_transport = _normalize_transport(transport, eff_vendor)
+                eff_ip = (ip_address or "").strip()
+                eff_meta = dict(metadata) if isinstance(metadata, dict) else {}
+                conn.execute(
+                    """
+                    INSERT INTO devices (
+                        device_id, vendor, device_name, firmware_version, battery_pct,
+                        storage_free_mb, transport, ip_address, chunks_ingested,
+                        last_seen_at, last_sync_at, metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    """,
+                    (
+                        clean_id,
+                        eff_vendor,
+                        eff_name,
+                        eff_fw,
+                        eff_batt,
+                        eff_storage,
+                        eff_transport,
+                        eff_ip,
+                        eff_seen,
+                        eff_sync,
+                        json.dumps(eff_meta, ensure_ascii=False),
+                    ),
+                )
+            else:
+                eff_vendor = _normalize_vendor(vendor, clean_id) if (vendor and vendor.strip()) else existing["vendor"]
+                eff_name = (device_name or "").strip() or existing["device_name"]
+                eff_fw = (
+                    firmware_version.strip()
+                    if firmware_version is not None and firmware_version.strip()
+                    else existing["firmware_version"]
+                )
+                eff_transport = (
+                    _normalize_transport(transport, eff_vendor)
+                    if (transport and transport.strip())
+                    else existing["transport"]
+                )
+                eff_ip = (
+                    ip_address.strip()
+                    if ip_address is not None and ip_address.strip()
+                    else existing["ip_address"]
+                )
+                if eff_batt is None:
+                    eff_batt = existing["battery_pct"]
+                if eff_storage is None:
+                    eff_storage = existing["storage_free_mb"]
+                if eff_sync is None:
+                    eff_sync = existing["last_sync_at"]
+                try:
+                    cur_meta = json.loads(existing["metadata_json"] or "{}")
+                    if not isinstance(cur_meta, dict):
+                        cur_meta = {}
+                except json.JSONDecodeError:
+                    cur_meta = {}
+                if isinstance(metadata, dict):
+                    cur_meta.update(metadata)
+                conn.execute(
+                    """
+                    UPDATE devices SET
+                        vendor = ?,
+                        device_name = ?,
+                        firmware_version = ?,
+                        battery_pct = ?,
+                        storage_free_mb = ?,
+                        transport = ?,
+                        ip_address = ?,
+                        last_seen_at = ?,
+                        last_sync_at = ?,
+                        metadata_json = ?
+                    WHERE device_id = ?
+                    """,
+                    (
+                        eff_vendor,
+                        eff_name,
+                        eff_fw,
+                        eff_batt,
+                        eff_storage,
+                        eff_transport,
+                        eff_ip,
+                        eff_seen,
+                        eff_sync,
+                        json.dumps(cur_meta, ensure_ascii=False),
+                        clean_id,
+                    ),
+                )
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (clean_id,)).fetchone()
+            return _row_to_device(row, online_window_sec=online_window_sec)
+
+
+def touch_device_heartbeat(
+    device_id: str,
+    *,
+    battery_pct: int | None = None,
+    storage_free_mb: float | None = None,
+    firmware_version: str | None = None,
+    ip_address: str | None = None,
+    transport: str | None = None,
+    vendor: str | None = None,
+    device_name: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    online_window_sec: int = 180,
+) -> dict[str, Any]:
+    """Update device heartbeat metrics & last_seen_at (auto-upserts if unseen)."""
+    return upsert_device(
+        device_id,
+        vendor=vendor,
+        device_name=device_name,
+        firmware_version=firmware_version,
+        battery_pct=battery_pct,
+        storage_free_mb=storage_free_mb,
+        transport=transport,
+        ip_address=ip_address,
+        last_seen_at=now_iso(),
+        metadata=metadata,
+        online_window_sec=online_window_sec,
+    )
+
+
+def record_device_ingest(
+    device_id: str,
+    *,
+    vendor: str | None = None,
+    device_name: str | None = None,
+    transport: str | None = None,
+    firmware_version: str | None = None,
+    battery_pct: int | None = None,
+    storage_free_mb: float | None = None,
+    ip_address: str | None = None,
+    increment_chunks: bool = True,
+    online_window_sec: int = 180,
+) -> dict[str, Any]:
+    """Update device card on audio ingestion (auto-upserts, bumps chunks_ingested & last_sync_at)."""
+    clean_id = device_id.strip()
+    if not clean_id:
+        raise ValueError("device_id is required")
+    now = now_iso()
+    upsert_device(
+        clean_id,
+        vendor=vendor,
+        device_name=device_name,
+        firmware_version=firmware_version,
+        battery_pct=battery_pct,
+        storage_free_mb=storage_free_mb,
+        transport=transport,
+        ip_address=ip_address,
+        last_seen_at=now,
+        last_sync_at=now,
+        online_window_sec=online_window_sec,
+    )
+    with _DB_LOCK:
+        with _connect() as conn:
+            if increment_chunks:
+                conn.execute(
+                    "UPDATE devices SET chunks_ingested = chunks_ingested + 1, last_seen_at = ?, last_sync_at = ? WHERE device_id = ?",
+                    (now, now, clean_id),
+                )
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (clean_id,)).fetchone()
+            return _row_to_device(row, online_window_sec=online_window_sec)
+
+
+def get_device(device_id: str, *, online_window_sec: int = 180) -> dict[str, Any] | None:
+    clean_id = device_id.strip()
+    if not clean_id:
+        return None
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (clean_id,)).fetchone()
+            return _row_to_device(row, online_window_sec=online_window_sec) if row is not None else None
+
+
+def list_devices(*, online_window_sec: int = 180) -> list[dict[str, Any]]:
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM devices ORDER BY last_seen_at DESC, device_id ASC"
+            ).fetchall()
+            return [_row_to_device(r, online_window_sec=online_window_sec) for r in rows]

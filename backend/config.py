@@ -114,12 +114,19 @@ class EchoBeanConfig:
     llm_model: str = "deepseek-chat"
     llm_api_key: str = ""
     pairing_token: str = ""
+    watch_folder_enabled: bool = True
+    watch_folders: list[str] = field(default_factory=list)
+    watch_folder_poll_sec: int = 5
+    plaud_client_id: str = ""
+    plaud_api_key: str = ""
+    plaud_api_base: str = "https://platform.plaud.cn/api"
 
     def to_public_dict(self) -> dict[str, Any]:
         """Return config dict with secrets masked for GET /api/config."""
         data = asdict(self)
         data["llm_api_key"] = SECRET_MASK if self.llm_api_key else ""
         data["asr_cloud_api_key"] = SECRET_MASK if self.asr_cloud_api_key else ""
+        data["plaud_api_key"] = SECRET_MASK if self.plaud_api_key else ""
         return data
 
 
@@ -146,6 +153,18 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
 
     raw_asr_mode = str(raw.get("asr_mode") or defaults.asr_mode).strip().lower()
     asr_mode = raw_asr_mode if raw_asr_mode in _VALID_ASR_MODES else defaults.asr_mode
+
+    watch_folders_raw = raw.get("watch_folders", defaults.watch_folders)
+    if isinstance(watch_folders_raw, list):
+        watch_folders = list(dict.fromkeys(str(x).strip() for x in watch_folders_raw if str(x).strip()))
+    else:
+        watch_folders = list(defaults.watch_folders)
+
+    poll_raw = raw.get("watch_folder_poll_sec", defaults.watch_folder_poll_sec)
+    try:
+        poll_sec = max(2, min(300, int(poll_raw)))
+    except (TypeError, ValueError):
+        poll_sec = defaults.watch_folder_poll_sec
 
     return EchoBeanConfig(
         obsidian_vault_dir=str(raw.get("obsidian_vault_dir") or defaults.obsidian_vault_dir),
@@ -179,6 +198,21 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         llm_model=str(raw.get("llm_model") or defaults.llm_model),
         llm_api_key=str(raw.get("llm_api_key") if raw.get("llm_api_key") is not None else defaults.llm_api_key),
         pairing_token=str(raw.get("pairing_token") if raw.get("pairing_token") is not None else defaults.pairing_token),
+        watch_folder_enabled=_coerce_bool(raw.get("watch_folder_enabled"), defaults.watch_folder_enabled),
+        watch_folders=watch_folders,
+        watch_folder_poll_sec=poll_sec,
+        plaud_client_id=str(
+            raw.get("plaud_client_id") if raw.get("plaud_client_id") is not None else defaults.plaud_client_id
+        ).strip(),
+        plaud_api_key=str(
+            raw.get("plaud_api_key") if raw.get("plaud_api_key") is not None else defaults.plaud_api_key
+        ),
+        plaud_api_base=str(
+            raw.get("plaud_api_base") if raw.get("plaud_api_base") is not None else defaults.plaud_api_base
+        )
+        .strip()
+        .rstrip("/")
+        or defaults.plaud_api_base,
     )
 
 
@@ -221,7 +255,7 @@ def update_config(patch: dict[str, Any]) -> EchoBeanConfig:
         for key, value in patch.items():
             if key not in allowed_fields or value is None:
                 continue
-            if key in ("llm_api_key", "asr_cloud_api_key") and value == SECRET_MASK:
+            if key in ("llm_api_key", "asr_cloud_api_key", "plaud_api_key") and value == SECRET_MASK:
                 # Preserve existing secret when client submits masked placeholder
                 continue
             merged[key] = value

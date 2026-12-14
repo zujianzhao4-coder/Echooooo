@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -16,14 +17,17 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
+import httpx
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from adapters.watch_folder.watcher import WatchFolderService
 from backend import __version__, asr, exporter, google_drive_sync, storage, summarizer, transcriber, video_clip
 from backend.config import (
+    SECRET_MASK,
     EchoBeanConfig,
     detect_cloud_dirs,
     get_data_dir,
@@ -36,6 +40,8 @@ _EXECUTOR: ThreadPoolExecutor | None = None
 _EXECUTOR_LOCK = threading.Lock()
 _BONJOUR_LOCK = threading.RLock()
 _BONJOUR_PROC: subprocess.Popen[bytes] | None = None
+_WATCH_SERVICE_LOCK = threading.RLock()
+_WATCH_SERVICE: WatchFolderService | None = None
 
 
 def get_server_port() -> int:
@@ -334,6 +340,27 @@ def _parse_float(raw: str) -> float:
         return 0.0
 
 
+def _parse_opt_int(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _client_ip_from_request(request: Request | None) -> str:
+    if request is None or request.client is None:
+        return ""
+    host = (request.client.host or "").strip()
+    if not host or host == "testclient":
+        return ""
+    return host
+
+
 def _safe_filename_stem(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw.strip())
     return cleaned.strip("._") or "chunk"
@@ -408,6 +435,112 @@ class ConfigPatchRequest(BaseModel):
     llm_model: str | None = None
     llm_api_key: str | None = None
     pairing_token: str | None = None
+    watch_folder_enabled: bool | None = None
+    watch_folders: list[str] | None = None
+    watch_folder_poll_sec: int | None = None
+    plaud_client_id: str | None = None
+    plaud_api_key: str | None = None
+    plaud_api_base: str | None = None
+
+
+class DeviceRegisterRequest(BaseModel):
+    device_id: str
+    vendor: str = "generic"
+    device_name: str = ""
+    firmware_version: str = ""
+    battery_pct: int | None = None
+    storage_free_mb: float | None = None
+    transport: str = "wifi"
+    ip_address: str = ""
+    metadata: dict[str, Any] | None = None
+
+
+class DeviceHeartbeatRequest(BaseModel):
+    battery_pct: int | None = None
+    storage_free_mb: float | None = None
+    firmware_version: str | None = None
+    ip_address: str | None = None
+    transport: str | None = None
+    vendor: str | None = None
+    device_name: str | None = None
+    metadata: dict[str, Any] | None = None
+
+
+class WebhookIngestRequest(BaseModel):
+    audio_url: str = ""
+    url: str = ""
+    text: str = ""
+    title: str = ""
+    source_app: str = "webhook"
+    device_id: str = "webhook"
+    note: str = ""
+    recorded_at: str = ""
+    sync: bool = False
+
+
+class PlaudTokenRequest(BaseModel):
+    client_id: str | None = None
+    api_key: str | None = None
+    api_base: str | None = None
+
+
+class WatchFolderScanRequest(BaseModel):
+    sync: bool = False
+
+
+class WatchFolderConfigRequest(BaseModel):
+    enabled: bool | None = None
+    folders: list[str] | None = None
+    poll_sec: int | None = None
+
+
+def get_watch_folder_service() -> WatchFolderService:
+    global _WATCH_SERVICE
+    with _WATCH_SERVICE_LOCK:
+        if _WATCH_SERVICE is None:
+            cfg = load_config()
+            _WATCH_SERVICE = WatchFolderService(
+                folders=cfg.watch_folders,
+                poll_sec=cfg.watch_folder_poll_sec,
+                enabled=cfg.watch_folder_enabled,
+                ingest_callback=_ingest_audio_bytes,
+            )
+        return _WATCH_SERVICE
+
+
+def _init_watch_folder_service(cfg: EchoBeanConfig) -> WatchFolderService:
+    global _WATCH_SERVICE
+    with _WATCH_SERVICE_LOCK:
+        if _WATCH_SERVICE is not None:
+            _WATCH_SERVICE.stop()
+        svc = WatchFolderService(
+            folders=cfg.watch_folders,
+            poll_sec=cfg.watch_folder_poll_sec,
+            enabled=cfg.watch_folder_enabled,
+            ingest_callback=_ingest_audio_bytes,
+        )
+        _WATCH_SERVICE = svc
+        if cfg.watch_folder_enabled:
+            svc.start()
+        return svc
+
+
+def _stop_watch_folder_service() -> None:
+    global _WATCH_SERVICE
+    with _WATCH_SERVICE_LOCK:
+        if _WATCH_SERVICE is not None:
+            _WATCH_SERVICE.stop()
+            _WATCH_SERVICE = None
+
+
+def _reload_watch_folder_service(cfg: EchoBeanConfig) -> WatchFolderService:
+    svc = get_watch_folder_service()
+    svc.reload(
+        enabled=cfg.watch_folder_enabled,
+        folders=cfg.watch_folders,
+        poll_sec=cfg.watch_folder_poll_sec,
+    )
+    return svc
 
 
 @asynccontextmanager
@@ -416,9 +549,11 @@ async def lifespan(_app: FastAPI):
     storage.init_db()
     _get_executor()
     start_bonjour(get_server_port(), cfg=cfg)
+    _init_watch_folder_service(cfg)
     try:
         yield
     finally:
+        _stop_watch_folder_service()
         stop_bonjour()
         _shutdown_executor()
 
@@ -470,7 +605,8 @@ def api_health(request: Request) -> dict[str, Any]:
     }
 
 
-_SUPPORTED_CODECS = ("m4a", "wav", "opus", "pcm16", "aac", "mp3", "ogg", "flac", "caf", "aiff")
+_SUPPORTED_CODECS = ("m4a", "wav", "opus", "pcm16", "adpcm", "aac", "mp3", "ogg", "flac", "caf", "aiff")
+_MAX_WEBHOOK_AUDIO_BYTES = 150 * 1024 * 1024
 
 
 def _ingest_audio_bytes(
@@ -492,10 +628,17 @@ def _ingest_audio_bytes(
     session_id: str = "",
     session_label: str = "",
     seq: int | None = None,
+    hardware_file_id: str = "",
+    capture_mode: str = "",
+    battery_pct: int | None = None,
+    firmware_version: str = "",
+    transport: str = "",
+    ip_address: str = "",
+    record_device: bool = True,
     force_transcribe: bool = False,
     sync: bool = False,
 ) -> dict[str, Any]:
-    """Shared ingestion pipeline for iOS /api/audio/upload, ESP32 /api/ingest/audio, and WS stream."""
+    """Shared ingestion pipeline for iOS, ESP32/Omi, Plaud, Watch Folder, and WS streams."""
     clean_chunk_id = chunk_id.strip()
     if not clean_chunk_id:
         raise HTTPException(status_code=400, detail="chunk_id is required")
@@ -508,6 +651,8 @@ def _ingest_audio_bytes(
         clean_codec = ext if ext in _SUPPORTED_CODECS else "m4a"
     if clean_codec == "pcm":
         clean_codec = "pcm16"
+    elif clean_codec in ("ima_adpcm", "ima-adpcm"):
+        clean_codec = "adpcm"
     if clean_codec not in _SUPPORTED_CODECS:
         raise HTTPException(status_code=400, detail=f"Unsupported audio codec: {clean_codec}")
 
@@ -515,14 +660,22 @@ def _ingest_audio_bytes(
     audio_dir.mkdir(parents=True, exist_ok=True)
     stem = _safe_filename_stem(clean_chunk_id)
 
-    if clean_codec in ("pcm16", "opus"):
+    if clean_codec in ("pcm16", "opus", "adpcm"):
         dest_path = audio_dir / f"{stem}.wav"
         if not dest_path.exists():
             with tempfile.TemporaryDirectory(prefix="echobean_ingest_") as tmpdir:
-                tmp_in = Path(tmpdir) / f"in.{clean_codec if clean_codec != 'pcm16' else 'pcm'}"
+                tmp_ext = "pcm" if clean_codec == "pcm16" else clean_codec
+                tmp_in = Path(tmpdir) / f"in.{tmp_ext}"
                 tmp_in.write_bytes(raw_bytes)
                 if clean_codec == "pcm16":
                     transcriber.convert_pcm16_to_wav16k(
+                        tmp_in,
+                        dest_path,
+                        sample_rate=sample_rate,
+                        channels=channels,
+                    )
+                elif clean_codec == "adpcm":
+                    transcriber.convert_adpcm_to_wav16k(
                         tmp_in,
                         dest_path,
                         sample_rate=sample_rate,
@@ -547,6 +700,9 @@ def _ingest_audio_bytes(
         "session_id": session_id or None,
         "session_label": session_label or None,
         "seq": seq,
+        "hardware_file_id": hardware_file_id.strip() or None,
+        "capture_mode": capture_mode.strip() or None,
+        "transport": transport.strip() or None,
         "codec": clean_codec,
         "sample_rate": sample_rate,
         "channels": channels,
@@ -563,6 +719,20 @@ def _ingest_audio_bytes(
         device_name=effective_device_name,
         metadata_extra=meta_extra,
     )
+    audio_saved = bool(dest_path.is_file() and dest_path.stat().st_size > 0)
+
+    clean_dev_id = device_id.strip()
+    if record_device and clean_dev_id:
+        storage.record_device_ingest(
+            clean_dev_id,
+            vendor=device_type,
+            device_name=device_name.strip() or None,
+            transport=transport.strip() or None,
+            firmware_version=firmware_version.strip() or None,
+            battery_pct=battery_pct,
+            ip_address=ip_address.strip() or None,
+            increment_chunks=not duplicate,
+        )
 
     if duplicate:
         if sync and task["status"] in ("queued", "processing"):
@@ -580,6 +750,7 @@ def _ingest_audio_bytes(
             "session_label": session_label,
             "seq": seq,
             "codec": clean_codec,
+            "audio_saved": audio_saved,
         }
 
     if sync:
@@ -597,6 +768,7 @@ def _ingest_audio_bytes(
             "session_label": session_label,
             "seq": seq,
             "codec": clean_codec,
+            "audio_saved": audio_saved,
             "error": updated.get("error"),
         }
 
@@ -614,6 +786,7 @@ def _ingest_audio_bytes(
         "session_label": session_label,
         "seq": seq,
         "codec": clean_codec,
+        "audio_saved": audio_saved,
     }
 
 
@@ -653,6 +826,7 @@ async def api_audio_upload(
 
 @app.post("/api/ingest/audio", dependencies=[Depends(require_token)])
 async def api_ingest_audio(
+    request: Request,
     file: UploadFile = File(...),
     device_type: str = Form("esp32"),
     device_id: str = Form(""),
@@ -669,6 +843,9 @@ async def api_ingest_audio(
     is_highlight: str = Form("false"),
     highlight_note: str = Form(""),
     device_name: str = Form(""),
+    battery_pct: str = Form(""),
+    firmware_version: str = Form(""),
+    transport: str = Form(""),
     force_transcribe: str = Form("false"),
     sync: int = Query(0),
 ) -> dict[str, Any]:
@@ -717,14 +894,217 @@ async def api_ingest_audio(
         session_id=clean_sess,
         session_label=session_label.strip(),
         seq=parsed_seq,
+        battery_pct=_parse_opt_int(battery_pct),
+        firmware_version=firmware_version.strip(),
+        transport=transport.strip(),
+        ip_address=_client_ip_from_request(request),
         force_transcribe=_parse_bool(force_transcribe),
         sync=(sync == 1),
     )
 
 
-@app.websocket("/ws/ingest/esp32")
-async def ws_ingest_esp32(websocket: WebSocket) -> None:
-    """Lightweight streaming WebSocket endpoint for ESP32 PCM16/Opus audio ingestion."""
+@app.post("/api/ingest/file", dependencies=[Depends(require_token)])
+async def api_ingest_file(
+    request: Request,
+    file: UploadFile = File(...),
+    hardware_file_id: str = Form(""),
+    device_id: str = Form(""),
+    vendor: str = Form("plaud"),
+    device_name: str = Form(""),
+    recorded_at: str = Form(""),
+    capture_mode: str = Form("ambient"),
+    is_highlight: str = Form("false"),
+    highlight_note: str = Form(""),
+    transport: str = Form("wifi"),
+    firmware_version: str = Form(""),
+    battery_pct: str = Form(""),
+    sync: int = Query(0),
+) -> dict[str, Any]:
+    raw_bytes = await file.read()
+    clean_vendor = re.sub(r"[^a-z0-9_-]+", "", vendor.strip().lower()) or "plaud"
+    clean_dev = device_id.strip()
+    clean_hw_id = hardware_file_id.strip()
+    raw_mode = capture_mode.strip().lower()
+    clean_mode = "call" if raw_mode == "call" else "ambient"
+
+    if clean_hw_id:
+        effective_chunk_id = f"hw_{clean_vendor}_{clean_dev or 'node'}_{clean_hw_id}"
+    else:
+        effective_chunk_id = f"hw_{clean_vendor}_{clean_dev or 'node'}_{uuid.uuid4().hex[:12]}"
+
+    res = _ingest_audio_bytes(
+        raw_bytes=raw_bytes,
+        chunk_id=effective_chunk_id,
+        filename=file.filename or "recording.m4a",
+        recorded_at=recorded_at,
+        is_highlight=_parse_bool(is_highlight),
+        highlight_note=highlight_note,
+        device_type=clean_vendor,
+        device_id=clean_dev,
+        device_name=device_name,
+        hardware_file_id=clean_hw_id,
+        capture_mode=clean_mode,
+        battery_pct=_parse_opt_int(battery_pct),
+        firmware_version=firmware_version.strip(),
+        transport=transport.strip() or "wifi",
+        ip_address=_client_ip_from_request(request),
+        sync=(sync == 1),
+    )
+    safe_to_delete = bool(res.get("audio_saved"))
+    return {
+        "ok": bool(res.get("ok", True)) and safe_to_delete,
+        "segment_id": res["task_id"],
+        "task_id": res["task_id"],
+        "hardware_file_id": clean_hw_id,
+        "duplicate": bool(res["duplicate"]),
+        "status": res["status"],
+        "capture_mode": clean_mode,
+        "safe_to_delete": safe_to_delete,
+        "transcript": res.get("transcript", ""),
+        "error": res.get("error"),
+    }
+
+
+_AUDIO_EXT_BY_CONTENT_TYPE = {
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/mp4": "m4a",
+    "audio/m4a": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/aac": "aac",
+    "audio/ogg": "ogg",
+    "audio/opus": "opus",
+    "audio/flac": "flac",
+    "audio/x-caf": "caf",
+    "audio/aiff": "aiff",
+}
+
+
+@app.post("/api/ingest/webhook", dependencies=[Depends(require_token)])
+def api_ingest_webhook(request: Request, body: WebhookIngestRequest) -> dict[str, Any]:
+    clean_audio_url = body.audio_url.strip()
+    clean_text = body.text.strip()
+    clean_url = body.url.strip()
+    clean_source = body.source_app.strip() or "webhook"
+    clean_dev = body.device_id.strip()
+
+    if clean_audio_url:
+        parsed = urlparse(clean_audio_url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise HTTPException(status_code=400, detail="audio_url must be a valid http(s) URL")
+        try:
+            resp = httpx.get(clean_audio_url, timeout=30.0, follow_redirects=True)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to download audio_url: {exc}") from exc
+
+        content_len_hdr = (resp.headers.get("content-length") or "").strip()
+        if content_len_hdr.isdigit() and int(content_len_hdr) > _MAX_WEBHOOK_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="audio_url payload exceeds size limit")
+        raw_bytes = resp.content
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Downloaded audio_url payload is empty")
+        if len(raw_bytes) > _MAX_WEBHOOK_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="audio_url payload exceeds size limit")
+
+        url_path = Path(parsed.path or "")
+        ext = url_path.suffix.lower().lstrip(".")
+        if ext not in _SUPPORTED_CODECS:
+            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            ext = _AUDIO_EXT_BY_CONTENT_TYPE.get(ctype, "m4a")
+        filename = url_path.name if url_path.suffix else f"webhook.{ext}"
+        res = _ingest_audio_bytes(
+            raw_bytes=raw_bytes,
+            chunk_id=f"wh_{uuid.uuid4().hex[:12]}",
+            filename=filename,
+            codec=ext,
+            recorded_at=body.recorded_at,
+            highlight_note=body.note,
+            device_type="generic",
+            device_id=clean_dev,
+            device_name=body.title.strip() or clean_dev or clean_source,
+            ip_address=_client_ip_from_request(request),
+            record_device=bool(clean_dev and clean_dev != "webhook"),
+            sync=body.sync,
+        )
+        return {**res, "kind": "audio"}
+
+    if clean_text:
+        task = storage.create_webhook_note_task(
+            title=body.title,
+            transcript=clean_text,
+            source_app=clean_source,
+            url=clean_url,
+            note=body.note,
+            device_id=clean_dev,
+            recorded_at=body.recorded_at or None,
+        )
+        cfg = load_config()
+        exporter.export_clip_note(task, cfg=cfg)
+        _refresh_daily_obsidian(task["date_str"])
+        return {
+            "ok": True,
+            "task_id": task["id"],
+            "kind": task["kind"],
+            "status": task["status"],
+            "title": task["title"],
+            "transcript": task["transcript"],
+        }
+
+    if clean_url:
+        share_payload = video_clip.extract_share_payload(clean_url)
+        cleaned_url = share_payload["url"] or clean_url
+        detected_platform = video_clip.detect_platform(cleaned_url, source_app=clean_source)
+        task = storage.create_clip_task(
+            url=cleaned_url,
+            source_app=clean_source,
+            note=body.note,
+            clipped_at=body.recorded_at or None,
+            title=body.title.strip() or share_payload["caption_title"],
+            author=share_payload["caption_author"],
+            platform=detected_platform,
+            metadata_extra={
+                "raw_share_text": clean_url,
+                "caption_title": body.title.strip() or share_payload["caption_title"],
+                "caption_author": share_payload["caption_author"],
+                "device_id": clean_dev or None,
+            },
+        )
+        if body.sync:
+            updated = _process_clip_task(task["id"])
+            return {
+                "ok": updated["status"] == "done",
+                "task_id": updated["id"],
+                "kind": "clip",
+                "status": updated["status"],
+                "url": updated.get("source_url") or cleaned_url,
+                "title": updated.get("title"),
+                "transcript": updated.get("transcript", ""),
+                "error": updated.get("error"),
+            }
+        _get_executor().submit(_process_clip_task, task["id"])
+        return {
+            "ok": True,
+            "task_id": task["id"],
+            "kind": "clip",
+            "status": "queued",
+            "url": cleaned_url,
+            "title": task.get("title"),
+        }
+
+    raise HTTPException(status_code=400, detail="One of audio_url, text, or url is required")
+
+
+async def _handle_ws_ingest(
+    websocket: WebSocket,
+    *,
+    default_device_type: str = "esp32",
+    default_device_id: str = "esp32-ws",
+) -> None:
+    """Shared streaming WebSocket handler for /ws/ingest/esp32 and /ws/ingest/stream."""
     cfg = load_config()
     expected = (cfg.pairing_token or "").strip()
     if expected:
@@ -734,9 +1114,14 @@ async def ws_ingest_esp32(websocket: WebSocket) -> None:
             return
 
     await websocket.accept()
-    device_type = "esp32"
-    device_id = "esp32-ws"
+    device_type = default_device_type
+    device_id = default_device_id
+    device_name = ""
+    firmware_version = ""
+    battery_pct: int | None = None
+    transport = "wifi"
     session_id = f"ws_{uuid.uuid4().hex[:8]}"
+    session_label = ""
     codec = "pcm16"
     sample_rate = 16000
     channels = 1
@@ -762,8 +1147,13 @@ async def ws_ingest_esp32(websocket: WebSocket) -> None:
             channels=channels,
             device_type=device_type,
             device_id=device_id,
+            device_name=device_name,
             session_id=session_id,
+            session_label=session_label,
             seq=seq,
+            battery_pct=battery_pct,
+            firmware_version=firmware_version,
+            transport=transport,
             sync=sync_mode,
         )
         res["event"] = "chunk_committed"
@@ -783,9 +1173,15 @@ async def ws_ingest_esp32(websocket: WebSocket) -> None:
                     continue
                 mtype = str(ctrl.get("type") or "").strip().lower()
                 if mtype == "start":
-                    device_type = str(ctrl.get("device_type") or device_type).strip().lower() or "esp32"
-                    device_id = str(ctrl.get("device_id") or device_id).strip() or "esp32-ws"
+                    device_type = str(ctrl.get("device_type") or device_type).strip().lower() or default_device_type
+                    device_id = str(ctrl.get("device_id") or device_id).strip() or default_device_id
+                    device_name = str(ctrl.get("device_name") or device_name).strip()
+                    firmware_version = str(ctrl.get("firmware_version") or firmware_version).strip()
+                    if "battery_pct" in ctrl:
+                        battery_pct = _parse_opt_int(ctrl.get("battery_pct"))
+                    transport = str(ctrl.get("transport") or transport).strip() or "wifi"
                     session_id = str(ctrl.get("session_id") or session_id).strip() or session_id
+                    session_label = str(ctrl.get("session_label") or session_label).strip()
                     codec = str(ctrl.get("codec") or codec).strip().lower() or "pcm16"
                     sample_rate = max(8000, min(48000, int(ctrl.get("sample_rate") or sample_rate)))
                     channels = max(1, min(2, int(ctrl.get("channels") or channels)))
@@ -807,6 +1203,12 @@ async def ws_ingest_esp32(websocket: WebSocket) -> None:
                         out = _flush_buffer("chunk_sec")
                         if out:
                             await websocket.send_json(out)
+                elif codec in ("adpcm", "ima_adpcm", "ima-adpcm"):
+                    max_bytes = max(1, int(chunk_sec * sample_rate * channels / 2))
+                    if len(buf) >= max_bytes:
+                        out = _flush_buffer("chunk_sec")
+                        if out:
+                            await websocket.send_json(out)
     except WebSocketDisconnect:
         pass
     finally:
@@ -815,6 +1217,18 @@ async def ws_ingest_esp32(websocket: WebSocket) -> None:
                 _flush_buffer("disconnect")
             except Exception:
                 pass
+
+
+@app.websocket("/ws/ingest/esp32")
+async def ws_ingest_esp32(websocket: WebSocket) -> None:
+    """Lightweight streaming WebSocket endpoint for ESP32 audio ingestion."""
+    await _handle_ws_ingest(websocket, default_device_type="esp32", default_device_id="esp32-ws")
+
+
+@app.websocket("/ws/ingest/stream")
+async def ws_ingest_stream(websocket: WebSocket) -> None:
+    """Unified hardware streaming WebSocket endpoint (ESP32 / Omi / ADPCM / Opus / PCM16)."""
+    await _handle_ws_ingest(websocket, default_device_type="generic", default_device_id="stream-ws")
 
 
 @app.post("/api/clip", dependencies=[Depends(require_token)])
@@ -1167,6 +1581,180 @@ def api_post_config(body: ConfigPatchRequest) -> dict[str, Any]:
     updated = update_config(patch)
     if updated.pairing_token != before.pairing_token and _BONJOUR_PROC is not None:
         start_bonjour(get_server_port(), cfg=updated)
+    if any(k in patch for k in ("watch_folder_enabled", "watch_folders", "watch_folder_poll_sec")):
+        _reload_watch_folder_service(updated)
     payload = updated.to_public_dict()
     payload["cloud_dirs_detected"] = detect_cloud_dirs()
     return payload
+
+
+@app.post("/api/devices/register", dependencies=[Depends(require_token)])
+def api_devices_register(request: Request, body: DeviceRegisterRequest) -> dict[str, Any]:
+    clean_id = body.device_id.strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    device = storage.upsert_device(
+        clean_id,
+        vendor=body.vendor,
+        device_name=body.device_name,
+        firmware_version=body.firmware_version,
+        battery_pct=body.battery_pct,
+        storage_free_mb=body.storage_free_mb,
+        transport=body.transport,
+        ip_address=body.ip_address.strip() or _client_ip_from_request(request),
+        metadata=body.metadata,
+    )
+    return {"ok": True, "device": device}
+
+
+@app.post("/api/devices/{device_id}/heartbeat", dependencies=[Depends(require_token)])
+def api_device_heartbeat(
+    request: Request,
+    device_id: str,
+    body: DeviceHeartbeatRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    clean_id = device_id.strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    req = body or DeviceHeartbeatRequest()
+    eff_ip = (req.ip_address or "").strip() or (_client_ip_from_request(request) or None)
+    device = storage.touch_device_heartbeat(
+        clean_id,
+        battery_pct=req.battery_pct,
+        storage_free_mb=req.storage_free_mb,
+        firmware_version=req.firmware_version,
+        ip_address=eff_ip,
+        transport=req.transport,
+        vendor=req.vendor,
+        device_name=req.device_name,
+        metadata=req.metadata,
+    )
+    return {"ok": True, "device": device}
+
+
+@app.get("/api/devices", dependencies=[Depends(require_token)])
+def api_devices(online_window_sec: int = Query(180, ge=1, le=86400)) -> dict[str, Any]:
+    devices = storage.list_devices(online_window_sec=online_window_sec)
+    online_count = sum(1 for d in devices if d["online"])
+    return {
+        "ok": True,
+        "devices": devices,
+        "online_count": online_count,
+    }
+
+
+@app.post("/api/integrations/plaud/token", dependencies=[Depends(require_token)])
+def api_plaud_token(body: PlaudTokenRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or PlaudTokenRequest()
+    client_id = (
+        (req.client_id or "").strip()
+        or (cfg.plaud_client_id or "").strip()
+        or os.environ.get("PLAUD_CLIENT_ID", "").strip()
+    )
+    req_key = (req.api_key or "").strip()
+    if req_key == SECRET_MASK:
+        req_key = ""
+    api_key = (
+        req_key
+        or (cfg.plaud_api_key or "").strip()
+        or os.environ.get("PLAUD_API_KEY", "").strip()
+    )
+    api_base = (
+        (req.api_base or "").strip()
+        or (cfg.plaud_api_base or "").strip()
+        or os.environ.get("PLAUD_API_BASE", "").strip()
+        or "https://platform.plaud.cn/api"
+    ).rstrip("/")
+
+    if not client_id or not api_key:
+        return {
+            "ok": False,
+            "configured": False,
+            "error": "尚未配置 PLAUD_CLIENT_ID 或 PLAUD_API_KEY",
+            "setup_guide": "docs/PLAUD_ADAPTER.md",
+            "hint": "个人用户可直接使用右侧「自动监听文件夹」免资质接入 Plaud 导出音频；开发者请在设置或环境变量填入 Plaud Partner 凭证。",
+        }
+
+    token_url = f"{api_base}/oauth/token"
+    try:
+        resp = httpx.post(
+            token_url,
+            json={
+                "client_id": client_id,
+                "client_secret": api_key,
+                "grant_type": "client_credentials",
+            },
+            headers={
+                "X-API-Key": api_key,
+                "Accept": "application/json",
+            },
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        payload = resp.json() if resp.content else {}
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid JSON token response from Plaud API")
+        nested = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        access_token = str(payload.get("access_token") or nested.get("access_token") or "").strip()
+        expires_in = payload.get("expires_in") or nested.get("expires_in") or 7200
+        if not access_token:
+            err_msg = str(payload.get("error_description") or payload.get("message") or payload.get("error") or "Missing access_token")
+            return {
+                "ok": False,
+                "configured": True,
+                "error": err_msg,
+                "setup_guide": "docs/PLAUD_ADAPTER.md",
+            }
+        return {
+            "ok": True,
+            "configured": True,
+            "access_token": access_token,
+            "expires_in": int(expires_in),
+            "token_type": str(payload.get("token_type") or nested.get("token_type") or "Bearer"),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "configured": True,
+            "error": str(exc).strip()[:300],
+            "setup_guide": "docs/PLAUD_ADAPTER.md",
+        }
+
+
+@app.get("/api/watch-folder/status", dependencies=[Depends(require_token)])
+def api_watch_folder_status() -> dict[str, Any]:
+    svc = get_watch_folder_service()
+    return {"ok": True, **svc.get_status()}
+
+
+@app.post("/api/watch-folder/scan", dependencies=[Depends(require_token)])
+def api_watch_folder_scan(
+    body: WatchFolderScanRequest | None = Body(default=None),
+    sync: int = Query(0),
+) -> dict[str, Any]:
+    svc = get_watch_folder_service()
+    eff_sync = (sync == 1) or bool(body.sync if body else False)
+    res = svc.scan_now(sync=eff_sync, skip_stability_check=True)
+    return {
+        "ok": True,
+        "scanned_files": res["scanned_files"],
+        "ingested_count": res["ingested_count"],
+        "skipped_count": res["skipped_count"],
+        "ingested_tasks": res["ingested_tasks"],
+        "status": svc.get_status(),
+    }
+
+
+@app.put("/api/watch-folder/config", dependencies=[Depends(require_token)])
+def api_watch_folder_config(body: WatchFolderConfigRequest) -> dict[str, Any]:
+    patch: dict[str, Any] = {}
+    if body.enabled is not None:
+        patch["watch_folder_enabled"] = body.enabled
+    if body.folders is not None:
+        patch["watch_folders"] = body.folders
+    if body.poll_sec is not None:
+        patch["watch_folder_poll_sec"] = body.poll_sec
+    updated = update_config(patch)
+    svc = _reload_watch_folder_service(updated)
+    return {"ok": True, **svc.get_status()}
