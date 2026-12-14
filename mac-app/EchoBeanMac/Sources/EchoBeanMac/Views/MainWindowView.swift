@@ -1,8 +1,10 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MainWindowView: View {
     @ObservedObject var appState: AppState
     @State private var showConnectionDetails = false
+    @State private var isDropTargeted = false
 
     var body: some View {
         NavigationSplitView {
@@ -12,6 +14,10 @@ struct MainWindowView: View {
                 detailContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+                if isDropTargeted {
+                    globalAudioDropOverlay
+                }
+
                 if let banner = appState.banner {
                     bannerToast(banner)
                         .padding(20)
@@ -19,6 +25,19 @@ struct MainWindowView: View {
                 }
             }
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.banner)
+            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                handleGlobalAudioDrop(providers)
+            }
+            .background(
+                Button("") {
+                    Task { await appState.refreshAll(loadConfig: true) }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .labelsHidden()
+                .frame(width: 0, height: 0)
+                .opacity(0.001)
+                .accessibilityHidden(true)
+            )
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 960, minHeight: 660)
@@ -55,16 +74,28 @@ struct MainWindowView: View {
                             .font(.body)
                             .foregroundStyle(appState.selectedTab == tab ? EchoTheme.indigoAccent : .secondary)
                             .frame(width: 22)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(tab.rawValue)
-                                .font(.body.weight(.medium))
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(tab.rawValue)
+                                    .font(.body.weight(.medium))
+                                if tab == .hardware && appState.devicesOnlineCount > 0 {
+                                    Text("\(appState.devicesOnlineCount)")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.green)
+                                        .clipShape(Capsule())
+                                }
+                            }
                             Text(tab.subtitle)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .lineLimit(2)
                         }
                     }
                     .padding(.vertical, 4)
+                    .accessibilityIdentifier("sidebar.\(tab.rawValue)")
                 }
             }
             .listStyle(.sidebar)
@@ -74,7 +105,7 @@ struct MainWindowView: View {
             sidebarStatusFooter
                 .padding(12)
         }
-        .navigationSplitViewColumnWidth(min: 215, ideal: 235, max: 260)
+        .navigationSplitViewColumnWidth(min: 225, ideal: 245, max: 270)
     }
 
     private var sidebarStatusFooter: some View {
@@ -204,7 +235,7 @@ struct MainWindowView: View {
             HStack {
                 Button("手机扫码配对") {
                     showConnectionDetails = false
-                    appState.selectedTab = .connect
+                    appState.openSettingsPairing()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -212,9 +243,9 @@ struct MainWindowView: View {
 
                 Spacer()
 
-                Button("高级设置") {
+                Button("硬件与接入") {
                     showConnectionDetails = false
-                    appState.selectedTab = .setup
+                    appState.selectedTab = .hardware
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -227,16 +258,85 @@ struct MainWindowView: View {
     @ViewBuilder
     private var detailContent: some View {
         switch appState.selectedTab {
-        case .connect:
-            ConnectPairView(appState: appState)
-        case .tasks:
-            LiveTasksView(appState: appState)
-        case .digest:
+        case .workbench:
             WorkbenchView(appState: appState)
-        case .sync:
+        case .hardware:
+            HardwareEcosystemView(appState: appState)
+        case .knowledge:
             SyncKnowledgeView(appState: appState)
-        case .setup:
+        case .settings:
             SetupSettingsView(appState: appState)
+        }
+    }
+
+    private var globalAudioDropOverlay: some View {
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+
+            VStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(EchoTheme.indigoAccent.opacity(0.14))
+                        .frame(width: 64, height: 64)
+                    Image(systemName: "waveform.badge.plus")
+                        .font(.system(size: 28, weight: .semibold))
+                        .foregroundStyle(EchoTheme.indigoAccent)
+                }
+
+                Text("松开即可导入音频并自动转写")
+                    .font(.title3.bold())
+                    .foregroundStyle(.primary)
+
+                Text("支持 m4a · mp3 · wav · opus · ogg · aac · flac")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(32)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.95))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                    .foregroundStyle(EchoTheme.indigoAccent)
+            )
+            .padding(36)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func handleGlobalAudioDrop(_ providers: [NSItemProvider]) -> Bool {
+        let fileProviders = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+        }
+        guard !fileProviders.isEmpty else { return false }
+
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in fileProviders {
+                if let url = await Self.extractDroppedFileURL(from: provider) {
+                    urls.append(url)
+                }
+            }
+            guard !urls.isEmpty else { return }
+            await appState.uploadDroppedAudioFiles(urls)
+        }
+        return true
+    }
+
+    private static func extractDroppedFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                if let data,
+                   let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let url = URL(string: str) {
+                    continuation.resume(returning: url)
+                    return
+                }
+                continuation.resume(returning: nil)
+            }
         }
     }
 

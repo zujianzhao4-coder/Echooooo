@@ -1,33 +1,31 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum MainTab: String, CaseIterable, Identifiable {
-    case digest = "知识工作台"
-    case tasks = "全部记录与剪藏"
-    case connect = "手机扫码配对"
-    case sync = "笔记与云盘同步"
-    case setup = "设置与装机"
+    case workbench = "工作台"
+    case hardware = "硬件与第三方"
+    case knowledge = "知识沉淀"
+    case settings = "设置"
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
-        case .digest: return "sparkles.rectangle.stack"
-        case .tasks: return "waveform.badge.mic"
-        case .connect: return "qrcode"
-        case .sync: return "externaldrive.connected.to.line.below"
-        case .setup: return "gearshape"
+        case .workbench: return "rectangle.split.2x1.fill"
+        case .hardware: return "puzzlepiece.extension.fill"
+        case .knowledge: return "books.vertical.fill"
+        case .settings: return "gearshape.fill"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .digest: return "每日记录与自动复盘"
-        case .tasks: return "录音记录与视频收藏"
-        case .connect: return "连接状态与扫码绑定"
-        case .sync: return "笔记目录、云盘与学习包"
-        case .setup: return "手机安装与高级设置"
+        case .workbench: return "多来源记录与每日复盘"
+        case .hardware: return "ESP32、Plaud、监听文件夹与 Webhook"
+        case .knowledge: return "Obsidian、Google Drive 与学习包"
+        case .settings: return "识别引擎、总结模型与可选配对"
         }
     }
 }
@@ -39,32 +37,42 @@ struct BannerNotice: Equatable {
 
 @MainActor
 final class AppState: ObservableObject {
-    @Published var selectedTab: MainTab = .digest
+    @Published var selectedTab: MainTab = .workbench
     @Published var selectedDate: String = EchoTheme.todayString()
     @Published var selectedTaskId: String?
     @Published var livePollingEnabled: Bool = true
+    @Published var expandPairingInSettings: Bool = false
 
     @Published var health: HealthResponse?
     @Published var tasks: [TaskItem] = []
     @Published var daily: DailyResponse?
     @Published var config: BackendConfig = .default
     @Published var gdriveStatus: GDriveStatusResponse?
+    @Published var devices: [HardwareDeviceItem] = []
+    @Published var devicesOnlineCount: Int = 0
+    @Published var watchFolderStatus: WatchFolderStatus?
 
     @Published var lastSummarizeInfo: SummarizeResponse?
     @Published var lastExportInfo: NotebookLMExportResponse?
     @Published var lastGDriveSyncInfo: GDriveSyncResponse?
     @Published var lastASRTestResult: ASRTestResponse?
     @Published var lastLLMTestResult: LLMTestResponse?
+    @Published var lastPlaudTestResult: PlaudTokenTestResponse?
 
     @Published var isLoadingRefresh: Bool = false
     @Published var isSummarizing: Bool = false
     @Published var isExportingNotebookLM: Bool = false
     @Published var isSavingConfig: Bool = false
     @Published var isSubmittingClip: Bool = false
+    @Published var isUploadingAudioFile: Bool = false
     @Published var isTestingASR: Bool = false
     @Published var isTestingLLM: Bool = false
+    @Published var isTestingPlaud: Bool = false
     @Published var isRefreshingGDrive: Bool = false
     @Published var isSyncingGDrive: Bool = false
+    @Published var isRefreshingHardware: Bool = false
+    @Published var isUpdatingWatchFolder: Bool = false
+    @Published var isScanningWatchFolder: Bool = false
     @Published var retranscribingIds: Set<String> = []
     @Published var deletingIds: Set<String> = []
 
@@ -98,7 +106,39 @@ final class AppState: ObservableObject {
         self.audioPlayer.onError = { [weak self] msg in
             self?.showBanner("音频播放失败：\(msg)", isError: true)
         }
+        #if DEBUG
+        if let uitestTab = Self.parseUITestTabArgument() {
+            self.selectedTab = uitestTab
+        }
+        #endif
     }
+
+    #if DEBUG
+    private static func parseUITestTabArgument() -> MainTab? {
+        let args = CommandLine.arguments
+        var rawValue: String?
+        for (idx, arg) in args.enumerated() {
+            if arg == "--uitest-tab" || arg == "-UITab", idx + 1 < args.count {
+                rawValue = args[idx + 1]
+                break
+            }
+            if arg.hasPrefix("--uitest-tab=") {
+                rawValue = String(arg.dropFirst("--uitest-tab=".count))
+                break
+            }
+        }
+        guard let key = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return nil
+        }
+        switch key {
+        case "workbench", "digest": return .workbench
+        case "hardware": return .hardware
+        case "knowledge", "sync": return .knowledge
+        case "settings", "setup": return .settings
+        default: return nil
+        }
+    }
+    #endif
 
     var workbenchTasks: [TaskItem] {
         if let dailyTasks = daily?.tasks, !dailyTasks.isEmpty {
@@ -153,12 +193,21 @@ final class AppState: ObservableObject {
             async let tasksCall = apiClient.fetchTasks(date: selectedDate, limit: 80, token: localPairingToken)
             async let dailyCall = apiClient.fetchDaily(date: selectedDate, token: localPairingToken)
             async let gdriveCall = try? apiClient.fetchGDriveStatus(token: localPairingToken)
+            async let devicesCall = try? apiClient.fetchDevices(token: localPairingToken)
+            async let watchCall = try? apiClient.fetchWatchFolderStatus(token: localPairingToken)
 
             let (tRes, dRes) = try await (tasksCall, dailyCall)
             tasks = tRes.tasks
             daily = dRes
             if let gStatus = await gdriveCall {
                 gdriveStatus = gStatus
+            }
+            if let devRes = await devicesCall {
+                devices = devRes.devices
+                devicesOnlineCount = devRes.onlineCount
+            }
+            if let wfRes = await watchCall {
+                watchFolderStatus = wfRes
             }
 
             if loadConfig || !hasLoadedInitialConfig {
@@ -436,16 +485,30 @@ final class AppState: ObservableObject {
         }
     }
 
-    func saveConfig(_ updated: BackendConfig, newAPIKey: String? = nil, newASRAPIKey: String? = nil) async {
+    func saveConfig(
+        _ updated: BackendConfig,
+        newAPIKey: String? = nil,
+        newASRAPIKey: String? = nil,
+        newPlaudAPIKey: String? = nil
+    ) async {
         isSavingConfig = true
         defer { isSavingConfig = false }
 
         var payload = updated
         if let key = newAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             payload.llmAPIKey = key
+        } else if payload.llmAPIKey == "***" {
+            payload.llmAPIKey = nil
         }
         if let asrKey = newASRAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !asrKey.isEmpty {
             payload.asrCloudAPIKey = asrKey
+        } else if payload.asrCloudAPIKey == "***" {
+            payload.asrCloudAPIKey = nil
+        }
+        if let plaudKey = newPlaudAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !plaudKey.isEmpty {
+            payload.plaudApiKey = plaudKey
+        } else if payload.plaudApiKey == "***" {
+            payload.plaudApiKey = nil
         }
 
         do {
@@ -458,6 +521,243 @@ final class AppState: ObservableObject {
         } catch {
             showBanner("保存配置失败：\(error.localizedDescription)", isError: true)
         }
+    }
+
+    // MARK: - Stage 11 Hardware Bus, Watch Folder, Plaud & Drag-Drop Audio
+
+    func openSettingsPairing() {
+        expandPairingInSettings = true
+        selectedTab = .settings
+    }
+
+    func refreshHardwareEcosystem() async {
+        isRefreshingHardware = true
+        defer { isRefreshingHardware = false }
+
+        async let healthCall = try? apiClient.fetchHealth(token: localPairingToken)
+        async let devicesCall = apiClient.fetchDevices(token: localPairingToken)
+        async let watchCall = apiClient.fetchWatchFolderStatus(token: localPairingToken)
+
+        if let h = await healthCall {
+            health = h
+        }
+
+        var loadedAny = false
+        var lastError: Error?
+
+        do {
+            let devRes = try await devicesCall
+            devices = devRes.devices
+            devicesOnlineCount = devRes.onlineCount
+            loadedAny = true
+        } catch {
+            lastError = error
+        }
+
+        do {
+            let wfRes = try await watchCall
+            watchFolderStatus = wfRes
+            loadedAny = true
+        } catch {
+            lastError = error
+        }
+
+        if !loadedAny, let lastError {
+            showBanner("刷新硬件状态失败：\(lastError.localizedDescription)", isError: true)
+        }
+    }
+
+    func toggleWatchFolder(_ enabled: Bool) async {
+        let folders = watchFolderStatus?.folders ?? config.watchFolders ?? []
+        let pollSec = watchFolderStatus?.pollSec ?? config.watchFolderPollSec ?? 10
+        await updateWatchFolder(enabled: enabled, folders: folders, pollSec: pollSec)
+    }
+
+    func addWatchFolderViaPanel() async {
+        let panel = NSOpenPanel()
+        panel.title = "选择自动监听导入的音频文件夹"
+        panel.message = "放入该文件夹的录音文件（如 Plaud 导出、录音笔目录）将自动转写"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        await addWatchFolder(url.path)
+    }
+
+    func addWatchFolder(_ path: String) async {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var folders = watchFolderStatus?.folders ?? config.watchFolders ?? []
+        guard !folders.contains(trimmed) else {
+            showBanner("该文件夹已在监听列表中", isError: false)
+            return
+        }
+        folders.append(trimmed)
+        let currentEnabled = watchFolderStatus?.enabled ?? config.watchFolderEnabled ?? true
+        let pollSec = watchFolderStatus?.pollSec ?? config.watchFolderPollSec ?? 10
+        await updateWatchFolder(enabled: currentEnabled, folders: folders, pollSec: pollSec, successMessage: "已添加监听文件夹")
+    }
+
+    func removeWatchFolder(_ path: String) async {
+        var folders = watchFolderStatus?.folders ?? config.watchFolders ?? []
+        folders.removeAll { $0 == path }
+        let currentEnabled = watchFolderStatus?.enabled ?? config.watchFolderEnabled ?? false
+        let pollSec = watchFolderStatus?.pollSec ?? config.watchFolderPollSec ?? 10
+        await updateWatchFolder(enabled: currentEnabled, folders: folders, pollSec: pollSec, successMessage: "已移除监听文件夹")
+    }
+
+    private func updateWatchFolder(
+        enabled: Bool,
+        folders: [String],
+        pollSec: Int,
+        successMessage: String? = nil
+    ) async {
+        isUpdatingWatchFolder = true
+        defer { isUpdatingWatchFolder = false }
+
+        do {
+            let status = try await apiClient.updateWatchFolderConfig(
+                enabled: enabled,
+                folders: folders,
+                pollSec: max(2, pollSec),
+                token: localPairingToken
+            )
+            watchFolderStatus = status
+            config.watchFolderEnabled = status.enabled
+            config.watchFolders = status.folders
+            config.watchFolderPollSec = status.pollSec
+            let msg = successMessage ?? (status.enabled ? "已开启自动监听导入" : "已暂停自动监听导入")
+            showBanner(msg, isError: false)
+        } catch {
+            showBanner("更新监听目录配置失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func scanWatchFoldersNow() async {
+        isScanningWatchFolder = true
+        defer { isScanningWatchFolder = false }
+
+        do {
+            let res = try await apiClient.scanWatchFolders(sync: false, token: localPairingToken)
+            if let status = res.status {
+                watchFolderStatus = status
+            }
+            if res.ok {
+                showBanner("扫描完成：检查 \(res.scannedFiles) 个文件，新导入 \(res.ingestedCount) 个，跳过 \(res.skippedCount) 个", isError: false)
+            } else {
+                showBanner("扫描未能完成，请检查目录权限", isError: true)
+            }
+            await refreshAll()
+        } catch {
+            showBanner("立即扫描失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func savePlaudConfig(clientId: String, apiKey: String, apiBase: String) async {
+        var updated = config
+        updated.plaudClientId = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.plaudApiBase = apiBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        await saveConfig(updated, newAPIKey: nil, newASRAPIKey: nil, newPlaudAPIKey: apiKey)
+    }
+
+    func testPlaudConnection(clientId: String, apiKey: String) async {
+        isTestingPlaud = true
+        defer { isTestingPlaud = false }
+
+        do {
+            let res = try await apiClient.testPlaudToken(
+                clientId: clientId,
+                apiKey: apiKey,
+                token: localPairingToken
+            )
+            lastPlaudTestResult = res
+            if res.ok {
+                showBanner("Plaud Partner 接口校验成功", isError: false)
+            } else {
+                let reason = res.error ?? res.hint ?? "请先完善 Client ID 与 API Key，或使用左侧「自动监听文件夹」零门槛导入"
+                showBanner(reason, isError: res.configured)
+            }
+        } catch {
+            let errMsg = error.localizedDescription
+            lastPlaudTestResult = PlaudTokenTestResponse(
+                ok: false,
+                configured: false,
+                error: errMsg,
+                setupGuide: nil,
+                hint: nil
+            )
+            showBanner("Plaud 连接检测失败：\(errMsg)", isError: true)
+        }
+    }
+
+    func pickAndUploadAudioFiles() async {
+        let panel = NSOpenPanel()
+        panel.title = "选择要导入并转写的音频文件"
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = EchoTheme.supportedAudioExtensions.compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        await uploadDroppedAudioFiles(panel.urls)
+    }
+
+    func uploadDroppedAudioFiles(_ urls: [URL]) async {
+        let validURLs = urls.filter { url in
+            url.isFileURL && EchoTheme.supportedAudioExtensions.contains(url.pathExtension.lowercased())
+        }
+        guard !validURLs.isEmpty else {
+            showBanner("请拖入支持的音频文件（m4a、mp3、wav、opus、ogg、aac、flac）", isError: true)
+            return
+        }
+
+        isUploadingAudioFile = true
+        defer { isUploadingAudioFile = false }
+
+        var importedCount = 0
+        var duplicateCount = 0
+        var lastError: String?
+        var lastTaskId: String?
+
+        for fileURL in validURLs {
+            do {
+                let res = try await apiClient.ingestAudioFile(
+                    fileURL: fileURL,
+                    vendor: "mac_drop",
+                    deviceId: "mac-dragdrop",
+                    sync: false,
+                    token: localPairingToken
+                )
+                if res.ok {
+                    if res.duplicate {
+                        duplicateCount += 1
+                    } else {
+                        importedCount += 1
+                        if let tid = res.taskId, !tid.isEmpty {
+                            lastTaskId = tid
+                        }
+                    }
+                } else {
+                    lastError = res.error ?? "后端未接受音频文件"
+                }
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+
+        if let tid = lastTaskId {
+            selectedTaskId = tid
+        }
+
+        if importedCount > 0 {
+            let dupSuffix = duplicateCount > 0 ? "（跳过 \(duplicateCount) 个重复）" : ""
+            showBanner("已导入 \(importedCount) 个音频文件，正在自动转写\(dupSuffix)", isError: false)
+        } else if duplicateCount > 0 && lastError == nil {
+            showBanner("该音频已在今日记录中，已自动跳过重复导入", isError: false)
+        } else if let lastError {
+            showBanner("音频导入失败：\(lastError)", isError: true)
+        }
+
+        await refreshAll()
     }
 
     func addSyncDirViaPanel() async {

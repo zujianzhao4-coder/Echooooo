@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ConnectPairView: View {
     @ObservedObject var appState: AppState
+    var embedded: Bool = false
     @State private var showConnectionDetails = false
 
     private var localURL: String {
@@ -20,20 +21,31 @@ struct ConnectPairView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                heroHeader
-                statsRow
+        if embedded {
+            VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top, spacing: 16) {
                     serverStatusCard
                         .frame(maxWidth: .infinity)
                     pairingQRCard
-                        .frame(width: 340)
+                        .frame(width: 310)
                 }
             }
-            .padding(24)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    heroHeader
+                    statsRow
+                    HStack(alignment: .top, spacing: 16) {
+                        serverStatusCard
+                            .frame(maxWidth: .infinity)
+                        pairingQRCard
+                            .frame(width: 340)
+                    }
+                }
+                .padding(24)
+            }
+            .background(Color(nsColor: .windowBackgroundColor))
         }
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var heroHeader: some View {
@@ -145,8 +157,8 @@ struct ConnectPairView: View {
                                 icon: ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                             )
                             if !ready {
-                                Button("去设置") {
-                                    appState.selectedTab = .setup
+                                Button("检查引擎") {
+                                    appState.selectedTab = .settings
                                 }
                                 .buttonStyle(.link)
                                 .font(.caption)
