@@ -1,9 +1,9 @@
 import SwiftUI
 
 enum EchoTheme {
-    static let indigoAccent = Color(red: 0.28, green: 0.38, blue: 0.94)
-    static let tealAccent = Color(red: 0.06, green: 0.58, blue: 0.56)
-    static let amberHighlight = Color(red: 0.90, green: 0.60, blue: 0.12)
+    static let indigoAccent = DesignTokens.Colors.accent
+    static let tealAccent = DesignTokens.Colors.teal
+    static let amberHighlight = DesignTokens.Colors.amber
 
     static let supportedAudioExtensions: Set<String> = [
         "m4a", "mp3", "wav", "opus", "ogg", "aac", "flac"
@@ -153,11 +153,12 @@ enum EchoTheme {
 
 struct PulsingStatusDot: View {
     let isOnline: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
 
     var body: some View {
         ZStack {
-            if isOnline {
+            if isOnline && !reduceMotion {
                 Circle()
                     .fill(Color.green.opacity(0.32))
                     .frame(width: 14, height: 14)
@@ -170,7 +171,11 @@ struct PulsingStatusDot: View {
                 .frame(width: 8, height: 8)
         }
         .frame(width: 14, height: 14)
-        .onAppear { pulse = true }
+        .onAppear {
+            if !reduceMotion {
+                pulse = true
+            }
+        }
     }
 }
 
@@ -224,14 +229,14 @@ struct EchoCard<Content: View>: View {
 
     var body: some View {
         content
-            .padding(16)
+            .padding(DesignTokens.Layout.cardPadding)
             .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .fill(DesignTokens.Colors.cardBackground)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
             )
     }
 }
@@ -240,10 +245,16 @@ struct StatusPill: View {
     let text: String
     let color: Color
     var icon: String? = nil
+    var isSpinning: Bool = false
 
     var body: some View {
         HStack(spacing: 5) {
-            if let icon {
+            if isSpinning {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.75)
+                    .tint(color)
+            } else if let icon {
                 Image(systemName: icon)
                     .font(.caption2.weight(.semibold))
             } else {
@@ -263,7 +274,7 @@ struct StatusPill: View {
         )
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(color.opacity(0.24), lineWidth: 1)
+                .strokeBorder(color.opacity(0.24), lineWidth: DesignTokens.Layout.hairline)
         )
     }
 }

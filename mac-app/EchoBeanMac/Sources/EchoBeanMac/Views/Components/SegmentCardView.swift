@@ -17,6 +17,7 @@ struct SegmentCardView: View {
     let onOpenURL: (String) -> Void
     let onCopyText: (String, String) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showDeleteConfirm = false
     @State private var isExpanded = false
     @State private var isHovered = false
@@ -156,36 +157,46 @@ struct SegmentCardView: View {
         }
         .padding(14)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .fill(DesignTokens.Colors.cardBackground)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(isSelected ? EchoTheme.indigoAccent.opacity(0.045) : Color.clear)
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                        .fill(
+                            isSelected
+                                ? DesignTokens.Colors.accent.opacity(0.045)
+                                : (isHovered ? Color.primary.opacity(0.015) : Color.clear)
+                        )
                 )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
                 .strokeBorder(
                     isSelected
-                        ? EchoTheme.indigoAccent
+                        ? DesignTokens.Colors.accent
                         : (isHighlighted
-                            ? EchoTheme.amberHighlight.opacity(0.32)
-                            : (isHovered ? EchoTheme.indigoAccent.opacity(0.24) : Color.primary.opacity(0.08))),
-                    lineWidth: isSelected ? 1.5 : 1
+                            ? DesignTokens.Colors.amber.opacity(0.32)
+                            : (isHovered ? DesignTokens.Colors.hoverBorder : DesignTokens.Colors.hairlineBorder)),
+                    lineWidth: isSelected ? 1.5 : DesignTokens.Layout.hairline
                 )
         )
-        .shadow(
-            color: isSelected ? EchoTheme.indigoAccent.opacity(0.10) : .black.opacity(isHovered ? 0.045 : 0.018),
-            radius: isSelected ? 7 : (isHovered ? 6 : 2),
-            y: 1.5
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isSelected)
+        .contentShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous))
         .onTapGesture {
-            onSelect?()
+            if reduceMotion {
+                onSelect?()
+            } else {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    onSelect?()
+                }
+            }
         }
         .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.15)) {
+            if reduceMotion {
                 isHovered = hovering
+            } else {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isHovered = hovering
+                }
             }
         }
         .confirmationDialog(
