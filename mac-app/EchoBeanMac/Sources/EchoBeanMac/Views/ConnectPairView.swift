@@ -189,7 +189,7 @@ struct ConnectPairView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if appState.processManager.resolvedRepoPath == nil {
+                    if !appState.processManager.isBundledRuntimeAvailable && appState.processManager.resolvedRepoPath == nil {
                         GridRow {
                             Text("程序目录").foregroundStyle(.secondary)
                             HStack(spacing: 8) {
@@ -272,6 +272,8 @@ struct ConnectPairView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(EchoTheme.indigoAccent)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
 
                     DisclosureGroup("连接地址与配对详情", isExpanded: $showConnectionDetails) {
                         VStack(alignment: .leading, spacing: 8) {
@@ -371,6 +373,7 @@ private struct StatMetricCard: View {
                 }
                 Text(value)
                     .font(.system(size: 24, weight: .bold, design: .rounded))
+                    .monospacedDigit()
                     .foregroundStyle(.primary)
                 Text(subtitle)
                     .font(.caption2)

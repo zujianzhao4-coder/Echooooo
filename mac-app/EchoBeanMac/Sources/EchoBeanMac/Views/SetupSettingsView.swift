@@ -47,7 +47,7 @@ struct SetupSettingsView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             syncDraftFromAppState()
-            if appState.processManager.resolvedRepoPath == nil {
+            if !appState.processManager.isBundledRuntimeAvailable && appState.processManager.resolvedRepoPath == nil {
                 showAdvancedLogs = true
             }
         }
@@ -194,6 +194,8 @@ struct SetupSettingsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(EchoTheme.indigoAccent)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
                     .fixedSize(horizontal: true, vertical: false)
                     .disabled(appState.isTestingASR)
 
@@ -208,6 +210,8 @@ struct SetupSettingsView: View {
                             .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
                     .fixedSize(horizontal: true, vertical: false)
                     .disabled(appState.isSavingConfig)
 
@@ -222,7 +226,7 @@ struct SetupSettingsView: View {
                             icon: asrTest.ok ? "checkmark.circle.fill" : "xmark.octagon.fill"
                         )
                         .fixedSize(horizontal: true, vertical: false)
-                        Text(asrTest.ok ? asrTest.message : asrTest.error)
+                        Text(asrTest.ok ? asrTest.message : (ErrorMessageCleaner.clean(asrTest.error) ?? asrTest.error))
                             .font(.caption)
                             .foregroundStyle(asrTest.ok ? Color.primary : Color.red)
                             .textSelection(.enabled)
@@ -235,7 +239,11 @@ struct SetupSettingsView: View {
                     }
                     .padding(10)
                     .background((asrTest.ok ? Color.green : Color.red).opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder((asrTest.ok ? Color.green : Color.red).opacity(0.22), lineWidth: 1)
+                    )
                 }
             }
         }
@@ -340,6 +348,8 @@ struct SetupSettingsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(EchoTheme.tealAccent)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
                     .fixedSize(horizontal: true, vertical: false)
                     .disabled(appState.isTestingLLM)
 
@@ -354,6 +364,8 @@ struct SetupSettingsView: View {
                             .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
                     .fixedSize(horizontal: true, vertical: false)
                     .disabled(appState.isSavingConfig)
 
@@ -392,9 +404,9 @@ struct SetupSettingsView: View {
                     .textSelection(.enabled)
             }
 
-            if !res.error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text("错误诊断：\(res.error)")
-                    .font(.caption.monospaced())
+            if let cleanErr = ErrorMessageCleaner.clean(res.error), !cleanErr.isEmpty {
+                Text("错误诊断：\(cleanErr)")
+                    .font(.caption)
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
             }
@@ -402,7 +414,11 @@ struct SetupSettingsView: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background((res.ok ? Color.green : Color.red).opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder((res.ok ? Color.green : Color.red).opacity(0.22), lineWidth: 1)
+        )
     }
 
     // MARK: - Section 3: Folders & Security
@@ -512,6 +528,8 @@ struct SetupSettingsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(EchoTheme.indigoAccent)
+                    .controlSize(.regular)
+                    .frame(minHeight: 32)
                     .fixedSize(horizontal: true, vertical: false)
                     .disabled(appState.isSavingConfig)
                 }
@@ -580,12 +598,21 @@ struct SetupSettingsView: View {
 
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                         GridRow {
-                            Text("后端仓库目录").foregroundStyle(.secondary)
+                            Text(appState.processManager.isBundledRuntimeAvailable ? "后端运行模式" : "后端仓库目录")
+                                .foregroundStyle(.secondary)
                             HStack(spacing: 8) {
-                                Text(appState.processManager.resolvedRepoPath ?? "未检测到 backend/")
-                                    .font(.caption.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                                if appState.processManager.isBundledRuntimeAvailable {
+                                    Text("应用内置独立运行时 (Bundled · ffmpeg 已内置)")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                } else {
+                                    Text(appState.processManager.resolvedRepoPath ?? "未检测到 backend/")
+                                        .font(.caption.monospaced())
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
                                 Spacer()
                                 Button("选择目录...") {
                                     appState.processManager.chooseRepoFolderViaPanel()
@@ -667,7 +694,11 @@ struct SetupSettingsView: View {
                         .frame(height: 210)
                         .background(Color.black.opacity(0.84))
                         .foregroundStyle(Color.white.opacity(0.92))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                        )
                         .onChange(of: appState.processManager.logs.last?.id) { _, lastId in
                             if let lastId {
                                 withAnimation(.easeOut(duration: 0.15)) {
@@ -682,9 +713,10 @@ struct SetupSettingsView: View {
                     Label("服务路径与实时诊断日志", systemImage: "terminal.fill")
                         .font(.headline)
                     Spacer()
+                    let needsRepo = !appState.processManager.isBundledRuntimeAvailable && appState.processManager.resolvedRepoPath == nil
                     StatusPill(
-                        text: appState.processManager.resolvedRepoPath == nil ? "需选择程序目录" : appState.processManager.runState.detailLabel,
-                        color: appState.processManager.resolvedRepoPath == nil ? .red : (appState.processManager.runState.isRunning ? .green : .orange)
+                        text: needsRepo ? "需选择程序目录" : appState.processManager.runState.detailLabel,
+                        color: needsRepo ? .red : (appState.processManager.runState.isRunning ? .green : .orange)
                     )
                     .fixedSize(horizontal: true, vertical: false)
                 }
