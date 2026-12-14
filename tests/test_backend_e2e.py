@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend import asr, config, google_drive_sync, server, summarizer, video_clip  # noqa: E402
+from backend import asr, config, google_drive_sync, server, storage, summarizer, video_clip  # noqa: E402
 
 
 def _generate_chinese_m4a(out_dir: Path, text: str = "今天下午三点开产品评审会，记得导出录音豆周报到知识库。") -> Path:
@@ -152,8 +153,10 @@ def test_health_and_config_masking_and_token_auth(isolated_env: dict[str, Path])
 
 def test_real_chinese_audio_upload_asr_idempotency_and_exports(isolated_env: dict[str, Path]) -> None:
     m4a_path = _generate_chinese_m4a(isolated_env["tmp"])
-    test_date = "2026-12-12"
-    recorded_at = f"{test_date}T15:00:00+08:00"
+    recorded_at = "2026-12-12T15:00:00+08:00"
+    highlight_at = "2026-12-12T15:10:00+08:00"
+    test_date = storage.parse_date_str(recorded_at)
+    assert storage.parse_date_str(highlight_at) == test_date
 
     with TestClient(server.app) as client:
         _configure_paths(client, isolated_env)
@@ -207,7 +210,7 @@ def test_real_chinese_audio_upload_asr_idempotency_and_exports(isolated_env: dic
         # Standalone highlight endpoint
         hl_resp = client.post(
             "/api/highlight",
-            json={"timestamp": f"{test_date}T15:10:00+08:00", "note": "记得跟进录音豆真机配对"},
+            json={"timestamp": highlight_at, "note": "记得跟进录音豆真机配对"},
         )
         assert hl_resp.status_code == 200
         assert hl_resp.json()["ok"] is True
@@ -228,14 +231,14 @@ def test_real_chinese_audio_upload_asr_idempotency_and_exports(isolated_env: dic
         assert obsidian_daily.is_file()
         assert obsidian_daily.stat().st_size < 100 * 1024
         daily_text = obsidian_daily.read_text(encoding="utf-8")
-        assert daily_text.startswith("---\ndate: 2026-12-12\ntags: [echobean, daily]")
+        assert daily_text.startswith(f"---\ndate: {test_date}\ntags: [echobean, daily]")
         assert "产品评审重点" in daily_text
         assert "记得跟进录音豆真机配对" in daily_text
 
         # Mirrored into sync_dirs & Obsidian Sources/
         obsidian_source = isolated_env["obsidian"] / "Sources" / f"{test_date}_Sources.md"
         assert obsidian_source.is_file()
-        assert "[[Daily/2026-12-12|2026-12-12 日报]]" in obsidian_source.read_text(encoding="utf-8")
+        assert f"[[Daily/{test_date}|{test_date} 日报]]" in obsidian_source.read_text(encoding="utf-8")
         mirrored_daily = isolated_env["sync"] / "EchoBean" / "Daily" / f"{test_date}.md"
         assert mirrored_daily.is_file()
 
@@ -245,7 +248,8 @@ def test_real_chinese_audio_upload_asr_idempotency_and_exports(isolated_env: dic
         nlm_data = nlm_resp.json()
         assert nlm_data["ok"] is True
         nlm_daily = isolated_env["notebooklm"] / f"EchoBean_{test_date}.md"
-        nlm_week = isolated_env["notebooklm"] / "EchoBean_Week_2026-W50.md"
+        iso_year, iso_week, _ = date.fromisoformat(test_date).isocalendar()
+        nlm_week = isolated_env["notebooklm"] / f"EchoBean_Week_{iso_year}-W{iso_week:02d}.md"
         assert nlm_daily.is_file()
         assert nlm_week.is_file()
         assert "产品评审重点" in nlm_daily.read_text(encoding="utf-8")
@@ -344,7 +348,10 @@ Language: zh-Hans
     real_subprocess_run = subprocess.run
     monkeypatch.setattr(video_clip.subprocess, "run", fake_subprocess_run)
 
-    test_date = "2026-12-12"
+    clip1_at = "2026-12-12T16:00:00+08:00"
+    clip2_at = "2026-12-12T16:05:00+08:00"
+    clip3_at = "2026-12-12T16:10:00+08:00"
+    test_date = storage.parse_date_str(clip1_at)
     with TestClient(server.app) as client:
         _configure_paths(client, isolated_env)
 
@@ -355,7 +362,7 @@ Language: zh-Hans
                 "url": "https://www.youtube.com/watch?v=track1",
                 "source_app": "youtube",
                 "note": "字幕直出",
-                "clipped_at": f"{test_date}T16:00:00+08:00",
+                "clipped_at": clip1_at,
                 "sync": True,
             },
         )
@@ -372,7 +379,7 @@ Language: zh-Hans
                 "url": "https://www.bilibili.com/video/BVtrack2",
                 "source_app": "bilibili",
                 "note": "音频转写兜底",
-                "clipped_at": f"{test_date}T16:05:00+08:00",
+                "clipped_at": clip2_at,
                 "sync": True,
             },
         )
@@ -388,7 +395,7 @@ Language: zh-Hans
             json={
                 "url": "https://www.douyin.com/video/login_required",
                 "source_app": "douyin",
-                "clipped_at": f"{test_date}T16:10:00+08:00",
+                "clipped_at": clip3_at,
                 "sync": True,
             },
         )
@@ -401,8 +408,8 @@ Language: zh-Hans
         sum_r = client.post("/api/summarize", json={"date": test_date})
         assert sum_r.status_code == 200
         daily_md = (isolated_env["obsidian"] / "Daily" / f"{test_date}.md").read_text(encoding="utf-8")
-        assert "[[Clips/2026-12-12_录音豆字幕剪藏测试|" in daily_md
-        clip_note = isolated_env["obsidian"] / "Clips" / "2026-12-12_录音豆字幕剪藏测试.md"
+        assert f"[[Clips/{test_date}_录音豆字幕剪藏测试|" in daily_md
+        clip_note = isolated_env["obsidian"] / "Clips" / f"{test_date}_录音豆字幕剪藏测试.md"
         assert clip_note.is_file()
         clip_note_text = clip_note.read_text(encoding="utf-8")
         assert 'source_url: "https://www.youtube.com/watch?v=track1"' in clip_note_text
@@ -605,7 +612,8 @@ def test_gdrive_status_and_dual_mode_sync(
     isolated_env: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    test_date = "2026-12-13"
+    highlight_at = "2026-12-13T10:00:00+08:00"
+    test_date = storage.parse_date_str(highlight_at)
 
     # When neither desktop nor rclone is available -> active_mode="none" with clear setup_hint
     with TestClient(server.app) as client:
@@ -663,7 +671,7 @@ def test_gdrive_status_and_dual_mode_sync(
             assert st["setup_hint"] == ""
 
             # Create daily note + highlight + NotebookLM export (should auto-sync Desktop files)
-            hl = client.post("/api/highlight", json={"timestamp": f"{test_date}T10:00:00+08:00", "note": "云端同步验证"})
+            hl = client.post("/api/highlight", json={"timestamp": highlight_at, "note": "云端同步验证"})
             assert hl.status_code == 200
             sum_r = client.post("/api/summarize", json={"date": test_date, "provider": "offline"})
             assert sum_r.status_code == 200
@@ -745,67 +753,75 @@ def _generate_low_energy_noise_m4a(out_dir: Path, amplitude: float = 0.0018, dur
 
 def test_utc_to_local_timezone_conversion(isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
     """UTC timestamps must convert to local timezone (Asia/Shanghai +08:00 -> 2026-12-14 00:13)."""
-    monkeypatch.setenv("TZ", "Asia/Shanghai")
-    time.tzset()
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset() is unavailable on this platform")
 
     m4a_path = _generate_chinese_m4a(isolated_env["tmp"], text="凌晨测试语音切片时区转换。")
     utc_ts = "2026-12-13T16:13:00Z"
     expected_date = "2026-12-14"
 
-    with TestClient(server.app) as client:
-        _configure_paths(client, isolated_env)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setenv("TZ", "Asia/Shanghai")
+            time.tzset()
 
-        with m4a_path.open("rb") as f:
-            up = client.post(
-                "/api/audio/upload?sync=1",
-                data={
-                    "chunk_id": f"utc-{uuid.uuid4().hex[:8]}",
-                    "recorded_at": utc_ts,
-                    "duration_sec": "2.4",
-                    "saved_silence_sec": "5.0",
-                    "is_highlight": "true",
-                    "highlight_note": "凌晨灵感记录",
-                },
-                files={"file": ("utc.m4a", f, "audio/mp4")},
-            )
-        assert up.status_code == 200, up.text
-        assert up.json()["ok"] is True
+            with TestClient(server.app) as client:
+                _configure_paths(client, isolated_env)
 
-        # Must appear under local date 2026-12-14 with local_hhmm 00:13 (NOT 2026-12-13 / 16:13)
-        tasks_13 = client.get("/api/tasks?date=2026-12-13").json()["tasks"]
-        assert tasks_13 == []
+                with m4a_path.open("rb") as f:
+                    up = client.post(
+                        "/api/audio/upload?sync=1",
+                        data={
+                            "chunk_id": f"utc-{uuid.uuid4().hex[:8]}",
+                            "recorded_at": utc_ts,
+                            "duration_sec": "2.4",
+                            "saved_silence_sec": "5.0",
+                            "is_highlight": "true",
+                            "highlight_note": "凌晨灵感记录",
+                        },
+                        files={"file": ("utc.m4a", f, "audio/mp4")},
+                    )
+                assert up.status_code == 200, up.text
+                assert up.json()["ok"] is True
 
-        tasks_14 = client.get(f"/api/tasks?date={expected_date}").json()["tasks"]
-        assert len(tasks_14) == 1
-        t = tasks_14[0]
-        assert t["local_hhmm"] == "00:13"
-        assert t["title"] == "语音切片 00:13"
-        assert t["created_at"].startswith("2026-12-14T00:13:00")
+                # Must appear under local date 2026-12-14 with local_hhmm 00:13 (NOT 2026-12-13 / 16:13)
+                tasks_13 = client.get("/api/tasks?date=2026-12-13").json()["tasks"]
+                assert tasks_13 == []
 
-        # Highlight with UTC timestamp also converts to local date/time
-        hl = client.post(
-            "/api/highlight",
-            json={"timestamp": "2026-12-13T16:20:00Z", "note": "跨日高光校验"},
-        )
-        assert hl.status_code == 200
+                tasks_14 = client.get(f"/api/tasks?date={expected_date}").json()["tasks"]
+                assert len(tasks_14) == 1
+                t = tasks_14[0]
+                assert t["local_hhmm"] == "00:13"
+                assert t["title"] == "语音切片 00:13"
+                assert t["created_at"].startswith("2026-12-14T00:13:00")
 
-        sum_resp = client.post("/api/summarize", json={"date": expected_date, "provider": "offline"})
-        assert sum_resp.status_code == 200
-        sum_md = sum_resp.json()["summary_markdown"]
-        assert "`00:13`" in sum_md
-        assert "`00:20`" in sum_md
-        assert "16:13" not in sum_md
-        assert "16:20" not in sum_md
+                # Highlight with UTC timestamp also converts to local date/time
+                hl = client.post(
+                    "/api/highlight",
+                    json={"timestamp": "2026-12-13T16:20:00Z", "note": "跨日高光校验"},
+                )
+                assert hl.status_code == 200
 
-        daily_md = (isolated_env["obsidian"] / "Daily" / f"{expected_date}.md").read_text(encoding="utf-8")
-        assert "### 00:13" in daily_md
-        assert "### 16:13" not in daily_md
+                sum_resp = client.post("/api/summarize", json={"date": expected_date, "provider": "offline"})
+                assert sum_resp.status_code == 200
+                sum_md = sum_resp.json()["summary_markdown"]
+                assert "`00:13`" in sum_md
+                assert "`00:20`" in sum_md
+                assert "16:13" not in sum_md
+                assert "16:20" not in sum_md
 
-        nlm_resp = client.post("/api/notebooklm/export", json={"date": expected_date, "days": 1})
-        assert nlm_resp.status_code == 200
-        nlm_md = (isolated_env["notebooklm"] / f"EchoBean_{expected_date}.md").read_text(encoding="utf-8")
-        assert "[00:13" in nlm_md
-        assert "[16:13" not in nlm_md
+                daily_md = (isolated_env["obsidian"] / "Daily" / f"{expected_date}.md").read_text(encoding="utf-8")
+                assert "### 00:13" in daily_md
+                assert "### 16:13" not in daily_md
+
+                nlm_resp = client.post("/api/notebooklm/export", json={"date": expected_date, "days": 1})
+                assert nlm_resp.status_code == 200
+                nlm_md = (isolated_env["notebooklm"] / f"EchoBean_{expected_date}.md").read_text(encoding="utf-8")
+                assert "[00:13" in nlm_md
+                assert "[16:13" not in nlm_md
+    finally:
+        # Restore process C timezone state after monkeypatch restores TZ env var
+        time.tzset()
 
 
 def test_anti_hallucination_silence_gate_and_sensevoice_accuracy(isolated_env: dict[str, Path]) -> None:
@@ -824,7 +840,9 @@ def test_anti_hallucination_silence_gate_and_sensevoice_accuracy(isolated_env: d
         isolated_env["tmp"],
         text="今天下午三点开产品评审会，用 Python 和 Obsidian 整理项目周报。",
     )
-    test_date = "2026-12-14"
+    noise_recorded_at = "2026-12-14T09:00:00+08:00"
+    speech_recorded_at = "2026-12-14T09:05:00+08:00"
+    test_date = storage.parse_date_str(speech_recorded_at)
 
     with TestClient(server.app) as client:
         _configure_paths(client, isolated_env)
@@ -835,7 +853,7 @@ def test_anti_hallucination_silence_gate_and_sensevoice_accuracy(isolated_env: d
                 "/api/audio/upload?sync=1",
                 data={
                     "chunk_id": f"noise-{uuid.uuid4().hex[:8]}",
-                    "recorded_at": f"{test_date}T09:00:00+08:00",
+                    "recorded_at": noise_recorded_at,
                     "duration_sec": "2.0",
                 },
                 files={"file": ("noise.m4a", f, "audio/mp4")},
@@ -852,7 +870,7 @@ def test_anti_hallucination_silence_gate_and_sensevoice_accuracy(isolated_env: d
                 "/api/audio/upload?sync=1",
                 data={
                     "chunk_id": f"sv-{uuid.uuid4().hex[:8]}",
-                    "recorded_at": f"{test_date}T09:05:00+08:00",
+                    "recorded_at": speech_recorded_at,
                     "duration_sec": "4.5",
                 },
                 files={"file": ("mixed.m4a", f, "audio/mp4")},
@@ -879,7 +897,9 @@ def test_segment_audio_retranscribe_delete_and_structured_summary(isolated_env: 
         isolated_env["tmp"],
         text="记得今天完成语音分段回放和结构化总结接口开发。",
     )
-    test_date = "2026-12-14"
+    recorded_at = "2026-12-14T10:30:00+08:00"
+    test_date = storage.parse_date_str(recorded_at)
+    expected_hhmm = storage.format_hhmm(recorded_at)
 
     with TestClient(server.app) as client:
         _configure_paths(client, isolated_env)
@@ -889,7 +909,7 @@ def test_segment_audio_retranscribe_delete_and_structured_summary(isolated_env: 
                 "/api/audio/upload?sync=1",
                 data={
                     "chunk_id": f"seg-{uuid.uuid4().hex[:8]}",
-                    "recorded_at": f"{test_date}T10:30:00+08:00",
+                    "recorded_at": recorded_at,
                     "duration_sec": "4.2",
                     "is_highlight": "true",
                     "highlight_note": "接口联调重点",
@@ -903,7 +923,7 @@ def test_segment_audio_retranscribe_delete_and_structured_summary(isolated_env: 
         tasks = client.get(f"/api/tasks?date={test_date}").json()["tasks"]
         assert len(tasks) == 1
         t = tasks[0]
-        assert t["local_hhmm"] == "10:30"
+        assert t["local_hhmm"] == expected_hhmm
         assert t["has_audio"] is True
         assert t["audio_url"] == f"/api/segments/{seg_id}/audio"
         assert t["asr_engine"] == "sensevoice"
@@ -942,7 +962,7 @@ def test_segment_audio_retranscribe_delete_and_structured_summary(isolated_env: 
         assert isinstance(ss["todos"][0]["done"], bool)
         assert isinstance(ss["video_cards"], list)
         assert isinstance(ss["highlights"], list) and len(ss["highlights"]) == 1
-        assert ss["highlights"][0]["time"] == "10:30"
+        assert ss["highlights"][0]["time"] == expected_hhmm
         assert ss["highlights"][0]["note"] == "接口联调重点"
         assert "#echobean" in ss["tags"]
 
@@ -1469,7 +1489,9 @@ def test_force_transcribe_soft_speech_and_session_metadata(isolated_env: dict[st
         == 0
     )
 
-    test_date = "2026-12-14"
+    auto_recorded_at = "2026-12-14T18:00:00+08:00"
+    force_recorded_at = "2026-12-14T18:05:00+08:00"
+    test_date = storage.parse_date_str(force_recorded_at)
     with TestClient(server.app) as client:
         _configure_paths(client, isolated_env)
 
@@ -1479,7 +1501,7 @@ def test_force_transcribe_soft_speech_and_session_metadata(isolated_env: dict[st
                 "/api/audio/upload?sync=1",
                 data={
                     "chunk_id": f"soft-auto-{uuid.uuid4().hex[:8]}",
-                    "recorded_at": f"{test_date}T18:00:00+08:00",
+                    "recorded_at": auto_recorded_at,
                     "session_id": "sess-manual-01",
                     "session_label": "晚间复盘",
                     "force_transcribe": "false",
@@ -1505,7 +1527,7 @@ def test_force_transcribe_soft_speech_and_session_metadata(isolated_env: dict[st
                 "/api/audio/upload?sync=1",
                 data={
                     "chunk_id": f"soft-force-{uuid.uuid4().hex[:8]}",
-                    "recorded_at": f"{test_date}T18:05:00+08:00",
+                    "recorded_at": force_recorded_at,
                     "session_id": "sess-manual-02",
                     "session_label": "手动分段测试",
                     "force_transcribe": "true",
@@ -1827,7 +1849,10 @@ def test_webhook_ingest_text_and_audio_url(
 
     with TestClient(server.app) as client:
         _configure_paths(client, isolated_env)
-        test_date = "2026-12-14"
+        txt_recorded_at = "2026-12-14T13:00:00+08:00"
+        aud_recorded_at = "2026-12-14T13:05:00+08:00"
+        url_recorded_at = "2026-12-14T13:10:00+08:00"
+        test_date = storage.parse_date_str(txt_recorded_at)
 
         # 1. Empty payload rejected with 400
         bad = client.post("/api/ingest/webhook", json={})
@@ -1841,7 +1866,7 @@ def test_webhook_ingest_text_and_audio_url(
                 "title": "Raycast 速记推送",
                 "source_app": "raycast",
                 "note": "来自快捷键",
-                "recorded_at": f"{test_date}T13:00:00+08:00",
+                "recorded_at": txt_recorded_at,
             },
         )
         assert txt_r.status_code == 200, txt_r.text
@@ -1859,7 +1884,7 @@ def test_webhook_ingest_text_and_audio_url(
             json={
                 "audio_url": "https://cdn.example.com/voice/note_01.m4a?token=abc",
                 "source_app": "shortcuts",
-                "recorded_at": f"{test_date}T13:05:00+08:00",
+                "recorded_at": aud_recorded_at,
                 "sync": True,
             },
         )
@@ -1891,7 +1916,7 @@ def test_webhook_ingest_text_and_audio_url(
             json={
                 "url": "https://example.com/clip",
                 "source_app": "n8n",
-                "recorded_at": f"{test_date}T13:10:00+08:00",
+                "recorded_at": url_recorded_at,
                 "sync": True,
             },
         )
@@ -2450,7 +2475,8 @@ def test_stage13_config_obsidian_toggle_and_asr_language_persistence(
     """Verify Stage 13 config fields, obsidian_enabled=False export skip, and ASR language mapping."""
     from backend import exporter, transcriber
 
-    test_date = "2026-12-14"
+    recorded_at = "2026-12-14T11:00:00+08:00"
+    test_date = storage.parse_date_str(recorded_at)
     with TestClient(server.app) as client:
         _configure_paths(client, isolated_env)
 
@@ -2490,7 +2516,7 @@ def test_stage13_config_obsidian_toggle_and_asr_language_persistence(
             json={
                 "title": "Obsidian 开关关闭测试",
                 "text": "关闭 Obsidian 写入时不落盘 Markdown 文件。",
-                "recorded_at": f"{test_date}T11:00:00+08:00",
+                "recorded_at": recorded_at,
             },
         )
         assert wh_resp.status_code == 200 and wh_resp.json()["ok"] is True
@@ -2601,31 +2627,37 @@ def test_stage13_summary_quality_noise_and_orphan_cleanup() -> None:
         "highlights_count": 0,
     }
 
+    noise_hhmm = storage.format_hhmm(tasks[0]["created_at"])
+    real_hhmm = storage.format_hhmm(tasks[1]["created_at"])
+    empty_hl_hhmm = storage.format_hhmm(tasks[2]["created_at"])
+    test_date = storage.parse_date_str(tasks[1]["created_at"])
+
     # 1. Offline summary & overview must not contain hardware/VAD jargon or noise transcripts
-    offline_md = summarizer.offline_structured_summary("2026-12-14", tasks, stats)
+    offline_md = summarizer.offline_structured_summary(test_date, tasks, stats)
     assert "省电跳过" not in offline_md
     assert "VAD" not in offline_md
     assert "切片" not in offline_md
     assert "录音 2 段（共 12 秒）" in offline_md
-    assert "09:00" not in offline_md
+    assert noise_hhmm not in offline_md
+    assert real_hhmm in offline_md
     assert "The." not in offline_md
 
     # 2. LLM prompt excludes empty highlights, trivial noise audio, and silence-saved jargon
-    prompt = summarizer._build_llm_prompt("2026-12-14", tasks, stats)
+    prompt = summarizer._build_llm_prompt(test_date, tasks, stats)
     assert "节省静音" not in prompt
     assert "省电跳过" not in prompt
-    assert "[语音 09:00]" not in prompt
-    assert "[高光 10:30]" not in prompt
-    assert "10:15" in prompt
+    assert f"[语音 {noise_hhmm}]" not in prompt
+    assert f"[高光 {empty_hl_hhmm}]" not in prompt
+    assert f"[语音 {real_hhmm}]" in prompt
 
     # 3. parse_summary_structured strips orphan colon-only lines and noise from both MD and fallback key_points
-    orphan_md = """## 2026-12-14 Echooooo 每日总结
+    orphan_md = f"""## {test_date} Echooooo 每日总结
 
 ### 核心对话与待办
 - 可执行待办：
 - 对话要点：
 - 核心待办：
-- 09:00 The.
+- {noise_hhmm} The.
 - [ ] 完成测试
 """
     parsed = summarizer.parse_summary_structured(orphan_md, [tasks[0]], stats)
@@ -2637,6 +2669,7 @@ def test_stage13_summary_quality_noise_and_orphan_cleanup() -> None:
     # Empty summary_markdown triggers fallback key_points over audio_tasks, skipping "The."
     fallback_parsed = summarizer.parse_summary_structured("", tasks, stats)
     assert len(fallback_parsed["key_points"]) == 1
+    assert real_hhmm in fallback_parsed["key_points"][0]
     assert "Echooooo 桌面端打包测试" in fallback_parsed["key_points"][0]
     assert all("The." not in kp for kp in fallback_parsed["key_points"])
 
