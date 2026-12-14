@@ -79,6 +79,61 @@ Fields:
 - `plaud_api_key` (string, default `""`, masked as `"***"` on GET if set)
 - `plaud_api_base` (string, default `"https://platform.plaud.cn/api"`)
 
+### `GET /api/models/status`
+Returns local SenseVoice model readiness, on-disk size, download progress, and runtime packaging metadata (used by bundled `.app`/`.dmg` first-launch model setup):
+```json
+{
+  "ok": true,
+  "models_dir": "~/.cache/echobean/models",
+  "sensevoice_ready": true,
+  "sensevoice_dir": "~/.cache/echobean/models/sensevoice-small",
+  "model_size_mb": 228.4,
+  "downloading": false,
+  "progress_pct": 100.0,
+  "downloaded_bytes": 239494144,
+  "total_bytes": 239494144,
+  "current_file": "",
+  "source_url": "https://...",
+  "error": null,
+  "ffmpeg_ready": true,
+  "runtime_mode": "bundled"
+}
+```
+
+### `POST /api/models/download` (`application/json`, optional body)
+Triggers or awaits local SenseVoiceSmall model download:
+Request:
+```json
+{
+  "force": false,
+  "sync": false
+}
+```
+Response (`200`):
+```json
+{
+  "ok": true,
+  "already_ready": false,
+  "started": true,
+  "status": {
+    "ok": true,
+    "models_dir": "~/.cache/echobean/models",
+    "sensevoice_ready": false,
+    "sensevoice_dir": "~/.cache/echobean/models/sensevoice-small",
+    "model_size_mb": 0.0,
+    "downloading": true,
+    "progress_pct": 12.5,
+    "downloaded_bytes": 29936768,
+    "total_bytes": 239494144,
+    "current_file": "model.int8.onnx",
+    "source_url": "https://...",
+    "error": null,
+    "ffmpeg_ready": true,
+    "runtime_mode": "bundled"
+  }
+}
+```
+
 ---
 
 ## 5. Hardware Device Registry
@@ -98,7 +153,7 @@ Registers or refreshes a hardware capture device:
   "metadata": {}
 }
 ```
-Supported `vendor` values: `esp32` | `plaud` | `omi` | `watch_folder` (optional fields: `firmware_version`, `battery_pct`, `storage_free_mb`, `transport`, `ip_address`, `metadata`).
+Supported `vendor` values: `esp32` | `plaud` | `omi` | `watch_folder` (optional fields: `firmware_version`, `battery_pct`, `storage_free_mb`, `transport`, `ip_address`, `metadata` — e.g. for FoloToy AI Passport: `{"board": "folotoy-ai-passport", "codec": "es8311", "psram_kb": 0}`).
 
 Response (`200`):
 ```json
@@ -232,13 +287,14 @@ Response (`200`):
 ```
 
 ### `WS /ws/ingest/stream` (alias `WS /ws/ingest/esp32`)
-Streaming WebSocket audio ingestion:
+Streaming WebSocket audio ingestion (ideal for 0-PSRAM MCUs such as FoloToy AI Passport streaming small 120ms frames):
 - Auth via header `X-Device-Token` / `X-EchoBean-Token` / `Authorization: Bearer ...` or query `?token=...`.
 - Text control frames:
-  - `{"type": "start", "device_type": "esp32", "device_id": "...", "session_id": "...", "codec": "pcm16", "sample_rate": 16000, "channels": 1, "chunk_sec": 15, "sync": true}`
-  - `{"type": "flush"}` / `{"type": "commit"}`
-  - `{"type": "stop"}`
-- Binary frames: raw audio bytes accumulated up to `chunk_sec` and automatically committed to ASR pipeline.
+  - `{"type": "start", "device_type": "esp32", "device_id": "...", "session_id": "...", "codec": "adpcm", "sample_rate": 16000, "channels": 1, "chunk_sec": 15, "sync": true}` (supported `codec`: `"pcm16"` | `"adpcm"` | `"opus"`, where `"adpcm"` is headerless 4-bit IMA-ADPCM `low_nibble_first`) -> server replies `{"ok": true, "event": "ready", "session_id": "..."}`.
+  - `{"type": "highlight", "note": "passport_up_key"}` -> marks the active streaming buffer `is_highlight=true` with `highlight_note` and replies `{"ok": true, "event": "highlight_recorded", "note": "passport_up_key", "session_id": "..."}`.
+  - `{"type": "flush"}` / `{"type": "commit"}` -> immediately commits current buffer to ASR and replies `{"ok": true, "event": "chunk_committed", "task_id": "...", "seq": 1, "status": "done", "codec": "adpcm", "is_highlight": true, "transcript": "..."}`.
+  - `{"type": "stop"}` -> flushes any buffered audio, responds `chunk_committed` or `{"ok": true, "event": "stopped"}`, and closes the session.
+- Binary frames: small audio frames (`<= 4KB`, e.g., `960B` per 120ms 4:1 IMA-ADPCM frame @ 16kHz mono) accumulated server-side up to `chunk_sec` and automatically committed to the ASR pipeline.
 
 ### `POST /api/ingest/file` (`multipart/form-data`, optional `?sync=1`)
 Full-file hardware sync endpoint with `safe_to_delete` acknowledgement (used by Plaud SDK bridge and portable recorders):

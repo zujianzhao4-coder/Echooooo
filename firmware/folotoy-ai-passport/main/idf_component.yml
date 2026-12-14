@@ -1,0 +1,6 @@
+dependencies:
+  idf: ">=5.2"
+  # WebSocket streaming transport to EchoBean WS /ws/ingest/stream
+  espressif/esp_websocket_client: "^1.2.0"
+  # Official ES8311 codec driver (or reuse FoloToy/ai-passport BSP codec handle)
+  espressif/esp_codec_dev: "^1.3.0"

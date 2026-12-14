@@ -31,9 +31,14 @@ data/
 *.safetensors
 *.mobileprovision
 
-# Embedded / PlatformIO firmware builds & local Wi-Fi/token config
+# Embedded / PlatformIO / ESP-IDF firmware builds & local Wi-Fi/token config
 .pio/
+build/
+managed_components/
 firmware/esp32/include/config.h
+firmware/folotoy-ai-passport/sdkconfig
+firmware/folotoy-ai-passport/sdkconfig.old
+firmware/folotoy-ai-passport/main/config.h
 
 # Closed-source partner SDK binaries & credentials (Plaud, etc.)
 PartnerConfig.xcconfig
@@ -56,9 +61,14 @@ xcuserdata/
 # macOS & built bundles
 .DS_Store
 dist/
+dist/*.dmg
+dist/*.app
+*.dmg
 *.app/
 *.app
 *.ipa
+*.spec
+mac-app/.build-runtime/
 
 # Secrets & local configs
 .env
