@@ -23,7 +23,7 @@ enum MainTab: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .workbench: return "多来源记录与每日复盘"
-        case .hardware: return "ESP32、Plaud、监听文件夹与 Webhook"
+        case .hardware: return "FoloToy、ESP32、Plaud 与监听目录"
         case .knowledge: return "Obsidian、Google Drive 与学习包"
         case .settings: return "识别引擎、总结模型与可选配对"
         }
@@ -51,6 +51,7 @@ final class AppState: ObservableObject {
     @Published var devices: [HardwareDeviceItem] = []
     @Published var devicesOnlineCount: Int = 0
     @Published var watchFolderStatus: WatchFolderStatus?
+    @Published var modelStatus: ModelStatusResponse?
 
     @Published var lastSummarizeInfo: SummarizeResponse?
     @Published var lastExportInfo: NotebookLMExportResponse?
@@ -65,6 +66,9 @@ final class AppState: ObservableObject {
     @Published var isSavingConfig: Bool = false
     @Published var isSubmittingClip: Bool = false
     @Published var isUploadingAudioFile: Bool = false
+    @Published var uploadingFileName: String?
+    @Published var uploadingFileProgressText: String?
+    @Published var isStartingModelDownload: Bool = false
     @Published var isTestingASR: Bool = false
     @Published var isTestingLLM: Bool = false
     @Published var isTestingPlaud: Bool = false
@@ -89,6 +93,7 @@ final class AppState: ObservableObject {
     let audioPlayer: AudioPlayerManager
 
     private var pollingTask: Task<Void, Never>?
+    private var modelPollingTask: Task<Void, Never>?
     private var bannerClearTask: Task<Void, Never>?
     private var hasLoadedInitialConfig = false
 
@@ -147,6 +152,14 @@ final class AppState: ObservableObject {
         return tasks
     }
 
+    var hasActiveProcessingTasks: Bool {
+        let combined = (daily?.tasks ?? []) + tasks
+        return combined.contains { item in
+            let s = item.status.lowercased()
+            return s == "queued" || s == "processing" || s == "pending" || s == "running"
+        }
+    }
+
     func startUp() {
         bonjourMonitor.start()
         Task {
@@ -159,6 +172,8 @@ final class AppState: ObservableObject {
     func shutdown() {
         pollingTask?.cancel()
         pollingTask = nil
+        modelPollingTask?.cancel()
+        modelPollingTask = nil
         audioPlayer.stop()
         bonjourMonitor.stop()
         processManager.stopBackendSyncOnQuit()
@@ -168,9 +183,11 @@ final class AppState: ObservableObject {
         pollingTask?.cancel()
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                let fastMode = self?.hasActiveProcessingTasks ?? false
+                let intervalNs: UInt64 = fastMode ? 2_500_000_000 : 3_000_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
                 guard let self, !Task.isCancelled else { break }
-                if self.livePollingEnabled {
+                if (self.livePollingEnabled || self.hasActiveProcessingTasks), !self.isLoadingRefresh {
                     await self.refreshAll(loadConfig: !self.hasLoadedInitialConfig)
                 }
             }
@@ -195,6 +212,7 @@ final class AppState: ObservableObject {
             async let gdriveCall = try? apiClient.fetchGDriveStatus(token: localPairingToken)
             async let devicesCall = try? apiClient.fetchDevices(token: localPairingToken)
             async let watchCall = try? apiClient.fetchWatchFolderStatus(token: localPairingToken)
+            async let modelCall = try? apiClient.fetchModelStatus(token: localPairingToken)
 
             let (tRes, dRes) = try await (tasksCall, dailyCall)
             tasks = tRes.tasks
@@ -208,6 +226,12 @@ final class AppState: ObservableObject {
             }
             if let wfRes = await watchCall {
                 watchFolderStatus = wfRes
+            }
+            if let mStatus = await modelCall {
+                modelStatus = mStatus
+                if mStatus.downloading && modelPollingTask == nil {
+                    startModelDownloadPolling()
+                }
             }
 
             if loadConfig || !hasLoadedInitialConfig {
@@ -223,6 +247,85 @@ final class AppState: ObservableObject {
             // Keep existing process state if starting; only mark stopped when external vanished
             if case .runningExternal = processManager.runState {
                 processManager.runState = .stopped
+            }
+        }
+    }
+
+    // MARK: - Stage 12 First-Run Model Auto-Init
+
+    func startSenseVoiceModelDownload(force: Bool = false) async {
+        guard !isStartingModelDownload else { return }
+        isStartingModelDownload = true
+        defer { isStartingModelDownload = false }
+
+        do {
+            let res = try await apiClient.startModelDownload(force: force, token: localPairingToken)
+            if let status = res.status {
+                modelStatus = status
+            } else if let fetched = try? await apiClient.fetchModelStatus(token: localPairingToken) {
+                modelStatus = fetched
+            }
+
+            if modelStatus?.sensevoiceReady == true {
+                showBanner("本地免费语音模型已准备就绪", isError: false)
+                await refreshAll()
+                return
+            }
+
+            if !res.ok && !res.error.isEmpty {
+                let clean = ErrorMessageCleaner.clean(res.error) ?? "模型下载启动失败，请稍后重试"
+                showBanner(clean, isError: true)
+                return
+            }
+
+            showBanner("正在下载并初始化本地免费语音模型...", isError: false)
+            startModelDownloadPolling()
+        } catch {
+            let clean = ErrorMessageCleaner.clean(error.localizedDescription) ?? error.localizedDescription
+            showBanner("启动模型下载失败：\(clean)", isError: true)
+        }
+    }
+
+    func startModelDownloadPolling() {
+        modelPollingTask?.cancel()
+        modelPollingTask = Task { [weak self] in
+            var idleChecks = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                guard let self, !Task.isCancelled else { break }
+                do {
+                    let status = try await self.apiClient.fetchModelStatus(token: self.localPairingToken)
+                    self.modelStatus = status
+
+                    if status.sensevoiceReady {
+                        self.modelPollingTask = nil
+                        self.showBanner("本地免费语音模型已下载并初始化完成", isError: false)
+                        await self.refreshAll()
+                        break
+                    }
+
+                    let errText = status.error.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !status.downloading {
+                        if !errText.isEmpty {
+                            self.modelPollingTask = nil
+                            self.showBanner(ErrorMessageCleaner.clean(errText) ?? errText, isError: true)
+                            break
+                        }
+                        idleChecks += 1
+                        if idleChecks >= 3 {
+                            self.modelPollingTask = nil
+                            break
+                        }
+                    } else {
+                        idleChecks = 0
+                    }
+                } catch {
+                    idleChecks += 1
+                    if idleChecks >= 5 {
+                        self.modelPollingTask = nil
+                        break
+                    }
+                }
             }
         }
     }
@@ -251,6 +354,9 @@ final class AppState: ObservableObject {
                 }
                 showBanner("已加入整理队列（\(extracted.platform)）", isError: false)
                 await refreshAll()
+                if hasActiveProcessingTasks {
+                    startPollingLoop()
+                }
                 return true
             } else {
                 showBanner("收藏未能提交，请稍后重试", isError: true)
@@ -297,6 +403,9 @@ final class AppState: ObservableObject {
             if let idx = tasks.firstIndex(where: { $0.id == segmentId }) {
                 tasks[idx] = updated
             }
+            if let dailyIdx = daily?.tasks.firstIndex(where: { $0.id == segmentId }) {
+                daily?.tasks[dailyIdx] = updated
+            }
             let statusLower = updated.status.lowercased()
             if statusLower == "error" || statusLower == "failed" {
                 let errDetail = updated.cleanedError ?? "请检查链接或网络后重试"
@@ -321,6 +430,7 @@ final class AppState: ObservableObject {
             audioPlayer.invalidateCache(for: segmentId)
             try await apiClient.deleteSegment(segmentId: segmentId, token: localPairingToken)
             tasks.removeAll { $0.id == segmentId }
+            daily?.tasks.removeAll { $0.id == segmentId }
             if selectedTaskId == segmentId {
                 selectedTaskId = nil
             }
@@ -648,6 +758,9 @@ final class AppState: ObservableObject {
                 showBanner("扫描未能完成，请检查目录权限", isError: true)
             }
             await refreshAll()
+            if hasActiveProcessingTasks {
+                startPollingLoop()
+            }
         } catch {
             showBanner("立即扫描失败：\(error.localizedDescription)", isError: true)
         }
@@ -711,14 +824,26 @@ final class AppState: ObservableObject {
         }
 
         isUploadingAudioFile = true
-        defer { isUploadingAudioFile = false }
+        defer {
+            isUploadingAudioFile = false
+            uploadingFileName = nil
+            uploadingFileProgressText = nil
+        }
 
         var importedCount = 0
         var duplicateCount = 0
         var lastError: String?
         var lastTaskId: String?
 
-        for fileURL in validURLs {
+        for (index, fileURL) in validURLs.enumerated() {
+            let filename = fileURL.lastPathComponent.isEmpty ? "音频文件" : fileURL.lastPathComponent
+            uploadingFileName = filename
+            if validURLs.count > 1 {
+                uploadingFileProgressText = "正在上传并转写 \(filename)（\(index + 1)/\(validURLs.count)）..."
+            } else {
+                uploadingFileProgressText = "正在上传并转写 \(filename)..."
+            }
+
             do {
                 let res = try await apiClient.ingestAudioFile(
                     fileURL: fileURL,
@@ -737,7 +862,7 @@ final class AppState: ObservableObject {
                         }
                     }
                 } else {
-                    lastError = res.error ?? "后端未接受音频文件"
+                    lastError = ErrorMessageCleaner.clean(res.error) ?? "后端暂未接收该音频文件"
                 }
             } catch {
                 lastError = error.localizedDescription
@@ -758,6 +883,9 @@ final class AppState: ObservableObject {
         }
 
         await refreshAll()
+        if hasActiveProcessingTasks {
+            startPollingLoop()
+        }
     }
 
     func addSyncDirViaPanel() async {

@@ -6,6 +6,7 @@ struct HardwareEcosystemView: View {
 
     @State private var showPlaudConfig = false
     @State private var showWebhookExample = false
+    @State private var showFoloToyGuideSheet = false
     @State private var plaudClientId = ""
     @State private var plaudApiKey = ""
     @State private var plaudApiBase = ""
@@ -74,6 +75,9 @@ struct HardwareEcosystemView: View {
                 syncPlaudDraftFromConfig()
             }
         }
+        .sheet(isPresented: $showFoloToyGuideSheet) {
+            foloToyGuideSheet
+        }
     }
 
     // MARK: - Top Live Header Bar
@@ -99,11 +103,11 @@ struct HardwareEcosystemView: View {
                     .clipShape(Capsule(style: .continuous))
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder((appState.devicesOnlineCount > 0 ? Color.green : Color.secondary).opacity(0.22), lineWidth: 0.75)
+                            .strokeBorder((appState.devicesOnlineCount > 0 ? Color.green : Color.secondary).opacity(0.22), lineWidth: 1)
                     )
                 }
 
-                Text("连接 ESP32 / Omi 随身硬件、Plaud 录音卡、本地自动监听文件夹与自动化 Webhook")
+                Text("连接 FoloToy AI Passport / ESP32 / Omi 随身硬件、Plaud 录音卡、本地自动监听文件夹与自动化 Webhook")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -167,7 +171,8 @@ struct HardwareEcosystemView: View {
                                 .foregroundStyle(.secondary)
 
                             FlowLayout(spacing: 8) {
-                                sourceQuickChip(icon: "cpu.fill", title: "ESP32-S3 随身麦", tint: EchoTheme.indigoAccent)
+                                sourceQuickChip(icon: "waveform.and.mic", title: "FoloToy AI Passport (ESP32-C3)", tint: EchoTheme.indigoAccent)
+                                sourceQuickChip(icon: "cpu.fill", title: "ESP32-S3 随身麦", tint: EchoTheme.tealAccent)
                                 sourceQuickChip(icon: "creditcard.fill", title: "Plaud 录音卡", tint: .blue)
                                 sourceQuickChip(icon: "folder.badge.gearshape", title: "任意录音笔文件夹", tint: .orange)
                             }
@@ -206,7 +211,7 @@ struct HardwareEcosystemView: View {
         .clipShape(Capsule(style: .continuous))
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(tint.opacity(0.20), lineWidth: 0.75)
+                .strokeBorder(tint.opacity(0.20), lineWidth: 1)
         )
     }
 
@@ -299,12 +304,14 @@ struct HardwareEcosystemView: View {
         }
     }
 
-    // MARK: - Section 2: 2-Column Plugin Gallery
+    // MARK: - Section 2: Featured FoloToy Card + 2-Column Plugin Gallery
 
     private var pluginGallerySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("接入通道与插件矩阵")
                 .font(.headline)
+
+            foloToyPassportCard
 
             LazyVGrid(
                 columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)],
@@ -317,6 +324,127 @@ struct HardwareEcosystemView: View {
                 webhookPluginCard
             }
         }
+    }
+
+    // MARK: - Featured Card: FoloToy AI Passport (ESP32-C3)
+
+    private var foloToyPassportCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(EchoTheme.indigoAccent.opacity(0.14))
+                        .frame(width: 38, height: 38)
+                    Image(systemName: "waveform.and.mic")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(EchoTheme.indigoAccent)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("FoloToy AI Passport (ESP32-C3)")
+                            .font(.headline)
+                            .lineLimit(1)
+                        StatusPill(text: "首推开源随身硬件", color: EchoTheme.indigoAccent, icon: "sparkles")
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    Text("无 PSRAM · ES8311 · 4:1 ADPCM 小帧实时推流（WS /ws/ingest/stream）· CW2017 电量遥测")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineSpacing(2)
+                }
+
+                Spacer(minLength: 8)
+
+                StatusPill(
+                    text: appState.health != nil ? "WS 实时流就绪" : "等待服务",
+                    color: appState.health != nil ? .green : .orange
+                )
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            FlowLayout(spacing: 7) {
+                foloToySpecPill(icon: "memorychip", text: "无 PSRAM · ESP32-C3", tint: EchoTheme.indigoAccent)
+                foloToySpecPill(icon: "waveform", text: "ES8311 · 4:1 ADPCM 小帧实时推流", tint: EchoTheme.tealAccent)
+                foloToySpecPill(icon: "battery.100", text: "CW2017 电量遥测", tint: .green)
+                foloToySpecPill(icon: "hand.tap.fill", text: "OK 录/停 · UP 标重点 · DOWN 立即转这段", tint: EchoTheme.amberHighlight)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .bottom, spacing: 12) {
+                    endpointCopyBox(title: "FoloToy WebSocket 推流地址", value: wsStreamURL, copyLabel: "FoloToy WS 流地址")
+                        .frame(minWidth: 320, maxWidth: .infinity)
+                    foloToyActionButtons
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    endpointCopyBox(title: "FoloToy WebSocket 推流地址", value: wsStreamURL, copyLabel: "FoloToy WS 流地址")
+                    foloToyActionButtons
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(EchoTheme.indigoAccent.opacity(0.035))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(EchoTheme.indigoAccent.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private var foloToyActionButtons: some View {
+        HStack(spacing: 8) {
+            Button {
+                appState.copyToClipboard(wsStreamURL, label: "FoloToy WS 流地址")
+            } label: {
+                Label("复制 WS 流地址", systemImage: "doc.on.doc")
+                    .lineLimit(1)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .frame(minHeight: 32)
+            .fixedSize(horizontal: true, vertical: false)
+
+            Button {
+                openFoloToyGuide()
+            } label: {
+                Label("查看 FoloToy 接入指南", systemImage: "doc.text")
+                    .lineLimit(1)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(EchoTheme.indigoAccent)
+            .controlSize(.regular)
+            .frame(minHeight: 32)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func foloToySpecPill(icon: String, text: String, tint: Color) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.caption2.weight(.semibold))
+            Text(text)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .foregroundStyle(tint)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(tint.opacity(0.09))
+        .clipShape(Capsule(style: .continuous))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(tint.opacity(0.22), lineWidth: 1)
+        )
     }
 
     // MARK: - Plugin Card 1: ESP32 / Omi
@@ -851,22 +979,115 @@ struct HardwareEcosystemView: View {
         }
     }
 
-    private func openESP32FirmwareGuide() {
-        guard let repoRoot = appState.processManager.resolvedRepoPath else {
-            appState.showBanner("未定位到仓库目录，请在「设置」中选择后端目录后查看 docs/", isError: true)
-            return
-        }
+    private func resolveDocURL(relativePaths: [String]) -> URL? {
         let fm = FileManager.default
-        let candidates = [
-            (repoRoot as NSString).appendingPathComponent("docs/ESP32_HARDWARE.md"),
-            (repoRoot as NSString).appendingPathComponent("docs/ESP32_PROTOCOL.md"),
-            (repoRoot as NSString).appendingPathComponent("docs")
-        ]
-        for path in candidates where fm.fileExists(atPath: path) {
-            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        var roots: [String] = []
+        if let repoRoot = appState.processManager.resolvedRepoPath {
+            roots.append(repoRoot)
+        }
+        if let resourcePath = Bundle.main.resourceURL?.path {
+            roots.append(resourcePath)
+        }
+        for root in roots {
+            for rel in relativePaths {
+                let candidate = (root as NSString).appendingPathComponent(rel)
+                if fm.fileExists(atPath: candidate) {
+                    return URL(fileURLWithPath: candidate)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func openFoloToyGuide() {
+        if let docURL = resolveDocURL(relativePaths: ["docs/FOLOTOY_AI_PASSPORT.md"]) {
+            NSWorkspace.shared.open(docURL)
             return
         }
-        NSWorkspace.shared.open(URL(fileURLWithPath: repoRoot))
+        showFoloToyGuideSheet = true
+    }
+
+    private func openESP32FirmwareGuide() {
+        if let docURL = resolveDocURL(relativePaths: [
+            "docs/ESP32_HARDWARE.md",
+            "docs/ESP32_PROTOCOL.md",
+            "docs"
+        ]) {
+            NSWorkspace.shared.open(docURL)
+            return
+        }
+        appState.showBanner("未定位到固件文档目录，可在仓库 docs/ESP32_HARDWARE.md 查看说明", isError: false)
+    }
+
+    private var foloToyGuideSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "waveform.and.mic")
+                    .font(.title2)
+                    .foregroundStyle(EchoTheme.indigoAccent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("FoloToy AI Passport (ESP32-C3) 接入指南")
+                        .font(.headline)
+                    Text("文档位置：docs/FOLOTOY_AI_PASSPORT.md")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("关闭") {
+                    showFoloToyGuideSheet = false
+                }
+                .buttonStyle(.bordered)
+                .frame(minHeight: 32)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                guideBlock(
+                    title: "1. 硬件架构特性",
+                    body: "专为无 PSRAM 的 ESP32-C3 随身硬件优化，通过 ES8311 采集 16kHz 音频并编码为 4:1 IMA-ADPCM 小帧，通过 WebSocket 实时推流至电脑端，内存占用极低。"
+                )
+                guideBlock(
+                    title: "2. 物理三键交互",
+                    body: "• OK 键：开始 / 停止录音推流\n• UP 键：即时打上「高光重点」标记\n• DOWN 键：立即提交并转写当前这一段"
+                )
+                guideBlock(
+                    title: "3. 电量遥测与接入地址",
+                    body: "支持 CW2017 电量计实时上报百分比；在固件配置中填入下方局域网 WebSocket 地址即可："
+                )
+                endpointCopyBox(title: "WebSocket 推流地址", value: wsStreamURL, copyLabel: "FoloToy WS 流地址")
+            }
+
+            HStack {
+                Spacer()
+                Button {
+                    appState.copyToClipboard(wsStreamURL, label: "FoloToy WS 流地址")
+                } label: {
+                    Label("复制 WS 流地址", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(EchoTheme.indigoAccent)
+                .frame(minHeight: 32)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+    }
+
+    private func guideBlock(title: String, body: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+            Text(body)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineSpacing(3)
+                .textSelection(.enabled)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func syncPlaudDraftFromConfig() {
