@@ -1,9 +1,10 @@
-"""Persistent configuration and cloud storage detection for EchoBean."""
+"""Persistent configuration, legacy migration, and cloud storage detection for Echooooo."""
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -13,13 +14,25 @@ _CONFIG_LOCK = threading.RLock()
 SECRET_MASK = "***"
 
 
+def _is_isolated_config_env() -> bool:
+    return bool(
+        os.environ.get("ECHOBEAN_CONFIG", "").strip()
+        or os.environ.get("ECHOBEAN_DATA_DIR", "").strip()
+    )
+
+
 def get_data_dir() -> Path:
     """Return the runtime data directory (SQLite DB, audio chunks)."""
     env_dir = os.environ.get("ECHOBEAN_DATA_DIR", "").strip()
     if env_dir:
         path = Path(env_dir).expanduser()
     else:
-        path = Path.home() / ".local" / "share" / "echobean"
+        echooooo_dir = Path.home() / ".local" / "share" / "echooooo"
+        legacy_dir = Path.home() / ".local" / "share" / "echobean"
+        if legacy_dir.is_dir() and not echooooo_dir.exists():
+            path = legacy_dir
+        else:
+            path = echooooo_dir
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -32,7 +45,7 @@ def get_config_path() -> Path:
     env_dir = os.environ.get("ECHOBEAN_DATA_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser() / "config.json"
-    return Path.home() / ".config" / "echobean" / "config.json"
+    return Path.home() / ".config" / "echooooo" / "config.json"
 
 
 def resolve_path(raw: str | Path) -> Path:
@@ -89,21 +102,28 @@ def detect_cloud_dirs() -> list[str]:
     return [str(p) for p in found]
 
 
+def _default_obsidian_vault_dir() -> str:
+    obsidian_root = Path.home() / "Documents" / "Obsidian Vault"
+    if obsidian_root.is_dir():
+        return str(obsidian_root / "Echooooo")
+    return str(Path.home() / "Documents" / "Echooooo")
+
+
+def _default_notebooklm_dir() -> str:
+    return str(Path.home() / "Documents" / "Echooooo" / "NotebookLM")
+
+
 @dataclass
 class EchoBeanConfig:
     obsidian_enabled: bool = True
-    obsidian_vault_dir: str = field(
-        default_factory=lambda: str(Path.home() / "Documents" / "Obsidian Vault" / "EchoBean")
-    )
-    notebooklm_dir: str = field(
-        default_factory=lambda: str(Path.home() / "Documents" / "EchoBean" / "NotebookLM_Sources")
-    )
+    obsidian_vault_dir: str = field(default_factory=_default_obsidian_vault_dir)
+    notebooklm_dir: str = field(default_factory=_default_notebooklm_dir)
     sync_dirs: list[str] = field(default_factory=list)
     gdrive_enabled: bool = True
     gdrive_mode: str = "auto"
     gdrive_desktop_dir: str = ""
     gdrive_rclone_remote: str = ""
-    gdrive_remote_folder: str = "EchoBean"
+    gdrive_remote_folder: str = "Echooooo"
     asr_engine: str = "auto"
     asr_model: str = ""
     asr_language: str = "zh-en"
@@ -228,21 +248,204 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
     )
 
 
+def _load_raw_config_dict(cfg_path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _copy_file_atomic_if_missing(src: Path, dest: Path) -> bool:
+    """Copy src to dest safely via temp file without overwriting any existing target."""
+    if dest.exists() or dest.is_symlink():
+        return False
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_symlink():
+            os.symlink(os.readlink(src), dest)
+            return True
+        tmp_path = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        try:
+            shutil.copy2(src, tmp_path)
+            if dest.exists() or dest.is_symlink():
+                return False
+            tmp_path.replace(dest)
+            return True
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    except OSError:
+        return False
+
+
+def _is_legacy_obsidian_vault_path(path: Path) -> bool:
+    parts = path.parts
+    if len(parts) < 2:
+        return False
+    return parts[-2:] == ("Obsidian Vault", "EchoBean") or parts[-2:] == ("Documents", "EchoBean")
+
+
+def _is_legacy_notebooklm_path(path: Path) -> bool:
+    parts = path.parts
+    return len(parts) >= 3 and parts[-3:] == ("Documents", "EchoBean", "NotebookLM_Sources")
+
+
+def _migrate_directory_no_overwrite(old_dir: Path, new_dir: Path) -> bool:
+    """Safely migrate old_dir into new_dir without overwriting any conflicting files."""
+    if new_dir.exists() and not new_dir.is_dir():
+        return False
+
+    src_dirs: list[Path] = []
+    src_files: list[Path] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(old_dir):
+            cur = Path(dirpath)
+            for dname in dirnames:
+                src_dirs.append((cur / dname).relative_to(old_dir))
+            for fname in filenames:
+                src_files.append((cur / fname).relative_to(old_dir))
+    except OSError:
+        return False
+
+    if not new_dir.exists():
+        try:
+            new_dir.parent.mkdir(parents=True, exist_ok=True)
+            old_dir.rename(new_dir)
+            if new_dir.is_dir() and all(
+                (new_dir / rel).exists() or (new_dir / rel).is_symlink() for rel in src_files
+            ):
+                return True
+        except OSError:
+            pass
+
+    if new_dir.exists() and not new_dir.is_dir():
+        return False
+
+    try:
+        new_dir.mkdir(parents=True, exist_ok=True)
+        for rel_d in src_dirs:
+            target_d = new_dir / rel_d
+            if not target_d.exists() and not target_d.is_symlink():
+                target_d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+
+    for rel_f in src_files:
+        src_f = old_dir / rel_f
+        dest_f = new_dir / rel_f
+        if dest_f.exists() or dest_f.is_symlink():
+            continue
+        _copy_file_atomic_if_missing(src_f, dest_f)
+
+    return all((new_dir / rel).exists() or (new_dir / rel).is_symlink() for rel in src_files)
+
+
+def _copy_markdown_files_no_overwrite(old_dir: Path, new_dir: Path) -> bool:
+    """Safely copy .md files from old_dir into new_dir without overwriting conflicts."""
+    if new_dir.exists() and not new_dir.is_dir():
+        return False
+    try:
+        md_files = [
+            p
+            for p in sorted(old_dir.rglob("*"))
+            if (p.is_file() or p.is_symlink()) and p.suffix.lower() == ".md"
+        ]
+    except OSError:
+        return False
+
+    if not md_files:
+        return True
+
+    try:
+        new_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+
+    for src_f in md_files:
+        rel_f = src_f.relative_to(old_dir)
+        dest_f = new_dir / rel_f
+        if dest_f.exists() or dest_f.is_symlink():
+            continue
+        _copy_file_atomic_if_missing(src_f, dest_f)
+
+    return all(
+        (new_dir / src_f.relative_to(old_dir)).exists()
+        or (new_dir / src_f.relative_to(old_dir)).is_symlink()
+        for src_f in md_files
+    )
+
+
+def migrate_legacy_defaults_if_needed(
+    cfg: EchoBeanConfig | None = None,
+    *,
+    persist: bool = True,
+) -> EchoBeanConfig:
+    """Upgrade legacy EchoBean default paths/settings cleanly to Echooooo without data loss."""
+    with _CONFIG_LOCK:
+        if cfg is None:
+            cfg_path = get_config_path()
+            if not cfg_path.exists():
+                cfg = EchoBeanConfig()
+            else:
+                cfg = _coerce_config(_load_raw_config_dict(cfg_path))
+
+        changed = False
+
+        # Migrate NotebookLM before Obsidian in case Obsidian was ~/Documents/EchoBean
+        raw_nlm = (cfg.notebooklm_dir or "").strip()
+        if raw_nlm:
+            old_nlm = resolve_path(raw_nlm)
+            if _is_legacy_notebooklm_path(old_nlm):
+                new_nlm = old_nlm.parent.parent / "Echooooo" / "NotebookLM"
+                if old_nlm.is_dir():
+                    if _copy_markdown_files_no_overwrite(old_nlm, new_nlm):
+                        cfg.notebooklm_dir = str(new_nlm)
+                        changed = True
+                elif not (new_nlm.exists() and not new_nlm.is_dir()):
+                    cfg.notebooklm_dir = str(new_nlm)
+                    changed = True
+
+        raw_obs = (cfg.obsidian_vault_dir or "").strip()
+        if raw_obs:
+            old_obs = resolve_path(raw_obs)
+            if _is_legacy_obsidian_vault_path(old_obs):
+                new_obs = old_obs.parent / "Echooooo"
+                if old_obs.is_dir():
+                    if _migrate_directory_no_overwrite(old_obs, new_obs):
+                        cfg.obsidian_vault_dir = str(new_obs)
+                        changed = True
+                elif not (new_obs.exists() and not new_obs.is_dir()):
+                    cfg.obsidian_vault_dir = str(new_obs)
+                    changed = True
+
+        if (cfg.gdrive_remote_folder or "").strip() == "EchoBean":
+            cfg.gdrive_remote_folder = "Echooooo"
+            changed = True
+
+        if changed and persist:
+            save_config(cfg)
+        return cfg
+
+
 def load_config() -> EchoBeanConfig:
-    """Load config from disk, creating defaults if not yet persisted."""
+    """Load config from disk, migrating legacy EchoBean config/defaults smoothly on first load."""
     with _CONFIG_LOCK:
         cfg_path = get_config_path()
+        isolated = _is_isolated_config_env()
+        if not isolated and not cfg_path.exists():
+            legacy_cfg_path = Path.home() / ".config" / "echobean" / "config.json"
+            if legacy_cfg_path.is_file():
+                _copy_file_atomic_if_missing(legacy_cfg_path, cfg_path)
+
         if not cfg_path.exists():
             cfg = EchoBeanConfig()
             save_config(cfg)
             return cfg
-        try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raw = {}
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-        return _coerce_config(raw)
+        raw = _load_raw_config_dict(cfg_path)
+        cfg = _coerce_config(raw)
+        if not isolated:
+            cfg = migrate_legacy_defaults_if_needed(cfg, persist=True)
+        return cfg
 
 
 def save_config(cfg: EchoBeanConfig) -> None:
