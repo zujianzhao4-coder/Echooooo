@@ -120,13 +120,13 @@ struct HardwareEcosystemView: View {
                 }
 
                 VStack(spacing: 6) {
-                    Text("已连接的设备")
+                    Text("录音设备")
                         .font(.title3.bold())
                     Text("还没有连接任何录音设备。支持随身录音器、Plaud 录音卡或本地录音文件夹自动同步。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 380)
+                        .frame(maxWidth: 400)
                 }
 
                 Button {
@@ -138,13 +138,13 @@ struct HardwareEcosystemView: View {
                         .padding(.horizontal, 6)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(EchoTheme.indigoAccent)
+                .tint(DesignTokens.Colors.accent)
                 .controlSize(.large)
                 .frame(minHeight: 36)
             }
             .padding(.vertical, 28)
             .padding(.horizontal, 20)
-            .frame(maxWidth: 520)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
         .frame(maxWidth: .infinity, alignment: .center)
     }
@@ -154,7 +154,7 @@ struct HardwareEcosystemView: View {
     private var connectedHeaderBar: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("已连接的设备")
+                Text("录音设备")
                     .font(.title2.bold())
                 Text("设备连接后录制的音频会自动同步到「记录」并转为文字")
                     .font(.subheadline)
@@ -539,147 +539,139 @@ struct HardwareEcosystemView: View {
     // MARK: - Bottom Collapsed Developer & Open-Source Hardware Disclosure
 
     private var developerAccessDisclosure: some View {
-        EchoCard {
-            DisclosureGroup("开发者与开源硬件接入", isExpanded: $showDeveloperAccess) {
-                VStack(alignment: .leading, spacing: 16) {
-                    Divider()
-                        .padding(.top, 6)
+        ExpandableSectionCard("开发者与开源硬件接入", icon: "wrench.and.screwdriver", isExpanded: $showDeveloperAccess) {
+            VStack(alignment: .leading, spacing: 16) {
+                // FoloToy / ESP32 / Omi Endpoints
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("开源硬件与穿戴设备接入（FoloToy / ESP32 / Omi）")
+                        .font(.subheadline.weight(.semibold))
 
-                    // FoloToy / ESP32 / Omi Endpoints
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("开源硬件与穿戴设备接入（FoloToy / ESP32 / Omi）")
-                            .font(.subheadline.weight(.semibold))
+                    endpointCopyRow(title: "WebSocket 实时流地址", value: wsStreamURL, copyLabel: "WebSocket 流地址")
+                    endpointCopyRow(title: "音频上传接口地址", value: httpIngestURL, copyLabel: "音频上传地址")
 
-                        endpointCopyRow(title: "WebSocket 实时流地址", value: wsStreamURL, copyLabel: "WebSocket 流地址")
-                        endpointCopyRow(title: "音频上传接口地址", value: httpIngestURL, copyLabel: "音频上传地址")
-
-                        let hasToken = !appState.localPairingToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        HStack(spacing: 8) {
-                            Text(hasToken ? "设备校验口令：已设置" : "设备校验口令：未设置（同局域网免密）")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if hasToken {
-                                Button("复制口令") {
-                                    appState.copyToClipboard(appState.localPairingToken, label: "设备口令")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-
-                        HStack(spacing: 8) {
-                            Button("查看 FoloToy 接入文档") {
-                                openFoloToyGuide()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-
-                            Button("查看硬件固件文档") {
-                                openESP32FirmwareGuide()
+                    let hasToken = !appState.localPairingToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    HStack(spacing: 8) {
+                        Text(hasToken ? "设备校验口令：已设置" : "设备校验口令：未设置（同局域网免密）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if hasToken {
+                            Button("复制口令") {
+                                appState.copyToClipboard(appState.localPairingToken, label: "设备口令")
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
                     }
 
-                    Divider()
-
-                    // Webhook
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("自动化推送接口（Webhook）")
-                            .font(.subheadline.weight(.semibold))
-
-                        endpointCopyRow(title: "推送接收地址", value: webhookURL, copyLabel: "Webhook 地址")
-
-                        DisclosureGroup("测试命令示例", isExpanded: $showWebhookExample) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(buildWebhookTestCurl())
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .padding(8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color.primary.opacity(0.04))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                                Button("复制测试命令") {
-                                    appState.copyToClipboard(buildWebhookTestCurl(), label: "测试命令")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            .padding(.top, 6)
+                    HStack(spacing: 8) {
+                        Button("查看 FoloToy 接入文档") {
+                            openFoloToyGuide()
                         }
-                        .font(.caption.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("查看硬件固件文档") {
+                            openESP32FirmwareGuide()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
+                }
 
-                    Divider()
+                Divider()
 
-                    // Plaud Developer Credentials
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Plaud 开发者凭据（可选）")
-                            .font(.subheadline.weight(.semibold))
+                // Webhook
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("自动化推送接口（Webhook）")
+                        .font(.subheadline.weight(.semibold))
 
-                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                            GridRow {
-                                Text("Client ID").font(.caption).foregroundStyle(.secondary)
-                                TextField("输入 Client ID", text: $plaudClientId)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                            GridRow {
-                                Text("API Key").font(.caption).foregroundStyle(.secondary)
-                                SecureField(
-                                    appState.config.plaudApiKey == "***" ? "已保存密钥（留空保持不变）" : "输入 API Key",
-                                    text: $plaudApiKey
-                                )
-                                .textFieldStyle(.roundedBorder)
-                            }
-                            GridRow {
-                                Text("API Base").font(.caption).foregroundStyle(.secondary)
-                                TextField("留空使用默认官方地址", text: $plaudApiBase)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                        }
+                    endpointCopyRow(title: "推送接收地址", value: webhookURL, copyLabel: "Webhook 地址")
 
-                        HStack(spacing: 8) {
-                            Button("保存凭据") {
-                                Task {
-                                    await appState.savePlaudConfig(
-                                        clientId: plaudClientId,
-                                        apiKey: plaudApiKey,
-                                        apiBase: plaudApiBase
-                                    )
-                                    plaudApiKey = ""
-                                }
+                    ExpandableSectionCard("测试命令示例", icon: "terminal", isExpanded: $showWebhookExample, isNested: true) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(buildWebhookTestCurl())
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.primary.opacity(0.04))
+                                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.control))
+
+                            Button("复制测试命令") {
+                                appState.copyToClipboard(buildWebhookTestCurl(), label: "测试命令")
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(appState.isSavingConfig)
-
-                            Button("测试连接") {
-                                Task {
-                                    await appState.testPlaudConnection(
-                                        clientId: plaudClientId,
-                                        apiKey: plaudApiKey
-                                    )
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(appState.isTestingPlaud)
-                        }
-
-                        if let testRes = appState.lastPlaudTestResult {
-                            Text(testRes.ok ? "Plaud 接口校验通过" : (testRes.error ?? testRes.hint ?? "校验未通过"))
-                                .font(.caption)
-                                .foregroundStyle(testRes.ok ? .green : .orange)
                         }
                     }
                 }
+
+                Divider()
+
+                // Plaud Developer Credentials
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Plaud 开发者凭据（可选）")
+                        .font(.subheadline.weight(.semibold))
+
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                        GridRow {
+                            Text("Client ID").font(.caption).foregroundStyle(.secondary)
+                            TextField("输入 Client ID", text: $plaudClientId)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        GridRow {
+                            Text("API Key").font(.caption).foregroundStyle(.secondary)
+                            SecureField(
+                                appState.config.plaudApiKey == "***" ? "已保存密钥（留空保持不变）" : "输入 API Key",
+                                text: $plaudApiKey
+                            )
+                            .textFieldStyle(.roundedBorder)
+                        }
+                        GridRow {
+                            Text("API Base").font(.caption).foregroundStyle(.secondary)
+                            TextField("留空使用默认官方地址", text: $plaudApiBase)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("保存凭据") {
+                            Task {
+                                await appState.savePlaudConfig(
+                                    clientId: plaudClientId,
+                                    apiKey: plaudApiKey,
+                                    apiBase: plaudApiBase
+                                )
+                                plaudApiKey = ""
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(appState.isSavingConfig)
+
+                        Button("测试连接") {
+                            Task {
+                                await appState.testPlaudConnection(
+                                    clientId: plaudClientId,
+                                    apiKey: plaudApiKey
+                                )
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(appState.isTestingPlaud)
+                    }
+
+                    if let testRes = appState.lastPlaudTestResult {
+                        Text(testRes.ok ? "Plaud 接口校验通过" : (testRes.error ?? testRes.hint ?? "校验未通过"))
+                            .font(.caption)
+                            .foregroundStyle(testRes.ok ? .green : .orange)
+                    }
+                }
             }
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity)
     }
 
     private func endpointCopyRow(title: String, value: String, copyLabel: String) -> some View {

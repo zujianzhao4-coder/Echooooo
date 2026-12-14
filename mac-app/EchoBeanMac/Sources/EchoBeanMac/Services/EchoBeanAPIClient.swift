@@ -179,6 +179,10 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         try await request(path: "/api/config", method: "POST", token: token, body: config)
     }
 
+    func patchConfig(_ patch: ConfigPatchPayload, token: String = "") async throws -> BackendConfig {
+        try await request(path: "/api/config", method: "POST", token: token, body: patch)
+    }
+
     // MARK: - Stage 11 Hardware Bus, Watch Folder, Plaud & File Ingest
 
     func fetchDevices(token: String = "") async throws -> DevicesListResponse {

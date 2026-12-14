@@ -166,12 +166,12 @@ struct SyncKnowledgeView: View {
                     .padding(16)
             }
             .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .fill(DesignTokens.Colors.cardBackground)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
             )
         }
     }
@@ -192,7 +192,7 @@ struct SyncKnowledgeView: View {
                     Text("Obsidian")
                         .font(.subheadline.weight(.semibold))
                     StatusPill(
-                        text: appState.obsidianEnabled ? "同步中" : "未开启",
+                        text: appState.obsidianEnabled ? "已开启" : "未开启",
                         color: appState.obsidianEnabled ? .green : .secondary
                     )
                     .fixedSize(horizontal: true, vertical: false)
@@ -295,15 +295,18 @@ struct SyncKnowledgeView: View {
         if !gdriveRcloneRemote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "远程云盘目录"
         }
-        return "Google 云端硬盘 / 未绑定本地目录"
+        let folder = gdriveRemoteFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "Google 云端硬盘 / \(folder.isEmpty ? "Echooooo" : folder)"
     }
 
     @ViewBuilder
     private var gdriveStatusPill: some View {
-        if !isGDriveActive {
+        if appState.isSyncingGDrive {
+            StatusPill(text: "同步中...", color: DesignTokens.Colors.accent, isSpinning: true)
+        } else if !isGDriveActive {
             StatusPill(text: "未开启", color: .secondary)
         } else if hasGDriveChannel {
-            StatusPill(text: "同步中", color: .green)
+            StatusPill(text: "已开启", color: .green)
         } else {
             StatusPill(text: "待绑定目录", color: .orange)
         }
@@ -474,93 +477,89 @@ struct SyncKnowledgeView: View {
     // MARK: - Bottom Collapsed Advanced Sync Disclosure
 
     private var advancedSyncDisclosure: some View {
-        EchoCard {
-            DisclosureGroup("高级同步选项", isExpanded: $showAdvancedSync) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Divider()
-                        .padding(.top, 6)
+        ExpandableSectionCard("高级同步选项", icon: "gearshape.2", isExpanded: $showAdvancedSync) {
+            VStack(alignment: .leading, spacing: 14) {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                    GridRow {
+                        Text("云盘目标子目录")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("Echooooo", text: $gdriveRemoteFolder)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                Task { await saveGDriveConfigAuto() }
+                            }
+                    }
 
-                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
-                        GridRow {
-                            Text("云盘目标子目录")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            TextField("Echooooo", text: $gdriveRemoteFolder)
+                    GridRow {
+                        Text("同步通道偏好")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $gdriveMode) {
+                            ForEach(gdriveModes, id: \.id) { mode in
+                                Text(mode.label).tag(mode.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .onChange(of: gdriveMode) { _, newMode in
+                            gdriveEnabled = (newMode != "disabled")
+                            Task { await saveGDriveConfigAuto() }
+                        }
+                    }
+
+                    GridRow {
+                        Text("rclone 远端名称")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            if !detectedRcloneRemotes.isEmpty {
+                                Picker("", selection: $gdriveRcloneRemote) {
+                                    Text("自动匹配").tag("")
+                                    ForEach(detectedRcloneRemotes, id: \.self) { remote in
+                                        Text(remote).tag(remote)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 140)
+                                .onChange(of: gdriveRcloneRemote) { _, _ in
+                                    Task { await saveGDriveConfigAuto() }
+                                }
+                            }
+                            TextField("例如 gdrive:", text: $gdriveRcloneRemote)
                                 .textFieldStyle(.roundedBorder)
                                 .onSubmit {
                                     Task { await saveGDriveConfigAuto() }
                                 }
                         }
-
-                        GridRow {
-                            Text("同步通道偏好")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Picker("", selection: $gdriveMode) {
-                                ForEach(gdriveModes, id: \.id) { mode in
-                                    Text(mode.label).tag(mode.id)
-                                }
-                            }
-                            .labelsHidden()
-                            .onChange(of: gdriveMode) { _, newMode in
-                                gdriveEnabled = (newMode != "disabled")
-                                Task { await saveGDriveConfigAuto() }
-                            }
-                        }
-
-                        GridRow {
-                            Text("rclone 远端名称")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
-                                if !detectedRcloneRemotes.isEmpty {
-                                    Picker("", selection: $gdriveRcloneRemote) {
-                                        Text("自动匹配").tag("")
-                                        ForEach(detectedRcloneRemotes, id: \.self) { remote in
-                                            Text(remote).tag(remote)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .frame(width: 140)
-                                    .onChange(of: gdriveRcloneRemote) { _, _ in
-                                        Task { await saveGDriveConfigAuto() }
-                                    }
-                                }
-                                TextField("例如 gdrive:", text: $gdriveRcloneRemote)
-                                    .textFieldStyle(.roundedBorder)
-                                    .onSubmit {
-                                        Task { await saveGDriveConfigAuto() }
-                                    }
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            let requestedMode = gdriveMode == "disabled" ? nil : gdriveMode
-                            Task { await appState.syncGDriveNow(mode: requestedMode) }
-                        } label: {
-                            if appState.isSyncingGDrive {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Text("立即同步 Google Drive")
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(appState.isSyncingGDrive || !isGDriveActive)
-
-                        Button("刷新云盘状态") {
-                            Task { await appState.refreshGDriveStatus() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(appState.isRefreshingGDrive)
                     }
                 }
+
+                HStack(spacing: 10) {
+                    Button {
+                        let requestedMode = gdriveMode == "disabled" ? nil : gdriveMode
+                        Task { await appState.syncGDriveNow(mode: requestedMode) }
+                    } label: {
+                        if appState.isSyncingGDrive {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("同步中...")
+                            }
+                        } else {
+                            Text("立即同步 Google Drive")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isSyncingGDrive || !isGDriveActive)
+
+                    Button("刷新云盘状态") {
+                        Task { await appState.refreshGDriveStatus() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isRefreshingGDrive)
+                }
             }
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.secondary)
         }
     }
 
@@ -610,8 +609,8 @@ struct SyncKnowledgeView: View {
         gdriveMode = cfg.gdriveMode ?? "auto"
         gdriveDesktopDir = cfg.gdriveDesktopDir ?? ""
         gdriveRcloneRemote = cfg.gdriveRcloneRemote ?? ""
-        let folder = cfg.gdriveRemoteFolder ?? "EchoBean"
-        gdriveRemoteFolder = folder.isEmpty ? "EchoBean" : folder
+        let rawFolder = (cfg.gdriveRemoteFolder ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        gdriveRemoteFolder = (rawFolder.isEmpty || rawFolder == "EchoBean") ? "Echooooo" : rawFolder
         didSyncGDriveDraft = true
     }
 
@@ -622,7 +621,7 @@ struct SyncKnowledgeView: View {
         updated.gdriveDesktopDir = gdriveDesktopDir.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.gdriveRcloneRemote = gdriveRcloneRemote.trimmingCharacters(in: .whitespacesAndNewlines)
         let folder = gdriveRemoteFolder.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.gdriveRemoteFolder = folder.isEmpty ? "EchoBean" : folder
+        updated.gdriveRemoteFolder = (folder.isEmpty || folder == "EchoBean") ? "Echooooo" : folder
         let ok = await appState.saveConfigReturningSuccess(updated, showToast: false)
         if ok {
             syncGDriveDraftFromConfig()
