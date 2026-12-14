@@ -22,7 +22,7 @@ enum APIError: LocalizedError {
             if let urlErr = err as? URLError {
                 switch urlErr.code {
                 case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost:
-                    return "无法连接本地录音豆服务，请确认后端正在运行"
+                    return "无法连接本地 Echooooo 服务，请确认服务正在运行"
                 case .timedOut:
                     return "请求响应超时，请稍后再试"
                 default:
@@ -248,7 +248,11 @@ final class EchoBeanAPIClient: @unchecked Sendable {
             : (Host.current().localizedName ?? "Mac")
 
         var components = URLComponents(url: baseURL.appendingPathComponent("/api/ingest/file"), resolvingAgainstBaseURL: false)
-        components?.queryItems = [URLQueryItem(name: "sync", value: sync ? "1" : "0")]
+        components?.queryItems = [
+            URLQueryItem(name: "vendor", value: vendor),
+            URLQueryItem(name: "device_id", value: deviceId),
+            URLQueryItem(name: "sync", value: sync ? "1" : "0")
+        ]
         guard let url = components?.url else { throw APIError.invalidURL }
 
         let fields: [(String, String)] = [
@@ -271,7 +275,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
                 mimeType: mimeType,
                 fileData: fileData,
                 token: token,
-                timeout: 120
+                timeout: sync ? 240 : 120
             )
         } catch APIError.httpError(let code, _) where code == 404 {
             // Graceful fallback when connected to an older Stage 10 backend without /api/ingest/file
@@ -294,7 +298,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
                 mimeType: mimeType,
                 fileData: fileData,
                 token: token,
-                timeout: 120
+                timeout: sync ? 240 : 120
             )
         }
     }

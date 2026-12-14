@@ -4,28 +4,19 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum MainTab: String, CaseIterable, Identifiable {
-    case workbench = "工作台"
-    case hardware = "硬件与第三方"
-    case knowledge = "知识沉淀"
+    case records = "记录"
+    case devices = "设备"
+    case sync = "同步"
     case settings = "设置"
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
-        case .workbench: return "rectangle.split.2x1.fill"
-        case .hardware: return "puzzlepiece.extension.fill"
-        case .knowledge: return "books.vertical.fill"
+        case .records: return "mic.fill"
+        case .devices: return "headphones"
+        case .sync: return "arrow.triangle.2.circlepath.icloud"
         case .settings: return "gearshape.fill"
-        }
-    }
-
-    var subtitle: String {
-        switch self {
-        case .workbench: return "多来源记录与每日复盘"
-        case .hardware: return "FoloToy、ESP32、Plaud 与监听目录"
-        case .knowledge: return "Obsidian、Google Drive 与学习包"
-        case .settings: return "识别引擎、总结模型与可选配对"
         }
     }
 }
@@ -37,7 +28,7 @@ struct BannerNotice: Equatable {
 
 @MainActor
 final class AppState: ObservableObject {
-    @Published var selectedTab: MainTab = .workbench
+    @Published var selectedTab: MainTab = .records
     @Published var selectedDate: String = EchoTheme.todayString()
     @Published var selectedTaskId: String?
     @Published var livePollingEnabled: Bool = true
@@ -66,6 +57,7 @@ final class AppState: ObservableObject {
     @Published var isSavingConfig: Bool = false
     @Published var isSubmittingClip: Bool = false
     @Published var isUploadingAudioFile: Bool = false
+    @Published var isUploadingRecording: Bool = false
     @Published var uploadingFileName: String?
     @Published var uploadingFileProgressText: String?
     @Published var isStartingModelDownload: Bool = false
@@ -81,6 +73,35 @@ final class AppState: ObservableObject {
     @Published var deletingIds: Set<String> = []
 
     @Published var banner: BannerNotice?
+    @Published var micAlertMessage: String?
+    @Published var micAlertNeedsSystemSettings: Bool = false
+
+    @Published var selectedMicrophoneId: String {
+        didSet {
+            UserDefaults.standard.set(selectedMicrophoneId, forKey: "echobean.selectedMicrophoneId")
+        }
+    }
+
+    @Published var recognitionLanguage: String {
+        didSet {
+            UserDefaults.standard.set(recognitionLanguage, forKey: "echobean.recognitionLanguage")
+        }
+    }
+
+    @Published var obsidianEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(obsidianEnabled, forKey: "echobean.obsidianEnabled")
+        }
+    }
+
+    @Published var localHighlightOverrides: [String: Bool] {
+        didSet {
+            if let data = try? JSONEncoder().encode(localHighlightOverrides) {
+                UserDefaults.standard.set(data, forKey: "echobean.localHighlightOverrides")
+            }
+        }
+    }
+
     @Published var localPairingToken: String {
         didSet {
             UserDefaults.standard.set(localPairingToken, forKey: "echobean.localPairingToken")
@@ -91,6 +112,7 @@ final class AppState: ObservableObject {
     let bonjourMonitor: BonjourMonitor
     let apiClient: EchoBeanAPIClient
     let audioPlayer: AudioPlayerManager
+    let audioRecorder: MacAudioRecorder
 
     private var pollingTask: Task<Void, Never>?
     private var modelPollingTask: Task<Void, Never>?
@@ -104,7 +126,21 @@ final class AppState: ObservableObject {
         self.bonjourMonitor = BonjourMonitor()
         self.apiClient = client
         self.audioPlayer = AudioPlayerManager()
+        self.audioRecorder = MacAudioRecorder()
         self.localPairingToken = UserDefaults.standard.string(forKey: "echobean.localPairingToken") ?? ""
+        self.selectedMicrophoneId = UserDefaults.standard.string(forKey: "echobean.selectedMicrophoneId") ?? MacAudioRecorder.systemDefaultID
+        self.recognitionLanguage = UserDefaults.standard.string(forKey: "echobean.recognitionLanguage") ?? "zh-en"
+        if UserDefaults.standard.object(forKey: "echobean.obsidianEnabled") == nil {
+            self.obsidianEnabled = true
+        } else {
+            self.obsidianEnabled = UserDefaults.standard.bool(forKey: "echobean.obsidianEnabled")
+        }
+        if let rawHL = UserDefaults.standard.data(forKey: "echobean.localHighlightOverrides"),
+           let decoded = try? JSONDecoder().decode([String: Bool].self, from: rawHL) {
+            self.localHighlightOverrides = decoded
+        } else {
+            self.localHighlightOverrides = [:]
+        }
         pm.onPortChanged = { newPort in
             client.updatePort(newPort)
         }
@@ -136,14 +172,117 @@ final class AppState: ObservableObject {
             return nil
         }
         switch key {
-        case "workbench", "digest": return .workbench
-        case "hardware": return .hardware
-        case "knowledge", "sync": return .knowledge
+        case "records", "workbench", "digest": return .records
+        case "devices", "hardware": return .devices
+        case "sync", "knowledge": return .sync
         case "settings", "setup": return .settings
         default: return nil
         }
     }
     #endif
+
+    var externalDevices: [HardwareDeviceItem] {
+        devices.filter { !$0.isLocalMacVirtualDevice }
+    }
+
+    var isSelectedDateToday: Bool {
+        selectedDate >= EchoTheme.todayString()
+    }
+
+    func previousDay() {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        guard let current = f.date(from: selectedDate),
+              let prev = Calendar.current.date(byAdding: .day, value: -1, to: current) else { return }
+        selectedDate = f.string(from: prev)
+        Task { await refreshAll() }
+    }
+
+    func nextDay() {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        let today = EchoTheme.todayString()
+        guard selectedDate < today,
+              let current = f.date(from: selectedDate),
+              let next = Calendar.current.date(byAdding: .day, value: 1, to: current) else { return }
+        let nextStr = f.string(from: next)
+        selectedDate = nextStr > today ? today : nextStr
+        Task { await refreshAll() }
+    }
+
+    func goToToday() {
+        selectedDate = EchoTheme.todayString()
+        Task { await refreshAll() }
+    }
+
+    func isTaskHighlighted(_ task: TaskItem) -> Bool {
+        if let override = localHighlightOverrides[task.id] {
+            return override
+        }
+        return task.isHighlight || task.kind == "highlight"
+    }
+
+    func toggleHighlight(for task: TaskItem) {
+        let next = !isTaskHighlighted(task)
+        localHighlightOverrides[task.id] = next
+        showBanner(next ? "已标为重点" : "已取消重点标记", isError: false)
+    }
+
+    func toggleRecording() async {
+        if audioRecorder.isRecording {
+            isUploadingRecording = true
+            defer { isUploadingRecording = false }
+            var tempURL: URL?
+            do {
+                let fileURL = try await audioRecorder.stopRecording()
+                tempURL = fileURL
+                let res = try await apiClient.ingestAudioFile(
+                    fileURL: fileURL,
+                    vendor: "mac_mic",
+                    deviceId: "mac-mic",
+                    deviceName: "本机麦克风",
+                    captureMode: "ambient",
+                    sync: true,
+                    token: localPairingToken
+                )
+                try? FileManager.default.removeItem(at: fileURL)
+                if let tid = res.taskId, !tid.isEmpty {
+                    selectedTaskId = tid
+                }
+                await refreshAll()
+                if res.ok {
+                    showBanner("已完成录音并转为文字", isError: false)
+                } else {
+                    let msg = ErrorMessageCleaner.clean(res.error) ?? "录音已保存，正在转为文字"
+                    showBanner(msg, isError: !msg.contains("正在"))
+                }
+            } catch MacRecorderError.emptyRecording {
+                if let u = tempURL { try? FileManager.default.removeItem(at: u) }
+                showBanner("录音时间过短，请多说几秒再停止", isError: true)
+            } catch {
+                if let u = tempURL { try? FileManager.default.removeItem(at: u) }
+                showBanner("录音转写失败：\(error.localizedDescription)", isError: true)
+            }
+            return
+        }
+
+        guard !isUploadingRecording else { return }
+        do {
+            if !isSelectedDateToday {
+                selectedDate = EchoTheme.todayString()
+            }
+            try await audioRecorder.startRecording(preferredDeviceID: selectedMicrophoneId)
+        } catch MacRecorderError.permissionDenied {
+            micAlertNeedsSystemSettings = true
+            micAlertMessage = MacRecorderError.permissionDenied.errorDescription
+        } catch MacRecorderError.noMicrophoneAvailable {
+            micAlertNeedsSystemSettings = false
+            micAlertMessage = MacRecorderError.noMicrophoneAvailable.errorDescription
+        } catch {
+            micAlertNeedsSystemSettings = false
+            micAlertMessage = error.localizedDescription
+        }
+    }
 
     var workbenchTasks: [TaskItem] {
         if let dailyTasks = daily?.tasks, !dailyTasks.isEmpty {
@@ -174,6 +313,7 @@ final class AppState: ObservableObject {
         pollingTask = nil
         modelPollingTask?.cancel()
         modelPollingTask = nil
+        audioRecorder.cancelRecording()
         audioPlayer.stop()
         bonjourMonitor.stop()
         processManager.stopBackendSyncOnQuit()
@@ -222,7 +362,7 @@ final class AppState: ObservableObject {
             }
             if let devRes = await devicesCall {
                 devices = devRes.devices
-                devicesOnlineCount = devRes.onlineCount
+                devicesOnlineCount = devRes.devices.filter { !$0.isLocalMacVirtualDevice && $0.online }.count
             }
             if let wfRes = await watchCall {
                 watchFolderStatus = wfRes
@@ -449,9 +589,9 @@ final class AppState: ObservableObject {
             lastSummarizeInfo = res
             await refreshAll()
             if !res.usedLLM || (res.llmError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) {
-                showBanner("今日笔记已整理完成（当前使用本地智能整理）", isError: false)
+                showBanner("今日总结已生成（使用本地整理）", isError: false)
             } else {
-                showBanner("今日笔记已整理完成，并已同步写入笔记目录", isError: false)
+                showBanner("今日总结已生成，并已同步写入笔记目录", isError: false)
             }
         } catch {
             showBanner("总结失败：\(error.localizedDescription)", isError: true)
@@ -531,9 +671,9 @@ final class AppState: ObservableObject {
             )
             lastLLMTestResult = res
             if res.ok {
-                showBanner("DeepSeek 连接成功（\(res.llmBackend)，\(res.latencyMs) ms）", isError: false)
+                showBanner("AI 总结连接成功（\(res.latencyMs) ms）", isError: false)
             } else {
-                showBanner("DeepSeek 连接失败：\(res.error.isEmpty ? "未知错误" : res.error)", isError: true)
+                showBanner("AI 总结连接失败：\(res.error.isEmpty ? "未知错误" : res.error)", isError: true)
             }
         } catch {
             let errMsg = error.localizedDescription
@@ -599,8 +739,26 @@ final class AppState: ObservableObject {
         _ updated: BackendConfig,
         newAPIKey: String? = nil,
         newASRAPIKey: String? = nil,
-        newPlaudAPIKey: String? = nil
+        newPlaudAPIKey: String? = nil,
+        showToast: Bool = true
     ) async {
+        _ = await saveConfigReturningSuccess(
+            updated,
+            newAPIKey: newAPIKey,
+            newASRAPIKey: newASRAPIKey,
+            newPlaudAPIKey: newPlaudAPIKey,
+            showToast: showToast
+        )
+    }
+
+    @discardableResult
+    func saveConfigReturningSuccess(
+        _ updated: BackendConfig,
+        newAPIKey: String? = nil,
+        newASRAPIKey: String? = nil,
+        newPlaudAPIKey: String? = nil,
+        showToast: Bool = false
+    ) async -> Bool {
         isSavingConfig = true
         defer { isSavingConfig = false }
 
@@ -627,9 +785,13 @@ final class AppState: ObservableObject {
             localPairingToken = saved.pairingToken
             hasLoadedInitialConfig = true
             await refreshAll()
-            showBanner("配置已保存并生效", isError: false)
+            if showToast {
+                showBanner("配置已保存并生效", isError: false)
+            }
+            return true
         } catch {
             showBanner("保存配置失败：\(error.localizedDescription)", isError: true)
+            return false
         }
     }
 
@@ -658,7 +820,7 @@ final class AppState: ObservableObject {
         do {
             let devRes = try await devicesCall
             devices = devRes.devices
-            devicesOnlineCount = devRes.onlineCount
+            devicesOnlineCount = devRes.devices.filter { !$0.isLocalMacVirtualDevice && $0.online }.count
             loadedAny = true
         } catch {
             lastError = error
@@ -694,18 +856,34 @@ final class AppState: ObservableObject {
         await addWatchFolder(url.path)
     }
 
-    func addWatchFolder(_ path: String) async {
+    func addWatchFolder(_ path: String, forceEnable: Bool = false) async {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         var folders = watchFolderStatus?.folders ?? config.watchFolders ?? []
-        guard !folders.contains(trimmed) else {
-            showBanner("该文件夹已在监听列表中", isError: false)
+        let currentEnabled = forceEnable ? true : (watchFolderStatus?.enabled ?? config.watchFolderEnabled ?? true)
+        let pollSec = watchFolderStatus?.pollSec ?? config.watchFolderPollSec ?? 10
+        if folders.contains(trimmed) {
+            if forceEnable && !(watchFolderStatus?.enabled ?? false) {
+                await updateWatchFolder(enabled: true, folders: folders, pollSec: pollSec, successMessage: "已开启自动同步文件夹")
+            } else {
+                showBanner("该文件夹已在自动同步列表中", isError: false)
+            }
             return
         }
         folders.append(trimmed)
-        let currentEnabled = watchFolderStatus?.enabled ?? config.watchFolderEnabled ?? true
-        let pollSec = watchFolderStatus?.pollSec ?? config.watchFolderPollSec ?? 10
-        await updateWatchFolder(enabled: currentEnabled, folders: folders, pollSec: pollSec, successMessage: "已添加监听文件夹")
+        await updateWatchFolder(enabled: currentEnabled, folders: folders, pollSec: pollSec, successMessage: "已添加并开启自动同步文件夹")
+    }
+
+    func enableAndPickWatchFolder() async -> String? {
+        let panel = NSOpenPanel()
+        panel.title = "选择录音文件自动同步文件夹"
+        panel.message = "放入该文件夹的录音文件将自动转写为文字笔记"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        await addWatchFolder(url.path, forceEnable: true)
+        return url.path
     }
 
     func removeWatchFolder(_ path: String) async {
@@ -785,9 +963,9 @@ final class AppState: ObservableObject {
             )
             lastPlaudTestResult = res
             if res.ok {
-                showBanner("Plaud Partner 接口校验成功", isError: false)
+                showBanner("Plaud 接口校验成功", isError: false)
             } else {
-                let reason = res.error ?? res.hint ?? "请先完善 Client ID 与 API Key，或使用左侧「自动监听文件夹」零门槛导入"
+                let reason = res.error ?? res.hint ?? "请先完善 Client ID 与 API Key，或选择 Plaud 导出文件夹自动导入"
                 showBanner(reason, isError: res.configured)
             }
         } catch {
@@ -890,7 +1068,7 @@ final class AppState: ObservableObject {
 
     func addSyncDirViaPanel() async {
         let panel = NSOpenPanel()
-        panel.title = "选择同步目录（如 Google Drive / iCloud / Dropbox）"
+        panel.title = "选择同步文件夹"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
@@ -899,14 +1077,14 @@ final class AppState: ObservableObject {
         var updated = config
         if !updated.syncDirs.contains(url.path) {
             updated.syncDirs.append(url.path)
-            await saveConfig(updated, newAPIKey: nil)
+            _ = await saveConfigReturningSuccess(updated, newAPIKey: nil, showToast: false)
         }
     }
 
     func removeSyncDir(_ path: String) async {
         var updated = config
         updated.syncDirs.removeAll { $0 == path }
-        await saveConfig(updated, newAPIKey: nil)
+        _ = await saveConfigReturningSuccess(updated, newAPIKey: nil, showToast: false)
     }
 
     func openInFinder(_ rawPath: String) {
@@ -922,9 +1100,9 @@ final class AppState: ObservableObject {
             let parent = (expanded as NSString).deletingLastPathComponent
             if fm.fileExists(atPath: parent) {
                 NSWorkspace.shared.open(URL(fileURLWithPath: parent))
-                showBanner("目录尚未生成，已打开上级目录：\(parent)", isError: false)
+                showBanner("目录尚未生成，已打开上级目录（\(EchoTheme.friendlyPathDisplay(parent))）", isError: false)
             } else {
-                showBanner("目录不存在：\(expanded)", isError: true)
+                showBanner("目录不存在（\(EchoTheme.friendlyPathDisplay(expanded))）", isError: true)
             }
         }
     }

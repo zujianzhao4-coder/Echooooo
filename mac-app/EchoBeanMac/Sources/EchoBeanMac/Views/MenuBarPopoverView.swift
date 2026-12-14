@@ -3,7 +3,13 @@ import SwiftUI
 
 struct MenuBarPopoverView: View {
     @ObservedObject var appState: AppState
+    @ObservedObject var audioRecorder: MacAudioRecorder
     @Environment(\.openWindow) private var openWindow
+
+    init(appState: AppState) {
+        self.appState = appState
+        self.audioRecorder = appState.audioRecorder
+    }
 
     private var stats: DailyStats {
         appState.daily?.stats ?? .empty
@@ -22,13 +28,13 @@ struct MenuBarPopoverView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("EchoBean 录音豆")
+                    Text("Echooooo")
                         .font(.headline)
                     HStack(spacing: 6) {
                         Circle()
                             .fill(appState.processManager.runState.isRunning ? Color.green : Color.orange)
                             .frame(width: 7, height: 7)
-                        Text(appState.processManager.runState.label)
+                        Text(appState.processManager.runState.isRunning ? "运行中" : "正在连接")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -40,9 +46,9 @@ struct MenuBarPopoverView: View {
 
             HStack(spacing: 12) {
                 miniStat("录音", "\(stats.audioChunks)")
-                miniStat("省电跳过", EchoTheme.formatSeconds(stats.savedSilenceSec))
+                miniStat("时长", EchoTheme.formatDurationMMSS(stats.speechSec))
                 miniStat("视频", "\(stats.clipsCount)")
-                miniStat("高光", "\(stats.highlightsCount)")
+                miniStat("重点", "\(stats.highlightsCount)")
             }
             .padding(8)
             .frame(maxWidth: .infinity)
@@ -50,11 +56,20 @@ struct MenuBarPopoverView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
 
             VStack(spacing: 6) {
+                menuButton(
+                    audioRecorder.isRecording
+                        ? "停止并转写 (\(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds)))"
+                        : "开始录音",
+                    icon: audioRecorder.isRecording ? "stop.circle.fill" : "mic.fill",
+                    disabled: appState.isUploadingRecording
+                ) {
+                    Task { await appState.toggleRecording() }
+                }
                 menuButton("打开主面板", icon: "macwindow") {
                     openMainWindow()
                 }
                 menuButton(
-                    appState.isSummarizing ? "正在整理今日笔记..." : "立即整理今日笔记",
+                    appState.isSummarizing ? "正在生成今日总结..." : "生成今日总结",
                     icon: "sparkles",
                     disabled: appState.isSummarizing
                 ) {
@@ -64,14 +79,11 @@ struct MenuBarPopoverView: View {
                     let dir = appState.health?.notebooklmDir ?? appState.config.notebooklmDir
                     appState.openInFinder(dir)
                 }
-                menuButton("重启服务", icon: "arrow.triangle.2.circlepath") {
-                    Task { await appState.processManager.restartBackend() }
-                }
             }
 
             Divider()
 
-            menuButton("退出 录音豆", icon: "power", role: .destructive) {
+            menuButton("退出 Echooooo", icon: "power", role: .destructive) {
                 appState.shutdown()
                 NSApplication.shared.terminate(nil)
             }

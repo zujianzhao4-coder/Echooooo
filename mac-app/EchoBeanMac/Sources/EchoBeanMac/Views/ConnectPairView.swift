@@ -92,9 +92,9 @@ struct ConnectPairView: View {
                 tint: EchoTheme.indigoAccent
             )
             StatMetricCard(
-                title: "省电跳过",
-                value: EchoTheme.formatSeconds(stats.savedSilenceSec),
-                subtitle: "自动跳过无声空白段",
+                title: "录音时长",
+                value: EchoTheme.formatDurationMMSS(stats.speechSec),
+                subtitle: "今日有效录音累计时长",
                 icon: "waveform.path.ecg",
                 tint: EchoTheme.tealAccent
             )
@@ -106,7 +106,7 @@ struct ConnectPairView: View {
                 tint: .purple
             )
             StatMetricCard(
-                title: "高光时刻",
+                title: "重点标记",
                 value: "\(stats.highlightsCount)",
                 subtitle: "关键灵感重点标记",
                 icon: "star.fill",
@@ -259,7 +259,7 @@ struct ConnectPairView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
 
-                    Text("打开 iPhone「录音豆」App 扫一扫，即可自动连上这台电脑，无需手动输入。")
+                    Text("打开 iPhone「Echooooo」App 扫一扫，即可自动连上这台电脑，无需手动输入。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
