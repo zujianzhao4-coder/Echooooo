@@ -1072,7 +1072,7 @@ struct GDriveStatusResponse: Codable, Equatable {
         rcloneAvailable = try c.decodeIfPresent(Bool.self, forKey: .rcloneAvailable) ?? false
         rcloneRemotes = try c.decodeIfPresent([String].self, forKey: .rcloneRemotes) ?? []
         activeMode = try c.decodeIfPresent(String.self, forKey: .activeMode) ?? "disabled"
-        remoteFolder = try c.decodeIfPresent(String.self, forKey: .remoteFolder) ?? "EchoBean"
+        remoteFolder = try c.decodeIfPresent(String.self, forKey: .remoteFolder) ?? "Echooooo"
         setupHint = try c.decodeIfPresent(String.self, forKey: .setupHint) ?? ""
     }
 }
@@ -1124,6 +1124,34 @@ struct NotebookLMExportResponse: Codable {
 // MARK: - GET / POST /api/config
 
 typealias EchoBeanConfigPayload = BackendConfig
+
+struct ConfigPatchPayload: Encodable {
+    var obsidianEnabled: Bool?
+    var obsidianVaultDir: String?
+    var notebooklmDir: String?
+    var syncDirs: [String]?
+    var gdriveEnabled: Bool?
+    var gdriveMode: String?
+    var gdriveDesktopDir: String?
+    var gdriveRcloneRemote: String?
+    var gdriveRemoteFolder: String?
+    var asrMode: String?
+    var asrEngine: String?
+
+    enum CodingKeys: String, CodingKey {
+        case obsidianEnabled = "obsidian_enabled"
+        case obsidianVaultDir = "obsidian_vault_dir"
+        case notebooklmDir = "notebooklm_dir"
+        case syncDirs = "sync_dirs"
+        case gdriveEnabled = "gdrive_enabled"
+        case gdriveMode = "gdrive_mode"
+        case gdriveDesktopDir = "gdrive_desktop_dir"
+        case gdriveRcloneRemote = "gdrive_rclone_remote"
+        case gdriveRemoteFolder = "gdrive_remote_folder"
+        case asrMode = "asr_mode"
+        case asrEngine = "asr_engine"
+    }
+}
 
 struct BackendConfig: Codable, Equatable {
     var obsidianVaultDir: String
@@ -1183,14 +1211,14 @@ struct BackendConfig: Codable, Equatable {
     }
 
     static let `default` = BackendConfig(
-        obsidianVaultDir: "~/Documents/Obsidian Vault/EchoBean",
+        obsidianVaultDir: "~/Documents/Obsidian Vault/Echooooo",
         syncDirs: [],
-        notebooklmDir: "~/Workspace/echo-bean/data/NotebookLM_Sources",
+        notebooklmDir: "~/Documents/Echooooo/NotebookLM",
         gdriveEnabled: true,
         gdriveMode: "auto",
         gdriveDesktopDir: "",
         gdriveRcloneRemote: "",
-        gdriveRemoteFolder: "EchoBean",
+        gdriveRemoteFolder: "Echooooo",
         asrEngine: "auto",
         asrModel: "",
         asrMode: "local",
@@ -1219,7 +1247,7 @@ struct BackendConfig: Codable, Equatable {
         gdriveMode: String? = "auto",
         gdriveDesktopDir: String? = "",
         gdriveRcloneRemote: String? = "",
-        gdriveRemoteFolder: String? = "EchoBean",
+        gdriveRemoteFolder: String? = "Echooooo",
         asrEngine: String,
         asrModel: String,
         asrMode: String = "local",
@@ -1269,9 +1297,9 @@ struct BackendConfig: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        obsidianVaultDir = try c.decodeIfPresent(String.self, forKey: .obsidianVaultDir) ?? "~/Documents/Obsidian Vault/EchoBean"
+        obsidianVaultDir = try c.decodeIfPresent(String.self, forKey: .obsidianVaultDir) ?? "~/Documents/Obsidian Vault/Echooooo"
         syncDirs = try c.decodeIfPresent([String].self, forKey: .syncDirs) ?? []
-        notebooklmDir = try c.decodeIfPresent(String.self, forKey: .notebooklmDir) ?? "~/Workspace/echo-bean/data/NotebookLM_Sources"
+        notebooklmDir = try c.decodeIfPresent(String.self, forKey: .notebooklmDir) ?? "~/Documents/Echooooo/NotebookLM"
         gdriveEnabled = try c.decodeIfPresent(Bool.self, forKey: .gdriveEnabled)
         gdriveMode = try c.decodeIfPresent(String.self, forKey: .gdriveMode)
         gdriveDesktopDir = try c.decodeIfPresent(String.self, forKey: .gdriveDesktopDir)

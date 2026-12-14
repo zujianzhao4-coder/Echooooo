@@ -241,7 +241,7 @@ final class BackendProcessManager: ObservableObject {
                 runState = .runningManaged
             } else {
                 runState = .runningExternal
-                appendLog(stream: "SYS", text: "检测到本地 127.0.0.1:\(fixedPort) 已有 EchoBean 后端运行，已自动连接。")
+                appendLog(stream: "SYS", text: "检测到本地 127.0.0.1:\(fixedPort) 已有 Echooooo 后端运行，已自动连接。")
             }
             return
         }
@@ -258,7 +258,7 @@ final class BackendProcessManager: ObservableObject {
         if await probeEchoBeanHealth(at: fixedPort) {
             setActivePort(fixedPort)
             runState = .runningExternal
-            appendLog(stream: "SYS", text: "端口 \(fixedPort) 已有 EchoBean 后端服务在运行，已自动连接。")
+            appendLog(stream: "SYS", text: "端口 \(fixedPort) 已有 Echooooo 后端服务在运行，已自动连接。")
             return
         }
 
@@ -500,7 +500,7 @@ final class BackendProcessManager: ObservableObject {
         guard !candidates.isEmpty else { return }
 
         for item in candidates {
-            appendLog(stream: "SYS", text: "清理残留 EchoBean 后端进程 PID \(item.pid) (cwd: \(item.cwd.isEmpty ? "unknown" : item.cwd))")
+            appendLog(stream: "SYS", text: "清理残留 Echooooo 后端进程 PID \(item.pid) (cwd: \(item.cwd.isEmpty ? "unknown" : item.cwd))")
             Darwin.kill(item.pid, SIGTERM)
         }
 

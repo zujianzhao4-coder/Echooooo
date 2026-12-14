@@ -124,7 +124,9 @@ struct SetupSettingsView: View {
                 HStack(alignment: .center, spacing: 16) {
                     Text("输入麦克风")
                         .font(.subheadline)
-                        .frame(width: 110, alignment: .leading)
+                        .frame(width: DesignTokens.Layout.settingsLabelWidth, alignment: .leading)
+
+                    Spacer(minLength: DesignTokens.Spacing.sm)
 
                     Picker("", selection: Binding(
                         get: { appState.selectedMicrophoneId },
@@ -140,7 +142,7 @@ struct SetupSettingsView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(width: DesignTokens.Layout.settingsPickerWidth)
                 }
                 .padding(16)
 
@@ -150,7 +152,9 @@ struct SetupSettingsView: View {
                 HStack(alignment: .center, spacing: 16) {
                     Text("识别语言")
                         .font(.subheadline)
-                        .frame(width: 110, alignment: .leading)
+                        .frame(width: DesignTokens.Layout.settingsLabelWidth, alignment: .leading)
+
+                    Spacer(minLength: DesignTokens.Spacing.sm)
 
                     Picker("", selection: Binding(
                         get: { appState.recognitionLanguage },
@@ -164,19 +168,17 @@ struct SetupSettingsView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 220, alignment: .leading)
-
-                    Spacer()
+                    .frame(width: DesignTokens.Layout.settingsPickerWidth)
                 }
                 .padding(16)
             }
             .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .fill(DesignTokens.Colors.cardBackground)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
             )
         }
     }
@@ -231,7 +233,9 @@ struct SetupSettingsView: View {
                     HStack(alignment: .center, spacing: 16) {
                         Text("AI 总结")
                             .font(.subheadline.weight(.medium))
-                            .frame(width: 110, alignment: .leading)
+                            .frame(width: DesignTokens.Layout.settingsLabelWidth, alignment: .leading)
+
+                        Spacer(minLength: DesignTokens.Spacing.sm)
 
                         Picker("", selection: Binding(
                             get: { llmPreset },
@@ -246,16 +250,14 @@ struct SetupSettingsView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 220, alignment: .leading)
-
-                        Spacer()
+                        .frame(width: DesignTokens.Layout.settingsPickerWidth)
                     }
 
                     HStack(alignment: .center, spacing: 16) {
                         Text("API Key")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                            .frame(width: 110, alignment: .leading)
+                            .frame(width: DesignTokens.Layout.settingsLabelWidth, alignment: .leading)
 
                         SecureField(
                             draftConfig.llmAPIKey == "***"
@@ -282,12 +284,12 @@ struct SetupSettingsView: View {
                 .padding(16)
             }
             .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .fill(DesignTokens.Colors.cardBackground)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
             )
         }
     }
@@ -340,7 +342,9 @@ struct SetupSettingsView: View {
                 Text("语音服务商")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .frame(width: 110, alignment: .leading)
+                    .frame(width: DesignTokens.Layout.settingsLabelWidth, alignment: .leading)
+
+                Spacer(minLength: DesignTokens.Spacing.sm)
 
                 Picker("", selection: Binding(
                     get: { draftConfig.asrCloudPreset },
@@ -358,9 +362,7 @@ struct SetupSettingsView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(maxWidth: 240, alignment: .leading)
-
-                Spacer()
+                .frame(width: DesignTokens.Layout.settingsPickerWidth)
             }
 
             HStack(alignment: .center, spacing: 16) {
@@ -436,156 +438,169 @@ struct SetupSettingsView: View {
     // MARK: - Bottom Collapsed Advanced Settings Disclosure
 
     private var advancedSettingsDisclosure: some View {
-        EchoCard {
-            DisclosureGroup("高级设置", isExpanded: $showAdvancedSettings) {
-                VStack(alignment: .leading, spacing: 16) {
-                    Divider()
-                        .padding(.top, 6)
+        ExpandableSectionCard("高级设置", icon: "slider.horizontal.3", isExpanded: $showAdvancedSettings) {
+            VStack(alignment: .leading, spacing: 16) {
+                // Custom Base URL & Model Name
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("自定义模型与接口参数")
+                        .font(.subheadline.weight(.semibold))
 
-                    // Custom Base URL & Model Name
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("自定义模型与接口参数")
-                            .font(.subheadline.weight(.semibold))
-
-                        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
+                    Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
+                        GridRow {
+                            Text("AI 接口地址").font(.caption).foregroundStyle(.secondary)
+                            TextField("https://api.deepseek.com/v1", text: $draftConfig.llmBaseURL)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { autoSaveConfig() }
+                        }
+                        GridRow {
+                            Text("AI 模型名称").font(.caption).foregroundStyle(.secondary)
+                            TextField("deepseek-chat", text: $draftConfig.llmModel)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { autoSaveConfig() }
+                        }
+                        if draftConfig.asrMode == "cloud" {
                             GridRow {
-                                Text("AI 接口地址").font(.caption).foregroundStyle(.secondary)
-                                TextField("https://api.deepseek.com/v1", text: $draftConfig.llmBaseURL)
+                                Text("云端语音地址").font(.caption).foregroundStyle(.secondary)
+                                TextField("https://api.siliconflow.cn/v1", text: $draftConfig.asrCloudBaseURL)
                                     .textFieldStyle(.roundedBorder)
                                     .onSubmit { autoSaveConfig() }
                             }
                             GridRow {
-                                Text("AI 模型名称").font(.caption).foregroundStyle(.secondary)
-                                TextField("deepseek-chat", text: $draftConfig.llmModel)
+                                Text("云端语音模型").font(.caption).foregroundStyle(.secondary)
+                                TextField("FunAudioLLM/SenseVoiceSmall", text: $draftConfig.asrCloudModel)
                                     .textFieldStyle(.roundedBorder)
                                     .onSubmit { autoSaveConfig() }
                             }
-                            if draftConfig.asrMode == "cloud" {
-                                GridRow {
-                                    Text("云端语音地址").font(.caption).foregroundStyle(.secondary)
-                                    TextField("https://api.siliconflow.cn/v1", text: $draftConfig.asrCloudBaseURL)
-                                        .textFieldStyle(.roundedBorder)
-                                        .onSubmit { autoSaveConfig() }
-                                }
-                                GridRow {
-                                    Text("云端语音模型").font(.caption).foregroundStyle(.secondary)
-                                    TextField("FunAudioLLM/SenseVoiceSmall", text: $draftConfig.asrCloudModel)
-                                        .textFieldStyle(.roundedBorder)
-                                        .onSubmit { autoSaveConfig() }
-                                }
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            Button("测试语音连接") {
-                                Task {
-                                    await appState.testASRConnection(
-                                        mode: draftConfig.asrMode,
-                                        engine: draftConfig.asrMode == "cloud" ? "cloud" : draftConfig.asrEngine,
-                                        preset: draftConfig.asrCloudPreset,
-                                        baseURL: draftConfig.asrCloudBaseURL,
-                                        model: draftConfig.asrCloudModel,
-                                        apiKey: asrAPIKeyInput
-                                    )
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(appState.isTestingASR)
-
-                            Button("测试 AI 总结连接") {
-                                Task {
-                                    await appState.testLLMConnection(
-                                        provider: draftConfig.llmProvider,
-                                        baseURL: draftConfig.llmBaseURL,
-                                        model: draftConfig.llmModel,
-                                        apiKey: llmAPIKeyInput
-                                    )
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(appState.isTestingLLM)
-                        }
-
-                        if let asrRes = appState.lastASRTestResult {
-                            Text(asrRes.ok ? "语音服务检查通过（\(asrRes.latencyMs) ms）" : (ErrorMessageCleaner.clean(asrRes.error) ?? asrRes.error))
-                                .font(.caption)
-                                .foregroundStyle(asrRes.ok ? .green : .red)
-                        }
-
-                        if let llmRes = appState.lastLLMTestResult {
-                            Text(llmRes.ok ? "AI 总结检查通过（\(llmRes.latencyMs) ms）" : (ErrorMessageCleaner.clean(llmRes.error) ?? llmRes.error))
-                                .font(.caption)
-                                .foregroundStyle(llmRes.ok ? .green : .red)
                         }
                     }
 
-                    Divider()
+                    HStack(spacing: 10) {
+                        Button("测试语音连接") {
+                            Task {
+                                await appState.testASRConnection(
+                                    mode: draftConfig.asrMode,
+                                    engine: draftConfig.asrMode == "cloud" ? "cloud" : draftConfig.asrEngine,
+                                    preset: draftConfig.asrCloudPreset,
+                                    baseURL: draftConfig.asrCloudBaseURL,
+                                    model: draftConfig.asrCloudModel,
+                                    apiKey: asrAPIKeyInput
+                                )
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(appState.isTestingASR)
 
-                    // Optional iPhone Companion Pairing
+                        Button("测试 AI 总结连接") {
+                            Task {
+                                await appState.testLLMConnection(
+                                    provider: draftConfig.llmProvider,
+                                    baseURL: draftConfig.llmBaseURL,
+                                    model: draftConfig.llmModel,
+                                    apiKey: llmAPIKeyInput
+                                )
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(appState.isTestingLLM)
+                    }
+
+                    if let asrRes = appState.lastASRTestResult {
+                        Text(asrRes.ok ? "语音服务检查通过（\(asrRes.latencyMs) ms）" : (ErrorMessageCleaner.clean(asrRes.error) ?? asrRes.error))
+                            .font(.caption)
+                            .foregroundStyle(asrRes.ok ? .green : .red)
+                    }
+
+                    if let llmRes = appState.lastLLMTestResult {
+                        Text(llmRes.ok ? "AI 总结检查通过（\(llmRes.latencyMs) ms）" : (ErrorMessageCleaner.clean(llmRes.error) ?? llmRes.error))
+                            .font(.caption)
+                            .foregroundStyle(llmRes.ok ? .green : .red)
+                    }
+                }
+
+                Divider()
+
+                // Optional iPhone Companion Pairing
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("iPhone 扫码配对（可选）")
+                        .font(.subheadline.weight(.semibold))
+
+                    ConnectPairView(appState: appState, embedded: true)
+
+                    ExpandableSectionCard("iPhone 安装与快捷指令说明", icon: "iphone", isExpanded: $showIOSGuide, isNested: true) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("• 数据线安装：使用个人 Apple ID 在 Xcode 中运行 ios 工程并安装到 iPhone。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text("• 快捷指令剪藏：在「快捷指令」新建指令打开 echobean://clip?url=[快捷指令输入]，即可一键分享视频到 Echooooo。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Divider()
+
+                // Optional Service Diagnostics
+                ExpandableSectionCard("服务运行诊断", icon: "stethoscope", isExpanded: $showServiceDiagnostics, isNested: true) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("iPhone 扫码配对（可选）")
-                            .font(.subheadline.weight(.semibold))
-
-                        ConnectPairView(appState: appState, embedded: true)
-
-                        DisclosureGroup("iPhone 安装与快捷指令说明", isExpanded: $showIOSGuide) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("• 数据线安装：使用个人 Apple ID 在 Xcode 中运行 ios 工程并安装到 iPhone。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text("• 快捷指令剪藏：在「快捷指令」新建指令打开 echobean://clip?url=[快捷指令输入]，即可一键分享视频到 Echooooo。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                        HStack {
+                            Text("状态：\(appState.processManager.runState.detailLabel)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("重启后台服务") {
+                                Task { await appState.processManager.restartBackend() }
                             }
-                            .padding(.top, 6)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        .font(.caption.weight(.medium))
-                    }
 
-                    Divider()
-
-                    // Optional Service Diagnostics
-                    DisclosureGroup("服务运行诊断", isExpanded: $showServiceDiagnostics) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text("状态：\(appState.processManager.runState.detailLabel)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button("重启后台服务") {
-                                    Task { await appState.processManager.restartBackend() }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-
-                            if !appState.processManager.logs.isEmpty {
-                                ScrollView {
-                                    LazyVStack(alignment: .leading, spacing: 2) {
-                                        ForEach(appState.processManager.logs.suffix(60)) { entry in
-                                            Text("[\(entry.timestamp)] \(entry.message)")
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(.secondary)
-                                                .textSelection(.enabled)
-                                        }
+                        if !appState.processManager.logs.isEmpty {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(appState.processManager.logs.suffix(60)) { entry in
+                                        Text("[\(entry.timestamp)] \(entry.message)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
                                     }
-                                    .padding(8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                .frame(height: 140)
-                                .background(Color.primary.opacity(0.04))
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            .frame(height: 140)
+                            .background(Color.primary.opacity(0.04))
+                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.control))
                         }
-                        .padding(.top, 6)
                     }
-                    .font(.caption.weight(.medium))
+                }
+
+                Divider()
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("新手引导")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("重新查看笔记目录、语音模型和 3 秒试录向导")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        appState.showOnboardingSheet = true
+                    } label: {
+                        Label("重新打开新手引导", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .frame(minHeight: DesignTokens.Layout.controlHeight)
                 }
             }
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.secondary)
         }
     }
 

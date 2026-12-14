@@ -41,6 +41,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
     @Published private(set) var availableDevices: [AudioInputDevice] = []
     @Published private(set) var isRecording: Bool = false
     @Published private(set) var elapsedSeconds: TimeInterval = 0
+    @Published private(set) var currentLevel: Float = 0
     @Published private(set) var permissionDenied: Bool = false
 
     private var audioRecorder: AVAudioRecorder?
@@ -151,6 +152,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         activeRecordingURL = outputURL
         recordingStartDate = Date()
         elapsedSeconds = 0
+        currentLevel = 0
         isRecording = true
         startElapsedTimer()
     }
@@ -166,6 +168,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
             audioRecorder = nil
             isRecording = false
             elapsedSeconds = 0
+            currentLevel = 0
             recordingStartDate = nil
 
             guard let url = activeRecordingURL else {
@@ -184,6 +187,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
             teardownCaptureSession()
             isRecording = false
             elapsedSeconds = 0
+            currentLevel = 0
             recordingStartDate = nil
             activeRecordingURL = nil
             try validateRecordedFile(at: finalURL, duration: recordedDuration)
@@ -192,6 +196,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
 
         isRecording = false
         elapsedSeconds = 0
+        currentLevel = 0
         recordingStartDate = nil
         activeRecordingURL = nil
         throw MacRecorderError.notRecording
@@ -213,6 +218,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         activeRecordingURL = nil
         recordingStartDate = nil
         elapsedSeconds = 0
+        currentLevel = 0
         isRecording = false
         if let cont = finishContinuation {
             finishContinuation = nil
@@ -232,6 +238,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         ]
         let recorder = try AVAudioRecorder(url: url, settings: settings)
         recorder.delegate = self
+        recorder.isMeteringEnabled = true
         guard recorder.prepareToRecord(), recorder.record() else {
             throw MacRecorderError.failedToStart("无法打开系统默认麦克风进行录音")
         }
@@ -302,13 +309,37 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         stopElapsedTimer()
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 200_000_000)
+                try? await Task.sleep(nanoseconds: 90_000_000)
                 guard let self, !Task.isCancelled, self.isRecording else { break }
                 if let start = self.recordingStartDate {
                     self.elapsedSeconds = max(0, Date().timeIntervalSince(start))
                 }
+                self.sampleInputLevel()
             }
         }
+    }
+
+    private func sampleInputLevel() {
+        if let recorder = audioRecorder, recorder.isRecording {
+            recorder.updateMeters()
+            let normalized = Self.normalizeDecibels(recorder.averagePower(forChannel: 0))
+            currentLevel = currentLevel * 0.4 + normalized * 0.6
+            return
+        }
+        if let connection = captureAudioOutput?.connection(with: .audio),
+           let channel = connection.audioChannels.first {
+            let normalized = Self.normalizeDecibels(channel.averagePowerLevel)
+            currentLevel = currentLevel * 0.4 + normalized * 0.6
+            return
+        }
+        currentLevel = 0
+    }
+
+    private static func normalizeDecibels(_ dB: Float) -> Float {
+        guard dB.isFinite else { return 0 }
+        let clamped = max(-55.0, min(0.0, dB))
+        let linear = (clamped + 55.0) / 55.0
+        return pow(linear, 1.35)
     }
 
     private func stopElapsedTimer() {

@@ -275,7 +275,7 @@ struct ConnectPairView: View {
                     .controlSize(.regular)
                     .frame(minHeight: 32)
 
-                    DisclosureGroup("连接地址与配对详情", isExpanded: $showConnectionDetails) {
+                    ExpandableSectionCard("连接地址与配对详情", icon: "link", isExpanded: $showConnectionDetails, isNested: true) {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Text("局域网地址")
@@ -322,9 +322,7 @@ struct ConnectPairView: View {
                                 .background(Color.primary.opacity(0.04))
                                 .clipShape(RoundedRectangle(cornerRadius: 6))
                         }
-                        .padding(.top, 6)
                     }
-                    .font(.caption.weight(.medium))
                 } else {
                     VStack(spacing: 10) {
                         Image(systemName: "qrcode")
