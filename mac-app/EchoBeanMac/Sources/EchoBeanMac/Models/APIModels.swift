@@ -2048,6 +2048,12 @@ struct AskMemoryRequest: Encodable {
     let question: String
     let days: Int
     let limit: Int
+    let includeObsidian: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case question, days, limit
+        case includeObsidian = "include_obsidian"
+    }
 }
 
 struct AskCitationItem: Codable, Identifiable, Equatable {
@@ -2058,15 +2064,26 @@ struct AskCitationItem: Codable, Identifiable, Equatable {
     let title: String
     let snippet: String
     let score: Double
+    let sourcePath: String?
+    let obsidianURL: String?
 
     var id: String {
+        if let sp = sourcePath, !sp.isEmpty {
+            return "obs_\(sp)"
+        }
         let key = taskId.isEmpty ? "\(date)_\(kind)_\(title)" : taskId
         return "\(date)_\(time)_\(key)"
+    }
+
+    var isObsidian: Bool {
+        kind.lowercased() == "obsidian"
     }
 
     enum CodingKeys: String, CodingKey {
         case date, time, kind, title, snippet, score
         case taskId = "task_id"
+        case sourcePath = "source_path"
+        case obsidianURL = "obsidian_url"
     }
 
     init(
@@ -2076,7 +2093,9 @@ struct AskCitationItem: Codable, Identifiable, Equatable {
         kind: String,
         title: String,
         snippet: String,
-        score: Double
+        score: Double,
+        sourcePath: String? = nil,
+        obsidianURL: String? = nil
     ) {
         self.date = date
         self.time = time
@@ -2085,6 +2104,8 @@ struct AskCitationItem: Codable, Identifiable, Equatable {
         self.title = title
         self.snippet = snippet
         self.score = score
+        self.sourcePath = sourcePath
+        self.obsidianURL = obsidianURL
     }
 
     init(from decoder: Decoder) throws {
@@ -2096,6 +2117,8 @@ struct AskCitationItem: Codable, Identifiable, Equatable {
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? ""
         score = try c.decodeIfPresent(Double.self, forKey: .score) ?? 0
+        sourcePath = try c.decodeIfPresent(String.self, forKey: .sourcePath)
+        obsidianURL = try c.decodeIfPresent(String.self, forKey: .obsidianURL)
     }
 
     var kindDisplayLabel: String {
@@ -2104,6 +2127,7 @@ struct AskCitationItem: Codable, Identifiable, Equatable {
         case "clip": return "剪藏"
         case "highlight": return "重点"
         case "summary": return "每日总结"
+        case "obsidian": return "Obsidian 笔记"
         default: return kind
         }
     }
@@ -2114,6 +2138,7 @@ struct AskCitationItem: Codable, Identifiable, Equatable {
         case "clip": return "link"
         case "highlight": return "star.fill"
         case "summary": return "doc.text.fill"
+        case "obsidian": return "book.closed.fill"
         default: return "text.quote"
         }
     }
@@ -2125,9 +2150,13 @@ struct AskMemoryResponse: Codable, Equatable {
     let answer: String
     let mode: String
     let citations: [AskCitationItem]
+    let obsidianMatched: Int?
+    let obsidianScanned: Int?
 
     enum CodingKeys: String, CodingKey {
         case ok, question, answer, mode, citations
+        case obsidianMatched = "obsidian_matched"
+        case obsidianScanned = "obsidian_scanned"
     }
 
     init(
@@ -2135,13 +2164,17 @@ struct AskMemoryResponse: Codable, Equatable {
         question: String = "",
         answer: String = "",
         mode: String = "local",
-        citations: [AskCitationItem] = []
+        citations: [AskCitationItem] = [],
+        obsidianMatched: Int? = nil,
+        obsidianScanned: Int? = nil
     ) {
         self.ok = ok
         self.question = question
         self.answer = answer
         self.mode = mode
         self.citations = citations
+        self.obsidianMatched = obsidianMatched
+        self.obsidianScanned = obsidianScanned
     }
 
     init(from decoder: Decoder) throws {
@@ -2151,5 +2184,7 @@ struct AskMemoryResponse: Codable, Equatable {
         answer = try c.decodeIfPresent(String.self, forKey: .answer) ?? ""
         mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "local"
         citations = try c.decodeIfPresent([AskCitationItem].self, forKey: .citations) ?? []
+        obsidianMatched = try c.decodeIfPresent(Int.self, forKey: .obsidianMatched)
+        obsidianScanned = try c.decodeIfPresent(Int.self, forKey: .obsidianScanned)
     }
 }

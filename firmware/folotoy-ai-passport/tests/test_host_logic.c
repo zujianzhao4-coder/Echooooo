@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../main/bsp_pins.h"
+#include "../main/echobean_ble_audio.h"
 #include "../main/echobean_blufi.h"
 #include "../main/echobean_offline_store.h"
 #include "../main/echobean_provisioning.h"
@@ -132,6 +133,8 @@ static void test_json_builders_and_parsers(void)
     assert(strcmp(status_buf, "3 SAVED") == 0);
     assert(echobean_format_status_text(ECHOBEAN_STATE_OFFLINE_RECORDING, 0, status_buf, sizeof(status_buf)) > 0);
     assert(strcmp(status_buf, "OFFLINE REC") == 0);
+    assert(echobean_format_status_text(ECHOBEAN_STATE_BLE_RECORDING, 0, status_buf, sizeof(status_buf)) > 0);
+    assert(strcmp(status_buf, "BLE REC") == 0);
 
     char url_buf[160];
     assert(echobean_build_endpoint_url(url_buf, sizeof(url_buf), "https", "mac.example.com", 443, "/api/ingest/audio") > 0);
@@ -534,6 +537,152 @@ static void test_offline_flash_store(void)
     assert(echobean_offline_pending_count() == 0);
 }
 
+static void test_ble_audio_relay_protocol(void)
+{
+    /* 1. Session Start (0x02), Session End (0x03), Highlight (0x04) packet framing */
+    char json_buf[128];
+    int jlen = echobean_ble_build_session_start_json(json_buf, sizeof(json_buf), "1.5.0");
+    assert(jlen > 0);
+    assert(strcmp(json_buf, "{\"sr\":16000,\"codec\":\"adpcm\",\"fw\":\"1.5.0\"}") == 0);
+
+    uint8_t ctrl_pkt[ECHOBEAN_BLE_MAX_PKT_BYTES];
+    size_t clen = echobean_ble_pack_control_pkt(
+        ECHOBEAN_BLE_PKT_SESSION_START,
+        0x0102U,
+        ECHOBEAN_BLE_FLAG_ADPCM_16K,
+        (const uint8_t *)json_buf,
+        (size_t)jlen,
+        ctrl_pkt,
+        sizeof(ctrl_pkt));
+    assert(clen == 4U + (size_t)jlen);
+    assert(ctrl_pkt[0] == 0x02U);
+    assert(ctrl_pkt[1] == 0x02U && ctrl_pkt[2] == 0x01U); /* little-endian seq */
+    assert(ctrl_pkt[3] == ECHOBEAN_BLE_FLAG_ADPCM_16K);
+    assert(memcmp(ctrl_pkt + 4, json_buf, (size_t)jlen) == 0);
+
+    jlen = echobean_ble_build_session_end_json(json_buf, sizeof(json_buf), true, 16000U, 2000U);
+    assert(jlen > 0);
+    assert(strcmp(json_buf, "{\"hl\":1,\"bytes\":16000,\"dur_ms\":2000}") == 0);
+    clen = echobean_ble_pack_control_pkt(
+        ECHOBEAN_BLE_PKT_SESSION_END,
+        0x00FFU,
+        ECHOBEAN_BLE_FLAG_HIGHLIGHT | ECHOBEAN_BLE_FLAG_ADPCM_16K,
+        (const uint8_t *)json_buf,
+        (size_t)jlen,
+        ctrl_pkt,
+        sizeof(ctrl_pkt));
+    assert(clen == 4U + (size_t)jlen);
+    assert(ctrl_pkt[0] == 0x03U);
+    assert(ctrl_pkt[1] == 0xFFU && ctrl_pkt[2] == 0x00U);
+    assert(ctrl_pkt[3] == (ECHOBEAN_BLE_FLAG_HIGHLIGHT | ECHOBEAN_BLE_FLAG_ADPCM_16K));
+
+    clen = echobean_ble_pack_control_pkt(
+        ECHOBEAN_BLE_PKT_HIGHLIGHT,
+        7U,
+        ECHOBEAN_BLE_FLAG_HIGHLIGHT | ECHOBEAN_BLE_FLAG_ADPCM_16K,
+        NULL,
+        0,
+        ctrl_pkt,
+        sizeof(ctrl_pkt));
+    assert(clen == 4U);
+    assert(ctrl_pkt[0] == 0x04U && ctrl_pkt[1] == 7U && ctrl_pkt[2] == 0U);
+
+    /* Reject unsupported control packet type */
+    assert(echobean_ble_pack_control_pkt(0x01U, 0, 0, NULL, 0, ctrl_pkt, sizeof(ctrl_pkt)) == 0);
+
+    /* Telemetry JSON formatting */
+    jlen = echobean_ble_build_telemetry_json(json_buf, sizeof(json_buf), 88, false, 0, "1.5.0");
+    assert(jlen > 0);
+    assert(strcmp(json_buf, "{\"bat\":88,\"rec\":false,\"offline\":0,\"fw\":\"1.5.0\"}") == 0);
+    jlen = echobean_ble_build_telemetry_json(json_buf, sizeof(json_buf), 120, true, 3, "1.5.0");
+    assert(jlen > 0);
+    assert(strcmp(json_buf, "{\"bat\":100,\"rec\":true,\"offline\":3,\"fw\":\"1.5.0\"}") == 0);
+
+    /* 2. Self-decoding 0x01 IMA-ADPCM frames (320 samples -> 168 B) + packet-loss immunity */
+    int16_t pcm_all[ECHOBEAN_BLE_AUDIO_FRAME_SAMPLES * 3];
+    for (size_t i = 0; i < ECHOBEAN_BLE_AUDIO_FRAME_SAMPLES * 3; ++i) {
+        double angle = (double)i * 0.17;
+        pcm_all[i] = (int16_t)(sin(angle) * 14000.0);
+    }
+
+    echobean_ima_adpcm_state_t enc_st;
+    echobean_ima_adpcm_reset(&enc_st);
+
+    uint8_t pkt0[ECHOBEAN_BLE_AUDIO_PKT_BYTES];
+    uint8_t pkt1[ECHOBEAN_BLE_AUDIO_PKT_BYTES];
+    uint8_t pkt2[ECHOBEAN_BLE_AUDIO_PKT_BYTES];
+
+    size_t l0 = echobean_ble_pack_audio_frame(&enc_st, 10U, false, pcm_all, 320U, pkt0, sizeof(pkt0));
+    size_t l1 = echobean_ble_pack_audio_frame(&enc_st, 11U, false, pcm_all + 320, 320U, pkt1, sizeof(pkt1));
+    int16_t expected_pred2 = (int16_t)enc_st.predictor;
+    uint8_t expected_idx2 = (uint8_t)enc_st.step_index;
+    size_t l2 = echobean_ble_pack_audio_frame(&enc_st, 12U, true, pcm_all + 640, 320U, pkt2, sizeof(pkt2));
+
+    assert(l0 == ECHOBEAN_BLE_AUDIO_PKT_BYTES);
+    assert(l1 == ECHOBEAN_BLE_AUDIO_PKT_BYTES);
+    assert(l2 == ECHOBEAN_BLE_AUDIO_PKT_BYTES);
+    assert(pkt0[0] == 0x01U && pkt0[3] == ECHOBEAN_BLE_FLAG_ADPCM_16K);
+    assert(pkt2[0] == 0x01U && pkt2[3] == (ECHOBEAN_BLE_FLAG_ADPCM_16K | ECHOBEAN_BLE_FLAG_HIGHLIGHT));
+
+    /* Verify packet 2 carries exact pre-frame IMA-ADPCM predictor & step_index */
+    int16_t hdr_pred2 = (int16_t)((uint16_t)pkt2[4] | ((uint16_t)pkt2[5] << 8));
+    assert(hdr_pred2 == expected_pred2);
+    assert(pkt2[6] == expected_idx2);
+    assert(pkt2[7] == 0U);
+
+    /* Decode pkt0 + pkt1 + pkt2 continuously as reference */
+    echobean_ima_adpcm_state_t ref_dec;
+    echobean_ima_adpcm_reset(&ref_dec);
+    int16_t ref_pcm0[320], ref_pcm1[320], ref_pcm2[320];
+    assert(echobean_ima_adpcm_decode(&ref_dec, pkt0 + 8, 160U, ref_pcm0, 320U) == 320U);
+    assert(echobean_ima_adpcm_decode(&ref_dec, pkt1 + 8, 160U, ref_pcm1, 320U) == 320U);
+    assert(echobean_ima_adpcm_decode(&ref_dec, pkt2 + 8, 160U, ref_pcm2, 320U) == 320U);
+
+    /* Drop pkt0 & pkt1 completely -> decode pkt2 standalone and verify BIT-EXACT match! */
+    uint16_t dec_seq = 0;
+    uint8_t dec_flags = 0;
+    int16_t solo_pcm2[320];
+    assert(echobean_ble_decode_audio_frame(pkt2, l2, &dec_seq, &dec_flags, solo_pcm2, 320U) == 320U);
+    assert(dec_seq == 12U);
+    assert(dec_flags == (ECHOBEAN_BLE_FLAG_ADPCM_16K | ECHOBEAN_BLE_FLAG_HIGHLIGHT));
+    assert(memcmp(solo_pcm2, ref_pcm2, sizeof(ref_pcm2)) == 0);
+
+    /* Verify pre-encoded offline-flash drain state advancing matches live encoder byte-for-byte */
+    echobean_ima_adpcm_state_t adv_st;
+    echobean_ima_adpcm_reset(&adv_st);
+    assert(echobean_ima_adpcm_decode(&adv_st, pkt0 + 8, 160U, NULL, 0) == 320U);
+    assert(echobean_ima_adpcm_decode(&adv_st, pkt1 + 8, 160U, NULL, 0) == 320U);
+    uint8_t re_pkt2[ECHOBEAN_BLE_AUDIO_PKT_BYTES];
+    size_t rl2 = echobean_ble_pack_preencoded_audio_frame(
+        (int16_t)adv_st.predictor,
+        (uint8_t)adv_st.step_index,
+        12U,
+        true,
+        pkt2 + 8,
+        160U,
+        re_pkt2,
+        sizeof(re_pkt2));
+    assert(rl2 == l2);
+    assert(memcmp(re_pkt2, pkt2, l2) == 0);
+
+    /* 3. iPhone Control characteristic JSON command parsing */
+    assert(echobean_ble_parse_control_cmd("{\"cmd\":\"start\"}", 15) == ECHOBEAN_BLE_CMD_START);
+    assert(echobean_ble_parse_control_cmd("{\"cmd\":\"stop\"}", 14) == ECHOBEAN_BLE_CMD_STOP);
+    assert(echobean_ble_parse_control_cmd("{\"cmd\":\"highlight\"}", 19) == ECHOBEAN_BLE_CMD_HIGHLIGHT);
+    assert(echobean_ble_parse_control_cmd("{\"cmd\":\"status\"}", 16) == ECHOBEAN_BLE_CMD_STATUS);
+    assert(echobean_ble_parse_control_cmd(" { \"cmd\" : \"start\" } ", 21) == ECHOBEAN_BLE_CMD_START);
+
+    /* Non-NUL-terminated bounded slice */
+    const char non_nul[15] = {'{','"','c','m','d','"',':','"','s','t','o','p','"','}','X'};
+    assert(echobean_ble_parse_control_cmd(non_nul, 14) == ECHOBEAN_BLE_CMD_STOP);
+
+    /* Unknown / malformed commands */
+    assert(echobean_ble_parse_control_cmd("{\"cmd\":\"reboot\"}", 16) == ECHOBEAN_BLE_CMD_UNKNOWN);
+    assert(echobean_ble_parse_control_cmd("{\"foo\":\"start\"}", 15) == ECHOBEAN_BLE_CMD_UNKNOWN);
+    assert(echobean_ble_parse_control_cmd("", 0) == ECHOBEAN_BLE_CMD_UNKNOWN);
+    assert(echobean_ble_parse_control_cmd(NULL, 10) == ECHOBEAN_BLE_CMD_UNKNOWN);
+}
+
 int main(void)
 {
     test_adc_ladder_continuous_boundaries();
@@ -544,6 +693,7 @@ int main(void)
     test_serial_provisioning_protocol();
     test_multi_wifi_and_endpoint_url_parsing();
     test_offline_flash_store();
+    test_ble_audio_relay_protocol();
     printf("ALL FOLOTOY PASSPORT HOST TESTS PASSED\n");
     return 0;
 }

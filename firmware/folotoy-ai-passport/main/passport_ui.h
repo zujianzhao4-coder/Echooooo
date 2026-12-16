@@ -40,6 +40,11 @@ void passport_ui_set_network(
     uint16_t port,
     bool mdns_scanning);
 
+void passport_ui_set_ble_mode(
+    bool enabled,
+    bool phone_connected,
+    bool audio_subscribed);
+
 void passport_ui_set_recording_elapsed(uint32_t elapsed_sec);
 void passport_ui_set_audio_level(uint8_t level_pct);
 void passport_ui_set_offline_pending(size_t pending_count);
@@ -56,6 +61,7 @@ typedef enum {
     PASSPORT_SETUP_OPT_USB = 0,
     PASSPORT_SETUP_OPT_BLUFI = 1,
     PASSPORT_SETUP_OPT_SOFTAP = 2,
+    PASSPORT_SETUP_OPT_BLE_PHONE = 3,
 } passport_setup_option_t;
 
 void passport_ui_show_setup_easy(const char *blufi_name);

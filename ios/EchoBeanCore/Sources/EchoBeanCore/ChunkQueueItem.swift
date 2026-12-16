@@ -20,6 +20,7 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
     public var isHighlight: Bool
     public var highlightNote: String
     public let deviceName: String
+    public var deviceType: String?
     public var status: SyncItemStatus
     public var retryCount: Int
     public var lastError: String?
@@ -37,6 +38,7 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
         isHighlight: Bool = false,
         highlightNote: String = "",
         deviceName: String = "iPhone",
+        deviceType: String? = nil,
         status: SyncItemStatus = .pending,
         retryCount: Int = 0,
         lastError: String? = nil,
@@ -53,6 +55,7 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
         self.isHighlight = isHighlight
         self.highlightNote = highlightNote
         self.deviceName = deviceName
+        self.deviceType = deviceType
         self.status = status
         self.retryCount = retryCount
         self.lastError = lastError

@@ -289,8 +289,14 @@ enum EchoBeanTheme {
         }
     }
 
-    static func deviceDisplayBadge(_ deviceName: String) -> (label: String, symbol: String)? {
+    static func deviceDisplayBadge(_ deviceName: String, deviceType: String? = nil) -> (label: String, symbol: String)? {
+        let lowerType = (deviceType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lower = deviceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerType == "folotoy-ble"
+            || lower.contains("folotoy-ble")
+            || (lower.contains("passport") && (lower.contains("ble") || lower.contains("蓝牙"))) {
+            return ("AI Passport · 蓝牙", "wave.3.right")
+        }
         if lower.contains("watch") {
             return ("Apple Watch", "applewatch")
         }
@@ -300,7 +306,7 @@ enum EchoBeanTheme {
         if lower.contains("导入") || lower.contains("import") {
             return ("导入音频", "tray.and.arrow.down.fill")
         }
-        if lower.contains("passport") || lower.contains("esp32") {
+        if lower.contains("passport") || lower.contains("esp32") || lowerType == "esp32" {
             return ("AI Passport", "cpu")
         }
         return nil

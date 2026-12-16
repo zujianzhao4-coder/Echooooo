@@ -23,14 +23,16 @@
 #include "nvs_flash.h"
 
 #include "bsp_pins.h"
+#include "echobean_ble_audio.h"
 #include "echobean_blufi.h"
 #include "echobean_offline_store.h"
 #include "echobean_provisioning.h"
 #include "echobean_streamer.h"
 #include "passport_ui.h"
 
-#define ECHOBEAN_FW_VERSION   "1.4.0"
+#define ECHOBEAN_FW_VERSION   "1.5.0"
 #define SETUP_BOOT_MAGIC      0xE5B00701UL
+#define BLE_RELAY_BOOT_MAGIC  0xE5B1E002UL
 
 #ifndef CONFIG_ECHOBEAN_DEVICE_ID
 #define CONFIG_ECHOBEAN_DEVICE_ID "folotoy-passport-01"
@@ -43,6 +45,7 @@ static const char *TAG = "passport_main";
 
 #define WIFI_CONNECTED_BIT    BIT0
 #define HOLD_DOWN_SETUP_MS    1200
+#define HOLD_UP_MODE_MS       1200
 #define AUTO_DIM_IDLE_MS      30000
 #define DIM_BRIGHTNESS_PCT    18
 #define WIFI_SLOT_TIMEOUT_MS  10000
@@ -56,7 +59,11 @@ static i2c_master_bus_handle_t s_i2c_bus;
 static adc_oneshot_unit_handle_t s_adc_handle;
 static adc_cali_handle_t s_adc_cali_handle;
 static bool s_adc_calibrated;
-static RTC_NOINIT_ATTR uint32_t s_setup_boot_magic;
+static RTC_NOINIT_ATTR uint32_t s_boot_mode_magic;
+
+/* BLE Phone Mode async flags (written from NimBLE task, consumed in main loop) */
+static volatile bool s_ble_state_dirty = false;
+static volatile echobean_ble_ctrl_cmd_t s_pending_ble_cmd = ECHOBEAN_BLE_CMD_UNKNOWN;
 
 /* 2-sample ADC resistor-ladder stability filter (prevents sweep-across glitches) */
 static folotoy_key_t s_raw_prev_key = FOLOTOY_KEY_NONE;
@@ -256,10 +263,37 @@ static void connect_wifi_slot(const char *ssid, const char *pass)
     (void)esp_wifi_connect();
 }
 
+static void on_ble_audio_state(echobean_ble_state_t state, uint16_t mtu, void *user_ctx)
+{
+    (void)user_ctx;
+    ESP_LOGI(TAG, "BLE Audio state=%d mtu=%u", (int)state, (unsigned)mtu);
+    s_ble_state_dirty = true;
+}
+
+static void on_ble_audio_ctrl(echobean_ble_ctrl_cmd_t cmd, void *user_ctx)
+{
+    (void)user_ctx;
+    s_pending_ble_cmd = cmd;
+}
+
 static void __attribute__((noreturn)) reboot_into_setup_mode(void)
 {
     ESP_LOGI(TAG, "Rebooting into effortless Setup Mode (USB + BLUFI)...");
-    s_setup_boot_magic = SETUP_BOOT_MAGIC;
+    s_boot_mode_magic = SETUP_BOOT_MAGIC;
+    esp_restart();
+}
+
+static void __attribute__((noreturn)) reboot_into_ble_relay_mode(void)
+{
+    ESP_LOGI(TAG, "Rebooting into Outdoor BLE 5.0 Phone Relay Mode (0-PSRAM Wi-Fi-free)...");
+    s_boot_mode_magic = BLE_RELAY_BOOT_MAGIC;
+    esp_restart();
+}
+
+static void __attribute__((noreturn)) reboot_into_wifi_mode(void)
+{
+    ESP_LOGI(TAG, "Rebooting into Home/Office Wi-Fi Mode...");
+    s_boot_mode_magic = 0;
     esp_restart();
 }
 
@@ -300,10 +334,10 @@ static void __attribute__((noreturn)) enter_setup_mode(const echobean_prov_confi
             last_key_ms = now_ms;
             if (!in_softap_fallback) {
                 if (key == FOLOTOY_KEY_UP) {
-                    selected = (passport_setup_option_t)(((int)selected + 2) % 3);
+                    selected = (passport_setup_option_t)(((int)selected + 3) % 4);
                     passport_ui_set_setup_selection(selected);
                 } else if (key == FOLOTOY_KEY_DOWN) {
-                    selected = (passport_setup_option_t)(((int)selected + 1) % 3);
+                    selected = (passport_setup_option_t)(((int)selected + 1) % 4);
                     passport_ui_set_setup_selection(selected);
                 } else if (key == FOLOTOY_KEY_OK) {
                     if (selected == PASSPORT_SETUP_OPT_USB) {
@@ -316,13 +350,22 @@ static void __attribute__((noreturn)) enter_setup_mode(const echobean_prov_confi
                             false,
                             "蓝牙广播: BLUFI_FoloPassport",
                             "微信搜: 蓝牙配网-FoloToy");
-                    } else {
+                    } else if (selected == PASSPORT_SETUP_OPT_SOFTAP) {
                         ESP_LOGI(TAG, "OK on SoftAP option -> switching to SoftAP portal");
                         echobean_blufi_stop();
                         echobean_blufi_release_bt_mem();
                         passport_ui_show_setup_ap(ECHOBEAN_PROV_AP_SSID, "http://" ECHOBEAN_PROV_AP_IP);
                         echobean_prov_start_softap_portal(cfg);
                         in_softap_fallback = true;
+                    } else {
+                        ESP_LOGI(TAG, "OK on BLE Phone Mode -> rebooting into Outdoor BLE Relay Mode");
+                        passport_ui_set_setup_usb_status(
+                            false,
+                            "切换蓝牙手机模式...",
+                            "正在重启连接 iPhone");
+                        echobean_blufi_stop();
+                        vTaskDelay(pdMS_TO_TICKS(250));
+                        reboot_into_ble_relay_mode();
                     }
                 }
             } else {
@@ -337,6 +380,349 @@ static void __attribute__((noreturn)) enter_setup_mode(const echobean_prov_confi
     }
 }
 
+static void __attribute__((noreturn)) enter_ble_relay_mode(
+    const echobean_prov_config_t *prov_cfg,
+    bool offline_store_ok,
+    int boot_battery_pct)
+{
+    ESP_LOGI(TAG, "Entering Outdoor BLE 5.0 Phone Relay Mode (v%s, Wi-Fi disabled, 0 PSRAM)",
+             ECHOBEAN_FW_VERSION);
+
+    echobean_streamer_config_t streamer_cfg = {
+        .host = "ble",
+        .port = 0,
+        .use_tls = false,
+        .device_id = CONFIG_ECHOBEAN_DEVICE_ID,
+        .device_name = prov_cfg ? prov_cfg->device_name : "FoloToy AI Passport",
+        .firmware_version = ECHOBEAN_FW_VERSION,
+        .auth_token = NULL,
+        .chunk_sec = (uint16_t)CONFIG_ECHOBEAN_CHUNK_SEC,
+        .use_adpcm = true,
+        .ble_only_mode = true,
+        .init_audio_hw = true,
+        .shared_i2c_bus = s_i2c_bus,
+        .status_cb = on_echobean_status,
+        .status_user_ctx = NULL,
+        .transcript_cb = on_echobean_transcript,
+        .transcript_user_ctx = NULL,
+        .level_cb = on_echobean_level,
+        .level_user_ctx = NULL,
+    };
+
+    if (echobean_streamer_init(&streamer_cfg) != 0) {
+        ESP_LOGE(TAG, "BLE Phone Mode: failed to initialize audio streamer");
+        reboot_into_wifi_mode();
+    }
+
+    int battery_pct = (boot_battery_pct >= 0) ? boot_battery_pct : 100;
+    int fresh_bat = refresh_battery_ui();
+    if (fresh_bat >= 0) {
+        battery_pct = fresh_bat;
+    }
+
+    size_t offline_pending = offline_store_ok ? echobean_offline_pending_count() : 0U;
+    s_ble_state_dirty = false;
+    s_pending_ble_cmd = ECHOBEAN_BLE_CMD_UNKNOWN;
+
+    passport_ui_set_ble_mode(true, false, false);
+    passport_ui_set_offline_pending(offline_pending);
+    passport_ui_set_status(ECHOBEAN_STATE_IDLE, 0, battery_pct, "BLE Idle");
+
+    if (echobean_ble_audio_start(ECHOBEAN_FW_VERSION, on_ble_audio_state, on_ble_audio_ctrl, NULL) != 0) {
+        ESP_LOGE(TAG, "Failed to start BLE Audio GATT server -> falling back to offline mode");
+        passport_ui_show_toast("蓝牙启动失败 · 可离线录音", 0xEF4444, 2400);
+    } else {
+        (void)echobean_ble_audio_update_telemetry(battery_pct, false, offline_pending);
+    }
+
+    /* Wait until user releases any held key on mode entry */
+    while (sample_raw_key() != FOLOTOY_KEY_NONE) {
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+
+    folotoy_key_t prev_key = FOLOTOY_KEY_NONE;
+    int64_t down_hold_start_ms = -1;
+    int64_t up_hold_start_ms = -1;
+    int64_t last_key_ms = 0;
+    int64_t last_activity_ms = esp_timer_get_time() / 1000LL;
+    int64_t last_bat_ms = last_activity_ms;
+    int64_t last_drain_ms = last_activity_ms;
+    int64_t drain_backoff_ms = 1200;
+    int64_t rec_start_ms = 0;
+    int64_t last_rec_tick_ms = 0;
+    uint8_t brightness_idx = 0;
+    bool is_dimmed = false;
+    bool was_subscribed = false;
+
+    ESP_LOGI(TAG, "BLE Phone Mode ready. OK=BLE/Offline Rec, UP=Highlight/Hold-WiFi, DN=Flush/Hold-Setup.");
+
+    while (true) {
+        int64_t now_ms = esp_timer_get_time() / 1000LL;
+
+        /* 1. Sync BLE connection / subscription UI transitions */
+        if (s_ble_state_dirty) {
+            s_ble_state_dirty = false;
+            bool conn = echobean_ble_audio_is_connected();
+            bool sub = echobean_ble_audio_is_subscribed();
+            passport_ui_set_ble_mode(true, conn, sub);
+            if (sub && !was_subscribed) {
+                passport_ui_show_toast("手机已连 · 实时传 iPhone", 0x3B82F6, 1800);
+                drain_backoff_ms = 800;
+                last_drain_ms = now_ms;
+                (void)echobean_ble_audio_update_telemetry(
+                    battery_pct,
+                    echobean_streamer_is_recording(),
+                    offline_pending);
+            } else if (!conn && was_subscribed) {
+                passport_ui_show_toast("等待 iPhone 连接", 0xF59E0B, 1800);
+            }
+            was_subscribed = sub;
+        }
+
+        /* 2. Execute remote control command written by iPhone */
+        echobean_ble_ctrl_cmd_t cmd = s_pending_ble_cmd;
+        if (cmd != ECHOBEAN_BLE_CMD_UNKNOWN) {
+            s_pending_ble_cmd = ECHOBEAN_BLE_CMD_UNKNOWN;
+            last_activity_ms = now_ms;
+            if (is_dimmed) {
+                is_dimmed = false;
+                passport_ui_set_brightness(k_brightness_steps[brightness_idx]);
+            }
+            switch (cmd) {
+            case ECHOBEAN_BLE_CMD_START:
+                if (!echobean_streamer_is_recording() && echobean_ble_audio_is_subscribed()) {
+                    rec_start_ms = now_ms;
+                    last_rec_tick_ms = now_ms;
+                    passport_ui_set_recording_elapsed(0);
+                    if (echobean_streamer_start_ble_relay() == 0) {
+                        passport_ui_show_toast("手机已连 · 实时传 iPhone", 0x3B82F6, 1800);
+                        (void)echobean_ble_audio_update_telemetry(battery_pct, true, offline_pending);
+                    }
+                }
+                break;
+            case ECHOBEAN_BLE_CMD_STOP:
+                if (echobean_streamer_is_recording()) {
+                    bool was_off = echobean_streamer_is_offline_recording();
+                    echobean_streamer_stop();
+                    if (was_off && offline_store_ok) {
+                        offline_pending = echobean_offline_pending_count();
+                        passport_ui_set_offline_pending(offline_pending);
+                    }
+                    (void)echobean_ble_audio_update_telemetry(battery_pct, false, offline_pending);
+                }
+                break;
+            case ECHOBEAN_BLE_CMD_HIGHLIGHT:
+                if (echobean_streamer_is_recording() &&
+                    echobean_streamer_send_highlight("iphone_cmd") == 0) {
+                    passport_ui_flash_highlight();
+                }
+                break;
+            case ECHOBEAN_BLE_CMD_STATUS: {
+                int fresh = refresh_battery_ui();
+                if (fresh >= 0) {
+                    battery_pct = fresh;
+                }
+                if (offline_store_ok) {
+                    offline_pending = echobean_offline_pending_count();
+                }
+                (void)echobean_ble_audio_update_telemetry(
+                    battery_pct,
+                    echobean_streamer_is_recording(),
+                    offline_pending);
+                break;
+            }
+            default:
+                break;
+            }
+        }
+
+        /* 3. Physical 3-key input */
+        folotoy_key_t key = read_stable_key();
+        if (key != FOLOTOY_KEY_NONE) {
+            last_activity_ms = now_ms;
+            if (is_dimmed) {
+                is_dimmed = false;
+                passport_ui_set_brightness(k_brightness_steps[brightness_idx]);
+            }
+        }
+
+        /* Hold DOWN > 1.2s while idle -> Setup Mode */
+        if (key == FOLOTOY_KEY_DOWN && !echobean_streamer_is_recording()) {
+            if (down_hold_start_ms < 0) {
+                down_hold_start_ms = now_ms;
+            } else if ((now_ms - down_hold_start_ms) >= HOLD_DOWN_SETUP_MS) {
+                echobean_streamer_deinit();
+                echobean_ble_audio_stop();
+                reboot_into_setup_mode();
+            }
+        } else {
+            down_hold_start_ms = -1;
+        }
+
+        /* Hold UP > 1.2s while idle -> reboot back to Wi-Fi Mode; short tap UP -> brightness */
+        if (key == FOLOTOY_KEY_UP && !echobean_streamer_is_recording()) {
+            if (up_hold_start_ms < 0) {
+                up_hold_start_ms = now_ms;
+            } else if ((now_ms - up_hold_start_ms) >= HOLD_UP_MODE_MS) {
+                passport_ui_show_toast("切换 Wi-Fi 模式...", 0x2DD4BF, 800);
+                vTaskDelay(pdMS_TO_TICKS(250));
+                echobean_streamer_deinit();
+                echobean_ble_audio_stop();
+                reboot_into_wifi_mode();
+            }
+        } else {
+            if (prev_key == FOLOTOY_KEY_UP && up_hold_start_ms >= 0 &&
+                !echobean_streamer_is_recording() &&
+                (now_ms - up_hold_start_ms) < HOLD_UP_MODE_MS &&
+                (now_ms - last_key_ms) >= 180) {
+                last_key_ms = now_ms;
+                brightness_idx = (uint8_t)((brightness_idx + 1U) % 3U);
+                passport_ui_set_brightness(k_brightness_steps[brightness_idx]);
+                char bmsg[32];
+                snprintf(bmsg, sizeof(bmsg), "亮度: %u%%", (unsigned)k_brightness_steps[brightness_idx]);
+                passport_ui_show_toast(bmsg, 0x2DD4BF, 1400);
+            }
+            up_hold_start_ms = -1;
+        }
+
+        if (key != FOLOTOY_KEY_NONE && prev_key == FOLOTOY_KEY_NONE && (now_ms - last_key_ms) >= 240) {
+            last_key_ms = now_ms;
+            switch (key) {
+            case FOLOTOY_KEY_OK:
+                if (echobean_streamer_is_recording()) {
+                    bool was_off = echobean_streamer_is_offline_recording();
+                    ESP_LOGI(TAG, "Key OK -> stopping %s recording", was_off ? "offline" : "BLE");
+                    echobean_streamer_stop();
+                    if (was_off && offline_store_ok) {
+                        offline_pending = echobean_offline_pending_count();
+                        passport_ui_set_offline_pending(offline_pending);
+                        char omsg[64];
+                        snprintf(omsg, sizeof(omsg), "已存闪存 · 离线待传 %u 段", (unsigned)offline_pending);
+                        passport_ui_show_toast(omsg, 0xF59E0B, 2200);
+                        drain_backoff_ms = 1200;
+                        last_drain_ms = now_ms;
+                    } else {
+                        passport_ui_show_toast("已提交本段至 iPhone", 0x3B82F6, 1800);
+                    }
+                    (void)echobean_ble_audio_update_telemetry(battery_pct, false, offline_pending);
+                } else {
+                    rec_start_ms = now_ms;
+                    last_rec_tick_ms = now_ms;
+                    passport_ui_set_recording_elapsed(0);
+
+                    if (echobean_ble_audio_is_subscribed() && echobean_streamer_start_ble_relay() == 0) {
+                        passport_ui_show_toast("手机已连 · 实时传 iPhone", 0x3B82F6, 1800);
+                        (void)echobean_ble_audio_update_telemetry(battery_pct, true, offline_pending);
+                    } else if (offline_store_ok && echobean_streamer_start_offline() == 0) {
+                        passport_ui_show_toast("离线录音中 · 存入闪存", 0xF59E0B, 1800);
+                        (void)echobean_ble_audio_update_telemetry(battery_pct, true, offline_pending);
+                    } else {
+                        passport_ui_show_toast("等待 iPhone 连接", 0xEF4444, 1800);
+                    }
+                }
+                break;
+            case FOLOTOY_KEY_UP:
+                if (echobean_streamer_is_recording()) {
+                    ESP_LOGI(TAG, "Key UP -> BLE/Offline highlight");
+                    if (echobean_streamer_send_highlight("passport_up_key") == 0) {
+                        passport_ui_flash_highlight();
+                    }
+                }
+                break;
+            case FOLOTOY_KEY_DOWN:
+                if (echobean_streamer_is_recording()) {
+                    bool is_off = echobean_streamer_is_offline_recording();
+                    echobean_streamer_send_flush();
+                    if (is_off && offline_store_ok) {
+                        passport_ui_show_toast("已分段存入闪存", 0xF59E0B, 1500);
+                    } else {
+                        passport_ui_show_toast("已提交本段至 iPhone", 0x3B82F6, 1500);
+                    }
+                } else {
+                    passport_ui_show_toast("长按 UP 切 Wi-Fi · DN 配网", 0x94A3B8, 1400);
+                }
+                break;
+            default:
+                break;
+            }
+        }
+        prev_key = key;
+
+        /* 4. Live recording timer & idle auto-dim */
+        if (echobean_streamer_is_recording()) {
+            last_activity_ms = now_ms;
+            if ((now_ms - last_rec_tick_ms) >= 1000) {
+                last_rec_tick_ms = now_ms;
+                passport_ui_set_recording_elapsed((uint32_t)((now_ms - rec_start_ms) / 1000LL));
+                if (offline_store_ok && echobean_streamer_is_offline_recording()) {
+                    size_t cur_pending = echobean_offline_pending_count();
+                    if (cur_pending != offline_pending) {
+                        offline_pending = cur_pending;
+                        passport_ui_set_offline_pending(offline_pending);
+                    }
+                }
+            }
+        } else if (!is_dimmed && (now_ms - last_activity_ms) >= AUTO_DIM_IDLE_MS) {
+            is_dimmed = true;
+            passport_ui_set_brightness(DIM_BRIGHTNESS_PCT);
+        }
+
+        passport_ui_tick(now_ms);
+
+        /* 5. Drain pending 5MB Flash offline slots to iPhone over BLE when idle */
+        if (offline_store_ok && echobean_ble_audio_is_subscribed() &&
+            !echobean_streamer_is_recording() &&
+            echobean_offline_pending_count() > 0 &&
+            (now_ms - last_drain_ms) >= drain_backoff_ms) {
+            last_drain_ms = now_ms;
+            passport_ui_set_status(
+                ECHOBEAN_STATE_SYNCING,
+                echobean_streamer_get_committed_count(),
+                battery_pct,
+                "BLE Sync");
+            passport_ui_show_toast("正在传回 iPhone...", 0x6366F1, 4000);
+
+            int drc = echobean_streamer_drain_offline_slot_ble();
+            offline_pending = echobean_offline_pending_count();
+            passport_ui_set_offline_pending(offline_pending);
+            passport_ui_set_status(
+                ECHOBEAN_STATE_IDLE,
+                echobean_streamer_get_committed_count(),
+                battery_pct,
+                "BLE Idle");
+            (void)echobean_ble_audio_update_telemetry(battery_pct, false, offline_pending);
+
+            if (drc == 0) {
+                drain_backoff_ms = 500;
+                if (offline_pending == 0) {
+                    passport_ui_show_toast("离线录音已传至 iPhone", 0x2DD4BF, 2400);
+                } else {
+                    char dmsg[64];
+                    snprintf(dmsg, sizeof(dmsg), "已传 1 段 · 离线待传 %u 段", (unsigned)offline_pending);
+                    passport_ui_show_toast(dmsg, 0x3B82F6, 2000);
+                }
+            } else if (drc < 0) {
+                drain_backoff_ms = 10000;
+            }
+        }
+
+        /* 6. Periodic 30s CW2017 battery refresh + BLE Telemetry notification */
+        if ((now_ms - last_bat_ms) >= 30000) {
+            last_bat_ms = now_ms;
+            int fresh = refresh_battery_ui();
+            if (fresh >= 0) {
+                battery_pct = fresh;
+            }
+            (void)echobean_ble_audio_update_telemetry(
+                battery_pct,
+                echobean_streamer_is_recording(),
+                offline_pending);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+}
+
 void app_main(void)
 {
     esp_err_t ret = nvs_flash_init();
@@ -345,14 +731,16 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
 
-    bool requested_setup = (esp_reset_reason() == ESP_RST_SW && s_setup_boot_magic == SETUP_BOOT_MAGIC);
-    s_setup_boot_magic = 0;
+    esp_reset_reason_t rst_reason = esp_reset_reason();
+    bool requested_setup = (rst_reason == ESP_RST_SW && s_boot_mode_magic == SETUP_BOOT_MAGIC);
+    bool requested_ble_relay = (rst_reason == ESP_RST_SW && s_boot_mode_magic == BLE_RELAY_BOOT_MAGIC);
+    s_boot_mode_magic = 0;
 
     init_gpio0_adc_buttons();
     init_shared_i2c_bus();
     passport_ui_init();
 
-    /* Immediately display real CW2017 battery % on first screen (even in Setup Mode) */
+    /* Immediately display real CW2017 battery % on first screen (even in Setup / BLE Mode) */
     int boot_battery_pct = refresh_battery_ui();
 
     /* Initialize 5MB internal flash offline recording cache */
@@ -367,7 +755,16 @@ void app_main(void)
     echobean_prov_set_serial_event_cb(on_serial_prov_event, NULL);
     echobean_prov_start_serial_listener(CONFIG_ECHOBEAN_DEVICE_ID, ECHOBEAN_FW_VERSION, &prov_cfg);
 
-    if (requested_setup || !echobean_prov_has_wifi_creds(&prov_cfg) || sample_raw_key() == FOLOTOY_KEY_DOWN) {
+    if (requested_setup || sample_raw_key() == FOLOTOY_KEY_DOWN) {
+        enter_setup_mode(&prov_cfg);
+    }
+
+    if (requested_ble_relay) {
+        /* Mode 2: Outdoor BLE 5.0 Phone Relay Mode (Wi-Fi never initialized, 100% 0-PSRAM safe) */
+        enter_ble_relay_mode(&prov_cfg, offline_store_ok, boot_battery_pct);
+    }
+
+    if (!echobean_prov_has_wifi_creds(&prov_cfg)) {
         enter_setup_mode(&prov_cfg);
     }
 
@@ -425,6 +822,17 @@ void app_main(void)
             }
             boot_prev_key = key;
         }
+    }
+
+    /* Automatic Outdoor Failover: all configured Wi-Fi SSIDs unreachable -> clean reboot into BLE Phone Mode */
+    if (!wifi_connected && !quick_start_offline) {
+        ESP_LOGW(TAG, "All Wi-Fi slots failed during boot -> switching to Outdoor BLE Phone Mode");
+        passport_ui_show_toast("未连 Wi-Fi · 切换手机蓝牙", 0x3B82F6, 1200);
+        (void)esp_wifi_disconnect();
+        (void)esp_wifi_stop();
+        (void)esp_wifi_deinit();
+        vTaskDelay(pdMS_TO_TICKS(350));
+        reboot_into_ble_relay_mode();
     }
 
     char resolved_host[96] = {0};
@@ -499,6 +907,7 @@ void app_main(void)
 
     folotoy_key_t prev_key = FOLOTOY_KEY_NONE;
     down_hold_start_ms = -1;
+    int64_t up_hold_start_ms = -1;
     int64_t last_key_ms = 0;
     int64_t last_activity_ms = esp_timer_get_time() / 1000LL;
     int64_t last_heartbeat_ms = last_activity_ms;
@@ -580,6 +989,34 @@ void app_main(void)
             down_hold_start_ms = -1;
         }
 
+        /* Hold UP > 1200ms while idle reboots cleanly into Outdoor BLE Phone Mode; short tap UP cycles brightness */
+        if (key == FOLOTOY_KEY_UP && !echobean_streamer_is_recording()) {
+            if (up_hold_start_ms < 0) {
+                up_hold_start_ms = now_ms;
+            } else if ((now_ms - up_hold_start_ms) >= HOLD_UP_MODE_MS) {
+                passport_ui_show_toast("切换蓝牙手机模式...", 0x3B82F6, 800);
+                vTaskDelay(pdMS_TO_TICKS(250));
+                echobean_streamer_deinit();
+                (void)esp_wifi_disconnect();
+                (void)esp_wifi_stop();
+                (void)esp_wifi_deinit();
+                reboot_into_ble_relay_mode();
+            }
+        } else {
+            if (prev_key == FOLOTOY_KEY_UP && up_hold_start_ms >= 0 &&
+                !echobean_streamer_is_recording() &&
+                (now_ms - up_hold_start_ms) < HOLD_UP_MODE_MS &&
+                (now_ms - last_key_ms) >= 180) {
+                last_key_ms = now_ms;
+                brightness_idx = (uint8_t)((brightness_idx + 1U) % 3U);
+                passport_ui_set_brightness(k_brightness_steps[brightness_idx]);
+                char bmsg[32];
+                snprintf(bmsg, sizeof(bmsg), "亮度: %u%%", (unsigned)k_brightness_steps[brightness_idx]);
+                passport_ui_show_toast(bmsg, 0x2DD4BF, 1400);
+            }
+            up_hold_start_ms = -1;
+        }
+
         if (key != FOLOTOY_KEY_NONE && prev_key == FOLOTOY_KEY_NONE && (now_ms - last_key_ms) >= 240) {
             last_key_ms = now_ms;
             switch (key) {
@@ -636,13 +1073,6 @@ void app_main(void)
                     if (echobean_streamer_send_highlight("passport_up_key") == 0) {
                         passport_ui_flash_highlight();
                     }
-                } else {
-                    /* Idle ergonomics: tap UP cycles screen brightness */
-                    brightness_idx = (uint8_t)((brightness_idx + 1U) % 3U);
-                    passport_ui_set_brightness(k_brightness_steps[brightness_idx]);
-                    char bmsg[32];
-                    snprintf(bmsg, sizeof(bmsg), "亮度: %u%%", (unsigned)k_brightness_steps[brightness_idx]);
-                    passport_ui_show_toast(bmsg, 0x2DD4BF, 1400);
                 }
                 break;
             case FOLOTOY_KEY_DOWN:

@@ -8,6 +8,7 @@ struct SettingsView: View {
     @ObservedObject var recorder: AudioRecorderManager
     @ObservedObject var playbackController: AudioPlaybackController
     @ObservedObject var watchRelay: WatchRelayManager
+    @ObservedObject var passportBLE: PassportBLERelayManager
     let onOpenWearableHub: () -> Void
     let onScannedPairingURL: (String) -> Void
     let onShowToast: (String) -> Void
@@ -196,6 +197,53 @@ struct SettingsView: View {
 
     private var wearablesAndImportSection: some View {
         Section {
+            Button {
+                onOpenWearableHub()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "wave.3.right")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(passportBLE.isConnected ? EchoBeanTheme.teal : EchoBeanTheme.indigo)
+                        .frame(width: 24)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(passportBLE.statusHeadline)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            if passportBLE.isRemoteRecording {
+                                Text("录音中")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(EchoBeanTheme.coral.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(EchoBeanTheme.coral)
+                            }
+                        }
+                        Text(passportBLE.statusSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+
+                    Spacer()
+
+                    if passportBLE.receivedSegmentsCount > 0 {
+                        Text("+\(passportBLE.receivedSegmentsCount)")
+                            .font(.caption2.weight(.bold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(EchoBeanTheme.teal.opacity(0.14), in: Capsule())
+                            .foregroundStyle(EchoBeanTheme.teal)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.vertical, 2)
+
             HStack(spacing: 10) {
                 Image(systemName: "applewatch.radiowaves.left.and.right")
                     .font(.body.weight(.semibold))

@@ -41,6 +41,29 @@ enum RecordEntry: Identifiable {
         case .localClip: return false
         }
     }
+
+    var isHighlighted: Bool {
+        switch self {
+        case .remote(let item):
+            return item.isHighlight == true || item.kind.lowercased() == "highlight"
+        case .localAudio(let chunk):
+            return chunk.isHighlight
+        case .localClip:
+            return false
+        }
+    }
+
+    var isPendingSync: Bool {
+        switch self {
+        case .remote(let item):
+            let s = item.status.lowercased()
+            return s == "queued" || s == "processing" || s == "error" || s == "failed"
+        case .localAudio(let chunk):
+            return chunk.status != .uploaded
+        case .localClip(let clip):
+            return clip.status != .uploaded
+        }
+    }
 }
 
 /// Detail page pushed from Tab 2 ("记录") with native scrubbable audio player / link card,
@@ -60,6 +83,8 @@ struct RecordDetailView: View {
     @State private var showDeleteConfirm = false
     @State private var isScrubbing = false
     @State private var scrubTime: TimeInterval = 0
+    @State private var isExportingAudio = false
+    @State private var exportedShareFileURL: URL?
 
     private var liveEntry: RecordEntry {
         switch initialEntry {
@@ -107,6 +132,19 @@ struct RecordDetailView: View {
         .background(EchoBeanTheme.canvasBackground.ignoresSafeArea())
         .navigationTitle(navigationTitleText)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                exportShareToolbarControl
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { exportedShareFileURL != nil },
+            set: { if !$0 { exportedShareFileURL = nil } }
+        )) {
+            if let shareURL = exportedShareFileURL {
+                ActivityShareSheet(items: [shareURL])
+            }
+        }
         .alert("确定删除这条记录？", isPresented: $showDeleteConfirm) {
             Button("删除", role: .destructive) {
                 performDelete()
@@ -209,6 +247,53 @@ struct RecordDetailView: View {
         }
     }
 
+    private var localAudioFileURLIfPresent: URL? {
+        guard case .localAudio(let chunk) = liveEntry else { return nil }
+        let url = chunk.fileURL(in: syncManager.audioDirectoryURL)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private var localDeviceBadge: (label: String, symbol: String)? {
+        guard case .localAudio(let chunk) = liveEntry else { return nil }
+        return EchoBeanTheme.deviceDisplayBadge(chunk.deviceName, deviceType: chunk.deviceType)
+    }
+
+    @ViewBuilder
+    private var exportShareToolbarControl: some View {
+        if let localURL = localAudioFileURLIfPresent {
+            ShareLink(
+                item: localURL,
+                preview: SharePreview(navigationTitleText, image: Image(systemName: "waveform"))
+            ) {
+                Image(systemName: "square.and.arrow.up")
+            }
+            .accessibilityLabel("导出或分享本地音频")
+        } else if case .remote(let item) = liveEntry, canPlayAudio {
+            Button {
+                exportRemoteAudio(item)
+            } label: {
+                if isExportingAudio {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "square.and.arrow.up")
+                }
+            }
+            .disabled(isExportingAudio || !syncManager.connectionState.isConnected)
+            .accessibilityLabel("导出或分享录音音频")
+        } else if !fullTranscriptText.isEmpty {
+            ShareLink(item: fullTranscriptText) {
+                Image(systemName: "square.and.arrow.up")
+            }
+            .accessibilityLabel("分享文字内容")
+        } else if case .localClip(let clip) = liveEntry, !clip.url.isEmpty {
+            ShareLink(item: clip.url) {
+                Image(systemName: "square.and.arrow.up")
+            }
+            .accessibilityLabel("分享收藏链接")
+        }
+    }
+
     // MARK: - Sections
 
     private var headerMetaCard: some View {
@@ -225,6 +310,16 @@ struct RecordDetailView: View {
                     .padding(.vertical, 3)
                     .background(EchoBeanTheme.teal.opacity(0.12), in: Capsule())
                     .foregroundStyle(EchoBeanTheme.teal)
+            }
+
+            if let badge = localDeviceBadge {
+                Label(badge.label, systemImage: badge.symbol)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(EchoBeanTheme.indigo.opacity(0.12), in: Capsule())
+                    .foregroundStyle(EchoBeanTheme.indigo)
+                    .lineLimit(1)
             }
 
             if isHighlighted {
@@ -573,84 +668,127 @@ struct RecordDetailView: View {
     // MARK: - Bottom Action Buttons
 
     private var actionButtonsSection: some View {
-        HStack(spacing: 12) {
-            if case .remote(let item) = liveEntry,
-               item.kind.lowercased() == "audio" || item.kind.lowercased() == "clip" {
-                Button {
-                    performRetranscribe(item.id)
-                } label: {
+        VStack(spacing: 10) {
+            if let localURL = localAudioFileURLIfPresent {
+                ShareLink(
+                    item: localURL,
+                    preview: SharePreview(navigationTitleText, image: Image(systemName: "waveform"))
+                ) {
                     HStack(spacing: 6) {
-                        if isRetranscribing {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        Text(isRetranscribing ? "处理中…" : "重新转写")
+                        Image(systemName: "square.and.arrow.up")
+                        Text("导出 / 分享本地音频")
                     }
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 13)
-                    .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(EchoBeanTheme.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-                    )
-                    .foregroundStyle(syncManager.connectionState.isConnected ? EchoBeanTheme.teal : .secondary)
-                }
-                .buttonStyle(.plain)
-                .disabled(!syncManager.connectionState.isConnected || isRetranscribing)
-            } else {
-                Button {
-                    syncManager.triggerSync()
-                    onShowToast("正在同步到电脑")
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                        Text("立即同步")
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
-                    .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                            .strokeBorder(EchoBeanTheme.teal.opacity(0.28), lineWidth: 1)
                     )
                     .foregroundStyle(EchoBeanTheme.teal)
                 }
-                .buttonStyle(.plain)
             }
 
-            Button(role: .destructive) {
-                showDeleteConfirm = true
-            } label: {
-                HStack(spacing: 6) {
-                    if isDeleting {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "trash")
+            HStack(spacing: 12) {
+                if case .remote(let item) = liveEntry,
+                   item.kind.lowercased() == "audio" || item.kind.lowercased() == "clip" {
+                    Button {
+                        performRetranscribe(item.id)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isRetranscribing {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            Text(isRetranscribing ? "处理中…" : "重新转写")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                        )
+                        .foregroundStyle(syncManager.connectionState.isConnected ? EchoBeanTheme.teal : .secondary)
                     }
-                    Text("删除")
+                    .buttonStyle(.plain)
+                    .disabled(!syncManager.connectionState.isConnected || isRetranscribing)
+                } else {
+                    Button {
+                        syncManager.triggerSync()
+                        onShowToast("正在同步到电脑")
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                            Text("立即同步")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                        )
+                        .foregroundStyle(EchoBeanTheme.teal)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
-                .background(EchoBeanTheme.coral.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(EchoBeanTheme.coral.opacity(0.25), lineWidth: 1)
-                )
-                .foregroundStyle(EchoBeanTheme.coral)
+
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
+                    HStack(spacing: 6) {
+                        if isDeleting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "trash")
+                        }
+                        Text("删除")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(EchoBeanTheme.coral.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(EchoBeanTheme.coral.opacity(0.25), lineWidth: 1)
+                    )
+                    .foregroundStyle(EchoBeanTheme.coral)
+                }
+                .buttonStyle(.plain)
+                .disabled(isDeleting)
             }
-            .buttonStyle(.plain)
-            .disabled(isDeleting)
         }
         .padding(.top, 4)
     }
 
     // MARK: - Actions
+
+    private func exportRemoteAudio(_ item: RemoteSegmentItem) {
+        guard !isExportingAudio else { return }
+        isExportingAudio = true
+        Task {
+            defer { isExportingAudio = false }
+            do {
+                let (data, ext) = try await syncManager.downloadSegmentAudioData(for: item)
+                let exportDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("EchoBeanExports", isDirectory: true)
+                try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+                let safeName = item.id.replacingOccurrences(of: "/", with: "_")
+                let fileURL = exportDir.appendingPathComponent("echooooo_\(safeName).\(ext)")
+                try data.write(to: fileURL, options: [.atomic])
+                exportedShareFileURL = fileURL
+            } catch {
+                onShowToast("导出音频失败：\(error.localizedDescription)")
+            }
+        }
+    }
 
     private func togglePlayback() {
         switch liveEntry {
@@ -704,4 +842,14 @@ struct RecordDetailView: View {
             dismiss()
         }
     }
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

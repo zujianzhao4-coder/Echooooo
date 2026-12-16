@@ -4,6 +4,7 @@ idf_component_register(
         "echobean_streamer.c"
         "echobean_provisioning.c"
         "echobean_blufi.c"
+        "echobean_ble_audio.c"
         "echobean_offline_store.c"
         "passport_ui.c"
         "echooooo_font_16.c"

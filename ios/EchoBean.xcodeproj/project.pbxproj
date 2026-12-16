@@ -26,6 +26,8 @@
 		EB0100110000000000000001 /* OnboardingCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200130000000000000001 /* OnboardingCardView.swift */; };
 		EB0100120000000000000001 /* WatchRelayManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200140000000000000001 /* WatchRelayManager.swift */; };
 		EB0100130000000000000001 /* WearableHubView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200150000000000000001 /* WearableHubView.swift */; };
+		EB0100150000000000000001 /* PassportBLERelayManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200160000000000000001 /* PassportBLERelayManager.swift */; };
+		EB0100160000000000000001 /* AskEchoesMobileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200170000000000000001 /* AskEchoesMobileView.swift */; };
 		EB0100140000000000000001 /* EchoBeanWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = EB0200200000000000000001 /* EchoBeanWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		EB0100210000000000000001 /* EchoBeanWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200210000000000000001 /* EchoBeanWatchApp.swift */; };
 		EB0100220000000000000001 /* WatchRecorderManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200220000000000000001 /* WatchRecorderManager.swift */; };
@@ -80,6 +82,8 @@
 		EB0200130000000000000001 /* OnboardingCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingCardView.swift; sourceTree = "<group>"; };
 		EB0200140000000000000001 /* WatchRelayManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRelayManager.swift; sourceTree = "<group>"; };
 		EB0200150000000000000001 /* WearableHubView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WearableHubView.swift; sourceTree = "<group>"; };
+		EB0200160000000000000001 /* PassportBLERelayManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PassportBLERelayManager.swift; sourceTree = "<group>"; };
+		EB0200170000000000000001 /* AskEchoesMobileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskEchoesMobileView.swift; sourceTree = "<group>"; };
 		EB0200200000000000000001 /* EchoBeanWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EchoBeanWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		EB0200210000000000000001 /* EchoBeanWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoBeanWatchApp.swift; sourceTree = "<group>"; };
 		EB0200220000000000000001 /* WatchRecorderManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRecorderManager.swift; sourceTree = "<group>"; };
@@ -148,6 +152,8 @@
 				EB0200130000000000000001 /* OnboardingCardView.swift */,
 				EB0200140000000000000001 /* WatchRelayManager.swift */,
 				EB0200150000000000000001 /* WearableHubView.swift */,
+				EB0200160000000000000001 /* PassportBLERelayManager.swift */,
+				EB0200170000000000000001 /* AskEchoesMobileView.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -307,6 +313,8 @@
 				EB0100110000000000000001 /* OnboardingCardView.swift in Sources */,
 				EB0100120000000000000001 /* WatchRelayManager.swift in Sources */,
 				EB0100130000000000000001 /* WearableHubView.swift in Sources */,
+				EB0100150000000000000001 /* PassportBLERelayManager.swift in Sources */,
+				EB0100160000000000000001 /* AskEchoesMobileView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

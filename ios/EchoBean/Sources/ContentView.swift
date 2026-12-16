@@ -14,11 +14,13 @@ struct ContentView: View {
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
     @ObservedObject var watchRelay: WatchRelayManager
+    @ObservedObject var passportBLE: PassportBLERelayManager
     @Binding var toastMessage: String?
 
     @State private var selectedTab: RootTab = .record
     @State private var showAddClipSheet = false
     @State private var showWearableHubSheet = false
+    @State private var showAskEchoesSheet = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -28,6 +30,7 @@ struct ContentView: View {
                     syncManager: syncManager,
                     playbackController: playbackController,
                     watchRelay: watchRelay,
+                    passportBLE: passportBLE,
                     onSwitchToSettings: {
                         selectedTab = .settings
                     },
@@ -36,6 +39,9 @@ struct ContentView: View {
                     },
                     onOpenWearableHub: {
                         showWearableHubSheet = true
+                    },
+                    onOpenAskEchoes: {
+                        showAskEchoesSheet = true
                     },
                     onShowToast: { message in
                         showToast(message)
@@ -52,6 +58,9 @@ struct ContentView: View {
                     onGoToRecordTab: {
                         selectedTab = .record
                     },
+                    onOpenAskEchoes: {
+                        showAskEchoesSheet = true
+                    },
                     onShowToast: { message in
                         showToast(message)
                     }
@@ -66,6 +75,7 @@ struct ContentView: View {
                     recorder: recorder,
                     playbackController: playbackController,
                     watchRelay: watchRelay,
+                    passportBLE: passportBLE,
                     onOpenWearableHub: {
                         showWearableHubSheet = true
                     },
@@ -100,6 +110,15 @@ struct ContentView: View {
             WearableHubView(
                 syncManager: syncManager,
                 watchRelay: watchRelay,
+                passportBLE: passportBLE,
+                onShowToast: { message in
+                    showToast(message)
+                }
+            )
+        }
+        .sheet(isPresented: $showAskEchoesSheet) {
+            AskEchoesMobileView(
+                syncManager: syncManager,
                 onShowToast: { message in
                     showToast(message)
                 }
@@ -119,6 +138,11 @@ struct ContentView: View {
         }
         .onChange(of: watchRelay.lastReceivedAt) { _, _ in
             if let summary = watchRelay.lastReceivedSummary {
+                showToast(summary)
+            }
+        }
+        .onChange(of: passportBLE.lastReceivedAt) { _, _ in
+            if let summary = passportBLE.lastEventSummary {
                 showToast(summary)
             }
         }

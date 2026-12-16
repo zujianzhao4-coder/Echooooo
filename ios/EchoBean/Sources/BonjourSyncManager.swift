@@ -166,6 +166,99 @@ struct RemoteDailyResponse: Codable, Equatable {
     }
 }
 
+/// Citation item returned by Mac `POST /api/ask` (including Obsidian notes) or local offline search.
+struct MobileAskCitationItem: Codable, Identifiable, Equatable {
+    var id: String { "\(date)|\(time)|\(taskId)|\(title)" }
+    let date: String
+    let time: String
+    let taskId: String
+    let kind: String
+    let title: String
+    let snippet: String
+    let score: Double
+    let source: String?
+
+    enum CodingKeys: String, CodingKey {
+        case date
+        case time
+        case taskId = "task_id"
+        case kind
+        case title
+        case snippet
+        case score
+        case source
+    }
+
+    init(
+        date: String,
+        time: String,
+        taskId: String = "",
+        kind: String,
+        title: String,
+        snippet: String,
+        score: Double,
+        source: String? = nil
+    ) {
+        self.date = date
+        self.time = time
+        self.taskId = taskId
+        self.kind = kind
+        self.title = title
+        self.snippet = snippet
+        self.score = score
+        self.source = source
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.date = (try? container.decode(String.self, forKey: .date)) ?? ""
+        self.time = (try? container.decode(String.self, forKey: .time)) ?? ""
+        self.taskId = (try? container.decode(String.self, forKey: .taskId)) ?? ""
+        self.kind = (try? container.decode(String.self, forKey: .kind)) ?? "audio"
+        self.title = (try? container.decode(String.self, forKey: .title)) ?? "未命名记录"
+        self.snippet = (try? container.decode(String.self, forKey: .snippet)) ?? ""
+        self.score = (try? container.decode(Double.self, forKey: .score)) ?? 0
+        self.source = try? container.decode(String.self, forKey: .source)
+    }
+
+    var isObsidian: Bool {
+        kind.lowercased() == "obsidian" || (source?.lowercased().contains("obsidian") ?? false)
+    }
+
+    var kindDisplayLabel: String {
+        if isObsidian { return "Obsidian 笔记" }
+        switch kind.lowercased() {
+        case "highlight": return "重点标记"
+        case "clip": return "视频剪藏"
+        case "summary": return "每日总结"
+        default: return "语音记忆"
+        }
+    }
+
+    var kindIconName: String {
+        if isObsidian { return "book.closed.fill" }
+        switch kind.lowercased() {
+        case "highlight": return "star.fill"
+        case "clip": return "play.rectangle.fill"
+        case "summary": return "sparkles"
+        default: return "waveform"
+        }
+    }
+}
+
+/// Response returned by `POST /api/ask` or generated locally while offline.
+struct MobileAskMemoryResponse: Codable, Equatable {
+    let ok: Bool?
+    let question: String?
+    let answer: String
+    let mode: String
+    let citations: [MobileAskCitationItem]
+
+    var isOfflineFallback: Bool {
+        mode.lowercased() == "offline_local"
+    }
+}
+
 /// Manages Bonjour (`_echobean._tcp`) discovery, QR/manual pairing, and silent HTTP sync to the Mac backend.
 @MainActor
 final class BonjourSyncManager: NSObject, ObservableObject {
@@ -191,6 +284,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     @Published private(set) var pendingHighlightCount: Int = 0
     @Published private(set) var recentAudioChunks: [ChunkQueueItem] = []
     @Published private(set) var recentClips: [ClipQueueItem] = []
+    @Published private(set) var recentHighlights: [HighlightQueueItem] = []
     @Published private(set) var remoteTasks: [RemoteSegmentItem] = []
     @Published private(set) var remoteHistoryTasks: [RemoteSegmentItem] = []
     @Published private(set) var remoteDailyStats: RemoteDailyStats?
@@ -318,6 +412,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         let snap = queueStore.currentSnapshot()
         recentAudioChunks = snap.audioChunks.sorted { $0.recordedAt > $1.recordedAt }
         recentClips = snap.clips.sorted { $0.clippedAt > $1.clippedAt }
+        recentHighlights = snap.highlights.sorted { $0.timestamp > $1.timestamp }
         pendingAudioCount = snap.audioChunks.filter { $0.status != .uploaded }.count
         pendingClipCount = snap.clips.filter { $0.status != .uploaded }.count
         pendingHighlightCount = snap.highlights.filter { $0.status != .uploaded }.count
@@ -825,7 +920,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         applyAuthHeader(&request)
 
-        let fields: [(String, String)] = [
+        var fields: [(String, String)] = [
             ("chunk_id", chunk.chunkId.uuidString),
             ("recorded_at", localISOString(from: chunk.recordedAt)),
             ("duration_sec", String(format: "%.2f", chunk.durationSec)),
@@ -837,6 +932,9 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             ("session_id", chunk.sessionId ?? ""),
             ("session_label", chunk.sessionLabel ?? "")
         ]
+        if let deviceType = chunk.deviceType, !deviceType.isEmpty {
+            fields.append(("device_type", deviceType))
+        }
 
         var body = Data()
         for (name, value) in fields {
@@ -1194,6 +1292,235 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         let contentType = (httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         let ext = contentType.contains("wav") ? "wav" : "m4a"
         return (data, ext)
+    }
+
+    // MARK: - Ask My Echoes (Mac + Obsidian Online / Local Offline Fallback)
+
+    func askMemories(
+        question: String,
+        days: Int = 90,
+        limit: Int = 8,
+        includeObsidian: Bool = true
+    ) async -> MobileAskMemoryResponse {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return MobileAskMemoryResponse(
+                ok: true,
+                question: trimmed,
+                answer: "请输入你想回顾的问题或关键词。",
+                mode: "offline_local",
+                citations: []
+            )
+        }
+
+        if connectionState.isConnected, let url = buildURL(path: "/api/ask") {
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 30
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            applyAuthHeader(&request)
+
+            let payload: [String: Any] = [
+                "question": trimmed,
+                "days": max(1, min(365, days)),
+                "limit": max(1, min(20, limit)),
+                "include_obsidian": includeObsidian
+            ]
+            request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200,
+                   let decoded = try? JSONDecoder().decode(MobileAskMemoryResponse.self, from: data) {
+                    return decoded
+                }
+            } catch {
+                // Fall back gracefully to local offline search below.
+            }
+        }
+
+        return searchLocalMemoriesOffline(question: trimmed, days: days, limit: limit)
+    }
+
+    func searchLocalMemoriesOffline(question: String, days: Int = 90, limit: Int = 8) -> MobileAskMemoryResponse {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerQuery = trimmed.lowercased()
+        let cutoff = Calendar.current.date(byAdding: .day, value: -max(1, days), to: Date()) ?? Date.distantPast
+
+        let wantsHighlight = lowerQuery.contains("重点") || lowerQuery.contains("高光") || lowerQuery.contains("星标")
+        let wantsTodo = lowerQuery.contains("待办") || lowerQuery.contains("任务") || lowerQuery.contains("todo")
+        let wantsRecentSummary = lowerQuery.contains("总结") || lowerQuery.contains("回顾") || lowerQuery.contains("想法") || lowerQuery.contains("最近")
+
+        let queryTokens = extractSearchTokens(from: lowerQuery)
+
+        var matches: [MobileAskCitationItem] = []
+
+        // 1. Search cached remote tasks (if previously fetched from Mac)
+        let cachedRemote = remoteHistoryTasks.isEmpty ? remoteTasks : remoteHistoryTasks
+        for item in cachedRemote {
+            let itemDate = EchoBeanTheme.parseISODate(item.createdAt) ?? Date()
+            if itemDate < cutoff { continue }
+            let title = EchoBeanTheme.humanTitle(for: item)
+            let transcript = (item.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let note = (item.highlightNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let haystack = "\(title) \(note) \(transcript) \(item.author ?? "") \(item.platform ?? "")".lowercased()
+
+            var score = scoreText(haystack: haystack, fullQuery: lowerQuery, tokens: queryTokens)
+            if wantsHighlight && (item.isHighlight == true || item.kind.lowercased() == "highlight") {
+                score += 2.5
+            }
+            if wantsTodo && (haystack.contains("待办") || haystack.contains("需要") || haystack.contains("明天") || haystack.contains("确认")) {
+                score += 1.5
+            }
+            if wantsRecentSummary && score == 0 {
+                score = 0.5
+            }
+            guard score > 0 else { continue }
+
+            let snippet = !note.isEmpty && (item.kind.lowercased() == "highlight" || transcript.isEmpty)
+                ? note
+                : (transcript.isEmpty ? note : String(transcript.prefix(140)))
+            matches.append(MobileAskCitationItem(
+                date: localDateKey(from: itemDate),
+                time: EchoBeanTheme.remoteLocalTime(item),
+                taskId: item.id,
+                kind: item.kind,
+                title: title,
+                snippet: snippet,
+                score: score
+            ))
+        }
+
+        // 2. Search local SyncQueueStore audio chunks
+        for chunk in recentAudioChunks where chunk.recordedAt >= cutoff {
+            let badgeLabel = EchoBeanTheme.deviceDisplayBadge(chunk.deviceName, deviceType: chunk.deviceType)?.label ?? chunk.deviceName
+            let title = "\(badgeLabel) · \(EchoBeanTheme.formatChineseDuration(chunk.durationSec))"
+            let note = chunk.highlightNote.trimmingCharacters(in: .whitespacesAndNewlines)
+            let haystack = "\(title) \(note) \(chunk.sessionLabel ?? "") 录音".lowercased()
+
+            var score = scoreText(haystack: haystack, fullQuery: lowerQuery, tokens: queryTokens)
+            if wantsHighlight && chunk.isHighlight {
+                score += 2.8
+            }
+            if wantsRecentSummary && score == 0 {
+                score = 0.45
+            }
+            guard score > 0 else { continue }
+
+            let snippet = note.isEmpty
+                ? "本地已保存 \(EchoBeanTheme.formatChineseDuration(chunk.durationSec)) 音频，连上 Mac 后自动转为文字。"
+                : note
+            matches.append(MobileAskCitationItem(
+                date: localDateKey(from: chunk.recordedAt),
+                time: EchoBeanTheme.formatLocalHHMM(chunk.recordedAt),
+                taskId: chunk.chunkId.uuidString,
+                kind: chunk.isHighlight ? "highlight" : "audio",
+                title: title,
+                snippet: snippet,
+                score: score
+            ))
+        }
+
+        // 3. Search local highlights
+        for hl in recentHighlights where hl.timestamp >= cutoff {
+            let note = hl.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            let haystack = "重点 高光 \(note)".lowercased()
+            var score = scoreText(haystack: haystack, fullQuery: lowerQuery, tokens: queryTokens)
+            if wantsHighlight { score += 3.0 }
+            if wantsRecentSummary && score == 0 { score = 0.4 }
+            guard score > 0 else { continue }
+
+            matches.append(MobileAskCitationItem(
+                date: localDateKey(from: hl.timestamp),
+                time: EchoBeanTheme.formatLocalHHMM(hl.timestamp),
+                taskId: hl.id.uuidString,
+                kind: "highlight",
+                title: note.isEmpty ? "重点标记" : note,
+                snippet: note.isEmpty ? "于 \(EchoBeanTheme.formatLocalHHMM(hl.timestamp)) 标记的重点时刻" : note,
+                score: score
+            ))
+        }
+
+        // 4. Search local video/web clips
+        for clip in recentClips where clip.clippedAt >= cutoff {
+            let sourceName = EchoBeanTheme.sourceDisplayName(clip.sourceApp)
+            let note = clip.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            let haystack = "\(sourceName) \(note) \(clip.url)".lowercased()
+            var score = scoreText(haystack: haystack, fullQuery: lowerQuery, tokens: queryTokens)
+            if wantsRecentSummary && score == 0 { score = 0.35 }
+            guard score > 0 else { continue }
+
+            matches.append(MobileAskCitationItem(
+                date: localDateKey(from: clip.clippedAt),
+                time: EchoBeanTheme.formatLocalHHMM(clip.clippedAt),
+                taskId: clip.clipId.uuidString,
+                kind: "clip",
+                title: note.isEmpty ? "\(sourceName)收藏" : note,
+                snippet: clip.url,
+                score: score
+            ))
+        }
+
+        let sorted = matches
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return "\(lhs.date) \(lhs.time)" > "\(rhs.date) \(rhs.time)"
+            }
+        let top = Array(sorted.prefix(max(1, limit)))
+
+        let answer: String
+        if top.isEmpty {
+            answer = "当前处于手机离线模式，在近 \(days) 天的本机录音与重点记录中暂未找到与「\(trimmed)」直接匹配的内容。连上同一 Wi-Fi 下的 Mac 后，可跨全部历史语音与 Obsidian 笔记深度检索。"
+        } else {
+            let lines = top.prefix(4).enumerated().map { idx, item -> String in
+                let detail = item.snippet.isEmpty ? item.title : item.snippet
+                return "\(idx + 1). [\(item.date) \(item.time)] \(detail)"
+            }
+            answer = "当前为手机离线检索模式，已在本机缓存与队列中找到 \(top.count) 条相关记录：\n\n"
+                + lines.joined(separator: "\n")
+                + "\n\n提示：回到家连上 Mac Wi-Fi 后，将自动启用 Mac 全量记忆 + Obsidian 笔记联合检索。"
+        }
+
+        return MobileAskMemoryResponse(
+            ok: true,
+            question: trimmed,
+            answer: answer,
+            mode: "offline_local",
+            citations: top
+        )
+    }
+
+    private func extractSearchTokens(from lowerQuery: String) -> [String] {
+        let stopWords: Set<String> = ["最近", "帮我", "整理", "一下", "什么", "哪些", "这个", "那个", "关于", "一下", "的", "了", "吗", "我", "你", "是", "在", "有", "和"]
+        var tokens: [String] = []
+        let parts = lowerQuery.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        for part in parts {
+            if part.count >= 2 && !stopWords.contains(part) {
+                tokens.append(part)
+            }
+            // Add CJK bigrams for natural Chinese substring matching.
+            let scalars = Array(part)
+            if scalars.count >= 3 {
+                for i in 0..<(scalars.count - 1) {
+                    let bigram = String(scalars[i...(i + 1)])
+                    if !stopWords.contains(bigram) && !tokens.contains(bigram) {
+                        tokens.append(bigram)
+                    }
+                }
+            }
+        }
+        return tokens
+    }
+
+    private func scoreText(haystack: String, fullQuery: String, tokens: [String]) -> Double {
+        var score: Double = 0
+        if !fullQuery.isEmpty && haystack.contains(fullQuery) {
+            score += 4.0
+        }
+        for token in tokens where haystack.contains(token) {
+            score += 1.2
+        }
+        return score
     }
 
     private func buildURL(path: String) -> URL? {

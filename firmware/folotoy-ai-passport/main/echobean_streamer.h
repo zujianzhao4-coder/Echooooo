@@ -34,6 +34,7 @@ typedef enum {
     ECHOBEAN_STATE_SYNCING = 3,
     ECHOBEAN_STATE_ERROR = 4,
     ECHOBEAN_STATE_OFFLINE_RECORDING = 5,
+    ECHOBEAN_STATE_BLE_RECORDING = 6,
 } echobean_stream_state_t;
 
 typedef void (*echobean_status_cb_t)(
@@ -70,6 +71,7 @@ typedef struct {
     const char *auth_token;       /* Optional X-Device-Token */
     uint16_t chunk_sec;           /* Auto-commit window in seconds (default 15) */
     bool use_adpcm;               /* true: 4:1 IMA-ADPCM (960B/frame); false: PCM16 */
+    bool ble_only_mode;           /* true: skip WS TX queue allocation for 0-PSRAM BLE Phone Mode */
     bool init_audio_hw;           /* true: standalone I2C0+I2S0+ES8311 init; false: BSP feeds PCM */
     void *shared_i2c_bus;         /* Optional i2c_master_bus_handle_t shared with FoloToy BSP */
     echobean_status_cb_t status_cb;
@@ -90,14 +92,18 @@ int echobean_streamer_update_endpoint_ex(
     const char *auth_token);
 int echobean_streamer_start(void);
 int echobean_streamer_start_offline(void);
+int echobean_streamer_start_ble_relay(void);
 int echobean_streamer_stop(void);
 int echobean_streamer_send_highlight(const char *note);
 int echobean_streamer_send_flush(void);
 bool echobean_streamer_is_recording(void);
 bool echobean_streamer_is_offline_recording(void);
+bool echobean_streamer_is_ble_recording(void);
 uint32_t echobean_streamer_get_committed_count(void);
 /* Upload oldest offline flash slot to /api/ingest/audio: 0=uploaded, 1=empty, <0=error */
 int echobean_streamer_upload_offline_slot(int battery_pct);
+/* Drain oldest offline flash slot over BLE Audio Stream: 0=sent, 1=empty, <0=error */
+int echobean_streamer_drain_offline_slot_ble(void);
 void echobean_streamer_deinit(void);
 
 /* Feed 16kHz mono PCM16 directly when sharing FoloToy/ai-passport or xiaozhi audio pipeline */
@@ -118,6 +124,14 @@ size_t echobean_ima_adpcm_encode(
     size_t sample_count,
     uint8_t *out_adpcm,
     size_t out_capacity);
+
+/* Decode IMA-ADPCM bytes into PCM16 (out_pcm may be NULL to only advance state) */
+size_t echobean_ima_adpcm_decode(
+    echobean_ima_adpcm_state_t *state,
+    const uint8_t *adpcm,
+    size_t adpcm_len,
+    int16_t *out_pcm,
+    size_t out_pcm_cap);
 
 int echobean_cw2017_soc_from_regs(uint8_t soc_int, uint8_t soc_dec);
 float echobean_cw2017_vcell_mv_from_regs(uint8_t msb, uint8_t lsb);

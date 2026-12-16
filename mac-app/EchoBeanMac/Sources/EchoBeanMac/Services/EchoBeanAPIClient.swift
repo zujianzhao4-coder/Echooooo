@@ -103,12 +103,14 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         question: String,
         days: Int = 90,
         limit: Int = 8,
+        includeObsidian: Bool = true,
         token: String = ""
     ) async throws -> AskMemoryResponse {
         let payload = AskMemoryRequest(
             question: question,
             days: max(1, min(365, days)),
-            limit: max(1, min(20, limit))
+            limit: max(1, min(20, limit)),
+            includeObsidian: includeObsidian
         )
         return try await request(path: "/api/ask", method: "POST", token: token, body: payload, timeout: 45)
     }

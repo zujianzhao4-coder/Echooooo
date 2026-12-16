@@ -6,7 +6,9 @@ struct RecordsHistoryView: View {
     enum FilterKind: String, CaseIterable, Identifiable {
         case all = "全部"
         case audio = "录音"
-        case clips = "视频剪藏"
+        case highlights = "重点"
+        case pending = "待同步"
+        case clips = "剪藏"
 
         var id: String { rawValue }
     }
@@ -22,6 +24,7 @@ struct RecordsHistoryView: View {
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
     let onGoToRecordTab: () -> Void
+    let onOpenAskEchoes: () -> Void
     let onShowToast: (String) -> Void
 
     @State private var searchText = ""
@@ -54,6 +57,10 @@ struct RecordsHistoryView: View {
                 break
             case .audio:
                 if !entry.isAudio { return false }
+            case .highlights:
+                if !entry.isHighlighted { return false }
+            case .pending:
+                if !entry.isPendingSync { return false }
             case .clips:
                 if !entry.isClip { return false }
             }
@@ -118,8 +125,16 @@ struct RecordsHistoryView: View {
             .navigationTitle("记录")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                if syncManager.connectionState.isConnected {
-                    ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        onOpenAskEchoes()
+                    } label: {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(EchoBeanTheme.teal)
+                    }
+                    .accessibilityLabel("问问过去")
+
+                    if syncManager.connectionState.isConnected {
                         Button {
                             Task {
                                 await syncManager.fetchRemoteDailyAndTasks(includePastDays: true)
@@ -177,17 +192,33 @@ struct RecordsHistoryView: View {
     }
 
     private var filterPillsRow: some View {
-        HStack(spacing: 8) {
-            ForEach(FilterKind.allCases) { filter in
-                let isSelected = selectedFilter == filter
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        selectedFilter = filter
-                    }
-                } label: {
-                    Text(filter.rawValue)
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 14)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(FilterKind.allCases) { filter in
+                    let isSelected = selectedFilter == filter
+                    let pendingBadgeCount = filter == .pending ? syncManager.totalPendingCount : 0
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            selectedFilter = filter
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(filter.rawValue)
+                                .font(.subheadline.weight(.semibold))
+                            if pendingBadgeCount > 0 {
+                                Text("\(pendingBadgeCount)")
+                                    .font(.caption2.weight(.bold))
+                                    .monospacedDigit()
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        isSelected ? Color.white.opacity(0.24) : EchoBeanTheme.amber.opacity(0.18),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(isSelected ? .white : EchoBeanTheme.amber)
+                            }
+                        }
+                        .padding(.horizontal, 13)
                         .padding(.vertical, 7)
                         .background(
                             isSelected ? EchoBeanTheme.teal : EchoBeanTheme.cardBackground,
@@ -200,10 +231,10 @@ struct RecordsHistoryView: View {
                             )
                         )
                         .foregroundStyle(isSelected ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
-            Spacer()
         }
     }
 
@@ -412,8 +443,10 @@ struct RecordsHistoryView: View {
             .lowercased()
 
         case .localAudio(let chunk):
+            let badge = EchoBeanTheme.deviceDisplayBadge(chunk.deviceName, deviceType: chunk.deviceType)?.label ?? chunk.deviceName
             return [
                 "录音",
+                badge,
                 EchoBeanTheme.formatLocalHHMM(chunk.recordedAt),
                 chunk.highlightNote
             ]
@@ -468,6 +501,15 @@ private struct RecordRowCard: View {
                         Text(metaPill)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
+                    }
+
+                    if let deviceBadge = localDeviceBadge {
+                        Label(deviceBadge.label, systemImage: deviceBadge.symbol)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(EchoBeanTheme.indigo.opacity(0.11), in: Capsule())
+                            .foregroundStyle(EchoBeanTheme.indigo)
                     }
 
                     if isHighlighted {
@@ -565,14 +607,12 @@ private struct RecordRowCard: View {
     }
 
     private var isHighlighted: Bool {
-        switch entry {
-        case .remote(let item):
-            return item.isHighlight == true || item.kind.lowercased() == "highlight"
-        case .localAudio(let chunk):
-            return chunk.isHighlight
-        case .localClip:
-            return false
-        }
+        entry.isHighlighted
+    }
+
+    private var localDeviceBadge: (label: String, symbol: String)? {
+        guard case .localAudio(let chunk) = entry else { return nil }
+        return EchoBeanTheme.deviceDisplayBadge(chunk.deviceName, deviceType: chunk.deviceType)
     }
 
     private var previewText: String {

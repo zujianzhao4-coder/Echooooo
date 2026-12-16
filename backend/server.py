@@ -765,6 +765,7 @@ class AskMemoriesRequest(BaseModel):
     question: str = ""
     days: int = 90
     limit: int = 8
+    include_obsidian: bool = True
 
 
 def get_watch_folder_service() -> WatchFolderService:
@@ -2080,31 +2081,49 @@ _ASK_CJK_STOP_CHARS = frozenset(
 )
 _ASK_CJK_STOP_BIGRAMS = frozenset(
     {
-        "最近", "近期", "帮我", "整理", "总结", "一下", "哪些", "什么", "怎么", "如何",
+        "最近", "近期", "帮我", "整理", "总结", "梳理", "一下", "哪些", "什么", "怎么", "如何",
         "关于", "有关", "请问", "这周", "本周", "上周", "今天", "昨天", "过去", "自己",
         "聊过", "说过", "提到", "记录", "核心", "主要", "内容", "东西", "有没有", "是否",
+        "结合", "联合", "联动", "笔记", "文档", "知识", "识库",
     }
 )
 _ASK_HIGHLIGHT_INTENT_KWS = ("重点", "高光", "标星", "星标", "标记", "关键", "highlight", "star")
 _ASK_TODO_INTENT_KWS = ("待办", "todo", "行动项", "行动", "任务", "计划", "安排", "跟进", "要做", "记得")
-_ASK_OVERVIEW_INTENT_KWS = ("总结", "整理", "想法", "灵感", "核心", "概览", "回顾", "聊过", "话题", "主题", "summary", "recap")
+_ASK_OVERVIEW_INTENT_KWS = ("总结", "整理", "梳理", "想法", "灵感", "核心", "概览", "回顾", "聊过", "话题", "主题", "summary", "recap")
+_ASK_OBSIDIAN_INTENT_KWS = ("obsidian", "vault", "笔记", "知识库", "文档")
 _ASK_KIND_LABELS = {
     "audio": "语音记录",
     "clip": "视频剪藏",
     "highlight": "高光标记",
     "summary": "每日总结",
+    "obsidian": "Obsidian 笔记",
 }
 
 
 _ASK_GENERIC_PHRASES = (
-    "帮我整理", "帮我总结", "帮我看看", "帮我找", "帮我",
+    "帮我整理", "帮我总结", "帮我梳理", "帮我看看", "帮我找", "帮我",
     "最近", "近期", "这周", "本周", "上周", "今天", "昨天", "过去", "自己",
     "标了", "标记", "打标", "星标", "标星", "重点", "高光",
     "待办事项", "待办", "行动项", "事项", "任务", "计划", "安排", "跟进",
-    "核心想法", "想法", "灵感", "总结", "整理", "概览", "回顾", "聊过", "说过", "提到",
+    "核心想法", "想法", "灵感", "总结", "整理", "梳理", "概览", "回顾", "聊过", "说过", "提到",
     "哪些", "什么", "怎么", "如何", "有没有", "是否", "请问", "一下", "关于", "有关",
+    "结合", "联合", "联动", "跨源",
     "核心", "主要", "记录", "内容", "highlight", "star", "todo", "summary", "recap",
 )
+_ASK_OBSIDIAN_SCAFFOLD_PHRASES = (
+    "obsidian", "vault", "知识库", "笔记", "文档",
+)
+
+_OBSIDIAN_MAX_FILE_BYTES = 512 * 1024
+_OBSIDIAN_MAX_FILES = 400
+_OBSIDIAN_CHUNK_TARGET = 400
+_OBSIDIAN_CHUNK_MAX = 520
+_OBSIDIAN_MAX_CHUNKS_PER_FILE = 40
+_OBSIDIAN_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_OBSIDIAN_DAILY_STEM_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_OBSIDIAN_FM_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
+_OBSIDIAN_H1_RE = re.compile(r"(?m)^#\s+(.+?)\s*$")
+_OBSIDIAN_UNCHECKED_TODO_RE = re.compile(r"(?m)^\s*[-*+]\s+\[\s\]\s+")
 
 
 def _extract_ask_query_features(question: str) -> dict[str, Any]:
@@ -2137,17 +2156,25 @@ def _extract_ask_query_features(question: str) -> dict[str, Any]:
     highlight_intent = any(k in low for k in _ASK_HIGHLIGHT_INTENT_KWS)
     todo_intent = any(k in low for k in _ASK_TODO_INTENT_KWS)
     overview_intent = any(k in low for k in _ASK_OVERVIEW_INTENT_KWS)
+    obsidian_intent = any(k in low for k in _ASK_OBSIDIAN_INTENT_KWS)
 
     # Strip generic prompt scaffolding & intent words to detect whether a specific topic was requested
     residual = low
     for phrase in sorted(_ASK_GENERIC_PHRASES, key=len, reverse=True):
         residual = residual.replace(phrase, " ")
+    if highlight_intent or todo_intent or overview_intent:
+        for phrase in sorted(_ASK_OBSIDIAN_SCAFFOLD_PHRASES, key=len, reverse=True):
+            residual = residual.replace(phrase, " ")
     residual_ascii = _ASK_ASCII_TOKEN_RE.findall(residual)
     residual_cjk = [
         ch for ch in "".join(_ASK_CJK_RUN_RE.findall(residual))
         if ch not in _ASK_CJK_STOP_CHARS
     ]
-    has_specific_topic = bool(residual_ascii or len(residual_cjk) >= 2 or (not (highlight_intent or todo_intent or overview_intent) and len(residual_cjk) >= 1))
+    has_specific_topic = bool(
+        residual_ascii
+        or len(residual_cjk) >= 2
+        or (not (highlight_intent or todo_intent or overview_intent) and len(residual_cjk) >= 1)
+    )
 
     return {
         "raw": raw,
@@ -2159,8 +2186,304 @@ def _extract_ask_query_features(question: str) -> dict[str, Any]:
         "highlight_intent": highlight_intent,
         "todo_intent": todo_intent,
         "overview_intent": overview_intent,
+        "obsidian_intent": obsidian_intent,
         "has_specific_topic": has_specific_topic,
     }
+
+
+def _resolve_obsidian_search_root(cfg: EchoBeanConfig) -> tuple[Path | None, Path | None]:
+    """Resolve the Obsidian vault root (walking up to 2 parents for `.obsidian`) and Echooooo dir."""
+    raw = (cfg.obsidian_vault_dir or "").strip()
+    if not raw:
+        return None, None
+    echo_dir = resolve_path(raw)
+    try:
+        home_dir = Path.home().resolve()
+    except OSError:
+        home_dir = Path.home()
+
+    probe = echo_dir
+    for _ in range(3):
+        try:
+            resolved_probe = probe.resolve()
+        except OSError:
+            resolved_probe = probe
+        if resolved_probe == home_dir or resolved_probe == resolved_probe.parent:
+            break
+        try:
+            if (probe / ".obsidian").is_dir():
+                echo_resolved = echo_dir.resolve() if echo_dir.exists() else echo_dir
+                return resolved_probe, echo_resolved
+        except OSError:
+            break
+        probe = probe.parent
+
+    try:
+        if echo_dir.is_dir():
+            resolved = echo_dir.resolve()
+            return resolved, resolved
+    except OSError:
+        return None, None
+    return None, None
+
+
+def _clean_markdown_text(text: str) -> str:
+    """Strip raw markdown clutter into readable prose suitable for scoring and snippets."""
+    if not text:
+        return ""
+    s = text
+    s = re.sub(r"```[^\n]*\n?", "\n", s)
+    s = re.sub(r"!\[\[[^\]]+\]\]", " ", s)
+    s = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", s)
+    s = re.sub(r"\[\[([^\]|]+)\|([^\]]+)\]\]", r"\2", s)
+    s = re.sub(r"\[\[([^\]]+)\]\]", r"\1", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = re.sub(r"(?m)^\s*#{1,6}\s+", "", s)
+    s = re.sub(r"(?m)^\s*>\s*", "", s)
+    s = re.sub(r"(?m)^\s*[-*+]\s+\[[ xX]\]\s*", "", s)
+    s = re.sub(r"(?m)^\s*[-*+]\s+", "", s)
+    s = re.sub(r"(?m)^\s*\d+\.\s+", "", s)
+    s = re.sub(r"(?m)^\s*[-*_]{3,}\s*$", " ", s)
+    s = re.sub(r"[`*_~]+", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _parse_obsidian_markdown(raw_text: str, file_path: Path, mtime: float) -> tuple[str, str, str]:
+    """Extract clean title, YYYY-MM-DD date, and frontmatter-stripped body from an Obsidian note."""
+    fm_title = ""
+    fm_date = ""
+    body = raw_text
+
+    fm_match = _OBSIDIAN_FM_RE.match(raw_text)
+    if fm_match:
+        fm_block = fm_match.group(1)
+        body = raw_text[fm_match.end() :]
+        for line in fm_block.splitlines():
+            stripped = line.strip()
+            if not stripped or ":" not in stripped:
+                continue
+            key, val = stripped.split(":", 1)
+            key_low = key.strip().lower()
+            val_clean = val.strip().strip('"').strip("'").strip()
+            if key_low == "title" and val_clean and not fm_title:
+                fm_title = val_clean
+            elif key_low == "date" and val_clean and not fm_date:
+                dm = _OBSIDIAN_DATE_RE.search(val_clean)
+                if dm:
+                    fm_date = dm.group(1)
+
+    title = fm_title
+    if not title:
+        h1_match = _OBSIDIAN_H1_RE.search(body)
+        if h1_match:
+            title = _clean_markdown_text(h1_match.group(1))
+    if not title:
+        title = file_path.stem
+
+    note_date = fm_date
+    if not note_date:
+        stem_match = _OBSIDIAN_DATE_RE.search(file_path.stem)
+        if stem_match:
+            note_date = stem_match.group(1)
+    if not note_date:
+        note_date = datetime.fromtimestamp(mtime).astimezone().strftime("%Y-%m-%d")
+
+    return title, note_date, body
+
+
+def _chunk_obsidian_body(body: str) -> list[tuple[str, bool]]:
+    """Split markdown body into ~300-500 char cleaned chunks, preserving unchecked-task signal."""
+    if not body or not body.strip():
+        return [("", False)]
+
+    # Split at blank lines or markdown heading boundaries
+    raw_blocks = re.split(r"\n\s*\n+|(?=\n#{1,6}\s+)", body)
+    chunks: list[tuple[str, bool]] = []
+    buf_parts: list[str] = []
+    buf_len = 0
+    buf_has_todo = False
+
+    def _flush() -> None:
+        nonlocal buf_parts, buf_len, buf_has_todo
+        if buf_parts:
+            chunks.append((" ".join(buf_parts).strip(), buf_has_todo))
+            buf_parts = []
+            buf_len = 0
+            buf_has_todo = False
+
+    for raw_block in raw_blocks:
+        if len(chunks) >= _OBSIDIAN_MAX_CHUNKS_PER_FILE:
+            break
+        block_has_todo = bool(_OBSIDIAN_UNCHECKED_TODO_RE.search(raw_block))
+        cleaned = _clean_markdown_text(raw_block)
+        if not cleaned:
+            continue
+
+        if len(cleaned) > _OBSIDIAN_CHUNK_MAX:
+            _flush()
+            step = _OBSIDIAN_CHUNK_TARGET
+            pos = 0
+            while pos < len(cleaned) and len(chunks) < _OBSIDIAN_MAX_CHUNKS_PER_FILE:
+                end = min(len(cleaned), pos + _OBSIDIAN_CHUNK_MAX - 40)
+                chunks.append((cleaned[pos:end].strip(), block_has_todo))
+                if end >= len(cleaned):
+                    break
+                pos += step
+            continue
+
+        if buf_len > 0 and buf_len + 1 + len(cleaned) > _OBSIDIAN_CHUNK_MAX:
+            _flush()
+            if len(chunks) >= _OBSIDIAN_MAX_CHUNKS_PER_FILE:
+                break
+
+        buf_parts.append(cleaned)
+        buf_len += (1 if buf_len > 0 else 0) + len(cleaned)
+        buf_has_todo = buf_has_todo or block_has_todo
+
+        if buf_len >= _OBSIDIAN_CHUNK_TARGET:
+            _flush()
+
+    if len(chunks) < _OBSIDIAN_MAX_CHUNKS_PER_FILE:
+        _flush()
+
+    return chunks or [("", False)]
+
+
+def _scan_obsidian_candidates(
+    *,
+    cfg: EchoBeanConfig,
+    today_date: date,
+    window_days: int,
+    features: dict[str, Any],
+    summary_date_set: set[str],
+    existing_snippets: set[str],
+) -> tuple[list[dict[str, Any]], int]:
+    """Scan up to 400 recent Obsidian Markdown files and return scored citation candidates."""
+    vault_root, echo_dir = _resolve_obsidian_search_root(cfg)
+    if vault_root is None:
+        return [], 0
+
+    echo_daily_dir: Path | None = None
+    echo_sources_dir: Path | None = None
+    if echo_dir is not None:
+        try:
+            echo_daily_dir = (echo_dir / "Daily").resolve()
+            echo_sources_dir = (echo_dir / "Sources").resolve()
+        except OSError:
+            echo_daily_dir = echo_dir / "Daily"
+            echo_sources_dir = echo_dir / "Sources"
+
+    eligible: list[tuple[float, Path]] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(vault_root, followlinks=False):
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not d.startswith(".") and d.lower() != "node_modules"
+            ]
+            current_dir = Path(dirpath)
+            try:
+                resolved_dir = current_dir.resolve()
+            except OSError:
+                resolved_dir = current_dir
+
+            in_echo_daily = echo_daily_dir is not None and resolved_dir == echo_daily_dir
+            in_echo_sources = echo_sources_dir is not None and resolved_dir == echo_sources_dir
+
+            for fname in filenames:
+                if fname.startswith(".") or not fname.lower().endswith(".md"):
+                    continue
+                fpath = current_dir / fname
+                stem = fpath.stem
+                if in_echo_daily and _OBSIDIAN_DAILY_STEM_RE.match(stem) and stem in summary_date_set:
+                    continue
+                if in_echo_sources and stem.endswith("_Sources") and stem[:-8] in summary_date_set:
+                    continue
+                try:
+                    st = os.stat(fpath)
+                except OSError:
+                    continue
+                if st.st_size <= 0 or st.st_size > _OBSIDIAN_MAX_FILE_BYTES:
+                    continue
+                eligible.append((st.st_mtime, fpath))
+    except OSError:
+        return [], 0
+
+    eligible.sort(key=lambda pair: pair[0], reverse=True)
+    selected = eligible[:_OBSIDIAN_MAX_FILES]
+    scanned_count = len(selected)
+
+    obsidian_candidates: list[dict[str, Any]] = []
+    for mtime, fpath in selected:
+        try:
+            raw_text = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not raw_text.strip():
+            continue
+
+        title, note_date, body = _parse_obsidian_markdown(raw_text, fpath, mtime)
+        try:
+            rel_path = fpath.resolve().relative_to(vault_root).with_suffix("").as_posix()
+        except Exception:
+            rel_path = fpath.stem
+
+        chunks = _chunk_obsidian_body(body)
+        best_score = 0.0
+        best_terms: list[str] = []
+        best_chunk = ""
+
+        for chunk_text, has_todo in chunks:
+            extra = rel_path + (" todo" if (has_todo and features["todo_intent"]) else "")
+            score, matched_terms = _score_memory_candidate(
+                title=title,
+                body_text=chunk_text,
+                note_text="",
+                extra_text=extra,
+                is_highlight=False,
+                kind="obsidian",
+                date_str=note_date,
+                today_date=today_date,
+                window_days=window_days,
+                features=features,
+            )
+            if score > best_score:
+                best_score = score
+                best_terms = matched_terms
+                best_chunk = chunk_text
+
+        if best_score <= 0.0:
+            continue
+
+        snippet = _extract_memory_snippet(best_chunk or title, best_terms, max_len=160)
+        norm_key = re.sub(r"\s+", "", snippet)[:80]
+        if norm_key and norm_key in existing_snippets:
+            continue
+
+        try:
+            abs_path = str(fpath.resolve())
+        except OSError:
+            abs_path = str(fpath)
+
+        obsidian_candidates.append(
+            {
+                "date": note_date,
+                "time": "",
+                "task_id": "",
+                "kind": "obsidian",
+                "title": title or rel_path,
+                "snippet": snippet,
+                "score": best_score,
+                "full_text": best_chunk or title,
+                "source_path": abs_path,
+                "obsidian_url": "obsidian://open?path=" + quote(abs_path),
+            }
+        )
+
+    obsidian_candidates.sort(key=lambda item: (item["score"], item["date"], item["title"]), reverse=True)
+    return obsidian_candidates, scanned_count
 
 
 def _extract_memory_snippet(text: str, terms: list[str], max_len: int = 150) -> str:
@@ -2265,7 +2588,10 @@ def _score_memory_candidate(
             intent_bonus += 5.5 + min(2.5, len(todo_hits) * 0.6)
             matched_terms.extend(todo_hits[:3])
     if features["overview_intent"] and not features["has_specific_topic"]:
-        if not summarizer._is_trivial_noise_transcript(body_text or note_text):
+        if kind == "obsidian":
+            if len((body_text or "").strip()) >= 12:
+                intent_bonus += 4.3 if features.get("obsidian_intent") else 3.6
+        elif not summarizer._is_trivial_noise_transcript(body_text or note_text):
             intent_bonus += 3.5 if kind != "summary" else 4.2
             if is_highlight:
                 intent_bonus += 1.5
@@ -2301,21 +2627,37 @@ def _build_local_ask_answer(
     if not citations:
         return f"在最近 {days} 天的本地记录中，没有找到与「{question}」直接相关的记忆片段。可以换个关键词，或扩大时间范围试试。"
 
+    has_obsidian = any(item.get("kind") == "obsidian" for item in citations)
+    has_voice = any(item.get("kind") != "obsidian" for item in citations)
+    if has_obsidian and has_voice:
+        scope_label = "本地语音记忆与 Obsidian 笔记"
+    elif has_obsidian:
+        scope_label = "Obsidian 笔记"
+    else:
+        scope_label = "本地记忆"
+
     if features["highlight_intent"] and not features["has_specific_topic"]:
         header = f"在最近 {days} 天内，为你找到 {len(citations)} 条重点记录："
     elif features["todo_intent"] and not features["has_specific_topic"]:
-        header = f"从最近 {days} 天的本地记录中，提取到以下 {len(citations)} 条待办与行动线索："
+        header = f"从最近 {days} 天的{scope_label}中，提取到以下 {len(citations)} 条待办与行动线索："
     elif features["overview_intent"] and not features["has_specific_topic"]:
-        header = f"为你梳理了最近 {days} 天内的 {len(citations)} 条核心记忆片段："
+        header = f"为你梳理了最近 {days} 天{scope_label}中的 {len(citations)} 条核心片段："
     else:
-        header = f"在最近 {days} 天的本地记忆中，共找到 {len(citations)} 条与「{question}」相关的记录："
+        header = f"在{scope_label}中，共找到 {len(citations)} 条与「{question}」相关的记录："
 
     lines = [header, ""]
     for item in citations[:6]:
-        kind_label = _ASK_KIND_LABELS.get(item["kind"], item["kind"])
-        time_part = f" {item['time']}" if item.get("time") and item["time"] != "每日总结" else ""
+        kind = item.get("kind") or "audio"
         snippet = item.get("snippet") or item.get("title") or ""
-        lines.append(f"- [{item['date']}{time_part}]（{kind_label}）{snippet}")
+        if kind == "obsidian":
+            note_title = item.get("title") or "未命名笔记"
+            lines.append(f"- [Obsidian · {note_title}] {snippet}")
+        elif kind == "summary":
+            lines.append(f"- [{item['date']} · 每日总结] {snippet}")
+        else:
+            short_kind = "语音" if kind == "audio" else _ASK_KIND_LABELS.get(kind, kind)
+            time_part = f" {item['time']}" if item.get("time") and item["time"] != "每日总结" else ""
+            lines.append(f"- [{item['date']}{time_part} · {short_kind}] {snippet}")
     return "\n".join(lines)
 
 
@@ -2330,20 +2672,27 @@ def _call_ask_llm(
 
     context_lines: list[str] = []
     for idx, item in enumerate(context_items, start=1):
-        kind_label = _ASK_KIND_LABELS.get(item["kind"], item["kind"])
-        time_part = item.get("time") or "--:--"
+        kind = item.get("kind") or "audio"
+        kind_label = _ASK_KIND_LABELS.get(kind, kind)
         raw_content = (item.get("full_text") or item.get("snippet") or "").strip()
         if len(raw_content) > 600:
             raw_content = raw_content[:597] + "…"
-        context_lines.append(
-            f"[{idx}] 日期：{item['date']} {time_part} | 类型：{kind_label} | 标题：{item['title']}\n内容：{raw_content}"
-        )
+        if kind == "obsidian":
+            context_lines.append(
+                f"[{idx}] 来源：Obsidian 笔记 | 笔记名：{item['title']} | 日期：{item['date']}\n内容：{raw_content}"
+            )
+        else:
+            time_part = item.get("time") or "--:--"
+            context_lines.append(
+                f"[{idx}] 来源：{kind_label} | 日期：{item['date']} {time_part} | 标题：{item['title']}\n内容：{raw_content}"
+            )
 
     user_prompt = (
-        "请只基于以下本地记录片段回答用户的问题，严禁编造片段中未提及的事实；"
-        "在关键结论后必须附带日期和时间引用（如 [2026-12-16 14:20]），语言简洁清晰。\n\n"
+        "请只基于以下本地语音记录与 Obsidian 笔记片段回答用户的问题，严禁编造片段中未提及的事实；"
+        "在关键结论后必须附带来源引用：语音记录使用 [日期 时间 · 语音]（如 [2026-12-16 14:20 · 语音]），"
+        "Obsidian 笔记使用 [Obsidian · 笔记名]（如 [Obsidian · 项目规划]），语言简洁清晰。\n\n"
         f"用户问题：{question}\n\n"
-        "本地记录片段：\n" + "\n\n".join(context_lines)
+        "本地记录与笔记片段：\n" + "\n\n".join(context_lines)
     )
 
     api_key = summarizer._resolve_openai_api_key(cfg)
@@ -2356,7 +2705,7 @@ def _call_ask_llm(
             "messages": [
                 {
                     "role": "system",
-                    "content": "你是 Echooooo 的本地声纹记忆助手。只基于用户提供的本地记录片段作答，附带日期时间引用，不编造。",
+                    "content": "你是 Echooooo 的本地声纹记忆与 Obsidian 知识库助手。只基于用户提供的本地语音记录与 Obsidian 笔记片段作答，准确附带 [日期 时间 · 语音] 或 [Obsidian · 笔记名] 引用，不编造。",
                 },
                 {"role": "user", "content": user_prompt},
             ],
@@ -2517,11 +2866,58 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
             }
         )
 
-    candidates.sort(key=lambda item: (item["score"], item["date"], item["time"]), reverse=True)
-    top_candidates = candidates[:clamped_limit]
+    cfg = load_config()
+    voice_candidates = sorted(
+        candidates,
+        key=lambda item: (item["score"], item["date"], item["time"]),
+        reverse=True,
+    )
 
-    citations = [
-        {
+    obsidian_candidates: list[dict[str, Any]] = []
+    obsidian_scanned = 0
+    if body.include_obsidian:
+        summary_date_set = {
+            s["date_str"] for s in summary_rows if s["summary_markdown"].strip()
+        }
+        existing_snippets = {
+            re.sub(r"\s+", "", (c.get("snippet") or ""))[:80]
+            for c in voice_candidates
+            if c.get("snippet")
+        }
+        obsidian_candidates, obsidian_scanned = _scan_obsidian_candidates(
+            cfg=cfg,
+            today_date=today,
+            window_days=clamped_days,
+            features=features,
+            summary_date_set=summary_date_set,
+            existing_snippets=existing_snippets,
+        )
+
+    combined = sorted(
+        voice_candidates + obsidian_candidates,
+        key=lambda item: (item["score"], item["date"], item["time"]),
+        reverse=True,
+    )
+    top_candidates = combined[:clamped_limit]
+
+    # Ensure balanced cross-source representation when both voice memories and Obsidian notes match strongly
+    if clamped_limit >= 2 and voice_candidates and obsidian_candidates:
+        obs_in_top = sum(1 for c in top_candidates if c["kind"] == "obsidian")
+        voice_in_top = len(top_candidates) - obs_in_top
+        if obs_in_top == 0 and obsidian_candidates[0]["score"] >= max(3.0, voice_candidates[0]["score"] * 0.45):
+            reserve = min(len(obsidian_candidates), max(1, clamped_limit // 3))
+            top_candidates = top_candidates[: clamped_limit - reserve] + obsidian_candidates[:reserve]
+            top_candidates.sort(key=lambda item: (item["score"], item["date"], item["time"]), reverse=True)
+        elif voice_in_top == 0 and voice_candidates[0]["score"] >= max(3.0, obsidian_candidates[0]["score"] * 0.45):
+            reserve = min(len(voice_candidates), max(1, clamped_limit // 2))
+            top_candidates = top_candidates[: clamped_limit - reserve] + voice_candidates[:reserve]
+            top_candidates.sort(key=lambda item: (item["score"], item["date"], item["time"]), reverse=True)
+
+    obsidian_matched = sum(1 for c in top_candidates if c["kind"] == "obsidian")
+
+    citations: list[dict[str, Any]] = []
+    for c in top_candidates:
+        item_dict: dict[str, Any] = {
             "date": c["date"],
             "time": c["time"],
             "task_id": c["task_id"],
@@ -2530,10 +2926,12 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
             "snippet": c["snippet"],
             "score": c["score"],
         }
-        for c in top_candidates
-    ]
+        if c.get("source_path"):
+            item_dict["source_path"] = c["source_path"]
+        if c.get("obsidian_url"):
+            item_dict["obsidian_url"] = c["obsidian_url"]
+        citations.append(item_dict)
 
-    cfg = load_config()
     mode = "local"
     answer = ""
     if top_candidates:
@@ -2552,6 +2950,8 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
         "answer": answer,
         "mode": mode,
         "citations": citations,
+        "obsidian_matched": obsidian_matched,
+        "obsidian_scanned": obsidian_scanned,
     }
 
 

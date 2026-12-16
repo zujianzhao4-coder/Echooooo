@@ -27,6 +27,7 @@
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
 
+#include "echobean_ble_audio.h"
 #include "echobean_offline_store.h"
 #endif
 
@@ -135,6 +136,73 @@ size_t echobean_ima_adpcm_encode(
     return out_bytes;
 }
 
+static int16_t ima_adpcm_decode_nibble(echobean_ima_adpcm_state_t *state, uint8_t nibble)
+{
+    int32_t step = k_ima_step_table[state->step_index];
+    int32_t delta = step >> 3;
+    if (nibble & 4U) {
+        delta += step;
+    }
+    if (nibble & 2U) {
+        delta += step >> 1;
+    }
+    if (nibble & 1U) {
+        delta += step >> 2;
+    }
+    state->predictor = (nibble & 8U) ? (state->predictor - delta) : (state->predictor + delta);
+    if (state->predictor > 32767) {
+        state->predictor = 32767;
+    } else if (state->predictor < -32768) {
+        state->predictor = -32768;
+    }
+    state->step_index += k_ima_index_table[nibble & 0x0FU];
+    if (state->step_index < 0) {
+        state->step_index = 0;
+    } else if (state->step_index > 88) {
+        state->step_index = 88;
+    }
+    return (int16_t)state->predictor;
+}
+
+size_t echobean_ima_adpcm_decode(
+    echobean_ima_adpcm_state_t *state,
+    const uint8_t *adpcm,
+    size_t adpcm_len,
+    int16_t *out_pcm,
+    size_t out_pcm_cap)
+{
+    if (!state || !adpcm || adpcm_len == 0) {
+        return 0;
+    }
+    if (state->step_index < 0) {
+        state->step_index = 0;
+    } else if (state->step_index > 88) {
+        state->step_index = 88;
+    }
+    size_t decoded = 0;
+    for (size_t i = 0; i < adpcm_len; ++i) {
+        uint8_t byte_val = adpcm[i];
+        int16_t s0 = ima_adpcm_decode_nibble(state, (uint8_t)(byte_val & 0x0FU));
+        if (out_pcm) {
+            if (decoded >= out_pcm_cap) {
+                break;
+            }
+            out_pcm[decoded] = s0;
+        }
+        decoded++;
+
+        int16_t s1 = ima_adpcm_decode_nibble(state, (uint8_t)((byte_val >> 4) & 0x0FU));
+        if (out_pcm) {
+            if (decoded >= out_pcm_cap) {
+                break;
+            }
+            out_pcm[decoded] = s1;
+        }
+        decoded++;
+    }
+    return decoded;
+}
+
 int echobean_cw2017_soc_from_regs(uint8_t soc_int, uint8_t soc_dec)
 {
     int pct = ((int)soc_int * 256 + (int)soc_dec + 128) >> 8;
@@ -212,6 +280,8 @@ int echobean_format_status_text(
         return snprintf(buf, buf_size, "REC");
     case ECHOBEAN_STATE_OFFLINE_RECORDING:
         return snprintf(buf, buf_size, "OFFLINE REC");
+    case ECHOBEAN_STATE_BLE_RECORDING:
+        return snprintf(buf, buf_size, "BLE REC");
     case ECHOBEAN_STATE_ERROR:
         return snprintf(buf, buf_size, "ERR");
     case ECHOBEAN_STATE_IDLE:
@@ -541,9 +611,14 @@ typedef struct {
     bool initialized;
     bool recording;
     bool offline_recording;
+    bool ble_recording;
+    bool ble_highlight_active;
     bool use_tls;
     volatile bool stop_requested;
     volatile bool flush_requested;
+    uint16_t ble_seq;
+    uint32_t ble_bytes_sent;
+    int64_t ble_start_ms;
 
     echobean_streamer_config_t cfg;
     char host_buf[96];
@@ -1011,30 +1086,162 @@ static void ws_tx_task_fn(void *arg)
     vTaskDelete(NULL);
 }
 
+static bool send_ble_control_json(uint8_t pkt_type, const char *json)
+{
+    uint8_t pkt[ECHOBEAN_BLE_MAX_PKT_BYTES];
+    uint8_t flags = ECHOBEAN_BLE_FLAG_ADPCM_16K |
+                    (s_ctx.ble_highlight_active ? ECHOBEAN_BLE_FLAG_HIGHLIGHT : 0U);
+    size_t payload_len = json ? strlen(json) : 0U;
+    size_t pkt_len = echobean_ble_pack_control_pkt(
+        pkt_type,
+        s_ctx.ble_seq++,
+        flags,
+        (const uint8_t *)json,
+        payload_len,
+        pkt,
+        sizeof(pkt));
+    if (pkt_len == 0) {
+        return false;
+    }
+    return echobean_ble_audio_send_packet(pkt, pkt_len, 4) == 0;
+}
+
+static bool send_ble_pcm_samples(const int16_t *pcm, size_t sample_count)
+{
+    if (!pcm || sample_count < 2U) {
+        return true;
+    }
+    /* Ensure even sample count for self-decoding ADPCM packet */
+    sample_count &= ~1U;
+    size_t max_notify = echobean_ble_audio_max_notify_len();
+    size_t max_adpcm = (max_notify > (ECHOBEAN_BLE_PKT_HEADER_BYTES + ECHOBEAN_BLE_ADPCM_HEADER_BYTES))
+        ? (max_notify - (ECHOBEAN_BLE_PKT_HEADER_BYTES + ECHOBEAN_BLE_ADPCM_HEADER_BYTES))
+        : 12U;
+    if (max_adpcm > ECHOBEAN_BLE_AUDIO_ADPCM_BYTES) {
+        max_adpcm = ECHOBEAN_BLE_AUDIO_ADPCM_BYTES;
+    }
+    size_t max_samples_per_pkt = max_adpcm * 2U;
+
+    uint8_t pkt[ECHOBEAN_BLE_MAX_PKT_BYTES];
+    size_t offset = 0;
+    while (offset < sample_count) {
+        size_t take = sample_count - offset;
+        if (take > max_samples_per_pkt) {
+            take = max_samples_per_pkt;
+        }
+        take &= ~1U;
+        if (take == 0) {
+            break;
+        }
+        size_t pkt_len = echobean_ble_pack_audio_frame(
+            &s_ctx.adpcm_state,
+            s_ctx.ble_seq++,
+            s_ctx.ble_highlight_active,
+            pcm + offset,
+            take,
+            pkt,
+            sizeof(pkt));
+        if (pkt_len == 0) {
+            return false;
+        }
+        if (echobean_ble_audio_send_packet(pkt, pkt_len, 2) == 0) {
+            s_ctx.ble_bytes_sent += (uint32_t)(take / 2U);
+        } else if (!echobean_ble_audio_is_subscribed()) {
+            return false;
+        }
+        offset += take;
+    }
+    return true;
+}
+
 static void audio_capture_task_fn(void *arg)
 {
     (void)arg;
     const size_t sub_samples = 480; /* 30ms I2S read so button flush responds in <=30ms */
     int16_t sub_buf[480];
+    uint8_t ble_level_div = 0;
 
     while (!s_ctx.stop_requested) {
+        size_t read_samples = s_ctx.ble_recording ? ECHOBEAN_BLE_AUDIO_FRAME_SAMPLES : sub_samples;
+        size_t read_bytes = read_samples * sizeof(int16_t);
+
         if (s_ctx.codec_dev) {
-            if (esp_codec_dev_read(s_ctx.codec_dev, sub_buf, sizeof(sub_buf)) != ESP_OK) {
+            if (esp_codec_dev_read(s_ctx.codec_dev, sub_buf, (int)read_bytes) != ESP_OK) {
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
         } else {
             size_t bytes_read = 0;
             if (!s_ctx.i2s_rx_chan ||
-                i2s_channel_read(s_ctx.i2s_rx_chan, sub_buf, sizeof(sub_buf), &bytes_read, pdMS_TO_TICKS(100)) != ESP_OK ||
+                i2s_channel_read(s_ctx.i2s_rx_chan, sub_buf, read_bytes, &bytes_read, pdMS_TO_TICKS(100)) != ESP_OK ||
                 bytes_read == 0) {
                 vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
+            read_samples = bytes_read / sizeof(int16_t);
         }
 
         xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
-        size_t copy_samples = sub_samples;
+        if (s_ctx.ble_recording) {
+            /* Update UI level meter at ~12.5 Hz (every 4 x 20ms frames) to keep LVGL smooth */
+            if (s_ctx.cfg.level_cb && ((ble_level_div++ & 0x03U) == 0U)) {
+                uint8_t level = echobean_compute_audio_level_pct(sub_buf, read_samples);
+                s_ctx.cfg.level_cb(level, s_ctx.cfg.level_user_ctx);
+            }
+
+            if (echobean_ble_audio_is_subscribed()) {
+                (void)send_ble_pcm_samples(sub_buf, read_samples);
+
+                if (s_ctx.flush_requested) {
+                    s_ctx.flush_requested = false;
+                    int64_t now_ms = esp_timer_get_time() / 1000LL;
+                    uint32_t dur_ms = (now_ms > s_ctx.ble_start_ms)
+                        ? (uint32_t)(now_ms - s_ctx.ble_start_ms)
+                        : 0U;
+                    char end_json[96];
+                    if (echobean_ble_build_session_end_json(
+                            end_json,
+                            sizeof(end_json),
+                            s_ctx.ble_highlight_active,
+                            s_ctx.ble_bytes_sent,
+                            dur_ms) > 0) {
+                        (void)send_ble_control_json(ECHOBEAN_BLE_PKT_SESSION_END, end_json);
+                    }
+                    s_ctx.committed_chunks += 1;
+                    s_ctx.ble_highlight_active = false;
+                    s_ctx.ble_bytes_sent = 0;
+                    s_ctx.ble_start_ms = now_ms;
+                    echobean_ima_adpcm_reset(&s_ctx.adpcm_state);
+
+                    char start_json[96];
+                    if (echobean_ble_build_session_start_json(
+                            start_json,
+                            sizeof(start_json),
+                            s_ctx.fw_ver_buf) > 0) {
+                        (void)send_ble_control_json(ECHOBEAN_BLE_PKT_SESSION_START, start_json);
+                    }
+                    notify_status(ECHOBEAN_STATE_BLE_RECORDING, NULL);
+                }
+            } else {
+                /* Seamless mid-recording failover to 5MB Flash Offline Cache if iPhone disconnects */
+                ESP_LOGW(TAG, "iPhone BLE link dropped mid-recording -> failing over to 5MB Flash");
+                s_ctx.ble_recording = false;
+                echobean_ima_adpcm_reset(&s_ctx.adpcm_state);
+                if (echobean_offline_begin_slot(s_ctx.ble_highlight_active) == ECHOBEAN_OFFLINE_OK) {
+                    s_ctx.offline_recording = true;
+                    s_ctx.pcm_fill = 0;
+                    memcpy(s_ctx.pcm_frame, sub_buf, read_samples * sizeof(int16_t));
+                    s_ctx.pcm_fill = read_samples;
+                    notify_status(ECHOBEAN_STATE_OFFLINE_RECORDING, NULL);
+                } else {
+                    s_ctx.stop_requested = true;
+                }
+            }
+            xSemaphoreGive(s_ctx.lock);
+            continue;
+        }
+
+        size_t copy_samples = read_samples;
         if (s_ctx.pcm_fill + copy_samples > ECHOBEAN_STREAMER_FRAME_SAMPLES) {
             copy_samples = ECHOBEAN_STREAMER_FRAME_SAMPLES - s_ctx.pcm_fill;
         }
@@ -1068,7 +1275,7 @@ static void audio_capture_task_fn(void *arg)
 
     /* Final drain before stop */
     xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
-    if (s_ctx.pcm_fill > 0) {
+    if (!s_ctx.ble_recording && s_ctx.pcm_fill > 0) {
         encode_and_queue_pcm_frame(true);
     }
     xSemaphoreGive(s_ctx.lock);
@@ -1171,9 +1378,11 @@ int echobean_streamer_init(const echobean_streamer_config_t *cfg)
     }
 
     s_ctx.lock = xSemaphoreCreateMutex();
-    s_ctx.tx_queue = xQueueCreate(ECHOBEAN_STREAMER_QUEUE_SLOTS, sizeof(echobean_ws_pkt_t));
-    s_ctx.ws_events = xEventGroupCreate();
-    if (!s_ctx.lock || !s_ctx.tx_queue || !s_ctx.ws_events) {
+    if (!cfg->ble_only_mode) {
+        s_ctx.tx_queue = xQueueCreate(ECHOBEAN_STREAMER_QUEUE_SLOTS, sizeof(echobean_ws_pkt_t));
+        s_ctx.ws_events = xEventGroupCreate();
+    }
+    if (!s_ctx.lock || (!cfg->ble_only_mode && (!s_ctx.tx_queue || !s_ctx.ws_events))) {
         echobean_streamer_deinit();
         return -1;
     }
@@ -1270,7 +1479,7 @@ int echobean_streamer_send_heartbeat(int battery_pct)
 
 int echobean_streamer_start(void)
 {
-    if (!s_ctx.initialized) {
+    if (!s_ctx.initialized || s_ctx.cfg.ble_only_mode || !s_ctx.tx_queue || !s_ctx.ws_events) {
         return -1;
     }
     if (s_ctx.recording) {
@@ -1395,6 +1604,7 @@ int echobean_streamer_start_offline(void)
     echobean_ima_adpcm_reset(&s_ctx.adpcm_state);
 
     s_ctx.offline_recording = true;
+    s_ctx.ble_recording = false;
     s_ctx.recording = true;
     if (s_ctx.cfg.init_audio_hw) {
         if (xTaskCreate(audio_capture_task_fn, "eb_audio", 4096, NULL, 6, &s_ctx.audio_task) != pdPASS) {
@@ -1408,6 +1618,54 @@ int echobean_streamer_start_offline(void)
 
     notify_status(ECHOBEAN_STATE_OFFLINE_RECORDING, NULL);
     ESP_LOGI(TAG, "Offline flash recording started (4:1 IMA-ADPCM, 0 PSRAM)");
+    return 0;
+}
+
+int echobean_streamer_start_ble_relay(void)
+{
+    if (!s_ctx.initialized) {
+        return -1;
+    }
+    if (s_ctx.recording) {
+        return 0;
+    }
+    if (!echobean_ble_audio_is_subscribed()) {
+        ESP_LOGW(TAG, "Cannot start BLE relay: iPhone not subscribed to Audio Stream");
+        return -1;
+    }
+
+    s_ctx.stop_requested = false;
+    s_ctx.flush_requested = false;
+    s_ctx.pcm_fill = 0;
+    s_ctx.chunk_bytes_sent = 0;
+    s_ctx.ble_seq = 0;
+    s_ctx.ble_bytes_sent = 0;
+    s_ctx.ble_highlight_active = false;
+    s_ctx.ble_start_ms = esp_timer_get_time() / 1000LL;
+    echobean_ima_adpcm_reset(&s_ctx.adpcm_state);
+
+    char start_json[96];
+    if (echobean_ble_build_session_start_json(start_json, sizeof(start_json), s_ctx.fw_ver_buf) <= 0 ||
+        !send_ble_control_json(ECHOBEAN_BLE_PKT_SESSION_START, start_json)) {
+        ESP_LOGE(TAG, "Failed to send BLE Session Start (0x02) packet");
+        return -1;
+    }
+
+    s_ctx.offline_recording = false;
+    s_ctx.ble_recording = true;
+    s_ctx.recording = true;
+    if (s_ctx.cfg.init_audio_hw) {
+        if (xTaskCreate(audio_capture_task_fn, "eb_audio", 4096, NULL, 6, &s_ctx.audio_task) != pdPASS) {
+            s_ctx.audio_task = NULL;
+            s_ctx.recording = false;
+            s_ctx.ble_recording = false;
+            return -1;
+        }
+    }
+
+    notify_status(ECHOBEAN_STATE_BLE_RECORDING, NULL);
+    ESP_LOGI(TAG, "BLE 5.0 direct audio relay started (20ms self-decoding ADPCM, MTU=%u)",
+             (unsigned)echobean_ble_audio_get_mtu());
     return 0;
 }
 
@@ -1440,6 +1698,13 @@ int echobean_streamer_send_highlight(const char *note)
     if (!s_ctx.initialized || !s_ctx.recording) {
         return -1;
     }
+    if (s_ctx.ble_recording) {
+        xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
+        s_ctx.ble_highlight_active = true;
+        bool ok = send_ble_control_json(ECHOBEAN_BLE_PKT_HIGHLIGHT, NULL);
+        xSemaphoreGive(s_ctx.lock);
+        return ok ? 0 : -1;
+    }
     if (s_ctx.offline_recording) {
         echobean_offline_mark_highlight();
         return 0;
@@ -1459,7 +1724,7 @@ int echobean_streamer_send_flush(void)
     }
     if (s_ctx.cfg.init_audio_hw) {
         s_ctx.flush_requested = true;
-        if (!s_ctx.offline_recording) {
+        if (!s_ctx.offline_recording && !s_ctx.ble_recording) {
             notify_status(ECHOBEAN_STATE_SYNCING, NULL);
         }
         return 0;
@@ -1496,7 +1761,8 @@ int echobean_streamer_stop(void)
     }
 
     bool was_offline = s_ctx.offline_recording;
-    if (!was_offline) {
+    bool was_ble = s_ctx.ble_recording;
+    if (!was_offline && !was_ble) {
         notify_status(ECHOBEAN_STATE_SYNCING, NULL);
     }
     s_ctx.stop_requested = true;
@@ -1505,12 +1771,40 @@ int echobean_streamer_stop(void)
         vTaskDelay(pdMS_TO_TICKS(25));
     }
 
-    if (!s_ctx.cfg.init_audio_hw) {
+    /* Re-check in case BLE recording failed over to offline flash before stop completed */
+    was_offline = s_ctx.offline_recording;
+    was_ble = s_ctx.ble_recording;
+
+    if (!s_ctx.cfg.init_audio_hw && !was_ble) {
         xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
         if (s_ctx.pcm_fill > 0) {
             encode_and_queue_pcm_frame(true);
         }
         xSemaphoreGive(s_ctx.lock);
+    }
+
+    if (was_ble) {
+        int64_t now_ms = esp_timer_get_time() / 1000LL;
+        uint32_t dur_ms = (now_ms > s_ctx.ble_start_ms) ? (uint32_t)(now_ms - s_ctx.ble_start_ms) : 0U;
+        if (echobean_ble_audio_is_subscribed()) {
+            char end_json[96];
+            if (echobean_ble_build_session_end_json(
+                    end_json,
+                    sizeof(end_json),
+                    s_ctx.ble_highlight_active,
+                    s_ctx.ble_bytes_sent,
+                    dur_ms) > 0) {
+                (void)send_ble_control_json(ECHOBEAN_BLE_PKT_SESSION_END, end_json);
+            }
+        }
+        if (s_ctx.ble_bytes_sent > 0) {
+            s_ctx.committed_chunks += 1;
+        }
+        s_ctx.ble_recording = false;
+        s_ctx.ble_highlight_active = false;
+        s_ctx.recording = false;
+        notify_status(ECHOBEAN_STATE_IDLE, NULL);
+        return 0;
     }
 
     if (was_offline) {
@@ -1551,6 +1845,11 @@ bool echobean_streamer_is_recording(void)
 bool echobean_streamer_is_offline_recording(void)
 {
     return s_ctx.recording && s_ctx.offline_recording;
+}
+
+bool echobean_streamer_is_ble_recording(void)
+{
+    return s_ctx.recording && s_ctx.ble_recording;
 }
 
 uint32_t echobean_streamer_get_committed_count(void)
@@ -1717,6 +2016,126 @@ int echobean_streamer_upload_offline_slot(int battery_pct)
     return ret;
 }
 
+int echobean_streamer_drain_offline_slot_ble(void)
+{
+    if (!s_ctx.initialized || s_ctx.recording || !echobean_ble_audio_is_subscribed()) {
+        return -1;
+    }
+
+    echobean_offline_slot_info_t slot;
+    int prc = echobean_offline_peek_oldest(&slot);
+    if (prc == ECHOBEAN_OFFLINE_ERR_EMPTY) {
+        return 1;
+    }
+    if (prc != ECHOBEAN_OFFLINE_OK || slot.data_len == 0) {
+        return -1;
+    }
+
+    uint16_t seq = 0;
+    uint8_t base_flags = ECHOBEAN_BLE_FLAG_ADPCM_16K |
+                         (slot.is_highlight ? ECHOBEAN_BLE_FLAG_HIGHLIGHT : 0U);
+    uint8_t pkt[ECHOBEAN_BLE_MAX_PKT_BYTES];
+
+    char start_json[96];
+    int slen = echobean_ble_build_session_start_json(start_json, sizeof(start_json), s_ctx.fw_ver_buf);
+    if (slen <= 0) {
+        return -1;
+    }
+    size_t plen = echobean_ble_pack_control_pkt(
+        ECHOBEAN_BLE_PKT_SESSION_START,
+        seq++,
+        base_flags,
+        (const uint8_t *)start_json,
+        (size_t)slen,
+        pkt,
+        sizeof(pkt));
+    if (plen == 0 || echobean_ble_audio_send_packet(pkt, plen, 4) != 0) {
+        return -1;
+    }
+
+    size_t max_notify = echobean_ble_audio_max_notify_len();
+    size_t slice_bytes = (max_notify > (ECHOBEAN_BLE_PKT_HEADER_BYTES + ECHOBEAN_BLE_ADPCM_HEADER_BYTES))
+        ? (max_notify - (ECHOBEAN_BLE_PKT_HEADER_BYTES + ECHOBEAN_BLE_ADPCM_HEADER_BYTES))
+        : 12U;
+    if (slice_bytes > ECHOBEAN_BLE_AUDIO_ADPCM_BYTES) {
+        slice_bytes = ECHOBEAN_BLE_AUDIO_ADPCM_BYTES;
+    }
+
+    uint8_t adpcm_chunk[ECHOBEAN_BLE_AUDIO_ADPCM_BYTES];
+    echobean_ima_adpcm_state_t adpcm_st;
+    echobean_ima_adpcm_reset(&adpcm_st);
+
+    size_t offset = 0;
+    while (offset < slot.data_len) {
+        if (!echobean_ble_audio_is_subscribed()) {
+            return -1;
+        }
+        size_t to_read = slot.data_len - offset;
+        if (to_read > slice_bytes) {
+            to_read = slice_bytes;
+        }
+        int got = echobean_offline_read_chunk(slot.slot_index, offset, adpcm_chunk, to_read);
+        if (got <= 0) {
+            return -1;
+        }
+        int16_t pred_before = (int16_t)adpcm_st.predictor;
+        uint8_t idx_before = (uint8_t)adpcm_st.step_index;
+        size_t flen = echobean_ble_pack_preencoded_audio_frame(
+            pred_before,
+            idx_before,
+            seq++,
+            slot.is_highlight,
+            adpcm_chunk,
+            (size_t)got,
+            pkt,
+            sizeof(pkt));
+        if (flen == 0 || echobean_ble_audio_send_packet(pkt, flen, 6) != 0) {
+            return -1;
+        }
+        /* Advance ADPCM state so the next packet carries its exact self-decoding header */
+        (void)echobean_ima_adpcm_decode(&adpcm_st, adpcm_chunk, (size_t)got, NULL, 0);
+        offset += (size_t)got;
+        /* Gentle 8ms pacing (~20 KB/s) keeps NimBLE TX buffers healthy on 0-PSRAM ESP32-C3 */
+        vTaskDelay(pdMS_TO_TICKS(8));
+    }
+
+    uint32_t dur_ms = (slot.sample_rate > 0)
+        ? (uint32_t)(((uint64_t)slot.data_len * 2000ULL) / (uint64_t)slot.sample_rate)
+        : 0U;
+    char end_json[96];
+    int elen = echobean_ble_build_session_end_json(
+        end_json,
+        sizeof(end_json),
+        slot.is_highlight,
+        slot.data_len,
+        dur_ms);
+    if (elen <= 0) {
+        return -1;
+    }
+    plen = echobean_ble_pack_control_pkt(
+        ECHOBEAN_BLE_PKT_SESSION_END,
+        seq++,
+        base_flags,
+        (const uint8_t *)end_json,
+        (size_t)elen,
+        pkt,
+        sizeof(pkt));
+    if (plen == 0 || echobean_ble_audio_send_packet(pkt, plen, 4) != 0) {
+        return -1;
+    }
+
+    (void)echobean_offline_pop_oldest();
+    s_ctx.committed_chunks += 1;
+    ESP_LOGI(
+        TAG,
+        "Drained offline slot seq=%lu over BLE (%lu B, hl=%d), remaining=%u",
+        (unsigned long)slot.seq,
+        (unsigned long)slot.data_len,
+        slot.is_highlight ? 1 : 0,
+        (unsigned)echobean_offline_pending_count());
+    return 0;
+}
+
 void echobean_streamer_deinit(void)
 {
     if (s_ctx.recording) {
@@ -1794,13 +2213,16 @@ int echobean_streamer_update_endpoint_ex(
 }
 int echobean_streamer_start(void) { return -1; }
 int echobean_streamer_start_offline(void) { return -1; }
+int echobean_streamer_start_ble_relay(void) { return -1; }
 int echobean_streamer_stop(void) { return -1; }
 int echobean_streamer_send_highlight(const char *note) { (void)note; return -1; }
 int echobean_streamer_send_flush(void) { return -1; }
 bool echobean_streamer_is_recording(void) { return false; }
 bool echobean_streamer_is_offline_recording(void) { return false; }
+bool echobean_streamer_is_ble_recording(void) { return false; }
 uint32_t echobean_streamer_get_committed_count(void) { return 0; }
 int echobean_streamer_upload_offline_slot(int battery_pct) { (void)battery_pct; return -1; }
+int echobean_streamer_drain_offline_slot_ble(void) { return -1; }
 int echobean_streamer_push_pcm16(const int16_t *samples, size_t sample_count) { (void)samples; (void)sample_count; return -1; }
 int echobean_streamer_register_device(int battery_pct) { (void)battery_pct; return -1; }
 int echobean_streamer_send_heartbeat(int battery_pct) { (void)battery_pct; return -1; }
