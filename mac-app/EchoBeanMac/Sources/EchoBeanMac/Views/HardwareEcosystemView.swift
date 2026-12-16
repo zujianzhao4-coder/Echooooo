@@ -679,19 +679,19 @@ struct HardwareEcosystemView: View {
                 QuickConnectDeviceCard(
                     icon: "iphone.gen3",
                     tint: DesignTokens.Colors.accent,
-                    badge: bonjour.isBroadcasting ? "同 Wi-Fi 自动发现" : "扫码即配对",
-                    title: "iPhone 随身录",
-                    subtitle: "扫码配对 1 次，出门离线录音，回家连上同一 Wi-Fi 自动传回并整理进 Obsidian。"
+                    badge: bonjour.isBroadcasting ? "同 Wi-Fi 自动发现" : "iPhone + 手表",
+                    title: "iPhone & Apple Watch",
+                    subtitle: "抬腕一键录音、蓝牙直收 AI Passport 长时音频，回家连上同 Wi-Fi 自动归档进 Obsidian。"
                 ) {
                     activeQuickModal = .iphone
                 }
 
                 QuickConnectDeviceCard(
                     icon: "cable.connector",
-                    tint: EchoTheme.tealAccent,
+                    tint: DesignTokens.Colors.indigo,
                     badge: discovery.detectedUSBVolumes.isEmpty ? "插线自动识别" : "已发现 \(discovery.detectedUSBVolumes.count) 台",
                     title: "USB 录音笔 / SD 卡",
-                    subtitle: "直接插入索尼、讯飞、飞利浦等录音笔，自动识别新录音、一键去重导入并支持安全弹出。"
+                    subtitle: "直插索尼、讯飞、飞利浦等录音笔或存储卡，自动识别新音频、去重导入并支持安全弹出。"
                 ) {
                     Task { await discovery.scanMountedUSBVolumes() }
                     activeQuickModal = .usbRecorder
@@ -699,10 +699,10 @@ struct HardwareEcosystemView: View {
 
                 QuickConnectDeviceCard(
                     icon: "waveform.and.mic",
-                    tint: .purple,
-                    badge: discovery.detectedSerialDevices.isEmpty ? "插线配对 → 永久无线" : "USB 硬件已接入",
-                    title: "随身硬件（FoloToy / ESP32）",
-                    subtitle: "首次插 USB 线一键写入 Wi-Fi（告别手填 IP），拔线后靠 Bonjour 自动发现无线回传。"
+                    tint: Color(red: 0.48, green: 0.34, blue: 0.78),
+                    badge: discovery.detectedSerialDevices.isEmpty ? "蓝牙直传 · 5MB 离线仓" : "USB 硬件已接入",
+                    title: "AI Passport / DIY ESP32",
+                    subtitle: "插线 1 次或微信蓝牙配网；在家走 Wi-Fi，外出无网自动切蓝牙直传 iPhone 或离线盲录。"
                 ) {
                     selectedSerialPortForSheet = discovery.detectedSerialDevices.first?.devicePath
                     showSerialProvisionSheet = true
@@ -710,10 +710,10 @@ struct HardwareEcosystemView: View {
 
                 QuickConnectDeviceCard(
                     icon: "creditcard.fill",
-                    tint: .orange,
-                    badge: watchStatus.folders.isEmpty ? "零门槛目录监听" : "已监听 \(watchStatus.folders.count) 个目录",
-                    title: "Plaud 录音卡 / 音频文件夹",
-                    subtitle: "自动探测 Plaud 导出目录、语音备忘录或云盘文件夹，新文件落地即转文字与总结。"
+                    tint: DesignTokens.Colors.amber,
+                    badge: watchStatus.folders.isEmpty ? "零月费接入" : "已监听 \(watchStatus.folders.count) 个目录",
+                    title: "Plaud / 开源桥接 / 目录",
+                    subtitle: "兼容 Plaud 导出、OpenPlod 蓝牙拉取、Omi 与语音备忘录，本地 SenseVoice ¥0 转写。"
                 ) {
                     discovery.scanSuggestedExportFolders()
                     activeQuickModal = .folderOrPlaud
