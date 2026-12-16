@@ -24,11 +24,12 @@
 
 #include "bsp_pins.h"
 #include "echobean_blufi.h"
+#include "echobean_offline_store.h"
 #include "echobean_provisioning.h"
 #include "echobean_streamer.h"
 #include "passport_ui.h"
 
-#define ECHOBEAN_FW_VERSION   "1.3.1"
+#define ECHOBEAN_FW_VERSION   "1.4.0"
 #define SETUP_BOOT_MAGIC      0xE5B00701UL
 
 #ifndef CONFIG_ECHOBEAN_DEVICE_ID
@@ -44,10 +45,13 @@ static const char *TAG = "passport_main";
 #define HOLD_DOWN_SETUP_MS    1200
 #define AUTO_DIM_IDLE_MS      30000
 #define DIM_BRIGHTNESS_PCT    18
+#define WIFI_SLOT_TIMEOUT_MS  10000
+#define WIFI_FAILOVER_RETRY_MS 25000
 
 static const uint8_t k_brightness_steps[3] = {90, 55, 28};
 
 static EventGroupHandle_t s_wifi_events;
+static volatile bool s_wifi_auto_reconnect = false;
 static i2c_master_bus_handle_t s_i2c_bus;
 static adc_oneshot_unit_handle_t s_adc_handle;
 static adc_cali_handle_t s_adc_cali_handle;
@@ -201,16 +205,20 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t event_i
     (void)arg;
     (void)data;
     if (base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        if (s_wifi_auto_reconnect) {
+            (void)esp_wifi_connect();
+        }
     } else if (base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
-        esp_wifi_connect();
+        if (s_wifi_auto_reconnect) {
+            (void)esp_wifi_connect();
+        }
     } else if (base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
     }
 }
 
-static void init_wifi_sta(const echobean_prov_config_t *prov)
+static void init_wifi_sta_driver(void)
 {
     s_wifi_events = xEventGroupCreate();
     ESP_ERROR_CHECK(esp_netif_init());
@@ -222,17 +230,30 @@ static void init_wifi_sta(const echobean_prov_config_t *prov)
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
 
-    wifi_config_t wifi_cfg = {0};
-    size_t ssid_len = strnlen(prov->wifi_ssid, sizeof(wifi_cfg.sta.ssid));
-    size_t pass_len = strnlen(prov->wifi_pass, sizeof(wifi_cfg.sta.password));
-    memcpy(wifi_cfg.sta.ssid, prov->wifi_ssid, ssid_len);
-    memcpy(wifi_cfg.sta.password, prov->wifi_pass, pass_len);
-    wifi_cfg.sta.threshold.authmode = (pass_len > 0) ? WIFI_AUTH_WPA_WPA2_PSK : WIFI_AUTH_OPEN;
-
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+}
+
+static void connect_wifi_slot(const char *ssid, const char *pass)
+{
+    if (!ssid || ssid[0] == '\0') {
+        return;
+    }
+    xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
+    (void)esp_wifi_disconnect();
+
+    wifi_config_t wifi_cfg = {0};
+    size_t ssid_len = strnlen(ssid, sizeof(wifi_cfg.sta.ssid));
+    size_t pass_len = pass ? strnlen(pass, sizeof(wifi_cfg.sta.password)) : 0U;
+    memcpy(wifi_cfg.sta.ssid, ssid, ssid_len);
+    if (pass_len > 0) {
+        memcpy(wifi_cfg.sta.password, pass, pass_len);
+    }
+    wifi_cfg.sta.threshold.authmode = (pass_len > 0) ? WIFI_AUTH_WPA_WPA2_PSK : WIFI_AUTH_OPEN;
+
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
+    (void)esp_wifi_connect();
 }
 
 static void __attribute__((noreturn)) reboot_into_setup_mode(void)
@@ -334,6 +355,11 @@ void app_main(void)
     /* Immediately display real CW2017 battery % on first screen (even in Setup Mode) */
     int boot_battery_pct = refresh_battery_ui();
 
+    /* Initialize 5MB internal flash offline recording cache */
+    bool offline_store_ok = (echobean_offline_init() == ECHOBEAN_OFFLINE_OK);
+    size_t offline_pending = offline_store_ok ? echobean_offline_pending_count() : 0U;
+    passport_ui_set_offline_pending(offline_pending);
+
     echobean_prov_config_t prov_cfg;
     echobean_prov_load_config(&prov_cfg);
 
@@ -345,45 +371,92 @@ void app_main(void)
         enter_setup_mode(&prov_cfg);
     }
 
-    /* Normal recording boot: free BLE controller + host SRAM (~40KB) before Wi-Fi/WS/Audio */
+    /* Normal boot: free BLE controller + host SRAM (~40KB) before Wi-Fi/WS/Audio */
     echobean_blufi_release_bt_mem();
 
-    passport_ui_set_network(prov_cfg.wifi_ssid, NULL, prov_cfg.server_port, false);
-    init_wifi_sta(&prov_cfg);
+    const char *slot_ssids[ECHOBEAN_PROV_MAX_WIFI_SLOTS] = {0};
+    const char *slot_passes[ECHOBEAN_PROV_MAX_WIFI_SLOTS] = {0};
+    size_t wifi_slot_count = echobean_prov_get_wifi_slots(&prov_cfg, slot_ssids, slot_passes);
+    size_t active_slot_idx = 0;
 
-    ESP_LOGI(TAG, "Waiting for Wi-Fi connection (%s)...", prov_cfg.wifi_ssid);
+    init_wifi_sta_driver();
+
+    bool wifi_connected = false;
+    bool quick_start_offline = false;
     int64_t down_hold_start_ms = -1;
-    while ((xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(30)) & WIFI_CONNECTED_BIT) == 0) {
-        int64_t now_ms = esp_timer_get_time() / 1000LL;
-        if (read_stable_key() == FOLOTOY_KEY_DOWN) {
-            if (down_hold_start_ms < 0) {
-                down_hold_start_ms = now_ms;
-            } else if ((now_ms - down_hold_start_ms) >= HOLD_DOWN_SETUP_MS) {
-                reboot_into_setup_mode();
+    folotoy_key_t boot_prev_key = FOLOTOY_KEY_NONE;
+
+    for (size_t s = 0; s < wifi_slot_count && !wifi_connected && !quick_start_offline; ++s) {
+        active_slot_idx = s;
+        ESP_LOGI(TAG, "Connecting Wi-Fi slot %u/%u (%s)...",
+                 (unsigned)(s + 1), (unsigned)wifi_slot_count, slot_ssids[s]);
+        passport_ui_set_network(slot_ssids[s], NULL, prov_cfg.server_port, false);
+        s_wifi_auto_reconnect = false;
+        connect_wifi_slot(slot_ssids[s], slot_passes[s]);
+
+        int64_t slot_start_ms = esp_timer_get_time() / 1000LL;
+        while ((esp_timer_get_time() / 1000LL - slot_start_ms) < WIFI_SLOT_TIMEOUT_MS) {
+            EventBits_t bits = xEventGroupWaitBits(
+                s_wifi_events,
+                WIFI_CONNECTED_BIT,
+                pdFALSE,
+                pdTRUE,
+                pdMS_TO_TICKS(30));
+            if ((bits & WIFI_CONNECTED_BIT) != 0) {
+                wifi_connected = true;
+                s_wifi_auto_reconnect = true;
+                break;
             }
-        } else {
-            down_hold_start_ms = -1;
+            int64_t now_ms = esp_timer_get_time() / 1000LL;
+            folotoy_key_t key = read_stable_key();
+            if (key == FOLOTOY_KEY_DOWN) {
+                if (down_hold_start_ms < 0) {
+                    down_hold_start_ms = now_ms;
+                } else if ((now_ms - down_hold_start_ms) >= HOLD_DOWN_SETUP_MS) {
+                    reboot_into_setup_mode();
+                }
+            } else {
+                down_hold_start_ms = -1;
+            }
+            if (key == FOLOTOY_KEY_OK && boot_prev_key == FOLOTOY_KEY_NONE) {
+                ESP_LOGI(TAG, "OK pressed during Wi-Fi boot -> entering Offline Recording Mode");
+                quick_start_offline = true;
+                break;
+            }
+            boot_prev_key = key;
         }
     }
 
-    char resolved_host[64] = {0};
+    char resolved_host[96] = {0};
     uint16_t resolved_port = prov_cfg.server_port ? prov_cfg.server_port : ECHOBEAN_PROV_DEFAULT_PORT;
-    bool auto_mdns = echobean_prov_host_is_auto(&prov_cfg);
+    bool resolved_tls = false;
+    bool auto_mdns = false;
     bool endpoint_resolved = false;
 
-    if (auto_mdns) {
-        passport_ui_set_network(prov_cfg.wifi_ssid, NULL, resolved_port, true);
-        if (echobean_prov_discover_server(resolved_host, sizeof(resolved_host), &resolved_port, 3000) == 0) {
-            endpoint_resolved = true;
-        }
-    } else {
-        snprintf(resolved_host, sizeof(resolved_host), "%s", prov_cfg.server_host);
+    if (echobean_prov_parse_endpoint_url(
+            prov_cfg.server_host,
+            prov_cfg.server_port,
+            resolved_host,
+            sizeof(resolved_host),
+            &resolved_port,
+            &resolved_tls)) {
+        auto_mdns = false;
         endpoint_resolved = true;
+    } else {
+        auto_mdns = true;
+        resolved_tls = false;
+        if (wifi_connected) {
+            passport_ui_set_network(slot_ssids[active_slot_idx], NULL, resolved_port, true);
+            if (echobean_prov_discover_server(resolved_host, sizeof(resolved_host), &resolved_port, 2500) == 0) {
+                endpoint_resolved = true;
+            }
+        }
     }
 
     echobean_streamer_config_t streamer_cfg = {
         .host = endpoint_resolved ? resolved_host : "auto",
         .port = resolved_port,
+        .use_tls = resolved_tls,
         .device_id = CONFIG_ECHOBEAN_DEVICE_ID,
         .device_name = prov_cfg.device_name,
         .firmware_version = ECHOBEAN_FW_VERSION,
@@ -412,12 +485,16 @@ void app_main(void)
     }
 
     bool registered = false;
-    if (endpoint_resolved) {
-        passport_ui_set_network(prov_cfg.wifi_ssid, resolved_host, resolved_port, false);
+    if (wifi_connected && endpoint_resolved) {
+        passport_ui_set_network(slot_ssids[active_slot_idx], resolved_host, resolved_port, false);
         registered = (echobean_streamer_register_device(battery_pct) == 0);
+    } else if (wifi_connected) {
+        passport_ui_set_network(slot_ssids[active_slot_idx], NULL, resolved_port, true);
     } else {
-        passport_ui_set_network(prov_cfg.wifi_ssid, NULL, resolved_port, true);
+        ESP_LOGW(TAG, "All Wi-Fi slots unavailable -> ready in Offline Recording Mode");
+        passport_ui_set_network(NULL, NULL, resolved_port, false);
     }
+    passport_ui_set_offline_pending(offline_pending);
     passport_ui_set_status(ECHOBEAN_STATE_IDLE, 0, battery_pct, "Idle");
 
     folotoy_key_t prev_key = FOLOTOY_KEY_NONE;
@@ -426,15 +503,60 @@ void app_main(void)
     int64_t last_activity_ms = esp_timer_get_time() / 1000LL;
     int64_t last_heartbeat_ms = last_activity_ms;
     int64_t last_mdns_retry_ms = last_activity_ms;
+    int64_t last_wifi_retry_ms = last_activity_ms;
+    int64_t last_drain_ms = last_activity_ms;
+    int64_t drain_backoff_ms = 1200;
     int64_t rec_start_ms = 0;
     int64_t last_rec_tick_ms = 0;
     uint8_t brightness_idx = 0;
     bool is_dimmed = false;
 
-    ESP_LOGI(TAG, "Ready. OK=Rec/Stop, UP=Highlight/Brightness, DOWN=Flush/Hold-Setup.");
+    if (quick_start_offline && offline_store_ok) {
+        rec_start_ms = last_activity_ms;
+        last_rec_tick_ms = last_activity_ms;
+        passport_ui_set_recording_elapsed(0);
+        if (echobean_streamer_start_offline() == 0) {
+            passport_ui_show_toast("离线录音中 · 存入闪存", 0xF59E0B, 1800);
+        }
+    }
+
+    ESP_LOGI(TAG, "Ready (v%s). OK=Rec/Stop (auto-offline), UP=Highlight/Brightness, DOWN=Flush/Hold-Setup.",
+             ECHOBEAN_FW_VERSION);
 
     while (true) {
         int64_t now_ms = esp_timer_get_time() / 1000LL;
+        bool now_wifi = ((xEventGroupGetBits(s_wifi_events) & WIFI_CONNECTED_BIT) != 0);
+
+        /* Handle Wi-Fi link state transitions cleanly */
+        if (now_wifi && !wifi_connected) {
+            wifi_connected = true;
+            s_wifi_auto_reconnect = true;
+            ESP_LOGI(TAG, "Wi-Fi connected on slot %u (%s)",
+                     (unsigned)(active_slot_idx + 1), slot_ssids[active_slot_idx]);
+            if (auto_mdns && !endpoint_resolved) {
+                passport_ui_set_network(slot_ssids[active_slot_idx], NULL, resolved_port, true);
+                if (echobean_prov_discover_server(resolved_host, sizeof(resolved_host), &resolved_port, 1500) == 0) {
+                    endpoint_resolved = true;
+                    resolved_tls = false;
+                    echobean_streamer_update_endpoint_ex(resolved_host, resolved_port, false, NULL);
+                }
+            }
+            if (endpoint_resolved) {
+                passport_ui_set_network(slot_ssids[active_slot_idx], resolved_host, resolved_port, false);
+                registered = (echobean_streamer_register_device(battery_pct) == 0);
+                drain_backoff_ms = 800;
+                last_drain_ms = now_ms;
+            }
+        } else if (!now_wifi && wifi_connected) {
+            wifi_connected = false;
+            s_wifi_auto_reconnect = false;
+            if (auto_mdns) {
+                endpoint_resolved = false;
+                registered = false;
+            }
+            passport_ui_set_network(NULL, NULL, resolved_port, false);
+        }
+
         folotoy_key_t key = read_stable_key();
 
         /* Restore active brightness immediately on any key press */
@@ -463,28 +585,54 @@ void app_main(void)
             switch (key) {
             case FOLOTOY_KEY_OK:
                 if (echobean_streamer_is_recording()) {
-                    ESP_LOGI(TAG, "Key OK -> stopping recording");
+                    bool was_offline = echobean_streamer_is_offline_recording();
+                    ESP_LOGI(TAG, "Key OK -> stopping %s recording", was_offline ? "offline" : "online");
                     echobean_streamer_stop();
+                    if (was_offline && offline_store_ok) {
+                        offline_pending = echobean_offline_pending_count();
+                        passport_ui_set_offline_pending(offline_pending);
+                        char omsg[64];
+                        snprintf(omsg, sizeof(omsg), "已存闪存 · 离线待传 %u 段", (unsigned)offline_pending);
+                        passport_ui_show_toast(omsg, 0xF59E0B, 2200);
+                        drain_backoff_ms = 1200;
+                        last_drain_ms = now_ms;
+                    }
                 } else {
-                    if (!endpoint_resolved && auto_mdns) {
-                        passport_ui_show_toast("正在查找 Mac...", 0x6366F1, 1500);
-                        if (echobean_prov_discover_server(resolved_host, sizeof(resolved_host), &resolved_port, 1500) == 0) {
+                    if (wifi_connected && !endpoint_resolved && auto_mdns) {
+                        passport_ui_show_toast("正在查找 Mac...", 0x6366F1, 1200);
+                        if (echobean_prov_discover_server(resolved_host, sizeof(resolved_host), &resolved_port, 1200) == 0) {
                             endpoint_resolved = true;
-                            echobean_streamer_update_endpoint(resolved_host, resolved_port, NULL);
-                            passport_ui_set_network(prov_cfg.wifi_ssid, resolved_host, resolved_port, false);
+                            resolved_tls = false;
+                            echobean_streamer_update_endpoint_ex(resolved_host, resolved_port, false, NULL);
+                            passport_ui_set_network(slot_ssids[active_slot_idx], resolved_host, resolved_port, false);
                             registered = (echobean_streamer_register_device(battery_pct) == 0);
                         }
                     }
-                    ESP_LOGI(TAG, "Key OK -> starting recording");
                     rec_start_ms = now_ms;
                     last_rec_tick_ms = now_ms;
                     passport_ui_set_recording_elapsed(0);
-                    echobean_streamer_start();
+
+                    if (wifi_connected && endpoint_resolved) {
+                        ESP_LOGI(TAG, "Key OK -> starting online recording");
+                        if (echobean_streamer_start() != 0 && offline_store_ok) {
+                            ESP_LOGW(TAG, "Online WS start failed -> falling back to offline flash");
+                            if (echobean_streamer_start_offline() == 0) {
+                                passport_ui_show_toast("连接超时 · 已转离线录音", 0xF59E0B, 2000);
+                            }
+                        }
+                    } else if (offline_store_ok) {
+                        ESP_LOGI(TAG, "Key OK -> starting offline flash recording");
+                        if (echobean_streamer_start_offline() == 0) {
+                            passport_ui_show_toast("离线录音中 · 存入闪存", 0xF59E0B, 1800);
+                        }
+                    } else {
+                        passport_ui_show_toast("未连接网络", 0xEF4444, 1800);
+                    }
                 }
                 break;
             case FOLOTOY_KEY_UP:
                 if (echobean_streamer_is_recording()) {
-                    ESP_LOGI(TAG, "Key UP -> sending highlight");
+                    ESP_LOGI(TAG, "Key UP -> marking highlight");
                     if (echobean_streamer_send_highlight("passport_up_key") == 0) {
                         passport_ui_flash_highlight();
                     }
@@ -499,9 +647,14 @@ void app_main(void)
                 break;
             case FOLOTOY_KEY_DOWN:
                 if (echobean_streamer_is_recording()) {
-                    ESP_LOGI(TAG, "Key DOWN -> flushing current chunk");
-                    passport_ui_show_toast("正在提交本段...", 0x2DD4BF, 1500);
+                    bool is_off = echobean_streamer_is_offline_recording();
+                    ESP_LOGI(TAG, "Key DOWN -> flushing current %s chunk", is_off ? "offline" : "online");
                     echobean_streamer_send_flush();
+                    if (is_off && offline_store_ok) {
+                        passport_ui_show_toast("已分段存入闪存", 0xF59E0B, 1500);
+                    } else {
+                        passport_ui_show_toast("正在提交本段...", 0x2DD4BF, 1500);
+                    }
                 } else {
                     passport_ui_show_toast("长按 DN 进入配网", 0x94A3B8, 1200);
                 }
@@ -518,6 +671,13 @@ void app_main(void)
             if ((now_ms - last_rec_tick_ms) >= 1000) {
                 last_rec_tick_ms = now_ms;
                 passport_ui_set_recording_elapsed((uint32_t)((now_ms - rec_start_ms) / 1000LL));
+                if (offline_store_ok && echobean_streamer_is_offline_recording()) {
+                    size_t cur_pending = echobean_offline_pending_count();
+                    if (cur_pending != offline_pending) {
+                        offline_pending = cur_pending;
+                        passport_ui_set_offline_pending(offline_pending);
+                    }
+                }
             }
         } else if (!is_dimmed && (now_ms - last_activity_ms) >= AUTO_DIM_IDLE_MS) {
             is_dimmed = true;
@@ -527,15 +687,69 @@ void app_main(void)
         /* Auto-restore highlight border & temporary toasts */
         passport_ui_tick(now_ms);
 
-        /* Periodic mDNS auto-discovery retry when Mac IP is not yet resolved */
-        if (auto_mdns && !endpoint_resolved && !echobean_streamer_is_recording() &&
+        /* Background 3-slot Wi-Fi failover retry when disconnected and idle */
+        if (!wifi_connected && !echobean_streamer_is_recording() && wifi_slot_count > 0 &&
+            (now_ms - last_wifi_retry_ms) >= WIFI_FAILOVER_RETRY_MS) {
+            last_wifi_retry_ms = now_ms;
+            active_slot_idx = (active_slot_idx + 1U) % wifi_slot_count;
+            ESP_LOGI(TAG, "Background Wi-Fi failover -> slot %u/%u (%s)",
+                     (unsigned)(active_slot_idx + 1), (unsigned)wifi_slot_count, slot_ssids[active_slot_idx]);
+            connect_wifi_slot(slot_ssids[active_slot_idx], slot_passes[active_slot_idx]);
+        }
+
+        /* Periodic mDNS auto-discovery retry when Wi-Fi is up and Mac IP is unresolved */
+        if (wifi_connected && auto_mdns && !endpoint_resolved && !echobean_streamer_is_recording() &&
             (now_ms - last_mdns_retry_ms) >= 5000) {
             last_mdns_retry_ms = now_ms;
             if (echobean_prov_discover_server(resolved_host, sizeof(resolved_host), &resolved_port, 1500) == 0) {
                 endpoint_resolved = true;
-                echobean_streamer_update_endpoint(resolved_host, resolved_port, NULL);
-                passport_ui_set_network(prov_cfg.wifi_ssid, resolved_host, resolved_port, false);
+                resolved_tls = false;
+                echobean_streamer_update_endpoint_ex(resolved_host, resolved_port, false, NULL);
+                passport_ui_set_network(slot_ssids[active_slot_idx], resolved_host, resolved_port, false);
                 registered = (echobean_streamer_register_device(battery_pct) == 0);
+                drain_backoff_ms = 800;
+                last_drain_ms = now_ms;
+            }
+        }
+
+        /* Seamless auto-drain of pending 5MB Flash offline recordings when Mac is reachable */
+        if (offline_store_ok && wifi_connected && endpoint_resolved &&
+            !echobean_streamer_is_recording() &&
+            echobean_offline_pending_count() > 0 &&
+            (now_ms - last_drain_ms) >= drain_backoff_ms) {
+            last_drain_ms = now_ms;
+            passport_ui_set_status(
+                ECHOBEAN_STATE_SYNCING,
+                echobean_streamer_get_committed_count(),
+                battery_pct,
+                "Syncing");
+            passport_ui_show_toast("正在上传离线录音...", 0x6366F1, 4000);
+
+            int urc = echobean_streamer_upload_offline_slot(battery_pct);
+            offline_pending = echobean_offline_pending_count();
+            passport_ui_set_offline_pending(offline_pending);
+            passport_ui_set_status(
+                ECHOBEAN_STATE_IDLE,
+                echobean_streamer_get_committed_count(),
+                battery_pct,
+                "Idle");
+
+            if (urc == 0) {
+                drain_backoff_ms = 500;
+                if (offline_pending == 0) {
+                    passport_ui_show_toast("离线录音已全部同步", 0x2DD4BF, 2400);
+                } else {
+                    char dmsg[64];
+                    snprintf(dmsg, sizeof(dmsg), "已传 1 段 · 离线待传 %u 段", (unsigned)offline_pending);
+                    passport_ui_show_toast(dmsg, 0x2DD4BF, 2000);
+                }
+            } else if (urc < 0) {
+                drain_backoff_ms = 15000;
+                if (auto_mdns) {
+                    endpoint_resolved = false;
+                    registered = false;
+                    passport_ui_set_network(slot_ssids[active_slot_idx], NULL, resolved_port, true);
+                }
             }
         }
 
@@ -546,13 +760,13 @@ void app_main(void)
             if (fresh >= 0) {
                 battery_pct = fresh;
             }
-            if (endpoint_resolved) {
+            if (wifi_connected && endpoint_resolved) {
                 if (!registered) {
                     registered = (echobean_streamer_register_device(battery_pct) == 0);
                 } else if (echobean_streamer_send_heartbeat(battery_pct) != 0 && auto_mdns) {
                     endpoint_resolved = false;
                     registered = false;
-                    passport_ui_set_network(prov_cfg.wifi_ssid, NULL, resolved_port, true);
+                    passport_ui_set_network(slot_ssids[active_slot_idx], NULL, resolved_port, true);
                 }
             }
         }

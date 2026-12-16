@@ -1,0 +1,17 @@
+{
+  "name": "Echooooo — FoloToy AI Passport (ESP32-C3)",
+  "version": "1.4.0",
+  "new_install_prompt_erase": true,
+  "funding_url": "https://github.com/zujianzhao4-coder/Echooooo",
+  "builds": [
+    {
+      "chipFamily": "ESP32-C3",
+      "parts": [
+        {
+          "path": "https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-AI-Passport-full.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}

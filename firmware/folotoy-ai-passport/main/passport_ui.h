@@ -42,6 +42,7 @@ void passport_ui_set_network(
 
 void passport_ui_set_recording_elapsed(uint32_t elapsed_sec);
 void passport_ui_set_audio_level(uint8_t level_pct);
+void passport_ui_set_offline_pending(size_t pending_count);
 void passport_ui_flash_highlight(void);
 void passport_ui_show_toast(const char *msg, uint32_t accent_hex, uint32_t duration_ms);
 void passport_ui_tick(int64_t now_ms);

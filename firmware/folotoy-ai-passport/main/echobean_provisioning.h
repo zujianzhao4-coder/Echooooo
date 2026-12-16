@@ -8,24 +8,39 @@
 extern "C" {
 #endif
 
-#define ECHOBEAN_PROV_NVS_NAMESPACE "echobean_cfg"
-#define ECHOBEAN_PROV_AP_SSID       "Echooooo-Passport"
-#define ECHOBEAN_PROV_AP_IP         "192.168.4.1"
-#define ECHOBEAN_PROV_DEFAULT_PORT  8765
-#define ECHOBEAN_PROV_BOARD_NAME    "folotoy-ai-passport"
+#define ECHOBEAN_PROV_NVS_NAMESPACE     "echobean_cfg"
+#define ECHOBEAN_PROV_AP_SSID           "Echooooo-Passport"
+#define ECHOBEAN_PROV_AP_IP             "192.168.4.1"
+#define ECHOBEAN_PROV_DEFAULT_PORT      8765
+#define ECHOBEAN_PROV_BOARD_NAME        "folotoy-ai-passport"
+#define ECHOBEAN_PROV_BACKUP_WIFI_COUNT 2
+#define ECHOBEAN_PROV_MAX_WIFI_SLOTS    (1 + ECHOBEAN_PROV_BACKUP_WIFI_COUNT)
 
 typedef struct {
     char wifi_ssid[33];
     char wifi_pass[65];
-    char server_host[64]; /* "" or "auto" -> mDNS _echobean._tcp discovery */
+    char wifi_backup_ssid[ECHOBEAN_PROV_BACKUP_WIFI_COUNT][33];
+    char wifi_backup_pass[ECHOBEAN_PROV_BACKUP_WIFI_COUNT][65];
+    char server_host[96]; /* "" or "auto" (mDNS), LAN IP, or URL (https://..., wss://..., host:port) */
     uint16_t server_port;
     char pairing_token[64];
     char device_name[64];
 } echobean_prov_config_t;
 
-/* Pure-C config & HTTP form helpers (host-testable) */
+/* Pure-C config, multi-Wi-Fi, endpoint URL & HTTP form helpers (host-testable) */
 bool echobean_prov_has_wifi_creds(const echobean_prov_config_t *cfg);
 bool echobean_prov_host_is_auto(const echobean_prov_config_t *cfg);
+size_t echobean_prov_get_wifi_slots(
+    const echobean_prov_config_t *cfg,
+    const char *out_ssids[ECHOBEAN_PROV_MAX_WIFI_SLOTS],
+    const char *out_passes[ECHOBEAN_PROV_MAX_WIFI_SLOTS]);
+bool echobean_prov_parse_endpoint_url(
+    const char *raw_host,
+    uint16_t default_port,
+    char *out_host,
+    size_t host_sz,
+    uint16_t *out_port,
+    bool *out_use_tls);
 void echobean_prov_url_decode(const char *src, char *dst, size_t dst_size);
 bool echobean_prov_parse_form_field(
     const char *body,

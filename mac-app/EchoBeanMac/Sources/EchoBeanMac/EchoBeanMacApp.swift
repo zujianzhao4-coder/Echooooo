@@ -42,7 +42,8 @@ struct EchoBeanMacApp: App {
         Window("Echooooo", id: "main") {
             MainWindowView(appState: appState)
         }
-        .defaultSize(width: 1160, height: 760)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1180, height: 760)
 
         MenuBarExtra("Echooooo", systemImage: "waveform.circle.fill") {
             MenuBarPopoverView(appState: appState)

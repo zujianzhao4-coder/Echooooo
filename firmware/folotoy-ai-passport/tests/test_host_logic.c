@@ -7,6 +7,7 @@
 
 #include "../main/bsp_pins.h"
 #include "../main/echobean_blufi.h"
+#include "../main/echobean_offline_store.h"
 #include "../main/echobean_provisioning.h"
 #include "../main/echobean_streamer.h"
 #include "../main/passport_ui.h"
@@ -129,6 +130,18 @@ static void test_json_builders_and_parsers(void)
     assert(strcmp(status_buf, "READY") == 0);
     assert(echobean_format_status_text(ECHOBEAN_STATE_IDLE, 3, status_buf, sizeof(status_buf)) > 0);
     assert(strcmp(status_buf, "3 SAVED") == 0);
+    assert(echobean_format_status_text(ECHOBEAN_STATE_OFFLINE_RECORDING, 0, status_buf, sizeof(status_buf)) > 0);
+    assert(strcmp(status_buf, "OFFLINE REC") == 0);
+
+    char url_buf[160];
+    assert(echobean_build_endpoint_url(url_buf, sizeof(url_buf), "https", "mac.example.com", 443, "/api/ingest/audio") > 0);
+    assert(strcmp(url_buf, "https://mac.example.com/api/ingest/audio") == 0);
+    assert(echobean_build_endpoint_url(url_buf, sizeof(url_buf), "wss", "mac.example.com", 8443, "/ws/ingest/stream") > 0);
+    assert(strcmp(url_buf, "wss://mac.example.com:8443/ws/ingest/stream") == 0);
+    assert(echobean_build_endpoint_url(url_buf, sizeof(url_buf), "http", "192.168.1.10", 8765, "/api/devices/register") > 0);
+    assert(strcmp(url_buf, "http://192.168.1.10:8765/api/devices/register") == 0);
+    assert(echobean_build_endpoint_url(url_buf, sizeof(url_buf), "http", "mac.local", 80, "/health") > 0);
+    assert(strcmp(url_buf, "http://mac.local/health") == 0);
 }
 
 static void test_provisioning_and_ui_helpers(void)
@@ -316,6 +329,211 @@ static void test_serial_provisioning_protocol(void)
     assert(strcmp(blufi_merged.device_name, "FoloToy AI Passport") == 0);
 }
 
+static void test_multi_wifi_and_endpoint_url_parsing(void)
+{
+    /* 1. Multi-Wi-Fi backup slots in ECHOBEAN_PROV JSON */
+    echobean_prov_config_t cfg = {0};
+    char reply[384];
+    bool should_save = false;
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_PROV {\"ssid\":\"HomeWiFi\",\"pass\":\"home123\","
+        "\"ssid1\":\"OfficeWiFi\",\"pass1\":\"off456\","
+        "\"ssid2\":\"iPhoneHotspot\",\"pass2\":\"hot789\","
+        "\"host\":\"https://mac.example.com\",\"port\":8765,\"token\":\"t-sec\"}",
+        "folotoy-passport-01",
+        "1.4.0",
+        &cfg,
+        &should_save,
+        reply,
+        sizeof(reply)) == 1);
+    assert(should_save);
+    assert(strcmp(cfg.wifi_ssid, "HomeWiFi") == 0);
+    assert(strcmp(cfg.wifi_pass, "home123") == 0);
+    assert(strcmp(cfg.wifi_backup_ssid[0], "OfficeWiFi") == 0);
+    assert(strcmp(cfg.wifi_backup_pass[0], "off456") == 0);
+    assert(strcmp(cfg.wifi_backup_ssid[1], "iPhoneHotspot") == 0);
+    assert(strcmp(cfg.wifi_backup_pass[1], "hot789") == 0);
+    assert(strcmp(cfg.server_host, "https://mac.example.com") == 0);
+
+    const char *ssids[ECHOBEAN_PROV_MAX_WIFI_SLOTS] = {0};
+    const char *passes[ECHOBEAN_PROV_MAX_WIFI_SLOTS] = {0};
+    assert(echobean_prov_get_wifi_slots(&cfg, ssids, passes) == 3);
+    assert(strcmp(ssids[0], "HomeWiFi") == 0 && strcmp(passes[0], "home123") == 0);
+    assert(strcmp(ssids[1], "OfficeWiFi") == 0 && strcmp(passes[1], "off456") == 0);
+    assert(strcmp(ssids[2], "iPhoneHotspot") == 0 && strcmp(passes[2], "hot789") == 0);
+
+    /* Deduplication & backup-only config */
+    echobean_prov_config_t dedup = {0};
+    snprintf(dedup.wifi_backup_ssid[0], sizeof(dedup.wifi_backup_ssid[0]), "CafeNet");
+    snprintf(dedup.wifi_backup_ssid[1], sizeof(dedup.wifi_backup_ssid[1]), "CafeNet");
+    assert(echobean_prov_has_wifi_creds(&dedup));
+    assert(echobean_prov_get_wifi_slots(&dedup, ssids, passes) == 1);
+    assert(strcmp(ssids[0], "CafeNet") == 0);
+
+    /* Form field parsing of optional backup Wi-Fi slots */
+    const char *form = "ssid=Home&pass=p0&ssid1=Office+5F&pass1=p1&ssid2=My+iPhone&pass2=p2";
+    char fval[64];
+    assert(echobean_prov_parse_form_field(form, "ssid1", fval, sizeof(fval)) && strcmp(fval, "Office 5F") == 0);
+    assert(echobean_prov_parse_form_field(form, "pass1", fval, sizeof(fval)) && strcmp(fval, "p1") == 0);
+    assert(echobean_prov_parse_form_field(form, "ssid2", fval, sizeof(fval)) && strcmp(fval, "My iPhone") == 0);
+    assert(echobean_prov_parse_form_field(form, "pass2", fval, sizeof(fval)) && strcmp(fval, "p2") == 0);
+
+    /* 2. Endpoint URL / tunnel parsing */
+    char host[96];
+    uint16_t port = 0;
+    bool use_tls = true;
+
+    assert(!echobean_prov_parse_endpoint_url("auto", 8765, host, sizeof(host), &port, &use_tls));
+    assert(!use_tls && port == 8765 && host[0] == '\0');
+    assert(!echobean_prov_parse_endpoint_url("  AUTO  ", 8765, host, sizeof(host), &port, &use_tls));
+    assert(!echobean_prov_parse_endpoint_url("", 8765, host, sizeof(host), &port, &use_tls));
+    assert(!echobean_prov_parse_endpoint_url(NULL, 8765, host, sizeof(host), &port, &use_tls));
+
+    assert(echobean_prov_parse_endpoint_url("192.168.1.10", 8765, host, sizeof(host), &port, &use_tls));
+    assert(strcmp(host, "192.168.1.10") == 0 && port == 8765 && !use_tls);
+
+    assert(echobean_prov_parse_endpoint_url("100.64.0.5:8765", 9999, host, sizeof(host), &port, &use_tls));
+    assert(strcmp(host, "100.64.0.5") == 0 && port == 8765 && !use_tls);
+
+    assert(echobean_prov_parse_endpoint_url("https://mac.example.com", 8765, host, sizeof(host), &port, &use_tls));
+    assert(strcmp(host, "mac.example.com") == 0 && port == 443 && use_tls);
+
+    assert(echobean_prov_parse_endpoint_url("HTTPS://mac.example.com/api/v1", 8765, host, sizeof(host), &port, &use_tls));
+    assert(strcmp(host, "mac.example.com") == 0 && port == 443 && use_tls);
+
+    assert(echobean_prov_parse_endpoint_url("wss://mac.example.com:8443/ws/ingest/stream", 8765, host, sizeof(host), &port, &use_tls));
+    assert(strcmp(host, "mac.example.com") == 0 && port == 8443 && use_tls);
+
+    assert(echobean_prov_parse_endpoint_url("http://192.168.1.20:9000/", 8765, host, sizeof(host), &port, &use_tls));
+    assert(strcmp(host, "192.168.1.20") == 0 && port == 9000 && !use_tls);
+
+    assert(echobean_prov_parse_endpoint_url("http://mac.local", 8765, host, sizeof(host), &port, &use_tls));
+    assert(strcmp(host, "mac.local") == 0 && port == 80 && !use_tls);
+
+    /* Malformed URLs rejected cleanly */
+    assert(!echobean_prov_parse_endpoint_url("https://", 8765, host, sizeof(host), &port, &use_tls));
+    assert(!echobean_prov_parse_endpoint_url("https://:443", 8765, host, sizeof(host), &port, &use_tls));
+    assert(!echobean_prov_parse_endpoint_url("host:0", 8765, host, sizeof(host), &port, &use_tls));
+    assert(!echobean_prov_parse_endpoint_url("host:70000", 8765, host, sizeof(host), &port, &use_tls));
+    assert(!echobean_prov_parse_endpoint_url("host:abc", 8765, host, sizeof(host), &port, &use_tls));
+    assert(!echobean_prov_parse_endpoint_url("ftp://example.com", 8765, host, sizeof(host), &port, &use_tls));
+    assert(!echobean_prov_parse_endpoint_url("bad host", 8765, host, sizeof(host), &port, &use_tls));
+}
+
+static void test_offline_flash_store(void)
+{
+    /* 4 slots x 12 KB (3 flash sectors per slot) -> exercises multi-sector erase & wrap-around */
+    enum { TEST_SLOTS = 4, TEST_SLOT_SIZE = 12288 };
+    static uint8_t flash_mem[TEST_SLOTS * TEST_SLOT_SIZE];
+
+    assert(echobean_offline_host_set_storage(flash_mem, sizeof(flash_mem), TEST_SLOT_SIZE, TEST_SLOTS, true) == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_init() == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_pending_count() == 0);
+    assert(echobean_offline_slot_capacity_bytes() == TEST_SLOT_SIZE - ECHOBEAN_OFFLINE_HEADER_SIZE);
+
+    echobean_offline_slot_info_t info;
+    assert(echobean_offline_peek_oldest(&info) == ECHOBEAN_OFFLINE_ERR_EMPTY);
+    assert(echobean_offline_pop_oldest() == ECHOBEAN_OFFLINE_ERR_EMPTY);
+
+    /* 1. Write a multi-sector payload (6000 B across 2 sectors) with mid-recording highlight */
+    uint8_t pattern1[6000];
+    for (size_t i = 0; i < sizeof(pattern1); ++i) {
+        pattern1[i] = (uint8_t)((i * 37U + 13U) & 0xFFU);
+    }
+    assert(echobean_offline_begin_slot(false) == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_is_recording());
+    for (size_t off = 0; off < sizeof(pattern1); off += 960) {
+        size_t chunk = (sizeof(pattern1) - off > 960) ? 960 : (sizeof(pattern1) - off);
+        assert(echobean_offline_append_adpcm(pattern1 + off, chunk) == (int)chunk);
+    }
+    echobean_offline_mark_highlight();
+    assert(echobean_offline_active_bytes() == sizeof(pattern1));
+    assert(echobean_offline_commit_slot() == ECHOBEAN_OFFLINE_OK);
+    assert(!echobean_offline_is_recording());
+    assert(echobean_offline_pending_count() == 1);
+
+    /* Verify slot full rejection without corrupting active slot */
+    assert(echobean_offline_begin_slot(false) == ECHOBEAN_OFFLINE_OK);
+    uint8_t small[512];
+    memset(small, 0x5A, sizeof(small));
+    assert(echobean_offline_append_adpcm(small, sizeof(small)) == 512);
+    assert(echobean_offline_append_adpcm(small, TEST_SLOT_SIZE) == ECHOBEAN_OFFLINE_ERR_SLOT_FULL);
+    assert(echobean_offline_commit_slot() == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_pending_count() == 2);
+
+    /* Read back slot 1 chunk-by-chunk and verify exact byte integrity */
+    assert(echobean_offline_peek_oldest(&info) == ECHOBEAN_OFFLINE_OK);
+    assert(info.seq == 1);
+    assert(info.is_highlight == true);
+    assert(info.sample_rate == ECHOBEAN_OFFLINE_SAMPLE_RATE);
+    assert(info.data_len == sizeof(pattern1));
+
+    uint8_t readback[6000];
+    size_t got_total = 0;
+    while (got_total < info.data_len) {
+        int r = echobean_offline_read_chunk(info.slot_index, got_total, readback + got_total, 777);
+        assert(r > 0);
+        got_total += (size_t)r;
+    }
+    assert(got_total == sizeof(pattern1));
+    assert(memcmp(readback, pattern1, sizeof(pattern1)) == 0);
+    assert(echobean_offline_read_chunk(info.slot_index, got_total, readback, 16) == 0);
+
+    /* 2. Simulate reboot (re-init on same backing flash) -> persistence & seq continuity */
+    assert(echobean_offline_init() == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_pending_count() == 2);
+
+    /* 3. Simulate power loss mid-recording (begin + append without commit) -> ignored on reboot */
+    assert(echobean_offline_begin_slot(false) == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_append_adpcm(small, sizeof(small)) == 512);
+    /* Reboot without commit_slot() */
+    assert(echobean_offline_init() == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_pending_count() == 2);
+
+    /* 4. Fill remaining slots and trigger ring-buffer wrap-around (seqs 3, 4, 5, 6) */
+    for (uint8_t tag = 3; tag <= 6; ++tag) {
+        uint8_t payload[1024];
+        memset(payload, tag, sizeof(payload));
+        assert(echobean_offline_begin_slot((tag % 2U) == 0) == ECHOBEAN_OFFLINE_OK);
+        assert(echobean_offline_append_adpcm(payload, sizeof(payload)) == (int)sizeof(payload));
+        assert(echobean_offline_commit_slot() == ECHOBEAN_OFFLINE_OK);
+    }
+    /* Capacity is 4 slots -> oldest 2 slots (seq 1 and seq 2) were overwritten */
+    assert(echobean_offline_pending_count() == TEST_SLOTS);
+    assert(echobean_offline_init() == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_pending_count() == TEST_SLOTS);
+
+    assert(echobean_offline_peek_oldest(&info) == ECHOBEAN_OFFLINE_OK);
+    assert(info.seq == 3);
+    uint8_t check_buf[1024];
+    assert(echobean_offline_read_chunk(info.slot_index, 0, check_buf, sizeof(check_buf)) == (int)sizeof(check_buf));
+    for (size_t i = 0; i < sizeof(check_buf); ++i) {
+        assert(check_buf[i] == 3);
+    }
+
+    /* 5. Corrupt 1 byte inside oldest slot (seq 3) and verify CRC32 rejects it on reboot */
+    size_t corrupt_offset = (size_t)info.slot_index * TEST_SLOT_SIZE + ECHOBEAN_OFFLINE_HEADER_SIZE + 100U;
+    flash_mem[corrupt_offset] ^= 0x01U;
+    assert(echobean_offline_init() == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_pending_count() == TEST_SLOTS - 1U);
+
+    /* 6. Pop remaining slots in strict FIFO order (seqs 4, 5, 6) */
+    uint32_t expected_seq = 4;
+    while (echobean_offline_pending_count() > 0) {
+        assert(echobean_offline_peek_oldest(&info) == ECHOBEAN_OFFLINE_OK);
+        assert(info.seq == expected_seq);
+        assert(info.is_highlight == ((expected_seq % 2U) == 0));
+        assert(echobean_offline_pop_oldest() == ECHOBEAN_OFFLINE_OK);
+        expected_seq++;
+    }
+    assert(expected_seq == 7);
+    assert(echobean_offline_peek_oldest(&info) == ECHOBEAN_OFFLINE_ERR_EMPTY);
+
+    /* Reboot after draining confirms all slots remain cleared */
+    assert(echobean_offline_init() == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_pending_count() == 0);
+}
+
 int main(void)
 {
     test_adc_ladder_continuous_boundaries();
@@ -324,6 +542,8 @@ int main(void)
     test_json_builders_and_parsers();
     test_provisioning_and_ui_helpers();
     test_serial_provisioning_protocol();
+    test_multi_wifi_and_endpoint_url_parsing();
+    test_offline_flash_store();
     printf("ALL FOLOTOY PASSPORT HOST TESTS PASSED\n");
     return 0;
 }

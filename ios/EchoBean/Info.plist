@@ -42,16 +42,18 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Echooooo 可选使用蓝牙以发现并连接 Plaud 录音卡片或 FoloToy AI Passport 硬件设备进行本地录音同步。 / Echooooo optionally uses Bluetooth to discover and sync local recordings from compatible wearable recorders such as Plaud or FoloToy AI Passport.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_echobean._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Echooooo 需要使用相机扫描 Mac 端配对二维码，以便快速建立局域网语音与链接同步。</string>
+	<string>Echooooo 使用相机扫描 Mac 端配对二维码，快速建立可选的局域网语音与笔记同步。 / Echooooo uses the camera to scan your Mac pairing QR code for optional local network voice and note sync.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Echooooo 需要访问本地网络以自动发现并连接局域网内的 Mac 服务端（_echobean._tcp）。</string>
+	<string>Echooooo 可选访问本地网络以自动发现同一 Wi-Fi 下的 Mac 端（_echobean._tcp）进行私密转写与笔记同步；未连接 Mac 时仍可完全独立录音与本地回放。 / Echooooo optionally uses your local network to discover Echooooo on your Mac (_echobean._tcp) for private LAN transcription; recording, playback, and bookmarking work fully standalone offline.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Echooooo 需要使用麦克风进行语音活动检测（VAD），仅在检测到人声时录制并自动剔除静音。</string>
+	<string>Echooooo 需要使用麦克风进行独立本地语音录制与人声活动检测（VAD），自动剔除静音并支持离线回放与重点标记。 / Echooooo uses the microphone for standalone on-device voice recording with automatic silence removal (VAD), local playback, and highlight bookmarking.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
@@ -60,7 +62,7 @@
 	<dict/>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
-		<string>armv7</string>
+		<string>arm64</string>
 	</array>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>

@@ -3,40 +3,99 @@ import SwiftUI
 import UIKit
 
 enum EchoBeanTheme {
-    static let teal = Color(red: 0.05, green: 0.58, blue: 0.50)
-    static let tealBright = Color(red: 0.08, green: 0.72, blue: 0.63)
-    static let amber = Color(red: 0.94, green: 0.58, blue: 0.04)
-    static let coral = Color(red: 0.91, green: 0.24, blue: 0.22)
-    static let recordRed = Color(red: 0.92, green: 0.23, blue: 0.21)
+    // MARK: - Echooooo Studio Palette (Synced with macOS DesignTokens)
 
-    static let canvasBackground = Color(UIColor { traits in
+    /// Deep Midnight Indigo brand anchor (#141F3D)
+    static let midnightIndigo = Color(red: 20.0 / 255.0, green: 31.0 / 255.0, blue: 61.0 / 255.0)
+
+    /// Adaptive Midnight Indigo accent (#141F3D light / #818CF8 dark)
+    static let indigo = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.04, green: 0.045, blue: 0.055, alpha: 1.0)
-            : UIColor(red: 0.965, green: 0.965, blue: 0.955, alpha: 1.0)
+            ? UIColor(red: 129.0 / 255.0, green: 140.0 / 255.0, blue: 248.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 20.0 / 255.0, green: 31.0 / 255.0, blue: 61.0 / 255.0, alpha: 1.0)
     })
 
+    /// Signature Echooooo Acoustic Teal (#0E8A7E light / #2DD4BF dark)
+    static let teal = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 45.0 / 255.0, green: 212.0 / 255.0, blue: 191.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 14.0 / 255.0, green: 138.0 / 255.0, blue: 126.0 / 255.0, alpha: 1.0)
+    })
+
+    /// Luminous Acoustic Teal for live waveforms (#14B8A6 light / #5EEAD4 dark)
+    static let tealBright = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 20.0 / 255.0, green: 184.0 / 255.0, blue: 166.0 / 255.0, alpha: 1.0)
+    })
+
+    /// Warm Studio Amber for highlights & stars (#D97706 light / #FBBF24 dark)
+    static let amber = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 251.0 / 255.0, green: 191.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 217.0 / 255.0, green: 119.0 / 255.0, blue: 6.0 / 255.0, alpha: 1.0)
+    })
+
+    /// Tactile Studio Coral for active recording & alerts (#E5484D light / #FB7185 dark)
+    static let coral = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 251.0 / 255.0, green: 113.0 / 255.0, blue: 133.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 229.0 / 255.0, green: 72.0 / 255.0, blue: 77.0 / 255.0, alpha: 1.0)
+    })
+
+    static let recordRed = coral
+
+    /// Studio Hero Gradient (Midnight Indigo -> Signature Acoustic Teal)
+    static let studioHeroGradient = LinearGradient(
+        colors: [
+            Color(red: 20.0 / 255.0, green: 31.0 / 255.0, blue: 61.0 / 255.0),
+            Color(red: 14.0 / 255.0, green: 116.0 / 255.0, blue: 112.0 / 255.0)
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    /// Active Recording Orb Gradient
+    static let recordActiveGradient = LinearGradient(
+        colors: [
+            Color(red: 229.0 / 255.0, green: 72.0 / 255.0, blue: 77.0 / 255.0),
+            Color(red: 244.0 / 255.0, green: 98.0 / 255.0, blue: 112.0 / 255.0)
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    /// Warm Alabaster Paper (light) / Deep Obsidian Ink (dark)
+    static let canvasBackground = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 14.0 / 255.0, green: 18.0 / 255.0, blue: 27.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 246.0 / 255.0, green: 245.0 / 255.0, blue: 241.0 / 255.0, alpha: 1.0)
+    })
+
+    /// Pure Paper White Card (light) / Elevated Midnight Slate (dark)
     static let cardBackground = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.09, green: 0.098, blue: 0.115, alpha: 1.0)
+            ? UIColor(red: 23.0 / 255.0, green: 30.0 / 255.0, blue: 46.0 / 255.0, alpha: 1.0)
             : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
     })
 
+    /// Recessed Warm Mist (light) / Deep Well (dark)
     static let subtleSurface = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.14, green: 0.15, blue: 0.175, alpha: 1.0)
-            : UIColor(red: 0.935, green: 0.94, blue: 0.935, alpha: 1.0)
+            ? UIColor(red: 17.0 / 255.0, green: 23.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 242.0 / 255.0, green: 240.0 / 255.0, blue: 235.0 / 255.0, alpha: 1.0)
     })
 
     static let cardBorder = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(white: 1.0, alpha: 0.09)
-            : UIColor(white: 0.0, alpha: 0.065)
+            ? UIColor(white: 1.0, alpha: 0.085)
+            : UIColor(red: 20.0 / 255.0, green: 28.0 / 255.0, blue: 38.0 / 255.0, alpha: 0.08)
     })
 
     static let hairline = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(white: 1.0, alpha: 0.08)
-            : UIColor(white: 0.0, alpha: 0.07)
+            : UIColor(red: 20.0 / 255.0, green: 28.0 / 255.0, blue: 38.0 / 255.0, alpha: 0.07)
     })
 
     static func formatDuration(_ seconds: TimeInterval) -> String {
@@ -209,5 +268,41 @@ enum EchoBeanTheme {
         case .failed:
             return ("需重试", coral)
         }
+    }
+
+    static func audioMimeType(forFileName fileName: String) -> String {
+        switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
+        case "m4a", "mp4":
+            return "audio/mp4"
+        case "mp3":
+            return "audio/mpeg"
+        case "wav":
+            return "audio/wav"
+        case "opus":
+            return "audio/opus"
+        case "ogg":
+            return "audio/ogg"
+        case "flac":
+            return "audio/flac"
+        default:
+            return "application/octet-stream"
+        }
+    }
+
+    static func deviceDisplayBadge(_ deviceName: String) -> (label: String, symbol: String)? {
+        let lower = deviceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("watch") {
+            return ("Apple Watch", "applewatch")
+        }
+        if lower.contains("plaud") {
+            return ("Plaud", "waveform.badge.mic")
+        }
+        if lower.contains("导入") || lower.contains("import") {
+            return ("导入音频", "tray.and.arrow.down.fill")
+        }
+        if lower.contains("passport") || lower.contains("esp32") {
+            return ("AI Passport", "cpu")
+        }
+        return nil
     }
 }

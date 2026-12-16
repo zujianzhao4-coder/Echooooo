@@ -13,10 +13,12 @@ struct ContentView: View {
     @ObservedObject var recorder: AudioRecorderManager
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
+    @ObservedObject var watchRelay: WatchRelayManager
     @Binding var toastMessage: String?
 
     @State private var selectedTab: RootTab = .record
     @State private var showAddClipSheet = false
+    @State private var showWearableHubSheet = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -25,11 +27,15 @@ struct ContentView: View {
                     recorder: recorder,
                     syncManager: syncManager,
                     playbackController: playbackController,
+                    watchRelay: watchRelay,
                     onSwitchToSettings: {
                         selectedTab = .settings
                     },
                     onOpenManualClipSheet: {
                         showAddClipSheet = true
+                    },
+                    onOpenWearableHub: {
+                        showWearableHubSheet = true
                     },
                     onShowToast: { message in
                         showToast(message)
@@ -59,6 +65,10 @@ struct ContentView: View {
                     syncManager: syncManager,
                     recorder: recorder,
                     playbackController: playbackController,
+                    watchRelay: watchRelay,
+                    onOpenWearableHub: {
+                        showWearableHubSheet = true
+                    },
                     onScannedPairingURL: { code in
                         handleScannedPairingCode(code)
                     },
@@ -86,7 +96,37 @@ struct ContentView: View {
                 showToast("已收藏\(EchoBeanTheme.sourceDisplayName(sourceApp))内容，正在整理")
             }
         }
+        .sheet(isPresented: $showWearableHubSheet) {
+            WearableHubView(
+                syncManager: syncManager,
+                watchRelay: watchRelay,
+                onShowToast: { message in
+                    showToast(message)
+                }
+            )
+        }
+        .onChange(of: syncManager.connectionState) { _, newState in
+            watchRelay.pushCompanionStatusToWatch(
+                macConnected: newState.isConnected,
+                pendingCount: syncManager.totalPendingCount
+            )
+        }
+        .onChange(of: syncManager.totalPendingCount) { _, newCount in
+            watchRelay.pushCompanionStatusToWatch(
+                macConnected: syncManager.connectionState.isConnected,
+                pendingCount: newCount
+            )
+        }
+        .onChange(of: watchRelay.lastReceivedAt) { _, _ in
+            if let summary = watchRelay.lastReceivedSummary {
+                showToast(summary)
+            }
+        }
         .onAppear {
+            watchRelay.pushCompanionStatusToWatch(
+                macConnected: syncManager.connectionState.isConnected,
+                pendingCount: syncManager.totalPendingCount
+            )
             #if DEBUG
             applyUITestInitialTabIfNeeded()
             #endif

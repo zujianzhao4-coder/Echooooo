@@ -6,6 +6,7 @@ struct EchoBeanApp: App {
     @StateObject private var syncManager: BonjourSyncManager
     @StateObject private var recorder: AudioRecorderManager
     @StateObject private var playbackController: AudioPlaybackController
+    @StateObject private var watchRelay: WatchRelayManager
     @State private var toastMessage: String?
 
     init() {
@@ -51,9 +52,14 @@ struct EchoBeanApp: App {
         let playback = AudioPlaybackController {
             audio.state == .recording
         }
+        let relay = WatchRelayManager(queueStore: queueStore) { _ in
+            sync.reloadQueueState()
+            sync.triggerSync()
+        }
         _syncManager = StateObject(wrappedValue: sync)
         _recorder = StateObject(wrappedValue: audio)
         _playbackController = StateObject(wrappedValue: playback)
+        _watchRelay = StateObject(wrappedValue: relay)
     }
 
     var body: some Scene {
@@ -62,6 +68,7 @@ struct EchoBeanApp: App {
                 recorder: recorder,
                 syncManager: syncManager,
                 playbackController: playbackController,
+                watchRelay: watchRelay,
                 toastMessage: $toastMessage
             )
             .onOpenURL { url in

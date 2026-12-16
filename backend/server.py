@@ -13,8 +13,10 @@ import sys
 import tempfile
 import threading
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -42,6 +44,225 @@ _BONJOUR_LOCK = threading.RLock()
 _BONJOUR_PROC: subprocess.Popen[bytes] | None = None
 _WATCH_SERVICE_LOCK = threading.RLock()
 _WATCH_SERVICE: WatchFolderService | None = None
+
+_HARDWARE_EVENTS_LOCK = threading.RLock()
+_HARDWARE_EVENTS: deque[dict[str, Any]] = deque(maxlen=60)
+
+_AUTO_SUMMARIZE_LOCK = threading.RLock()
+_AUTO_SUMMARIZE_TIMERS: dict[str, threading.Timer] = {}
+_AUTO_SUMMARIZE_GENERATIONS: dict[str, int] = {}
+_AUTO_SUMMARIZE_DEFERRALS: dict[str, int] = {}
+_AUTO_SUMMARIZE_DATE_LOCKS: dict[str, threading.Lock] = {}
+_AUTO_SUMMARIZE_RUNNING_DATES: set[str] = set()
+_AUTO_SUMMARIZE_LAST_TRIGGERED_AT: str | None = None
+_AUTO_SUMMARIZE_LAST_DATE: str | None = None
+_AUTO_SUMMARIZE_LAST_ERROR: str = ""
+_AUTO_SUMMARIZE_SHUTTING_DOWN = False
+
+
+def _record_hardware_event(
+    kind: str,
+    summary: str,
+    *,
+    device_id: str = "",
+    device_name: str = "",
+    status: str = "ok",
+) -> dict[str, Any]:
+    entry = {
+        "id": f"evt_{uuid.uuid4().hex[:10]}",
+        "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "kind": kind,
+        "device_id": device_id,
+        "device_name": device_name,
+        "summary": summary,
+        "status": status,
+    }
+    with _HARDWARE_EVENTS_LOCK:
+        _HARDWARE_EVENTS.append(entry)
+    return entry
+
+
+def _get_auto_summarize_status() -> dict[str, Any]:
+    cfg = load_config()
+    with _AUTO_SUMMARIZE_LOCK:
+        return {
+            "enabled": cfg.auto_summarize_enabled,
+            "debounce_sec": cfg.auto_summarize_debounce_sec,
+            "pending_dates": sorted(_AUTO_SUMMARIZE_TIMERS.keys()),
+            "running": bool(_AUTO_SUMMARIZE_RUNNING_DATES),
+            "last_triggered_at": _AUTO_SUMMARIZE_LAST_TRIGGERED_AT,
+            "last_date": _AUTO_SUMMARIZE_LAST_DATE,
+            "last_error": _AUTO_SUMMARIZE_LAST_ERROR,
+        }
+
+
+def _cancel_pending_auto_summarize_timers() -> None:
+    with _AUTO_SUMMARIZE_LOCK:
+        timers = list(_AUTO_SUMMARIZE_TIMERS.values())
+        _AUTO_SUMMARIZE_TIMERS.clear()
+        _AUTO_SUMMARIZE_DEFERRALS.clear()
+        for date_key in list(_AUTO_SUMMARIZE_GENERATIONS.keys()):
+            _AUTO_SUMMARIZE_GENERATIONS[date_key] = _AUTO_SUMMARIZE_GENERATIONS[date_key] + 1
+        for timer in timers:
+            timer.cancel()
+
+
+def _stop_auto_summarize_timers() -> None:
+    global _AUTO_SUMMARIZE_SHUTTING_DOWN
+    with _AUTO_SUMMARIZE_LOCK:
+        _AUTO_SUMMARIZE_SHUTTING_DOWN = True
+        timers = list(_AUTO_SUMMARIZE_TIMERS.values())
+        _AUTO_SUMMARIZE_TIMERS.clear()
+        _AUTO_SUMMARIZE_DEFERRALS.clear()
+        for date_key in list(_AUTO_SUMMARIZE_GENERATIONS.keys()):
+            _AUTO_SUMMARIZE_GENERATIONS[date_key] = _AUTO_SUMMARIZE_GENERATIONS[date_key] + 1
+        for timer in timers:
+            timer.cancel()
+
+
+def _reset_auto_summarize_state() -> None:
+    global _AUTO_SUMMARIZE_SHUTTING_DOWN
+    global _AUTO_SUMMARIZE_LAST_TRIGGERED_AT
+    global _AUTO_SUMMARIZE_LAST_DATE
+    global _AUTO_SUMMARIZE_LAST_ERROR
+    with _AUTO_SUMMARIZE_LOCK:
+        timers = list(_AUTO_SUMMARIZE_TIMERS.values())
+        _AUTO_SUMMARIZE_TIMERS.clear()
+        _AUTO_SUMMARIZE_DEFERRALS.clear()
+        _AUTO_SUMMARIZE_GENERATIONS.clear()
+        _AUTO_SUMMARIZE_RUNNING_DATES.clear()
+        for timer in timers:
+            timer.cancel()
+        _AUTO_SUMMARIZE_SHUTTING_DOWN = False
+        _AUTO_SUMMARIZE_LAST_TRIGGERED_AT = None
+        _AUTO_SUMMARIZE_LAST_DATE = None
+        _AUTO_SUMMARIZE_LAST_ERROR = ""
+    with _HARDWARE_EVENTS_LOCK:
+        _HARDWARE_EVENTS.clear()
+
+
+def _schedule_auto_summarize(date_str: str) -> bool:
+    if os.environ.get("ECHOBEAN_DISABLE_AUTO_SUMMARIZE", "") == "1":
+        return False
+    cfg = load_config()
+    if not cfg.auto_summarize_enabled:
+        return False
+    clean_date = storage.parse_date_str(date_str or None)
+    delay_sec = max(1, min(1800, int(cfg.auto_summarize_debounce_sec)))
+    with _AUTO_SUMMARIZE_LOCK:
+        if _AUTO_SUMMARIZE_SHUTTING_DOWN:
+            return False
+        old = _AUTO_SUMMARIZE_TIMERS.pop(clean_date, None)
+        if old is not None:
+            old.cancel()
+        _AUTO_SUMMARIZE_DEFERRALS[clean_date] = 0
+        gen = _AUTO_SUMMARIZE_GENERATIONS.get(clean_date, 0) + 1
+        _AUTO_SUMMARIZE_GENERATIONS[clean_date] = gen
+        timer = threading.Timer(
+            float(delay_sec),
+            _auto_summarize_timer_fire,
+            args=(clean_date, gen),
+        )
+        timer.daemon = True
+        _AUTO_SUMMARIZE_TIMERS[clean_date] = timer
+        timer.start()
+    return True
+
+
+def _auto_summarize_timer_fire(date_str: str, generation: int | None = None) -> None:
+    global _AUTO_SUMMARIZE_LAST_TRIGGERED_AT
+    global _AUTO_SUMMARIZE_LAST_DATE
+    global _AUTO_SUMMARIZE_LAST_ERROR
+
+    clean_date = storage.parse_date_str(date_str or None)
+    with _AUTO_SUMMARIZE_LOCK:
+        if _AUTO_SUMMARIZE_SHUTTING_DOWN:
+            return
+        if generation is not None and _AUTO_SUMMARIZE_GENERATIONS.get(clean_date) != generation:
+            return
+        _AUTO_SUMMARIZE_TIMERS.pop(clean_date, None)
+
+    if os.environ.get("ECHOBEAN_DISABLE_AUTO_SUMMARIZE", "") == "1":
+        return
+    cfg = load_config()
+    if not cfg.auto_summarize_enabled:
+        return
+
+    tasks = storage.list_tasks(date_str=clean_date, limit=5000)
+    active_statuses = {"queued", "processing", "pending", "running"}
+    has_pending = any(
+        (t.get("status") or "").strip().lower() in active_statuses
+        for t in tasks
+    )
+    if has_pending:
+        with _AUTO_SUMMARIZE_LOCK:
+            if _AUTO_SUMMARIZE_SHUTTING_DOWN:
+                return
+            if generation is not None and _AUTO_SUMMARIZE_GENERATIONS.get(clean_date) != generation:
+                return
+            deferrals = _AUTO_SUMMARIZE_DEFERRALS.get(clean_date, 0)
+            if deferrals < 30:
+                _AUTO_SUMMARIZE_DEFERRALS[clean_date] = deferrals + 1
+                defer_delay = max(1, min(int(cfg.auto_summarize_debounce_sec), 5))
+                next_gen = _AUTO_SUMMARIZE_GENERATIONS.get(clean_date, 0) + 1
+                _AUTO_SUMMARIZE_GENERATIONS[clean_date] = next_gen
+                timer = threading.Timer(
+                    float(defer_delay),
+                    _auto_summarize_timer_fire,
+                    args=(clean_date, next_gen),
+                )
+                timer.daemon = True
+                _AUTO_SUMMARIZE_TIMERS[clean_date] = timer
+                timer.start()
+                return
+            _AUTO_SUMMARIZE_DEFERRALS.pop(clean_date, None)
+    else:
+        with _AUTO_SUMMARIZE_LOCK:
+            _AUTO_SUMMARIZE_DEFERRALS.pop(clean_date, None)
+
+    with _AUTO_SUMMARIZE_LOCK:
+        if _AUTO_SUMMARIZE_SHUTTING_DOWN:
+            return
+        if generation is not None and _AUTO_SUMMARIZE_GENERATIONS.get(clean_date) != generation:
+            return
+        date_lock = _AUTO_SUMMARIZE_DATE_LOCKS.setdefault(clean_date, threading.Lock())
+
+    with date_lock:
+        with _AUTO_SUMMARIZE_LOCK:
+            if _AUTO_SUMMARIZE_SHUTTING_DOWN:
+                return
+            if generation is not None and _AUTO_SUMMARIZE_GENERATIONS.get(clean_date) != generation:
+                return
+            _AUTO_SUMMARIZE_RUNNING_DATES.add(clean_date)
+
+        triggered_at = storage.now_iso()
+        err_msg = ""
+        summary_res: dict[str, Any] | None = None
+        try:
+            summary_res = _run_daily_summary_pipeline(clean_date)
+            err_msg = str(summary_res.get("llm_error") or "")
+        except Exception as exc:
+            err_msg = _sanitize_error_message(exc)
+        finally:
+            with _AUTO_SUMMARIZE_LOCK:
+                _AUTO_SUMMARIZE_RUNNING_DATES.discard(clean_date)
+                _AUTO_SUMMARIZE_LAST_TRIGGERED_AT = triggered_at
+                _AUTO_SUMMARIZE_LAST_DATE = clean_date
+                _AUTO_SUMMARIZE_LAST_ERROR = err_msg
+
+        if summary_res is not None:
+            backend_name = summary_res.get("llm_backend") or "offline"
+            _record_hardware_event(
+                "auto_summary",
+                f"自动汇总 {clean_date} 日报并同步 Obsidian ({backend_name})",
+                status="ok",
+            )
+        else:
+            _record_hardware_event(
+                "auto_summary",
+                f"自动汇总 {clean_date} 失败：{err_msg}",
+                status="error",
+            )
 
 
 def get_server_port() -> int:
@@ -285,6 +506,8 @@ def _process_audio_task(
         )
         assert updated is not None
         _refresh_daily_obsidian(updated["date_str"])
+        if updated["status"] == "done" and (updated.get("transcript") or "").strip():
+            _schedule_auto_summarize(updated["date_str"])
         return updated
     except Exception as exc:
         failed = storage.update_task(task_id, status="error", error=_sanitize_error_message(exc))
@@ -323,6 +546,8 @@ def _process_clip_task(task_id: str) -> dict[str, Any]:
         assert updated is not None
         exporter.export_clip_note(updated, cfg=cfg)
         _refresh_daily_obsidian(updated["date_str"])
+        if updated["status"] == "done":
+            _schedule_auto_summarize(updated["date_str"])
         return updated
     except Exception as exc:
         failed = storage.update_task(task_id, status="error", error=_sanitize_error_message(exc))
@@ -468,6 +693,8 @@ class ConfigPatchRequest(BaseModel):
     plaud_client_id: str | None = None
     plaud_api_key: str | None = None
     plaud_api_base: str | None = None
+    auto_summarize_enabled: bool | None = None
+    auto_summarize_debounce_sec: int | None = None
 
 
 class DeviceRegisterRequest(BaseModel):
@@ -526,6 +753,20 @@ class ModelDownloadRequest(BaseModel):
     sync: bool = False
 
 
+class SimulateDeviceRequest(BaseModel):
+    device_id: str = "sim-passport-01"
+    device_name: str = "模拟随身录音器 (测试)"
+    vendor: str = "folotoy"
+    text: str = "Echooooo 硬件链路自检：已通过局域网自动发现回传测试录音，准备自动同步到 Obsidian。"
+    trigger_summary: bool = False
+
+
+class AskMemoriesRequest(BaseModel):
+    question: str = ""
+    days: int = 90
+    limit: int = 8
+
+
 def get_watch_folder_service() -> WatchFolderService:
     global _WATCH_SERVICE
     with _WATCH_SERVICE_LOCK:
@@ -579,12 +820,14 @@ def _reload_watch_folder_service(cfg: EchoBeanConfig) -> WatchFolderService:
 async def lifespan(_app: FastAPI):
     cfg = load_config()
     storage.init_db()
+    _reset_auto_summarize_state()
     _get_executor()
     start_bonjour(get_server_port(), cfg=cfg)
     _init_watch_folder_service(cfg)
     try:
         yield
     finally:
+        _stop_auto_summarize_timers()
         _stop_watch_folder_service()
         stop_bonjour()
         _shutdown_executor()
@@ -634,6 +877,11 @@ def api_health(request: Request) -> dict[str, Any]:
         "notebooklm_dir": cfg.notebooklm_dir,
         "cloud_dirs_detected": detect_cloud_dirs(),
         "sync_dirs": cfg.sync_dirs,
+        "bonjour_service": "_echobean._tcp.local.",
+        "mdns_hostname": f"{get_short_hostname()}.local",
+        "auto_summarize_enabled": cfg.auto_summarize_enabled,
+        "auto_summarize_debounce_sec": cfg.auto_summarize_debounce_sec,
+        "auto_summarize_status": _get_auto_summarize_status(),
     }
 
 
@@ -780,6 +1028,16 @@ def _ingest_audio_bytes(
             battery_pct=battery_pct,
             ip_address=ip_address.strip() or None,
             increment_chunks=not duplicate,
+        )
+
+    if not duplicate:
+        dur_hint = f"{duration_sec:.1f}s" if duration_sec > 0 else f"{len(raw_bytes)}B"
+        _record_hardware_event(
+            "ingest",
+            f"收到音频片段 ({clean_codec}, {dur_hint})",
+            device_id=clean_dev_id,
+            device_name=effective_device_name,
+            status="ok",
         )
 
     if duplicate:
@@ -1119,6 +1377,13 @@ def api_ingest_webhook(request: Request, body: WebhookIngestRequest) -> dict[str
             record_device=bool(clean_dev and clean_dev != "webhook"),
             sync=body.sync,
         )
+        _record_hardware_event(
+            "webhook",
+            f"Webhook 音频入库：{filename}",
+            device_id=clean_dev,
+            device_name=body.title.strip() or clean_dev or clean_source,
+            status="ok",
+        )
         return {**res, "kind": "audio"}
 
     if clean_text:
@@ -1134,6 +1399,14 @@ def api_ingest_webhook(request: Request, body: WebhookIngestRequest) -> dict[str
         cfg = load_config()
         exporter.export_clip_note(task, cfg=cfg)
         _refresh_daily_obsidian(task["date_str"])
+        _record_hardware_event(
+            "webhook",
+            f"Webhook 文本入库：{task['title']}",
+            device_id=clean_dev,
+            device_name=clean_source,
+            status="ok",
+        )
+        _schedule_auto_summarize(task["date_str"])
         return {
             "ok": True,
             "task_id": task["id"],
@@ -1161,6 +1434,13 @@ def api_ingest_webhook(request: Request, body: WebhookIngestRequest) -> dict[str
                 "caption_author": share_payload["caption_author"],
                 "device_id": clean_dev or None,
             },
+        )
+        _record_hardware_event(
+            "webhook",
+            f"Webhook 剪藏入库：{task.get('title') or cleaned_url}",
+            device_id=clean_dev,
+            device_name=clean_source,
+            status="ok",
         )
         if body.sync:
             updated = _process_clip_task(task["id"])
@@ -1632,33 +1912,36 @@ def _maybe_auto_sync_desktop(cfg: EchoBeanConfig, date_str: str) -> list[str]:
     return res.get("synced_files") or []
 
 
-@app.post("/api/summarize", dependencies=[Depends(require_token)])
-def api_summarize(body: SummarizeRequest) -> dict[str, Any]:
-    date_str = storage.parse_date_str(body.date or None)
+def _run_daily_summary_pipeline(
+    date_str: str,
+    *,
+    provider_override: str | None = None,
+) -> dict[str, Any]:
+    clean_date = storage.parse_date_str(date_str or None)
     cfg = load_config()
-    tasks = storage.list_tasks(date_str=date_str, limit=5000)
-    stats = storage.get_daily_stats(date_str)
+    tasks = storage.list_tasks(date_str=clean_date, limit=5000)
+    stats = storage.get_daily_stats(clean_date)
     result = summarizer.summarize_day(
-        date_str,
+        clean_date,
         tasks,
         stats,
         cfg=cfg,
-        provider_override=body.provider,
+        provider_override=provider_override,
     )
     _, written_paths = exporter.export_daily_obsidian(
-        date_str,
+        clean_date,
         tasks,
         stats,
         result["summary_markdown"],
         cfg=cfg,
     )
-    written_paths.extend(_maybe_auto_sync_desktop(cfg, date_str))
+    written_paths.extend(_maybe_auto_sync_desktop(cfg, clean_date))
     written_paths = list(dict.fromkeys(written_paths))
     summary_structured = summarizer.parse_summary_structured(
         result["summary_markdown"], tasks, stats
     )
     storage.save_daily_summary(
-        date_str=date_str,
+        date_str=clean_date,
         summary_markdown=result["summary_markdown"],
         used_llm=result["used_llm"],
         llm_backend=result["llm_backend"],
@@ -1667,13 +1950,608 @@ def api_summarize(body: SummarizeRequest) -> dict[str, Any]:
     )
     return {
         "ok": True,
-        "date": date_str,
+        "date": clean_date,
         "used_llm": result["used_llm"],
         "llm_backend": result["llm_backend"],
         "llm_error": result.get("llm_error", ""),
         "summary_markdown": result["summary_markdown"],
         "summary_structured": summary_structured,
         "written_paths": written_paths,
+    }
+
+
+@app.post("/api/summarize", dependencies=[Depends(require_token)])
+def api_summarize(body: SummarizeRequest) -> dict[str, Any]:
+    date_str = storage.parse_date_str(body.date or None)
+    return _run_daily_summary_pipeline(date_str, provider_override=body.provider)
+
+
+def _compute_activity_level(count: int, speech_sec: float) -> int:
+    if count <= 0:
+        return 0
+    if count >= 8 or speech_sec >= 900.0:
+        return 4
+    if count >= 5 or speech_sec >= 420.0:
+        return 3
+    if count >= 2 or speech_sec >= 120.0:
+        return 2
+    return 1
+
+
+@app.get("/api/activity", dependencies=[Depends(require_token)])
+def api_activity(days: int = Query(84)) -> dict[str, Any]:
+    clamped_days = max(7, min(365, int(days)))
+    today = datetime.now().astimezone().date()
+    start_day = today - timedelta(days=clamped_days - 1)
+    start_str = start_day.strftime("%Y-%m-%d")
+    end_str = today.strftime("%Y-%m-%d")
+
+    storage.init_db()
+    by_date: dict[str, dict[str, Any]] = {}
+    with storage._DB_LOCK:
+        with storage._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    date_str,
+                    COUNT(*) AS total_count,
+                    COALESCE(SUM(CASE WHEN kind = 'audio' THEN duration_sec ELSE 0.0 END), 0.0) AS speech_sec,
+                    COALESCE(SUM(CASE WHEN is_highlight = 1 OR kind = 'highlight' THEN 1 ELSE 0 END), 0) AS highlights,
+                    COALESCE(SUM(CASE WHEN kind = 'clip' THEN 1 ELSE 0 END), 0) AS clips
+                FROM tasks
+                WHERE date_str >= ? AND date_str <= ?
+                GROUP BY date_str
+                """,
+                (start_str, end_str),
+            ).fetchall()
+            for r in rows:
+                by_date[str(r["date_str"])] = {
+                    "count": int(r["total_count"] or 0),
+                    "speech_sec": round(float(r["speech_sec"] or 0.0), 2),
+                    "highlights": int(r["highlights"] or 0),
+                    "clips": int(r["clips"] or 0),
+                }
+
+    items: list[dict[str, Any]] = []
+    total_records = 0
+    total_speech_sec = 0.0
+    active_days = 0
+    for offset in range(clamped_days):
+        day = start_day + timedelta(days=offset)
+        day_str = day.strftime("%Y-%m-%d")
+        rec = by_date.get(day_str)
+        if rec:
+            cnt = rec["count"]
+            sec = rec["speech_sec"]
+            hl = rec["highlights"]
+            clips = rec["clips"]
+        else:
+            cnt = 0
+            sec = 0.0
+            hl = 0
+            clips = 0
+        level = _compute_activity_level(cnt, sec)
+        items.append(
+            {
+                "date": day_str,
+                "count": cnt,
+                "speech_sec": sec,
+                "highlights": hl,
+                "clips": clips,
+                "level": level,
+            }
+        )
+        total_records += cnt
+        total_speech_sec += sec
+        if cnt > 0:
+            active_days += 1
+
+    # Compute current consecutive active streak (ending today, or grace-period ending yesterday)
+    streak_days = 0
+    cursor_day = today
+    if by_date.get(today.strftime("%Y-%m-%d"), {}).get("count", 0) <= 0:
+        yesterday = today - timedelta(days=1)
+        if by_date.get(yesterday.strftime("%Y-%m-%d"), {}).get("count", 0) > 0:
+            cursor_day = yesterday
+        else:
+            cursor_day = None
+    while cursor_day is not None and cursor_day >= start_day:
+        if by_date.get(cursor_day.strftime("%Y-%m-%d"), {}).get("count", 0) > 0:
+            streak_days += 1
+            cursor_day -= timedelta(days=1)
+        else:
+            break
+
+    return {
+        "ok": True,
+        "days": clamped_days,
+        "total_records": total_records,
+        "total_speech_sec": round(total_speech_sec, 2),
+        "active_days": active_days,
+        "streak_days": streak_days,
+        "items": items,
+    }
+
+
+_ASK_ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{1,}")
+_ASK_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ASK_CJK_STOP_CHARS = frozenset(
+    "的了呢吗吧啊呀哦么什哪些谁怎么如何为啥帮我请问道一下这个那些有无是在和与及或就也都才把被让给向从到过过去自己近期最近本周这周今天昨天总整理结说聊谈提及记录内容事情东西东西点条项"
+)
+_ASK_CJK_STOP_BIGRAMS = frozenset(
+    {
+        "最近", "近期", "帮我", "整理", "总结", "一下", "哪些", "什么", "怎么", "如何",
+        "关于", "有关", "请问", "这周", "本周", "上周", "今天", "昨天", "过去", "自己",
+        "聊过", "说过", "提到", "记录", "核心", "主要", "内容", "东西", "有没有", "是否",
+    }
+)
+_ASK_HIGHLIGHT_INTENT_KWS = ("重点", "高光", "标星", "星标", "标记", "关键", "highlight", "star")
+_ASK_TODO_INTENT_KWS = ("待办", "todo", "行动项", "行动", "任务", "计划", "安排", "跟进", "要做", "记得")
+_ASK_OVERVIEW_INTENT_KWS = ("总结", "整理", "想法", "灵感", "核心", "概览", "回顾", "聊过", "话题", "主题", "summary", "recap")
+_ASK_KIND_LABELS = {
+    "audio": "语音记录",
+    "clip": "视频剪藏",
+    "highlight": "高光标记",
+    "summary": "每日总结",
+}
+
+
+_ASK_GENERIC_PHRASES = (
+    "帮我整理", "帮我总结", "帮我看看", "帮我找", "帮我",
+    "最近", "近期", "这周", "本周", "上周", "今天", "昨天", "过去", "自己",
+    "标了", "标记", "打标", "星标", "标星", "重点", "高光",
+    "待办事项", "待办", "行动项", "事项", "任务", "计划", "安排", "跟进",
+    "核心想法", "想法", "灵感", "总结", "整理", "概览", "回顾", "聊过", "说过", "提到",
+    "哪些", "什么", "怎么", "如何", "有没有", "是否", "请问", "一下", "关于", "有关",
+    "核心", "主要", "记录", "内容", "highlight", "star", "todo", "summary", "recap",
+)
+
+
+def _extract_ask_query_features(question: str) -> dict[str, Any]:
+    raw = question.strip()
+    low = raw.lower()
+    ascii_tokens = list(dict.fromkeys(_ASK_ASCII_TOKEN_RE.findall(low)))
+    cjk_runs = _ASK_CJK_RUN_RE.findall(raw)
+
+    bigrams: list[str] = []
+    unigrams: list[str] = []
+    phrases: list[str] = []
+    for run in cjk_runs:
+        if len(run) >= 2 and run not in _ASK_CJK_STOP_BIGRAMS:
+            phrases.append(run)
+        if len(run) >= 2:
+            for i in range(len(run) - 1):
+                bg = run[i : i + 2]
+                if bg not in _ASK_CJK_STOP_BIGRAMS and not (
+                    bg[0] in _ASK_CJK_STOP_CHARS and bg[1] in _ASK_CJK_STOP_CHARS
+                ):
+                    bigrams.append(bg)
+        for ch in run:
+            if ch not in _ASK_CJK_STOP_CHARS:
+                unigrams.append(ch)
+
+    bigrams = list(dict.fromkeys(bigrams))
+    unigrams = list(dict.fromkeys(unigrams))
+    phrases = list(dict.fromkeys(phrases))
+
+    highlight_intent = any(k in low for k in _ASK_HIGHLIGHT_INTENT_KWS)
+    todo_intent = any(k in low for k in _ASK_TODO_INTENT_KWS)
+    overview_intent = any(k in low for k in _ASK_OVERVIEW_INTENT_KWS)
+
+    # Strip generic prompt scaffolding & intent words to detect whether a specific topic was requested
+    residual = low
+    for phrase in sorted(_ASK_GENERIC_PHRASES, key=len, reverse=True):
+        residual = residual.replace(phrase, " ")
+    residual_ascii = _ASK_ASCII_TOKEN_RE.findall(residual)
+    residual_cjk = [
+        ch for ch in "".join(_ASK_CJK_RUN_RE.findall(residual))
+        if ch not in _ASK_CJK_STOP_CHARS
+    ]
+    has_specific_topic = bool(residual_ascii or len(residual_cjk) >= 2 or (not (highlight_intent or todo_intent or overview_intent) and len(residual_cjk) >= 1))
+
+    return {
+        "raw": raw,
+        "low": low,
+        "ascii_tokens": ascii_tokens,
+        "bigrams": bigrams,
+        "unigrams": unigrams,
+        "phrases": phrases,
+        "highlight_intent": highlight_intent,
+        "todo_intent": todo_intent,
+        "overview_intent": overview_intent,
+        "has_specific_topic": has_specific_topic,
+    }
+
+
+def _extract_memory_snippet(text: str, terms: list[str], max_len: int = 150) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").replace("#", " ")).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_len:
+        return cleaned
+    low = cleaned.lower()
+    hit_pos = -1
+    for term in terms:
+        if not term:
+            continue
+        idx = low.find(term.lower())
+        if idx >= 0:
+            hit_pos = idx
+            break
+    if hit_pos < 0:
+        return cleaned[: max_len - 1].rstrip() + "…"
+    start = max(0, hit_pos - 36)
+    end = min(len(cleaned), start + max_len)
+    if end - start < max_len and start > 0:
+        start = max(0, end - max_len)
+    snippet = cleaned[start:end].strip()
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(cleaned):
+        snippet = snippet + "…"
+    return snippet
+
+
+def _score_memory_candidate(
+    *,
+    title: str,
+    body_text: str,
+    note_text: str,
+    extra_text: str,
+    is_highlight: bool,
+    kind: str,
+    date_str: str,
+    today_date: date,
+    window_days: int,
+    features: dict[str, Any],
+) -> tuple[float, list[str]]:
+    title_low = (title or "").lower()
+    note_low = (note_text or "").lower()
+    body_low = (body_text or "").lower()
+    combined_low = " ".join(p for p in (title_low, note_low, body_low, (extra_text or "").lower()) if p)
+    if not combined_low.strip():
+        return 0.0, []
+
+    score = 0.0
+    matched_terms: list[str] = []
+    strong_lexical_hits = 0
+
+    raw_low = features["low"]
+    if len(raw_low) >= 2 and raw_low in combined_low:
+        score += 12.0
+        strong_lexical_hits += 1
+        matched_terms.append(features["raw"])
+
+    for tok in features["ascii_tokens"]:
+        if tok in combined_low:
+            score += 6.5
+            if tok in title_low or tok in note_low:
+                score += 2.0
+            strong_lexical_hits += 1
+            matched_terms.append(tok)
+
+    for bg in features["bigrams"]:
+        if bg in combined_low:
+            score += 5.0
+            if bg in title_low or bg in note_low:
+                score += 1.5
+            strong_lexical_hits += 1
+            matched_terms.append(bg)
+
+    for ph in features["phrases"]:
+        if len(ph) >= 3 and ph in combined_low:
+            score += 4.0
+            strong_lexical_hits += 1
+            if ph not in matched_terms:
+                matched_terms.insert(0, ph)
+
+    # CJK single-character fallback only when query has no multi-char terms or already has a hit
+    unigram_hits = [ch for ch in features["unigrams"] if ch in combined_low]
+    if unigram_hits:
+        if strong_lexical_hits > 0:
+            score += min(4.0, len(unigram_hits) * 0.8)
+        elif not features["bigrams"] and not features["ascii_tokens"]:
+            score += len(unigram_hits) * 3.0
+            strong_lexical_hits += len(unigram_hits)
+            matched_terms.extend(unigram_hits)
+
+    # Intent boosts for natural studio prompts
+    intent_bonus = 0.0
+    if features["highlight_intent"] and (is_highlight or kind == "highlight"):
+        intent_bonus += 7.0
+    if features["todo_intent"]:
+        todo_hits = [kw for kw in summarizer._TODO_KEYWORDS if kw in combined_low]
+        if todo_hits:
+            intent_bonus += 5.5 + min(2.5, len(todo_hits) * 0.6)
+            matched_terms.extend(todo_hits[:3])
+    if features["overview_intent"] and not features["has_specific_topic"]:
+        if not summarizer._is_trivial_noise_transcript(body_text or note_text):
+            intent_bonus += 3.5 if kind != "summary" else 4.2
+            if is_highlight:
+                intent_bonus += 1.5
+
+    # If the user asked about a specific topic (not pure highlight/todo/overview), require lexical match
+    if features["has_specific_topic"] and strong_lexical_hits == 0:
+        return 0.0, []
+
+    score += intent_bonus
+    if score <= 0.0:
+        return 0.0, []
+
+    # Slight preference for primary segments over daily summaries when tied
+    if kind == "summary" and not features["overview_intent"]:
+        score *= 0.92
+
+    # Recency bonus
+    try:
+        item_day = datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+        age_days = max(0, (today_date - item_day).days)
+    except ValueError:
+        age_days = window_days
+    recency_bonus = max(0.0, 1.8 * (1.0 - min(age_days, window_days) / max(1, window_days)))
+    return round(score + recency_bonus, 2), matched_terms
+
+
+def _build_local_ask_answer(
+    question: str,
+    citations: list[dict[str, Any]],
+    days: int,
+    features: dict[str, Any],
+) -> str:
+    if not citations:
+        return f"在最近 {days} 天的本地记录中，没有找到与「{question}」直接相关的记忆片段。可以换个关键词，或扩大时间范围试试。"
+
+    if features["highlight_intent"] and not features["has_specific_topic"]:
+        header = f"在最近 {days} 天内，为你找到 {len(citations)} 条重点记录："
+    elif features["todo_intent"] and not features["has_specific_topic"]:
+        header = f"从最近 {days} 天的本地记录中，提取到以下 {len(citations)} 条待办与行动线索："
+    elif features["overview_intent"] and not features["has_specific_topic"]:
+        header = f"为你梳理了最近 {days} 天内的 {len(citations)} 条核心记忆片段："
+    else:
+        header = f"在最近 {days} 天的本地记忆中，共找到 {len(citations)} 条与「{question}」相关的记录："
+
+    lines = [header, ""]
+    for item in citations[:6]:
+        kind_label = _ASK_KIND_LABELS.get(item["kind"], item["kind"])
+        time_part = f" {item['time']}" if item.get("time") and item["time"] != "每日总结" else ""
+        snippet = item.get("snippet") or item.get("title") or ""
+        lines.append(f"- [{item['date']}{time_part}]（{kind_label}）{snippet}")
+    return "\n".join(lines)
+
+
+def _call_ask_llm(
+    question: str,
+    context_items: list[dict[str, Any]],
+    cfg: EchoBeanConfig,
+) -> str | None:
+    provider = (cfg.llm_provider or "auto").strip().lower()
+    if provider == "offline":
+        return None
+
+    context_lines: list[str] = []
+    for idx, item in enumerate(context_items, start=1):
+        kind_label = _ASK_KIND_LABELS.get(item["kind"], item["kind"])
+        time_part = item.get("time") or "--:--"
+        raw_content = (item.get("full_text") or item.get("snippet") or "").strip()
+        if len(raw_content) > 600:
+            raw_content = raw_content[:597] + "…"
+        context_lines.append(
+            f"[{idx}] 日期：{item['date']} {time_part} | 类型：{kind_label} | 标题：{item['title']}\n内容：{raw_content}"
+        )
+
+    user_prompt = (
+        "请只基于以下本地记录片段回答用户的问题，严禁编造片段中未提及的事实；"
+        "在关键结论后必须附带日期和时间引用（如 [2026-12-16 14:20]），语言简洁清晰。\n\n"
+        f"用户问题：{question}\n\n"
+        "本地记录片段：\n" + "\n\n".join(context_lines)
+    )
+
+    api_key = summarizer._resolve_openai_api_key(cfg)
+    if provider in ("auto", "openai_compat") and api_key:
+        base_url = (cfg.llm_base_url or "https://api.deepseek.com/v1").rstrip("/")
+        model = (cfg.llm_model or "deepseek-chat").strip()
+        url = f"{base_url}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "你是 Echooooo 的本地声纹记忆助手。只基于用户提供的本地记录片段作答，附带日期时间引用，不编造。",
+                },
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.2,
+        }
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            resp = httpx.post(url, json=payload, headers=headers, timeout=35.0)
+            resp.raise_for_status()
+            data = resp.json()
+            choices = data.get("choices") or []
+            if choices:
+                content = (choices[0].get("message", {}).get("content") or "").strip()
+                if content:
+                    return content
+        except Exception:
+            return None
+
+    if provider == "dsh" and os.environ.get("ECHOBEAN_DISABLE_DSH", "") != "1":
+        try:
+            out = summarizer._call_dsh_headless(user_prompt).strip()
+            if out:
+                return out
+        except Exception:
+            return None
+
+    return None
+
+
+@app.post("/api/ask", dependencies=[Depends(require_token)])
+def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
+    question = (body.question or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="question is required")
+
+    clamped_days = max(1, min(365, int(body.days)))
+    clamped_limit = max(1, min(20, int(body.limit)))
+
+    today = datetime.now().astimezone().date()
+    start_str = (today - timedelta(days=clamped_days - 1)).strftime("%Y-%m-%d")
+    features = _extract_ask_query_features(question)
+
+    storage.init_db()
+    task_rows: list[dict[str, Any]] = []
+    summary_rows: list[dict[str, Any]] = []
+    with storage._DB_LOCK:
+        with storage._connect() as conn:
+            t_rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE date_str >= ?
+                ORDER BY date_str DESC, created_at DESC
+                LIMIT 3000
+                """,
+                (start_str,),
+            ).fetchall()
+            task_rows = [storage._row_to_task(r) for r in t_rows]
+
+            s_rows = conn.execute(
+                """
+                SELECT date_str, summary_markdown, updated_at
+                FROM daily_summaries
+                WHERE date_str >= ?
+                ORDER BY date_str DESC
+                LIMIT 400
+                """,
+                (start_str,),
+            ).fetchall()
+            for r in s_rows:
+                summary_rows.append(
+                    {
+                        "date_str": str(r["date_str"]),
+                        "summary_markdown": str(r["summary_markdown"] or ""),
+                        "updated_at": str(r["updated_at"] or ""),
+                    }
+                )
+
+    candidates: list[dict[str, Any]] = []
+    for t in task_rows:
+        title = (t.get("title") or "").strip()
+        transcript = (t.get("transcript") or "").strip()
+        note = (t.get("highlight_note") or "").strip()
+        meta = t.get("metadata") or {}
+        extra = " ".join(
+            str(x)
+            for x in (
+                t.get("author") or "",
+                t.get("platform") or "",
+                t.get("device_name") or "",
+                meta.get("session_label") or "",
+            )
+            if x
+        )
+        full_text = "\n".join(p for p in (note, transcript) if p) or title
+        score, matched_terms = _score_memory_candidate(
+            title=title,
+            body_text=transcript,
+            note_text=note,
+            extra_text=extra,
+            is_highlight=bool(t.get("is_highlight")),
+            kind=str(t.get("kind") or "audio"),
+            date_str=str(t.get("date_str") or ""),
+            today_date=today,
+            window_days=clamped_days,
+            features=features,
+        )
+        if score <= 0.0:
+            continue
+        snippet_source = note if (note and (t.get("kind") == "highlight" or not transcript)) else (transcript or note or title)
+        snippet = _extract_memory_snippet(snippet_source, matched_terms)
+        candidates.append(
+            {
+                "date": str(t.get("date_str") or ""),
+                "time": storage.format_hhmm(t.get("created_at")),
+                "task_id": str(t.get("id") or ""),
+                "kind": str(t.get("kind") or "audio"),
+                "title": title or "未命名记录",
+                "snippet": snippet,
+                "score": score,
+                "full_text": full_text,
+            }
+        )
+
+    for s in summary_rows:
+        md = s["summary_markdown"].strip()
+        if not md:
+            continue
+        d_str = s["date_str"]
+        title = f"{d_str} 每日总结"
+        score, matched_terms = _score_memory_candidate(
+            title=title,
+            body_text=md,
+            note_text="",
+            extra_text="",
+            is_highlight=False,
+            kind="summary",
+            date_str=d_str,
+            today_date=today,
+            window_days=clamped_days,
+            features=features,
+        )
+        if score <= 0.0:
+            continue
+        snippet = _extract_memory_snippet(md, matched_terms)
+        candidates.append(
+            {
+                "date": d_str,
+                "time": "每日总结",
+                "task_id": "",
+                "kind": "summary",
+                "title": title,
+                "snippet": snippet,
+                "score": score,
+                "full_text": md,
+            }
+        )
+
+    candidates.sort(key=lambda item: (item["score"], item["date"], item["time"]), reverse=True)
+    top_candidates = candidates[:clamped_limit]
+
+    citations = [
+        {
+            "date": c["date"],
+            "time": c["time"],
+            "task_id": c["task_id"],
+            "kind": c["kind"],
+            "title": c["title"],
+            "snippet": c["snippet"],
+            "score": c["score"],
+        }
+        for c in top_candidates
+    ]
+
+    cfg = load_config()
+    mode = "local"
+    answer = ""
+    if top_candidates:
+        llm_answer = _call_ask_llm(question, top_candidates, cfg)
+        if llm_answer:
+            mode = "llm"
+            answer = llm_answer
+
+    if not answer:
+        mode = "local"
+        answer = _build_local_ask_answer(question, citations, clamped_days, features)
+
+    return {
+        "ok": True,
+        "question": question,
+        "answer": answer,
+        "mode": mode,
+        "citations": citations,
     }
 
 
@@ -1754,6 +2632,8 @@ def api_post_config(body: ConfigPatchRequest) -> dict[str, Any]:
         start_bonjour(get_server_port(), cfg=updated)
     if any(k in patch for k in ("watch_folder_enabled", "watch_folders", "watch_folder_poll_sec")):
         _reload_watch_folder_service(updated)
+    if not updated.auto_summarize_enabled:
+        _cancel_pending_auto_summarize_timers()
     payload = updated.to_public_dict()
     payload["cloud_dirs_detected"] = detect_cloud_dirs()
     return payload
@@ -1774,6 +2654,13 @@ def api_devices_register(request: Request, body: DeviceRegisterRequest) -> dict[
         transport=body.transport,
         ip_address=body.ip_address.strip() or _client_ip_from_request(request),
         metadata=body.metadata,
+    )
+    _record_hardware_event(
+        "device_register",
+        f"设备已注册：{device['device_name']} ({device['vendor']})",
+        device_id=device["device_id"],
+        device_name=device["device_name"],
+        status="ok",
     )
     return {"ok": True, "device": device}
 
@@ -1800,7 +2687,97 @@ def api_device_heartbeat(
         device_name=req.device_name,
         metadata=req.metadata,
     )
+    _record_hardware_event(
+        "heartbeat",
+        f"收到设备心跳：{device['device_name']}",
+        device_id=device["device_id"],
+        device_name=device["device_name"],
+        status="ok",
+    )
     return {"ok": True, "device": device}
+
+
+@app.get("/api/hardware/events", dependencies=[Depends(require_token)])
+def api_hardware_events(limit: int = Query(30, ge=1, le=60)) -> dict[str, Any]:
+    with _HARDWARE_EVENTS_LOCK:
+        list_of_events = list(_HARDWARE_EVENTS)
+    return {
+        "ok": True,
+        "events": list(reversed(list_of_events))[:limit],
+        "auto_summarize": _get_auto_summarize_status(),
+    }
+
+
+@app.post("/api/devices/simulate", dependencies=[Depends(require_token)])
+def api_devices_simulate(
+    body: SimulateDeviceRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    req = body or SimulateDeviceRequest()
+    clean_id = req.device_id.strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    clean_name = req.device_name.strip() or clean_id
+    clean_vendor = req.vendor.strip() or "folotoy"
+    clean_text = req.text.strip() or (
+        "Echooooo 硬件链路自检：已通过局域网自动发现回传测试录音，准备自动同步到 Obsidian。"
+    )
+
+    storage.upsert_device(
+        clean_id,
+        vendor=clean_vendor,
+        device_name=clean_name,
+        firmware_version="1.2.0-sim",
+        battery_pct=92,
+        transport="wifi",
+        ip_address="127.0.0.1",
+        metadata={"simulated": True},
+    )
+    updated_device = storage.record_device_ingest(
+        clean_id,
+        vendor=clean_vendor,
+        device_name=clean_name,
+        firmware_version="1.2.0-sim",
+        battery_pct=92,
+        transport="wifi",
+        ip_address="127.0.0.1",
+        increment_chunks=True,
+    )
+
+    task = storage.create_simulated_audio_task(
+        device_id=clean_id,
+        device_name=clean_name,
+        vendor=clean_vendor,
+        transcript=clean_text,
+        duration_sec=6.0,
+        source_app=clean_vendor or "hardware_sim",
+        metadata_extra={
+            "simulated": True,
+            "vendor": clean_vendor,
+            "device_name": clean_name,
+        },
+    )
+    _refresh_daily_obsidian(task["date_str"])
+
+    if req.trigger_summary:
+        _run_daily_summary_pipeline(task["date_str"])
+    elif load_config().auto_summarize_enabled:
+        _schedule_auto_summarize(task["date_str"])
+
+    _record_hardware_event(
+        "simulate",
+        f"模拟硬件链路测试：{updated_device['device_name']} → Obsidian",
+        device_id=clean_id,
+        device_name=updated_device["device_name"],
+        status="ok",
+    )
+    return {
+        "ok": True,
+        "device": updated_device,
+        "task_id": task["id"],
+        "date": task["date_str"],
+        "obsidian_synced": bool(load_config().obsidian_enabled),
+        "summary_triggered": bool(req.trigger_summary),
+    }
 
 
 @app.get("/api/devices", dependencies=[Depends(require_token)])
@@ -1907,6 +2884,14 @@ def api_watch_folder_scan(
     svc = get_watch_folder_service()
     eff_sync = (sync == 1) or bool(body.sync if body else False)
     res = svc.scan_now(sync=eff_sync, skip_stability_check=True)
+    if res["ingested_count"] > 0:
+        _record_hardware_event(
+            "watch_folder",
+            f"自动监听文件夹导入 {res['ingested_count']} 条音频",
+            device_id="watch-folder",
+            device_name="自动监听文件夹",
+            status="ok",
+        )
     return {
         "ok": True,
         "scanned_files": res["scanned_files"],

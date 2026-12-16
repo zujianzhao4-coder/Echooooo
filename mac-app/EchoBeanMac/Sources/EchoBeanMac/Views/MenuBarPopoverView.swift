@@ -29,12 +29,12 @@ struct MenuBarPopoverView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Echooooo")
-                        .font(.headline)
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(appState.processManager.runState.isRunning ? Color.green : Color.orange)
+                            .fill(appState.processManager.runState.isRunning ? DesignTokens.Colors.accent : DesignTokens.Colors.amber)
                             .frame(width: 7, height: 7)
-                        Text(appState.processManager.runState.isRunning ? "运行中" : "正在连接")
+                        Text(appState.processManager.runState.isRunning ? "本地声纹引擎就绪" : "正在连接")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -50,10 +50,14 @@ struct MenuBarPopoverView: View {
                 miniStat("视频", "\(stats.clipsCount)")
                 miniStat("重点", "\(stats.highlightsCount)")
             }
-            .padding(8)
+            .padding(9)
             .frame(maxWidth: .infinity)
-            .background(Color.primary.opacity(0.04))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .background(DesignTokens.Colors.subtleSurface)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 1)
+            )
 
             VStack(spacing: 6) {
                 menuButton(

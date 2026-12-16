@@ -5,25 +5,25 @@ struct RecordingMicroWaveformBars: View {
     var color: Color = .white
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private let weights: [CGFloat] = [0.62, 1.0, 0.82, 0.56]
+    private let weights: [CGFloat] = [0.54, 0.92, 1.0, 0.78, 0.60]
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(Array(weights.enumerated()), id: \.offset) { idx, weight in
-                let clamped = CGFloat(min(max(level, 0.08), 1.0))
+                let clamped = CGFloat(min(max(level, 0.10), 1.0))
                 let targetHeight = reduceMotion
-                    ? 6.0
-                    : max(3.5, min(13.0, 3.5 + clamped * 9.5 * weight))
+                    ? 6.5
+                    : max(3.5, min(14.5, 3.5 + clamped * 11.0 * weight))
                 Capsule(style: .continuous)
-                    .fill(color.opacity(0.92))
-                    .frame(width: 2.5, height: targetHeight)
+                    .fill(color.opacity(0.94))
+                    .frame(width: 2.4, height: targetHeight)
                     .animation(
-                        reduceMotion ? nil : .easeOut(duration: 0.11).delay(Double(idx) * 0.015),
+                        reduceMotion ? nil : .easeOut(duration: 0.10).delay(Double(idx) * 0.015),
                         value: level
                     )
             }
         }
-        .frame(height: 14)
+        .frame(height: 15)
         .accessibilityHidden(true)
     }
 }
@@ -39,10 +39,10 @@ struct PlaybackPulseBars: View {
             if reduceMotion {
                 barRow(heights: [6, 10, 7])
             } else {
-                TimelineView(.animation(minimumInterval: 0.14, paused: !isPlaying)) { context in
-                    let t = context.date.timeIntervalSinceReferenceDate * 7.5
+                TimelineView(.animation(minimumInterval: 0.12, paused: !isPlaying)) { context in
+                    let t = context.date.timeIntervalSinceReferenceDate * 7.2
                     let h1 = 4.0 + 7.5 * (0.5 + 0.5 * sin(t))
-                    let h2 = 4.0 + 8.5 * (0.5 + 0.5 * sin(t + 1.8))
+                    let h2 = 4.0 + 8.8 * (0.5 + 0.5 * sin(t + 1.8))
                     let h3 = 4.0 + 7.0 * (0.5 + 0.5 * sin(t + 3.4))
                     barRow(heights: [h1, h2, h3])
                 }
@@ -59,6 +59,57 @@ struct PlaybackPulseBars: View {
             }
         }
         .frame(height: 14)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Decorative ambient/reactive acoustic sparkline used in the Sidebar Studio Pulse Dock.
+struct StudioAcousticCrest: View {
+    let isRecording: Bool
+    let level: Float
+    let activityCount: Int
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private let baseProfile: [CGFloat] = [
+        0.28, 0.45, 0.68, 0.42, 0.88, 1.00, 0.72, 0.52, 0.90, 0.64, 0.38, 0.56, 0.32
+    ]
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 3) {
+            ForEach(Array(baseProfile.enumerated()), id: \.offset) { idx, weight in
+                let dynamicBoost: CGFloat = {
+                    if isRecording {
+                        let clamped = CGFloat(min(max(level, 0.14), 1.0))
+                        return 0.25 + clamped * 0.85 * weight
+                    }
+                    let factor: CGFloat = activityCount > 0 ? 0.85 : 0.48
+                    return max(0.22, weight * factor)
+                }()
+                let h = max(4, min(20, 4 + dynamicBoost * 16))
+                Capsule(style: .continuous)
+                    .fill(
+                        isRecording
+                            ? AnyShapeStyle(EchoTheme.recordActiveGradient)
+                            : AnyShapeStyle(
+                                LinearGradient(
+                                    colors: [
+                                        DesignTokens.Colors.indigo.opacity(activityCount > 0 ? 0.85 : 0.38),
+                                        DesignTokens.Colors.accent.opacity(activityCount > 0 ? 0.95 : 0.45)
+                                    ],
+                                    startPoint: .bottom,
+                                    endPoint: .top
+                                )
+                            )
+                    )
+                    .frame(width: 2.8, height: h)
+                    .animation(
+                        reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.72).delay(Double(idx) * 0.01),
+                        value: isRecording ? Double(level) : Double(activityCount)
+                    )
+            }
+        }
+        .frame(height: 22)
         .accessibilityHidden(true)
     }
 }

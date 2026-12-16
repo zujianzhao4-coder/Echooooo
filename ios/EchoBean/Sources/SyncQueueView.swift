@@ -130,6 +130,14 @@ struct SyncQueueView: View {
                 HStack(spacing: 6) {
                     Text("录音 \(EchoBeanTheme.formatChineseDuration(chunk.durationSec))")
                         .font(.subheadline.weight(.semibold))
+                    if let badge = EchoBeanTheme.deviceDisplayBadge(chunk.deviceName) {
+                        Label(badge.label, systemImage: badge.symbol)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(EchoBeanTheme.indigo.opacity(0.12), in: Capsule())
+                            .foregroundStyle(EchoBeanTheme.indigo)
+                    }
                     if chunk.isHighlight {
                         Text("重点")
                             .font(.caption2.weight(.semibold))

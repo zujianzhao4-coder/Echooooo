@@ -7,9 +7,11 @@ struct RecordHomeView: View {
     @ObservedObject var recorder: AudioRecorderManager
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
+    @ObservedObject var watchRelay: WatchRelayManager
 
     let onSwitchToSettings: () -> Void
     let onOpenManualClipSheet: () -> Void
+    let onOpenWearableHub: () -> Void
     let onShowToast: (String) -> Void
 
     @AppStorage("echobean.onboarding.dismissed.v1") private var onboardingDismissed = false
@@ -96,12 +98,48 @@ struct RecordHomeView: View {
     // MARK: - Minimal Header
 
     private var headerBar: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Text("录音豆")
-                .font(.system(size: 26, weight: .bold, design: .rounded))
-                .tracking(-0.3)
+        HStack(alignment: .center, spacing: 8) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(EchoBeanTheme.studioHeroGradient)
+                    .frame(width: 28, height: 28)
+                    .overlay(
+                        Image(systemName: "waveform")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                    )
+
+                Text("Echooooo")
+                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .tracking(-0.3)
+            }
 
             Spacer()
+
+            if watchRelay.isPaired && watchRelay.isWatchAppInstalled {
+                Button {
+                    onOpenWearableHub()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "applewatch")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(watchRelay.isReachable ? EchoBeanTheme.teal : EchoBeanTheme.indigo)
+                        if watchRelay.receivedRecordingsCount > 0 {
+                            Text("\(watchRelay.receivedRecordingsCount)")
+                                .font(.caption2.weight(.bold))
+                                .monospacedDigit()
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+                    .background(EchoBeanTheme.cardBackground, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Apple Watch 伴侣状态")
+            }
 
             Button {
                 onSwitchToSettings()
@@ -111,8 +149,8 @@ struct RecordHomeView: View {
                         .fill(syncManager.connectionState.isConnected ? Color.green : EchoBeanTheme.amber)
                         .frame(width: 8, height: 8)
                     Text(syncManager.connectionState.isConnected
-                         ? "已连接电脑 · 自动出文字"
-                         : "离线录音 · 连 Wi-Fi 自动传")
+                         ? "已连电脑 · 自动出文字"
+                         : "离线可录 · 连网自动传")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -306,9 +344,9 @@ struct RecordHomeView: View {
                     .frame(width: 84, height: 84)
 
                 Circle()
-                    .fill(EchoBeanTheme.recordRed)
+                    .fill(EchoBeanTheme.recordActiveGradient)
                     .frame(width: 70, height: 70)
-                    .shadow(color: EchoBeanTheme.recordRed.opacity(0.28), radius: 12, y: 5)
+                    .shadow(color: EchoBeanTheme.recordRed.opacity(0.32), radius: 14, y: 6)
 
                 if isRecording {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -364,24 +402,75 @@ struct RecordHomeView: View {
     }
 
     private var idlePasteLinkRow: some View {
-        HStack(spacing: 8) {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    let generator = UIImpactFeedbackGenerator(style: .light)
+                    generator.impactOccurred()
+                    handleOneTapClipboardPaste()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(EchoBeanTheme.teal)
+                        Text("粘贴链接收内容（抖音 / 小红书 / YouTube）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.78)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity)
+                    .background(EchoBeanTheme.cardBackground, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    onOpenManualClipSheet()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.pencil")
+                            .font(.caption.weight(.semibold))
+                        Text("手输")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(EchoBeanTheme.teal)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 11)
+                    .background(EchoBeanTheme.cardBackground, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("手动输入视频或网页链接")
+            }
+
             Button {
                 let generator = UIImpactFeedbackGenerator(style: .light)
                 generator.impactOccurred()
-                handleOneTapClipboardPaste()
+                onOpenWearableHub()
             } label: {
                 HStack(spacing: 7) {
-                    Image(systemName: "doc.on.clipboard")
+                    Image(systemName: "tray.and.arrow.down.fill")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(EchoBeanTheme.teal)
-                    Text("粘贴链接收内容（抖音 / 小红书 / YouTube）")
+                        .foregroundStyle(EchoBeanTheme.indigo)
+                    Text("导入 Plaud / 语音备忘录 · Apple Watch 与硬件中心")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.78)
+                        .minimumScaleFactor(0.82)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.vertical, 10)
                 .frame(maxWidth: .infinity)
                 .background(EchoBeanTheme.cardBackground, in: Capsule())
                 .overlay(
@@ -389,26 +478,7 @@ struct RecordHomeView: View {
                 )
             }
             .buttonStyle(.plain)
-
-            Button {
-                onOpenManualClipSheet()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "square.and.pencil")
-                        .font(.caption.weight(.semibold))
-                    Text("手输")
-                        .font(.caption.weight(.semibold))
-                }
-                .foregroundStyle(EchoBeanTheme.teal)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 11)
-                .background(EchoBeanTheme.cardBackground, in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("手动输入视频或网页链接")
+            .accessibilityLabel("打开穿戴硬件与音频导入中心")
         }
     }
 

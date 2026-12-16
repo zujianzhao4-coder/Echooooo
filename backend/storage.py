@@ -360,6 +360,67 @@ def create_highlight_task(*, timestamp: str | None, note: str) -> dict[str, Any]
             return _row_to_task(row)
 
 
+def create_simulated_audio_task(
+    *,
+    device_id: str,
+    device_name: str,
+    vendor: str,
+    transcript: str,
+    duration_sec: float = 6.0,
+    source_app: str = "hardware_sim",
+    recorded_at: str | None = None,
+    metadata_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Insert a completed simulated hardware audio task without needing Whisper/ASR."""
+    init_db()
+    with _DB_LOCK:
+        ts = _normalize_local_iso(recorded_at)
+        date_str = parse_date_str(ts)
+        task_id = f"audio_{uuid.uuid4().hex[:12]}"
+        chunk_id = f"sim_{device_id}_{uuid.uuid4().hex[:10]}"
+        title = f"硬件自检 {format_hhmm(ts)}"
+        now = now_iso()
+        clean_vendor = _normalize_vendor(vendor, device_id)
+        clean_source = (source_app or clean_vendor or "hardware_sim").strip() or "hardware_sim"
+        meta: dict[str, Any] = {
+            "simulated": True,
+            "vendor": clean_vendor,
+            "device_type": clean_vendor,
+            "device_id": device_id,
+            "device_name": device_name,
+            "asr_engine": "hardware-sim",
+        }
+        if metadata_extra:
+            meta.update({k: v for k, v in metadata_extra.items() if v is not None})
+        with _connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, kind, status, chunk_id, title, source_url, source_app,
+                    author, platform, transcript, audio_path, duration_sec,
+                    saved_silence_sec, is_highlight, highlight_note, device_name,
+                    date_str, created_at, updated_at, metadata_json, error
+                ) VALUES (?, 'audio', 'done', ?, ?, NULL, ?, NULL, ?, ?, NULL, ?, 0.0, 0, '', ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    task_id,
+                    chunk_id,
+                    title,
+                    clean_source,
+                    clean_vendor,
+                    transcript,
+                    float(duration_sec),
+                    device_name or device_id,
+                    date_str,
+                    ts,
+                    now,
+                    json.dumps(meta, ensure_ascii=False),
+                ),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return _row_to_task(row)
+
+
 def update_task(task_id: str, **fields: Any) -> dict[str, Any] | None:
     """Update task columns and optionally merge metadata dict."""
     init_db()

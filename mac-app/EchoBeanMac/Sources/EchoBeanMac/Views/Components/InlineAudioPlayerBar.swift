@@ -6,11 +6,19 @@ struct InlineAudioPlayerBar: View {
     let onTogglePlay: () -> Void
     let onSeek: (TimeInterval) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHoveringTrack = false
+    @State private var hoverFraction: Double? = nil
     @State private var dragProgress: Double?
+
+    private let barCount = 34
 
     private var isCurrent: Bool {
         audioPlayer.playingSegmentId == task.id
+    }
+
+    private var isActivelyPlaying: Bool {
+        isCurrent && audioPlayer.isPlaying
     }
 
     private var isLoadingThis: Bool {
@@ -39,62 +47,127 @@ struct InlineAudioPlayerBar: View {
         return min(max(audioPlayer.currentTime / effectiveDuration, 0), 1)
     }
 
+    /// Deterministic organic speech-like waveform silhouette seeded by task.id
+    private var waveformHeights: [CGFloat] {
+        var hash: UInt64 = 1469598103934665603
+        for byte in task.id.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+
+        return (0..<barCount).map { idx in
+            let x = Double(idx) / Double(max(barCount - 1, 1))
+            // Natural speech envelope (softer edges, richer middle cadence)
+            let edgeEnvelope = sin(.pi * x) * 0.65 + 0.35
+            hash = hash &* 6364136223846793005 &+ 1442695040888963407
+            let rand = Double((hash >> 33) & 0x7FFF) / 32767.0
+            let cadence = 0.5 + 0.5 * sin(x * .pi * 5.2 + Double(idx % 3))
+            let combined = (0.24 + 0.52 * rand + 0.24 * cadence) * edgeEnvelope
+            return CGFloat(min(max(combined, 0.18), 1.0))
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 11) {
+            // Tactile Play / Pause Orb
             Button(action: onTogglePlay) {
                 ZStack {
                     Circle()
-                        .fill(isCurrent && audioPlayer.isPlaying ? EchoTheme.indigoAccent : EchoTheme.indigoAccent.opacity(0.14))
-                        .frame(width: 28, height: 28)
+                        .fill(
+                            isActivelyPlaying
+                                ? AnyShapeStyle(EchoTheme.recordIdleGradient)
+                                : AnyShapeStyle(DesignTokens.Colors.cardBackground)
+                        )
+                        .frame(width: 30, height: 30)
+                        .shadow(
+                            color: isActivelyPlaying
+                                ? DesignTokens.Colors.accent.opacity(0.28)
+                                : Color.black.opacity(0.08),
+                            radius: isActivelyPlaying ? 6 : 3,
+                            y: 1.5
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    isActivelyPlaying
+                                        ? Color.white.opacity(0.18)
+                                        : DesignTokens.Colors.accent.opacity(0.28),
+                                    lineWidth: 1
+                                )
+                        )
 
                     if isLoadingThis {
                         ProgressView()
                             .controlSize(.small)
-                            .scaleEffect(0.75)
+                            .scaleEffect(0.72)
                     } else {
-                        Image(systemName: (isCurrent && audioPlayer.isPlaying) ? "pause.fill" : "play.fill")
+                        Image(systemName: isActivelyPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(isCurrent && audioPlayer.isPlaying ? .white : EchoTheme.indigoAccent)
-                            .offset(x: (isCurrent && audioPlayer.isPlaying) ? 0 : 0.8)
+                            .foregroundStyle(isActivelyPlaying ? .white : DesignTokens.Colors.accent)
+                            .offset(x: isActivelyPlaying ? 0 : 1.0)
                     }
                 }
             }
             .buttonStyle(.plain)
-            .help((isCurrent && audioPlayer.isPlaying) ? "暂停播放" : "播放原声录音")
+            .help(isActivelyPlaying ? "暂停播放" : "播放原声录音")
 
+            // Sculpted Interactive Waveform Scrubber
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
-                ZStack(alignment: .leading) {
-                    Capsule(style: .continuous)
-                        .fill(Color.primary.opacity(0.10))
-                        .frame(height: 5)
+                let heights = waveformHeights
 
-                    Capsule(style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [EchoTheme.indigoAccent, EchoTheme.tealAccent],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                        .frame(width: max(width * progressFraction, progressFraction > 0 ? 6 : 0), height: 5)
+                TimelineView(.animation(minimumInterval: 0.09, paused: !isActivelyPlaying || reduceMotion)) { context in
+                    let phase = context.date.timeIntervalSinceReferenceDate * 6.5
 
-                    if isCurrent || isHoveringTrack {
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 11, height: 11)
-                            .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(EchoTheme.indigoAccent, lineWidth: 2)
-                            )
-                            .offset(x: min(max(width * progressFraction - 5.5, 0), max(width - 11, 0)))
+                    HStack(alignment: .center, spacing: 2.4) {
+                        ForEach(0..<barCount, id: \.self) { idx in
+                            let barPos = Double(idx) / Double(max(barCount - 1, 1))
+                            let isPlayed = barPos <= progressFraction && (isCurrent || dragProgress != nil)
+                            let isHoverPreview = !isPlayed && (hoverFraction.map { barPos <= $0 } ?? false)
+                            let nearPlayhead = isActivelyPlaying && abs(barPos - progressFraction) < 0.08
+
+                            let baseH = heights[idx]
+                            let liveMod: CGFloat = nearPlayhead && !reduceMotion
+                                ? CGFloat(0.84 + 0.24 * sin(phase + Double(idx) * 0.9))
+                                : 1.0
+                            let pixelHeight = max(4.0, min(22.0, baseH * liveMod * 22.0))
+
+                            Capsule(style: .continuous)
+                                .fill(
+                                    isPlayed
+                                        ? AnyShapeStyle(
+                                            LinearGradient(
+                                                colors: [DesignTokens.Colors.indigo, DesignTokens.Colors.accent],
+                                                startPoint: .bottom,
+                                                endPoint: .top
+                                            )
+                                        )
+                                        : AnyShapeStyle(
+                                            isHoverPreview
+                                                ? DesignTokens.Colors.accent.opacity(0.36)
+                                                : Color.primary.opacity(isHoveringTrack ? 0.17 : 0.12)
+                                        )
+                                )
+                                .frame(maxWidth: .infinity)
+                                .frame(height: pixelHeight)
+                        }
                     }
+                    .frame(height: 24)
                 }
-                .frame(height: 18)
                 .contentShape(Rectangle())
                 .onHover { hovering in
                     isHoveringTrack = hovering
+                    if !hovering {
+                        hoverFraction = nil
+                    }
+                }
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        hoverFraction = min(max(loc.x / width, 0), 1)
+                    case .ended:
+                        hoverFraction = nil
+                    }
                 }
                 .gesture(
                     DragGesture(minimumDistance: 0)
@@ -114,27 +187,27 @@ struct InlineAudioPlayerBar: View {
                         }
                 )
             }
-            .frame(height: 18)
+            .frame(height: 24)
 
+            // Crisp Time Readout
             Text("\(EchoTheme.formatPlaybackTime(effectiveCurrentTime)) / \(EchoTheme.formatPlaybackTime(effectiveDuration))")
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .monospacedDigit()
-                .foregroundStyle(isCurrent ? .primary : .secondary)
+                .foregroundStyle(isCurrent ? DesignTokens.Colors.accent : .secondary)
                 .fixedSize()
-
-            if isCurrent && audioPlayer.isPlaying {
-                PlaybackPulseBars(isPlaying: true, color: DesignTokens.Colors.accent)
-            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: DesignTokens.Radius.banner, style: .continuous)
-                .fill(isCurrent ? EchoTheme.indigoAccent.opacity(0.06) : DesignTokens.Colors.subtleSurface)
+                .fill(isCurrent ? DesignTokens.Colors.accent.opacity(0.065) : DesignTokens.Colors.subtleSurface)
         )
         .overlay(
             RoundedRectangle(cornerRadius: DesignTokens.Radius.banner, style: .continuous)
-                .strokeBorder(isCurrent ? EchoTheme.indigoAccent.opacity(0.25) : DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
+                .strokeBorder(
+                    isCurrent ? DesignTokens.Colors.accent.opacity(0.28) : DesignTokens.Colors.nestedBorder,
+                    lineWidth: DesignTokens.Layout.hairline
+                )
         )
     }
 }

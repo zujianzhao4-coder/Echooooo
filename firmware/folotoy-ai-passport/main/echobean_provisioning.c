@@ -32,13 +32,82 @@
  * Portable Pure-C Helpers
  * ============================================================================ */
 
-bool echobean_prov_has_wifi_creds(const echobean_prov_config_t *cfg)
+static bool ssid_is_valid(const char *ssid)
 {
-    if (!cfg || cfg->wifi_ssid[0] == '\0') {
+    if (!ssid || ssid[0] == '\0') {
         return false;
     }
-    if (strcmp(cfg->wifi_ssid, "YourWiFiSSID") == 0) {
+    if (strcmp(ssid, "YourWiFiSSID") == 0) {
         return false;
+    }
+    return true;
+}
+
+bool echobean_prov_has_wifi_creds(const echobean_prov_config_t *cfg)
+{
+    if (!cfg) {
+        return false;
+    }
+    if (ssid_is_valid(cfg->wifi_ssid)) {
+        return true;
+    }
+    for (int i = 0; i < ECHOBEAN_PROV_BACKUP_WIFI_COUNT; ++i) {
+        if (ssid_is_valid(cfg->wifi_backup_ssid[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t echobean_prov_get_wifi_slots(
+    const echobean_prov_config_t *cfg,
+    const char *out_ssids[ECHOBEAN_PROV_MAX_WIFI_SLOTS],
+    const char *out_passes[ECHOBEAN_PROV_MAX_WIFI_SLOTS])
+{
+    if (!cfg || !out_ssids || !out_passes) {
+        return 0;
+    }
+    const char *cand_ssids[ECHOBEAN_PROV_MAX_WIFI_SLOTS] = {
+        cfg->wifi_ssid,
+        cfg->wifi_backup_ssid[0],
+        cfg->wifi_backup_ssid[1],
+    };
+    const char *cand_passes[ECHOBEAN_PROV_MAX_WIFI_SLOTS] = {
+        cfg->wifi_pass,
+        cfg->wifi_backup_pass[0],
+        cfg->wifi_backup_pass[1],
+    };
+
+    size_t count = 0;
+    for (size_t i = 0; i < ECHOBEAN_PROV_MAX_WIFI_SLOTS; ++i) {
+        if (!ssid_is_valid(cand_ssids[i])) {
+            continue;
+        }
+        bool dup = false;
+        for (size_t j = 0; j < count; ++j) {
+            if (strcmp(out_ssids[j], cand_ssids[i]) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out_ssids[count] = cand_ssids[i];
+            out_passes[count] = cand_passes[i];
+            count++;
+        }
+    }
+    return count;
+}
+
+static bool ascii_strncasecmp_eq(const char *a, const char *b, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i] == '\0' || b[i] == '\0') {
+            return false;
+        }
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) {
+            return false;
+        }
     }
     return true;
 }
@@ -48,10 +117,147 @@ bool echobean_prov_host_is_auto(const echobean_prov_config_t *cfg)
     if (!cfg || cfg->server_host[0] == '\0') {
         return true;
     }
-    if (strcmp(cfg->server_host, "auto") == 0 || strcmp(cfg->server_host, "AUTO") == 0) {
+    const char *p = cfg->server_host;
+    while (*p != '\0' && isspace((unsigned char)*p)) {
+        p++;
+    }
+    if (*p == '\0') {
         return true;
     }
+    if (ascii_strncasecmp_eq(p, "auto", 4)) {
+        const char *q = p + 4;
+        while (*q != '\0' && isspace((unsigned char)*q)) {
+            q++;
+        }
+        if (*q == '\0') {
+            return true;
+        }
+    }
     return false;
+}
+
+bool echobean_prov_parse_endpoint_url(
+    const char *raw_host,
+    uint16_t default_port,
+    char *out_host,
+    size_t host_sz,
+    uint16_t *out_port,
+    bool *out_use_tls)
+{
+    uint16_t eff_default = (default_port > 0) ? default_port : ECHOBEAN_PROV_DEFAULT_PORT;
+    if (out_host && host_sz > 0) {
+        out_host[0] = '\0';
+    }
+    if (out_port) {
+        *out_port = eff_default;
+    }
+    if (out_use_tls) {
+        *out_use_tls = false;
+    }
+    if (!raw_host || !out_host || host_sz < 2) {
+        return false;
+    }
+
+    const char *start = raw_host;
+    while (*start != '\0' && isspace((unsigned char)*start)) {
+        start++;
+    }
+    size_t len = strlen(start);
+    while (len > 0 && isspace((unsigned char)start[len - 1])) {
+        len--;
+    }
+    if (len == 0) {
+        return false;
+    }
+    if (len == 4 && ascii_strncasecmp_eq(start, "auto", 4)) {
+        return false;
+    }
+
+    bool use_tls = false;
+    uint16_t port = eff_default;
+    const char *p = start;
+    const char *end = start + len;
+
+    if (len > 8 && ascii_strncasecmp_eq(p, "https://", 8)) {
+        use_tls = true;
+        port = 443;
+        p += 8;
+    } else if (len > 6 && ascii_strncasecmp_eq(p, "wss://", 6)) {
+        use_tls = true;
+        port = 443;
+        p += 6;
+    } else if (len > 7 && ascii_strncasecmp_eq(p, "http://", 7)) {
+        use_tls = false;
+        port = 80;
+        p += 7;
+    } else if (len > 5 && ascii_strncasecmp_eq(p, "ws://", 5)) {
+        use_tls = false;
+        port = 80;
+        p += 5;
+    } else if (strstr(p, "://") != NULL) {
+        /* Unknown URL scheme */
+        return false;
+    }
+
+    /* Strip path/query/fragment */
+    const char *authority_end = p;
+    while (authority_end < end && *authority_end != '/' &&
+           *authority_end != '?' && *authority_end != '#') {
+        if (isspace((unsigned char)*authority_end)) {
+            return false;
+        }
+        authority_end++;
+    }
+    if (authority_end <= p) {
+        return false;
+    }
+
+    /* Split optional :port (last colon in authority) */
+    const char *colon = NULL;
+    for (const char *c = authority_end; c > p; --c) {
+        if (*(c - 1) == ':') {
+            colon = c - 1;
+            break;
+        }
+    }
+
+    const char *host_end = authority_end;
+    if (colon != NULL) {
+        const char *port_str = colon + 1;
+        if (port_str >= authority_end) {
+            return false;
+        }
+        unsigned long parsed = 0;
+        for (const char *d = port_str; d < authority_end; ++d) {
+            if (!isdigit((unsigned char)*d)) {
+                return false;
+            }
+            parsed = parsed * 10UL + (unsigned long)(*d - '0');
+            if (parsed > 65535UL) {
+                return false;
+            }
+        }
+        if (parsed == 0UL) {
+            return false;
+        }
+        port = (uint16_t)parsed;
+        host_end = colon;
+    }
+
+    size_t host_len = (size_t)(host_end - p);
+    if (host_len == 0 || host_len >= host_sz) {
+        return false;
+    }
+    memcpy(out_host, p, host_len);
+    out_host[host_len] = '\0';
+
+    if (out_port) {
+        *out_port = port;
+    }
+    if (out_use_tls) {
+        *out_use_tls = use_tls;
+    }
+    return true;
 }
 
 static int hex_val(char c)
@@ -391,7 +597,7 @@ int echobean_prov_handle_serial_line(
             esc_id,
             sizeof(esc_id));
         json_escape_into(
-            (firmware_version && firmware_version[0] != '\0') ? firmware_version : "1.2.0",
+            (firmware_version && firmware_version[0] != '\0') ? firmware_version : "1.4.0",
             esc_fw,
             sizeof(esc_fw));
         bool has_wifi = (io_cfg != NULL) && echobean_prov_has_wifi_creds(io_cfg);
@@ -423,6 +629,10 @@ int echobean_prov_handle_serial_line(
 
         (void)echobean_prov_parse_json_string(json, "ssid", next_cfg.wifi_ssid, sizeof(next_cfg.wifi_ssid));
         (void)echobean_prov_parse_json_string(json, "pass", next_cfg.wifi_pass, sizeof(next_cfg.wifi_pass));
+        (void)echobean_prov_parse_json_string(json, "ssid1", next_cfg.wifi_backup_ssid[0], sizeof(next_cfg.wifi_backup_ssid[0]));
+        (void)echobean_prov_parse_json_string(json, "pass1", next_cfg.wifi_backup_pass[0], sizeof(next_cfg.wifi_backup_pass[0]));
+        (void)echobean_prov_parse_json_string(json, "ssid2", next_cfg.wifi_backup_ssid[1], sizeof(next_cfg.wifi_backup_ssid[1]));
+        (void)echobean_prov_parse_json_string(json, "pass2", next_cfg.wifi_backup_pass[1], sizeof(next_cfg.wifi_backup_pass[1]));
         if (!echobean_prov_parse_json_string(json, "host", next_cfg.server_host, sizeof(next_cfg.server_host))) {
             next_cfg.server_host[0] = '\0';
         }
@@ -461,7 +671,7 @@ int echobean_prov_handle_serial_line(
             *out_should_save_reboot = true;
         }
 
-        char esc_host[128];
+        char esc_host[192];
         json_escape_into(next_cfg.server_host, esc_host, sizeof(esc_host));
         int n = snprintf(
             out_reply,
@@ -508,7 +718,7 @@ static TaskHandle_t s_dns_task = NULL;
 static echobean_prov_config_t s_portal_cfg;
 static TaskHandle_t s_serial_task = NULL;
 static char s_serial_device_id[64] = "folotoy-passport-01";
-static char s_serial_fw_ver[32] = "1.2.0";
+static char s_serial_fw_ver[32] = "1.4.0";
 static echobean_prov_config_t s_serial_cfg;
 static echobean_serial_event_cb_t s_serial_evt_cb = NULL;
 static void *s_serial_evt_ctx = NULL;
@@ -542,7 +752,7 @@ static void apply_kconfig_defaults(echobean_prov_config_t *cfg)
 static void read_nvs_str_or_keep(nvs_handle_t h, const char *key, char *dst, size_t dst_size)
 {
     size_t len = dst_size;
-    char tmp[96];
+    char tmp[128];
     if (dst_size > sizeof(tmp)) {
         len = sizeof(tmp);
     }
@@ -571,6 +781,10 @@ int echobean_prov_load_config(echobean_prov_config_t *out_cfg)
 
     read_nvs_str_or_keep(h, "wifi_ssid", out_cfg->wifi_ssid, sizeof(out_cfg->wifi_ssid));
     read_nvs_str_or_keep(h, "wifi_pass", out_cfg->wifi_pass, sizeof(out_cfg->wifi_pass));
+    read_nvs_str_or_keep(h, "ssid1", out_cfg->wifi_backup_ssid[0], sizeof(out_cfg->wifi_backup_ssid[0]));
+    read_nvs_str_or_keep(h, "pass1", out_cfg->wifi_backup_pass[0], sizeof(out_cfg->wifi_backup_pass[0]));
+    read_nvs_str_or_keep(h, "ssid2", out_cfg->wifi_backup_ssid[1], sizeof(out_cfg->wifi_backup_ssid[1]));
+    read_nvs_str_or_keep(h, "pass2", out_cfg->wifi_backup_pass[1], sizeof(out_cfg->wifi_backup_pass[1]));
     read_nvs_str_or_keep(h, "server_host", out_cfg->server_host, sizeof(out_cfg->server_host));
     read_nvs_str_or_keep(h, "pairing_token", out_cfg->pairing_token, sizeof(out_cfg->pairing_token));
     read_nvs_str_or_keep(h, "device_name", out_cfg->device_name, sizeof(out_cfg->device_name));
@@ -608,6 +822,10 @@ int echobean_prov_save_config(const echobean_prov_config_t *cfg)
 
     err = nvs_set_str(h, "wifi_ssid", cfg->wifi_ssid);
     if (err == ESP_OK) err = nvs_set_str(h, "wifi_pass", cfg->wifi_pass);
+    if (err == ESP_OK) err = nvs_set_str(h, "ssid1", cfg->wifi_backup_ssid[0]);
+    if (err == ESP_OK) err = nvs_set_str(h, "pass1", cfg->wifi_backup_pass[0]);
+    if (err == ESP_OK) err = nvs_set_str(h, "ssid2", cfg->wifi_backup_ssid[1]);
+    if (err == ESP_OK) err = nvs_set_str(h, "pass2", cfg->wifi_backup_pass[1]);
     if (err == ESP_OK) err = nvs_set_str(h, "server_host", host);
     if (err == ESP_OK) err = nvs_set_u16(h, "server_port", port);
     if (err == ESP_OK) err = nvs_set_str(h, "pairing_token", cfg->pairing_token);
@@ -653,15 +871,19 @@ static void html_escape(const char *src, char *dst, size_t dst_size)
 static esp_err_t portal_root_get_handler(httpd_req_t *req)
 {
     char esc_ssid[96];
-    char esc_host[96];
+    char esc_ssid1[96];
+    char esc_ssid2[96];
+    char esc_host[144];
     char esc_name[96];
     html_escape(s_portal_cfg.wifi_ssid, esc_ssid, sizeof(esc_ssid));
+    html_escape(s_portal_cfg.wifi_backup_ssid[0], esc_ssid1, sizeof(esc_ssid1));
+    html_escape(s_portal_cfg.wifi_backup_ssid[1], esc_ssid2, sizeof(esc_ssid2));
     html_escape(echobean_prov_host_is_auto(&s_portal_cfg) ? "" : s_portal_cfg.server_host, esc_host, sizeof(esc_host));
     html_escape(s_portal_cfg.device_name, esc_name, sizeof(esc_name));
 
     uint16_t port = s_portal_cfg.server_port ? s_portal_cfg.server_port : ECHOBEAN_PROV_DEFAULT_PORT;
 
-    char page[2400];
+    static char page[3584];
     int len = snprintf(
         page,
         sizeof(page),
@@ -669,26 +891,34 @@ static esp_err_t portal_root_get_handler(httpd_req_t *req)
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<title>Echooooo Passport Setup</title>"
         "<style>"
-        "body{margin:0;padding:20px;font-family:-apple-system,system-ui,sans-serif;background:#060a14;color:#f8fafc;}"
-        ".card{max-width:420px;margin:0 auto;background:#0f172a;border:1px solid #1e293b;border-radius:16px;padding:20px;}"
-        "h1{margin:0 0 6px;font-size:20px;color:#f8fafc;}p{margin:0 0 16px;font-size:13px;color:#94a3b8;}"
-        "label{display:block;font-size:12px;color:#cbd5e1;margin:12px 0 4px;}"
-        "input{width:100%%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #334155;"
-        "background:#020617;color:#f8fafc;font-size:15px;}"
+        "body{margin:0;padding:18px;font-family:-apple-system,system-ui,sans-serif;background:#060a14;color:#f8fafc;}"
+        ".card{max-width:420px;margin:0 auto;background:#0f172a;border:1px solid #1e293b;border-radius:16px;padding:18px;}"
+        "h1{margin:0 0 6px;font-size:20px;color:#f8fafc;}p{margin:0 0 14px;font-size:13px;color:#94a3b8;}"
+        "label{display:block;font-size:12px;color:#cbd5e1;margin:10px 0 4px;}"
+        "input{width:100%%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid #334155;"
+        "background:#020617;color:#f8fafc;font-size:14px;}"
         ".hint{font-size:11px;color:#64748b;margin-top:4px;}"
-        "button{width:100%%;margin-top:18px;padding:12px;border:0;border-radius:10px;background:#6366f1;"
+        "button{width:100%%;margin-top:16px;padding:12px;border:0;border-radius:10px;background:#6366f1;"
         "color:#fff;font-size:15px;font-weight:600;cursor:pointer;}"
         "</style></head><body><div class='card'>"
-        "<h1>Echooooo Passport</h1>"
-        "<p>Configure 2.4GHz Wi-Fi and Echooooo Mac connection.</p>"
+        "<h1>Echooooo Passport v1.4</h1>"
+        "<p>Configure up to 3 Wi-Fi networks (Home/Office/Hotspot) and Mac endpoint.</p>"
         "<form method='POST' action='/save'>"
-        "<label>2.4GHz Wi-Fi SSID *</label>"
+        "<label>Primary 2.4GHz Wi-Fi SSID *</label>"
         "<input name='ssid' required maxlength='32' value='%s' placeholder='HomeWiFi'>"
-        "<label>Wi-Fi Password</label>"
+        "<label>Primary Wi-Fi Password</label>"
         "<input name='pass' type='password' maxlength='64' placeholder='Leave blank if open Wi-Fi'>"
-        "<label>Mac LAN IP (optional)</label>"
-        "<input name='host' maxlength='63' value='%s' placeholder='auto'>"
-        "<div class='hint'>Leave blank to auto-discover Echooooo Mac on LAN (_echobean._tcp).</div>"
+        "<label>Backup Wi-Fi 1 SSID (optional)</label>"
+        "<input name='ssid1' maxlength='32' value='%s' placeholder='OfficeWiFi'>"
+        "<label>Backup Wi-Fi 1 Password</label>"
+        "<input name='pass1' type='password' maxlength='64' placeholder='Optional'>"
+        "<label>Backup Wi-Fi 2 SSID (optional)</label>"
+        "<input name='ssid2' maxlength='32' value='%s' placeholder='iPhone Hotspot'>"
+        "<label>Backup Wi-Fi 2 Password</label>"
+        "<input name='pass2' type='password' maxlength='64' placeholder='Optional'>"
+        "<label>Mac LAN IP / Remote Tunnel URL (optional)</label>"
+        "<input name='host' maxlength='95' value='%s' placeholder='auto or https://mac.example.com'>"
+        "<div class='hint'>Leave blank for LAN mDNS (_echobean._tcp), or enter IP / Tailscale / https:// tunnel.</div>"
         "<label>Echooooo Port</label>"
         "<input name='port' type='number' min='1' max='65535' value='%u'>"
         "<label>Pairing Token (optional)</label>"
@@ -698,6 +928,8 @@ static esp_err_t portal_root_get_handler(httpd_req_t *req)
         "<button type='submit'>Save &amp; Connect</button>"
         "</form></div></body></html>",
         esc_ssid,
+        esc_ssid1,
+        esc_ssid2,
         esc_host,
         (unsigned)port,
         esc_name);
@@ -720,7 +952,7 @@ static void reboot_timer_task(void *arg)
 
 static esp_err_t portal_save_post_handler(httpd_req_t *req)
 {
-    char body[768];
+    static char body[1280];
     int total = req->content_len;
     if (total <= 0 || total >= (int)sizeof(body)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form size");
@@ -745,6 +977,10 @@ static esp_err_t portal_save_post_handler(httpd_req_t *req)
 
     echobean_prov_parse_form_field(body, "ssid", next_cfg.wifi_ssid, sizeof(next_cfg.wifi_ssid));
     echobean_prov_parse_form_field(body, "pass", next_cfg.wifi_pass, sizeof(next_cfg.wifi_pass));
+    echobean_prov_parse_form_field(body, "ssid1", next_cfg.wifi_backup_ssid[0], sizeof(next_cfg.wifi_backup_ssid[0]));
+    echobean_prov_parse_form_field(body, "pass1", next_cfg.wifi_backup_pass[0], sizeof(next_cfg.wifi_backup_pass[0]));
+    echobean_prov_parse_form_field(body, "ssid2", next_cfg.wifi_backup_ssid[1], sizeof(next_cfg.wifi_backup_ssid[1]));
+    echobean_prov_parse_form_field(body, "pass2", next_cfg.wifi_backup_pass[1], sizeof(next_cfg.wifi_backup_pass[1]));
     echobean_prov_parse_form_field(body, "host", next_cfg.server_host, sizeof(next_cfg.server_host));
     echobean_prov_parse_form_field(body, "token", next_cfg.pairing_token, sizeof(next_cfg.pairing_token));
     echobean_prov_parse_form_field(body, "name", next_cfg.device_name, sizeof(next_cfg.device_name));
@@ -1025,7 +1261,7 @@ static void serial_listener_task_fn(void *arg)
 {
     (void)arg;
 
-    static char line_buf[512];
+    static char line_buf[768];
     static char reply_buf[384];
     size_t line_len = 0;
     bool overflow = false;

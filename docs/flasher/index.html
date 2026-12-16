@@ -1,0 +1,874 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Echooooo Web Flasher · 浏览器一键刷机台</title>
+  <meta name="description" content="使用 Chrome / Edge 浏览器一键将 Echooooo 固件刷入 FoloToy AI Passport (ESP32-C3)，或查阅 ¥18 DIY ESP32 极客随身豆接线与编译指南。" />
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <style>
+    :root {
+      --bg-void: #07090e;
+      --bg-chamber: #0d1119;
+      --bg-panel: #121824;
+      --bg-panel-elevated: #171f2e;
+      --border-subtle: rgba(148, 163, 184, 0.14);
+      --border-strong: rgba(245, 158, 11, 0.34);
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent-amber: #f59e0b;
+      --accent-amber-bright: #fbbf24;
+      --accent-teal: #2dd4bf;
+      --accent-teal-dim: rgba(45, 212, 191, 0.14);
+      --accent-amber-dim: rgba(245, 158, 11, 0.14);
+      --danger: #f87171;
+      --radius-lg: 18px;
+      --radius-md: 12px;
+      --radius-sm: 8px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+      --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      min-height: 100%;
+      background-color: var(--bg-void);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      line-height: 1.6;
+    }
+
+    /* Dark acoustic studio backdrop: subtle perforated baffle grid + warm studio glow */
+    body {
+      background-image:
+        radial-gradient(ellipse 70% 45% at 50% -8%, rgba(245, 158, 11, 0.13), transparent 70%),
+        radial-gradient(ellipse 45% 35% at 85% 20%, rgba(45, 212, 191, 0.08), transparent 65%),
+        radial-gradient(rgba(148, 163, 184, 0.08) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 24px 24px;
+      padding: 28px 18px 64px;
+    }
+
+    .studio-shell {
+      max-width: 980px;
+      margin: 0 auto;
+    }
+
+    /* Top bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 24px;
+      border-bottom: 1px solid var(--border-subtle);
+      margin-bottom: 32px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .brand-mark {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.22), rgba(45, 212, 191, 0.12));
+      border: 1px solid rgba(245, 158, 11, 0.38);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 0 24px rgba(245, 158, 11, 0.16);
+    }
+
+    .wave-bars {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      height: 18px;
+    }
+
+    .wave-bars span {
+      display: block;
+      width: 3px;
+      border-radius: 99px;
+      background: var(--accent-amber-bright);
+      animation: eqPulse 1.5s ease-in-out infinite;
+    }
+    .wave-bars span:nth-child(1) { height: 7px; animation-delay: 0.0s; }
+    .wave-bars span:nth-child(2) { height: 15px; animation-delay: 0.18s; }
+    .wave-bars span:nth-child(3) { height: 18px; animation-delay: 0.34s; background: var(--accent-teal); }
+    .wave-bars span:nth-child(4) { height: 11px; animation-delay: 0.52s; }
+
+    @keyframes eqPulse {
+      0%, 100% { transform: scaleY(0.55); opacity: 0.72; }
+      50% { transform: scaleY(1.0); opacity: 1; }
+    }
+
+    .brand-title {
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-sub {
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pill-link {
+      font-size: 0.82rem;
+      color: var(--text-secondary);
+      text-decoration: none;
+      padding: 7px 13px;
+      border-radius: 999px;
+      border: 1px solid var(--border-subtle);
+      background: rgba(18, 24, 36, 0.72);
+      transition: border-color 0.2s, color 0.2s, background 0.2s;
+    }
+
+    .pill-link:hover {
+      color: var(--text-primary);
+      border-color: rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.08);
+    }
+
+    /* Hero */
+    .hero {
+      margin-bottom: 28px;
+    }
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--accent-teal);
+      background: var(--accent-teal-dim);
+      border: 1px solid rgba(45, 212, 191, 0.28);
+      padding: 4px 11px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+
+    .hero-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent-teal);
+      box-shadow: 0 0 8px var(--accent-teal);
+    }
+
+    .hero h1 {
+      font-size: clamp(1.75rem, 3.6vw, 2.55rem);
+      font-weight: 750;
+      letter-spacing: -0.025em;
+      line-height: 1.2;
+      margin-bottom: 12px;
+    }
+
+    .hero h1 em {
+      font-style: normal;
+      background: linear-gradient(95deg, var(--accent-amber-bright), var(--accent-teal));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .hero p {
+      color: var(--text-secondary);
+      font-size: 0.98rem;
+      max-width: 700px;
+    }
+
+    /* Board selector tabs */
+    .board-tabs {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+
+    .board-tab {
+      text-align: left;
+      cursor: pointer;
+      padding: 16px 18px;
+      border-radius: var(--radius-md);
+      background: var(--bg-chamber);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      transition: border-color 0.2s, background 0.2s, transform 0.15s;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .board-tab:hover {
+      border-color: rgba(148, 163, 184, 0.35);
+      background: var(--bg-panel);
+    }
+
+    .board-tab.active {
+      background: linear-gradient(155deg, rgba(245, 158, 11, 0.11), rgba(18, 24, 36, 0.96));
+      border-color: var(--border-strong);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(251, 191, 36, 0.18);
+    }
+
+    .tab-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .tab-title {
+      font-size: 1rem;
+      font-weight: 650;
+    }
+
+    .tab-badge {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--accent-amber-dim);
+      color: var(--accent-amber-bright);
+      border: 1px solid rgba(245, 158, 11, 0.3);
+      white-space: nowrap;
+    }
+
+    .tab-badge.teal {
+      background: var(--accent-teal-dim);
+      color: var(--accent-teal);
+      border-color: rgba(45, 212, 191, 0.3);
+    }
+
+    .tab-desc {
+      font-size: 0.83rem;
+      color: var(--text-secondary);
+    }
+
+    /* Main console card */
+    .console-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 26px;
+      box-shadow: 0 20px 55px rgba(0, 0, 0, 0.45);
+      margin-bottom: 26px;
+    }
+
+    .tab-panel {
+      display: none;
+    }
+    .tab-panel.active {
+      display: block;
+    }
+
+    /* Passport flash panel */
+    .flash-grid {
+      display: grid;
+      grid-template-columns: 1.25fr 0.95fr;
+      gap: 24px;
+      align-items: center;
+    }
+
+    .spec-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 14px 0 18px;
+    }
+
+    .spec-chip {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: #cbd5e1;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid var(--border-subtle);
+      padding: 4px 10px;
+      border-radius: 6px;
+    }
+
+    .flash-action-box {
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.9), rgba(7, 9, 14, 0.95));
+      border: 1px solid rgba(245, 158, 11, 0.28);
+      border-radius: var(--radius-md);
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 14px;
+    }
+
+    .firmware-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      color: var(--text-secondary);
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 10px;
+    }
+
+    .firmware-meta strong {
+      color: var(--accent-teal);
+      font-weight: 600;
+    }
+
+    .btn-flash-primary {
+      width: 100%;
+      cursor: pointer;
+      border: none;
+      border-radius: 11px;
+      padding: 15px 20px;
+      font-size: 1rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      color: #0b0f17;
+      background: linear-gradient(135deg, var(--accent-amber-bright), var(--accent-amber));
+      box-shadow: 0 8px 26px rgba(245, 158, 11, 0.3);
+      transition: transform 0.15s ease, box-shadow 0.2s ease, filter 0.2s ease;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+    }
+
+    .btn-flash-primary:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 12px 32px rgba(245, 158, 11, 0.42);
+      filter: brightness(1.04);
+    }
+
+    .btn-flash-primary:active {
+      transform: translateY(0);
+    }
+
+    .unsupported-alert {
+      background: rgba(248, 113, 113, 0.1);
+      border: 1px solid rgba(248, 113, 113, 0.35);
+      color: #fecaca;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 0.84rem;
+    }
+
+    .flash-footnotes {
+      font-size: 0.79rem;
+      color: var(--text-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .flash-footnotes a {
+      color: var(--accent-teal);
+      text-decoration: none;
+    }
+    .flash-footnotes a:hover {
+      text-decoration: underline;
+    }
+
+    /* 3-Step Visual Flow */
+    .steps-section {
+      margin-top: 26px;
+      padding-top: 24px;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .section-label {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+      margin-bottom: 14px;
+    }
+
+    .steps-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .step-card {
+      background: var(--bg-chamber);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 16px;
+      position: relative;
+    }
+
+    .step-num {
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: var(--accent-amber-bright);
+      background: var(--accent-amber-dim);
+      border: 1px solid rgba(245, 158, 11, 0.28);
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      margin-bottom: 10px;
+    }
+
+    .step-card h3 {
+      font-size: 0.95rem;
+      font-weight: 650;
+      margin-bottom: 6px;
+    }
+
+    .step-card p {
+      font-size: 0.83rem;
+      color: var(--text-secondary);
+    }
+
+    /* DIY ESP32 tab */
+    .diy-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 14px 0 20px;
+    }
+
+    .diy-pill {
+      cursor: pointer;
+      font-size: 0.83rem;
+      font-weight: 550;
+      padding: 8px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-chamber);
+      color: var(--text-secondary);
+      transition: all 0.18s;
+    }
+
+    .diy-pill:hover {
+      color: var(--text-primary);
+      border-color: rgba(148, 163, 184, 0.4);
+    }
+
+    .diy-pill.active {
+      color: #0b0f17;
+      background: var(--accent-teal);
+      border-color: var(--accent-teal);
+      font-weight: 700;
+    }
+
+    .diy-detail-grid {
+      display: grid;
+      grid-template-columns: 1.1fr 0.9fr;
+      gap: 20px;
+    }
+
+    .code-box {
+      background: #06080d;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 14px 16px;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: #e2e8f0;
+      position: relative;
+      overflow-x: auto;
+      margin-bottom: 14px;
+    }
+
+    .code-box pre {
+      white-space: pre-wrap;
+      word-break: break-all;
+      padding-right: 64px;
+    }
+
+    .copy-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      cursor: pointer;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-panel-elevated);
+      color: var(--text-primary);
+    }
+
+    .copy-btn:hover {
+      border-color: var(--accent-teal);
+      color: var(--accent-teal);
+    }
+
+    .pin-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.83rem;
+      background: var(--bg-chamber);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+
+    .pin-table th, .pin-table td {
+      text-align: left;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .pin-table th {
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      background: rgba(15, 23, 42, 0.7);
+    }
+
+    .pin-table td code {
+      font-family: var(--font-mono);
+      color: var(--accent-amber-bright);
+    }
+
+    .pin-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .callout-teal {
+      margin-top: 16px;
+      padding: 14px 16px;
+      border-radius: var(--radius-md);
+      background: rgba(45, 212, 191, 0.08);
+      border: 1px solid rgba(45, 212, 191, 0.25);
+      font-size: 0.85rem;
+      color: #ccfbf1;
+    }
+
+    footer {
+      text-align: center;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      padding-top: 16px;
+    }
+
+    footer a {
+      color: var(--text-secondary);
+      text-decoration: none;
+    }
+    footer a:hover {
+      color: var(--accent-amber-bright);
+    }
+
+    @media (max-width: 780px) {
+      .board-tabs,
+      .flash-grid,
+      .steps-grid,
+      .diy-detail-grid {
+        grid-template-columns: 1fr;
+      }
+      .console-card {
+        padding: 18px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="studio-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <div class="wave-bars">
+            <span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+        <div>
+          <div class="brand-title">Echooooo Web Flasher</div>
+          <div class="brand-sub">LOCAL-FIRST VOICE MEMORY · ZERO-PYTHON FLASH CONSOLE</div>
+        </div>
+      </div>
+      <nav class="nav-links">
+        <a class="pill-link" href="https://github.com/zujianzhao4-coder/Echooooo" target="_blank" rel="noopener">GitHub 仓库</a>
+        <a class="pill-link" href="https://github.com/zujianzhao4-coder/Echooooo/releases/latest" target="_blank" rel="noopener">Latest Releases</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <div class="hero-eyebrow"><span class="hero-dot"></span>WebSerial · ESP Web Tools v10</div>
+      <h1>插上 USB-C，<em>浏览器 1 键刷机</em></h1>
+      <p>
+        无需安装 Python、无需配置 ESP-IDF 或 <code>esptool</code>。在 Chrome / Edge 中直接将 Echooooo 固件写入硬件，
+        配合 Mac 本地 <strong>¥0 SenseVoice + Obsidian</strong> 打造你的开源随身语音记忆库。
+      </p>
+    </section>
+
+    <div class="board-tabs" role="tablist" aria-label="硬件型号选择">
+      <button class="board-tab active" role="tab" aria-selected="true" data-tab="passport" type="button">
+        <div class="tab-head">
+          <span class="tab-title">FoloToy AI Passport</span>
+          <span class="tab-badge">浏览器一键刷机</span>
+        </div>
+        <span class="tab-desc">ESP32-C3 透明铭牌成品硬件 · 内置屏幕/麦克风/电量计 · 零代码直刷</span>
+      </button>
+
+      <button class="board-tab" role="tab" aria-selected="false" data-tab="diy" type="button">
+        <div class="tab-head">
+          <span class="tab-title">DIY ESP32 极客随身豆</span>
+          <span class="tab-badge teal">¥18 ~ ¥45 PlatformIO</span>
+        </div>
+        <span class="tab-desc">ESP32-C3 SuperMini / M5Stack Atom Echo / ESP32-S3 / XIAO Sense</span>
+      </button>
+    </div>
+
+    <main class="console-card">
+      <!-- TAB 1: FoloToy AI Passport 1-Click Web Flasher -->
+      <section class="tab-panel active" id="panel-passport" role="tabpanel">
+        <div class="flash-grid">
+          <div>
+            <div class="section-label">READY-TO-FLASH PRODUCTION IMAGE</div>
+            <h2 style="font-size: 1.35rem; margin-bottom: 8px;">FoloToy AI Passport (ESP32-C3)</h2>
+            <p style="font-size: 0.9rem; color: var(--text-secondary);">
+              已合并 Bootloader、分区表与应用镜像的完整固件（<code>0x0</code> 起始地址），支持微信 BLUFI 配网、SoftAP 门户配网与 Mac USB 串口一键无感配网（<code>ECHOBEAN_PROV</code>），开机即用。
+            </p>
+            <div class="spec-badges">
+              <span class="spec-chip">MCU: ESP32-C3 (0 PSRAM)</span>
+              <span class="spec-chip">Audio: ES8311 + 4:1 IMA-ADPCM</span>
+              <span class="spec-chip">UI: ST7789P3 LVGL 9</span>
+              <span class="spec-chip">Battery: CW2017</span>
+              <span class="spec-chip">Offset: 0x0</span>
+            </div>
+          </div>
+
+          <div class="flash-action-box">
+            <div class="firmware-meta">
+              <span>Echooooo-AI-Passport-full.bin</span>
+              <strong>v1.2.0 · 0x0</strong>
+            </div>
+
+            <esp-web-install-button manifest="./manifest-folotoy.json">
+              <button slot="activate" class="btn-flash-primary" type="button">
+                <span>⚡</span>
+                <span>一键刷入 FoloToy AI Passport</span>
+              </button>
+              <div slot="unsupported" class="unsupported-alert">
+                当前浏览器不支持 WebSerial API。请使用桌面端 <strong>Google Chrome</strong> 或 <strong>Microsoft Edge</strong> 打开本页面进行一键刷机。
+              </div>
+              <div slot="not-allowed" class="unsupported-alert">
+                WebSerial 仅允许在 <strong>HTTPS</strong>（如 GitHub Pages）或 <code>localhost</code> 环境下运行。
+              </div>
+            </esp-web-install-button>
+
+            <div class="flash-footnotes">
+              <div>• 刷机时请选择 <strong>USB JTAG/serial debug unit</strong> 对应端口。</div>
+              <div>• 如无法识别串口，请按住设备侧键/BOOT 键再插入 USB-C 数据线。</div>
+              <div>
+                • 离线备用：
+                <a href="https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-AI-Passport-full.bin" target="_blank" rel="noopener">直接下载 full.bin</a>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="steps-section">
+          <div class="section-label">3-STEP ZERO-FRICTION FLOW · 从空机到你的本地记忆库</div>
+          <div class="steps-grid">
+            <div class="step-card">
+              <span class="step-num">STEP 01</span>
+              <h3>Chrome 一键刷机</h3>
+              <p>用 USB-C 线连接 FoloToy AI Passport 到电脑，点击上方琥珀金按钮选择串口，无需 Python 或命令行，约 45 秒自动写入完成。</p>
+            </div>
+            <div class="step-card">
+              <span class="step-num">STEP 02</span>
+              <h3>微信蓝牙或插 Mac 无感配网</h3>
+              <p>刷完自动重启后，既可用微信 BLUFI / 热点配网，也可直接插上运行 <strong>Echooooo.app</strong> 的 Mac，自动弹出 USB 一键配网窗写入 Wi-Fi。</p>
+            </div>
+            <div class="step-card">
+              <span class="step-num">STEP 03</span>
+              <h3>拔线按 OK 键直连本地 ¥0 记忆库</h3>
+              <p>拔掉数据线随身携带！按下 <strong>OK</strong> 键开始 120ms 微帧实时推流，按 <strong>UP</strong> 键打高光星标，Mac 端本地 SenseVoice 自动转写落盘 Obsidian。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: DIY ESP32 Hacker Playground -->
+      <section class="tab-panel" id="panel-diy" role="tabpanel">
+        <div class="section-label">OPEN-SOURCE MAKER PLAYGROUND · FIRMWARE/ESP32</div>
+        <h2 style="font-size: 1.35rem; margin-bottom: 6px;">¥18 ~ ¥45 DIY ESP32 极客随身录音豆</h2>
+        <p style="font-size: 0.9rem; color: var(--text-secondary);">
+          一份源码原生支持 5 款创客板，内置 <strong>Mac USB 一键配网</strong>、<strong>双 Wi-Fi 手机热点回退</strong> 与 <strong>双击按键切换 VAD 声控 / 按键启停</strong>。选择你的开发板查看接线与一行编译命令：
+        </p>
+
+        <div class="diy-pills" id="diy-pills">
+          <button class="diy-pill active" data-board="c3" type="button">¥18 ESP32-C3 SuperMini + INMP441</button>
+          <button class="diy-pill" data-board="atom" type="button">M5Stack Atom Echo（零焊接）</button>
+          <button class="diy-pill" data-board="s3" type="button">¥28 ESP32-S3 + INMP441</button>
+          <button class="diy-pill" data-board="xiao" type="button">Seeed XIAO ESP32S3 Sense</button>
+          <button class="diy-pill" data-board="esp32" type="button">经典 ESP32 + INMP441</button>
+        </div>
+
+        <div class="diy-detail-grid">
+          <div>
+            <div class="section-label">PLATFORMIO 一行编译烧录</div>
+            <div class="code-box">
+              <button class="copy-btn" id="copy-cmd-btn" type="button">Copy</button>
+              <pre id="diy-cmd">cd firmware/esp32
+pio run -e esp32c3_supermini_inmp441 -t upload</pre>
+            </div>
+
+            <div class="section-label">硬件亮点与成本</div>
+            <p id="diy-summary" style="font-size: 0.88rem; color: var(--text-secondary); margin-bottom: 12px;"></p>
+
+            <div class="callout-teal">
+              <strong>零改代码配网提示：</strong>刷完固件后无需编辑 <code>config.h</code>！直接把 USB-C 插上运行 <code>Echooooo.app</code> 的 Mac，即会自动弹出与 Passport 相同的 <strong>一键 Wi-Fi 配对面板</strong>；拔线后双击板载按键即可随时在 <strong>Hands-Free VAD 自动切片</strong> 与 <strong>Push/Toggle 按键录</strong> 之间切换。
+            </div>
+          </div>
+
+          <div>
+            <div class="section-label">引脚接线表</div>
+            <table class="pin-table">
+              <thead>
+                <tr>
+                  <th>功能 / 麦克风引脚</th>
+                  <th>开发板 GPIO</th>
+                  <th>备注</th>
+                </tr>
+              </thead>
+              <tbody id="diy-pins-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      Echooooo Open-Source Local Voice Memory · Powered by <a href="https://esphome.github.io/esp-web-tools/" target="_blank" rel="noopener">ESP Web Tools</a> · MIT License
+    </footer>
+  </div>
+
+  <script>
+    const DIY_BOARDS = {
+      c3: {
+        cmd: "cd firmware/esp32\npio run -e esp32c3_supermini_inmp441 -t upload",
+        summary: "参考总成本 ¥18（ESP32-C3 SuperMini ¥12 + INMP441 ¥6）。拇指体积、原生 USB-C 串口配网，自动适配 0 PSRAM 内存预算并启用 256ms VAD 预录缓冲。",
+        pins: [
+          ["INMP441 VDD / GND", "3V3 / GND", "3.3V 供电"],
+          ["INMP441 L/R", "GND", "必接 GND 锁定左声道"],
+          ["INMP441 SCK (BCLK)", "GPIO 4", "I2S 位时钟"],
+          ["INMP441 WS (LRCLK)", "GPIO 5", "I2S 帧时钟"],
+          ["INMP441 SD (DOUT)", "GPIO 6", "I2S 数据输入"],
+          ["按键 / 蓝灯", "GPIO 9 / GPIO 8", "板载 BOOT 与状态灯"]
+        ]
+      },
+      atom: {
+        cmd: "cd firmware/esp32\npio run -e m5stack_atom_echo -t upload",
+        summary: "参考成本 ¥45~68，24×24mm 成品一体化方糖外壳，内置 SPM1423 PDM 麦克风与正面微动按键，全程零焊接直接刷机即用。",
+        pins: [
+          ["内置 PDM CLK", "GPIO 33", "板载 SPM1423 固定引脚"],
+          ["内置 PDM DATA", "GPIO 23", "板载 SPM1423 固定引脚"],
+          ["正面按键", "GPIO 39", "低电平有效（外部上拉）"],
+          ["USB 供电/串口", "Type-C", "支持 Mac 一键串口配网"]
+        ]
+      },
+      s3: {
+        cmd: "cd firmware/esp32\npio run -e esp32s3_inmp441 -t upload",
+        summary: "参考总成本 ¥28（ESP32-S3 DevKitC-1 ¥22 + INMP441 ¥6）。配备 8MB PSRAM，支持完整 15 秒连续大缓冲切片，桌面主力推荐。",
+        pins: [
+          ["INMP441 VDD / GND", "3V3 / GND", "3.3V 供电"],
+          ["INMP441 L/R", "GND", "锁定左声道"],
+          ["INMP441 SCK / WS / SD", "GPIO 4 / 5 / 6", "标准 I2S 24-bit 槽"],
+          ["按键 / LED", "GPIO 0 / GPIO 2", "板载 BOOT / 外接 LED"]
+        ]
+      },
+      xiao: {
+        cmd: "cd firmware/esp32\npio run -e xiao_esp32s3_sense -t upload",
+        summary: "参考成本 ¥89，Seeed Studio 超迷你穿戴板 + Sense 扩展板内置 MSM261 PDM 麦克风与 8MB PSRAM，零焊接且支持直焊锂电池。",
+        pins: [
+          ["板载 PDM CLK", "GPIO 42", "Sense 扩展板 B2B 直连"],
+          ["板载 PDM DATA", "GPIO 41", "Sense 扩展板 B2B 直连"],
+          ["按键 / 橙色 LED", "GPIO 0 / GPIO 21", "板载 BOOT 与用户灯"]
+        ]
+      },
+      esp32: {
+        cmd: "cd firmware/esp32\npio run -e esp32_inmp441 -t upload",
+        summary: "参考总成本 ¥22，盘活手头吃灰的经典 ESP32 WROOM-32 DevKit v1 开发板，自动动态约束 DRAM 缓冲大小。",
+        pins: [
+          ["INMP441 VDD / GND / L/R", "3V3 / GND / GND", "3.3V 供电 + 左声道"],
+          ["INMP441 SCK (BCLK)", "GPIO 26", "I2S 位时钟"],
+          ["INMP441 WS (LRCLK)", "GPIO 25", "I2S 帧时钟"],
+          ["INMP441 SD (DOUT)", "GPIO 33", "I2S 数据输入"],
+          ["按键 / 蓝灯", "GPIO 0 / GPIO 2", "板载 BOOT 与蓝灯"]
+        ]
+      }
+    };
+
+    // Main hardware tabs
+    document.querySelectorAll(".board-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll(".board-tab").forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-selected", String(active));
+        });
+        document.querySelectorAll(".tab-panel").forEach((panel) => {
+          panel.classList.toggle("active", panel.id === `panel-${target}`);
+        });
+      });
+    });
+
+    // DIY sub-board switcher
+    const cmdEl = document.getElementById("diy-cmd");
+    const summaryEl = document.getElementById("diy-summary");
+    const pinsBody = document.getElementById("diy-pins-body");
+    const copyBtn = document.getElementById("copy-cmd-btn");
+
+    function renderDiyBoard(key) {
+      const cfg = DIY_BOARDS[key] || DIY_BOARDS.c3;
+      cmdEl.textContent = cfg.cmd;
+      summaryEl.textContent = cfg.summary;
+      pinsBody.innerHTML = cfg.pins
+        .map(
+          ([sig, gpio, note]) =>
+            `<tr><td>${sig}</td><td><code>${gpio}</code></td><td style="color:var(--text-secondary)">${note}</td></tr>`
+        )
+        .join("");
+    }
+
+    document.querySelectorAll(".diy-pill").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        document.querySelectorAll(".diy-pill").forEach((p) => p.classList.toggle("active", p === pill));
+        renderDiyBoard(pill.dataset.board);
+      });
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(cmdEl.textContent);
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+      } catch {
+        copyBtn.textContent = "Copy failed";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+      }
+    });
+
+    renderDiyBoard("c3");
+  </script>
+</body>
+</html>
