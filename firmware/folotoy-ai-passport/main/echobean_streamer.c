@@ -162,7 +162,32 @@ folotoy_key_t echobean_adc_mv_to_key(int millivolts)
     if (millivolts >= FOLOTOY_ADC_MV_OK_MIN && millivolts <= FOLOTOY_ADC_MV_OK_MAX) {
         return FOLOTOY_KEY_OK;
     }
-    return FOLOTOY_KEY_NONE;
+    /* Zero dead-zone fallback for overridden custom macro boundaries */
+    if (millivolts < FOLOTOY_ADC_MV_DOWN_MIN) {
+        return FOLOTOY_KEY_UP;
+    }
+    if (millivolts < FOLOTOY_ADC_MV_OK_MIN) {
+        return FOLOTOY_KEY_DOWN;
+    }
+    return FOLOTOY_KEY_OK;
+}
+
+uint8_t echobean_compute_audio_level_pct(const int16_t *pcm, size_t sample_count)
+{
+    if (!pcm || sample_count == 0) {
+        return 0;
+    }
+    uint64_t sum_abs = 0;
+    for (size_t i = 0; i < sample_count; ++i) {
+        int32_t v = (int32_t)pcm[i];
+        sum_abs += (uint64_t)(v < 0 ? -v : v);
+    }
+    uint32_t avg_abs = (uint32_t)(sum_abs / (uint64_t)sample_count);
+    if (avg_abs <= 80U) {
+        return 0;
+    }
+    uint32_t scaled = ((avg_abs - 80U) * 100U) / 4200U;
+    return (uint8_t)(scaled > 100U ? 100U : scaled);
 }
 
 int echobean_format_status_text(
@@ -177,15 +202,108 @@ int echobean_format_status_text(
     switch (state) {
     case ECHOBEAN_STATE_CONNECTING:
     case ECHOBEAN_STATE_SYNCING:
-        return snprintf(buf, buf_size, "Wi-Fi 同步中");
+        return snprintf(buf, buf_size, "SYNCING");
     case ECHOBEAN_STATE_RECORDING:
-        return snprintf(buf, buf_size, "录音中");
+        return snprintf(buf, buf_size, "REC");
     case ECHOBEAN_STATE_ERROR:
-        return snprintf(buf, buf_size, "连接异常");
+        return snprintf(buf, buf_size, "ERR");
     case ECHOBEAN_STATE_IDLE:
     default:
-        return snprintf(buf, buf_size, "已完成 %lu 段", (unsigned long)committed_chunks);
+        if (committed_chunks == 0) {
+            return snprintf(buf, buf_size, "READY");
+        }
+        return snprintf(buf, buf_size, "%lu SAVED", (unsigned long)committed_chunks);
     }
+}
+
+static const char *find_json_key_value(const char *json, const char *key)
+{
+    if (!json || !key) {
+        return NULL;
+    }
+    size_t key_len = strlen(key);
+    const char *p = json;
+    while (*p != '\0') {
+        if (*p == '"') {
+            p++;
+            if (strncmp(p, key, key_len) == 0 && p[key_len] == '"') {
+                p += key_len + 1;
+                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+                    p++;
+                }
+                if (*p == ':') {
+                    p++;
+                    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+                        p++;
+                    }
+                    return p;
+                }
+            }
+            /* Skip rest of string safely */
+            while (*p != '\0' && *p != '"') {
+                if (*p == '\\' && p[1] != '\0') {
+                    p += 2;
+                } else {
+                    p++;
+                }
+            }
+            if (*p == '"') {
+                p++;
+            }
+        } else {
+            p++;
+        }
+    }
+    return NULL;
+}
+
+int echobean_parse_chunk_committed_json(
+    const char *json,
+    char *out_transcript,
+    size_t out_cap,
+    bool *out_is_highlight)
+{
+    if (out_transcript && out_cap > 0) {
+        out_transcript[0] = '\0';
+    }
+    if (out_is_highlight) {
+        *out_is_highlight = false;
+    }
+    if (!json || strstr(json, "\"chunk_committed\"") == NULL) {
+        return -1;
+    }
+
+    const char *hl_val = find_json_key_value(json, "is_highlight");
+    if (hl_val && out_is_highlight) {
+        *out_is_highlight = (strncmp(hl_val, "true", 4) == 0);
+    }
+
+    const char *tr_val = find_json_key_value(json, "transcript");
+    if (tr_val && *tr_val == '"' && out_transcript && out_cap > 0) {
+        tr_val++;
+        size_t w = 0;
+        while (*tr_val != '\0' && *tr_val != '"' && w + 1 < out_cap) {
+            if (*tr_val == '\\' && tr_val[1] != '\0') {
+                char esc = tr_val[1];
+                if (esc == 'n') {
+                    out_transcript[w++] = ' ';
+                } else if (esc == 'r') {
+                    /* skip */
+                } else if (esc == 't') {
+                    out_transcript[w++] = ' ';
+                } else if (esc == '"' || esc == '\\' || esc == '/') {
+                    out_transcript[w++] = esc;
+                } else {
+                    out_transcript[w++] = esc;
+                }
+                tr_val += 2;
+            } else {
+                out_transcript[w++] = *tr_val++;
+            }
+        }
+        out_transcript[w] = '\0';
+    }
+    return 0;
 }
 
 static size_t json_escape_into(char *dst, size_t dst_cap, const char *src)
@@ -425,7 +543,7 @@ typedef struct {
     i2s_chan_handle_t i2s_rx_chan;
     esp_codec_dev_handle_t codec_dev;
 
-    char ws_rx_buf[384];
+    char ws_rx_buf[768];
 } echobean_ctx_t;
 
 static echobean_ctx_t s_ctx;
@@ -646,6 +764,10 @@ static void encode_and_queue_pcm_frame(bool is_boundary_flush)
     if (samples == 0) {
         return;
     }
+    if (s_ctx.cfg.level_cb) {
+        uint8_t level = echobean_compute_audio_level_pct(s_ctx.pcm_frame, samples);
+        s_ctx.cfg.level_cb(level, s_ctx.cfg.level_user_ctx);
+    }
     s_ctx.pcm_fill = 0;
 
     if (!s_ctx.cfg.use_adpcm) {
@@ -724,11 +846,24 @@ static void handle_ws_text_message(const char *msg)
     if (!msg) {
         return;
     }
-    if (strstr(msg, "\"chunk_committed\"") != NULL) {
+    char transcript[512];
+    bool is_highlight = false;
+    if (echobean_parse_chunk_committed_json(msg, transcript, sizeof(transcript), &is_highlight) == 0) {
         s_ctx.committed_chunks += 1;
         char status_buf[48];
-        snprintf(status_buf, sizeof(status_buf), "已完成 %lu 段", (unsigned long)s_ctx.committed_chunks);
-        ESP_LOGI(TAG, "Server committed chunk #%lu", (unsigned long)s_ctx.committed_chunks);
+        echobean_format_status_text(
+            s_ctx.recording ? ECHOBEAN_STATE_RECORDING : ECHOBEAN_STATE_IDLE,
+            s_ctx.committed_chunks,
+            status_buf,
+            sizeof(status_buf));
+        ESP_LOGI(TAG, "Server committed chunk #%lu (hl=%d)", (unsigned long)s_ctx.committed_chunks, is_highlight ? 1 : 0);
+        if (s_ctx.cfg.transcript_cb) {
+            s_ctx.cfg.transcript_cb(
+                s_ctx.committed_chunks,
+                is_highlight,
+                transcript,
+                s_ctx.cfg.transcript_user_ctx);
+        }
         notify_status(
             s_ctx.recording ? ECHOBEAN_STATE_RECORDING : ECHOBEAN_STATE_IDLE,
             status_buf);
@@ -842,7 +977,7 @@ static void audio_capture_task_fn(void *arg)
             s_ctx.chunk_bytes_sent = 0;
             static const char k_flush_cmd[] = "{\"type\":\"flush\"}";
             enqueue_packet(WS_PKT_TEXT, k_flush_cmd, sizeof(k_flush_cmd) - 1U, pdMS_TO_TICKS(50));
-            notify_status(ECHOBEAN_STATE_SYNCING, "Wi-Fi 同步中");
+            notify_status(ECHOBEAN_STATE_SYNCING, NULL);
         }
         xSemaphoreGive(s_ctx.lock);
     }
@@ -858,8 +993,16 @@ static void audio_capture_task_fn(void *arg)
     vTaskDelete(NULL);
 }
 
+static bool endpoint_is_resolved(void)
+{
+    return s_ctx.host_buf[0] != '\0' && strcmp(s_ctx.host_buf, "auto") != 0;
+}
+
 static int post_json_endpoint(const char *path, const char *json_body)
 {
+    if (!endpoint_is_resolved()) {
+        return -1;
+    }
     char url[192];
     snprintf(url, sizeof(url), "http://%s:%u%s", s_ctx.host_buf, (unsigned)s_ctx.cfg.port, path);
 
@@ -889,7 +1032,7 @@ static int post_json_endpoint(const char *path, const char *json_body)
 
 int echobean_streamer_init(const echobean_streamer_config_t *cfg)
 {
-    if (!cfg || !cfg->host || cfg->host[0] == '\0') {
+    if (!cfg) {
         return -1;
     }
     if (s_ctx.initialized) {
@@ -898,7 +1041,8 @@ int echobean_streamer_init(const echobean_streamer_config_t *cfg)
 
     memset(&s_ctx, 0, sizeof(s_ctx));
     s_ctx.last_battery_pct = -1;
-    snprintf(s_ctx.host_buf, sizeof(s_ctx.host_buf), "%s", cfg->host);
+    snprintf(s_ctx.host_buf, sizeof(s_ctx.host_buf), "%s",
+             (cfg->host && cfg->host[0] != '\0') ? cfg->host : "auto");
     snprintf(s_ctx.device_id_buf, sizeof(s_ctx.device_id_buf), "%s",
              (cfg->device_id && cfg->device_id[0]) ? cfg->device_id : "folotoy-passport-01");
     snprintf(s_ctx.device_name_buf, sizeof(s_ctx.device_name_buf), "%s",
@@ -948,6 +1092,28 @@ int echobean_streamer_init(const echobean_streamer_config_t *cfg)
     return 0;
 }
 
+int echobean_streamer_update_endpoint(const char *host, uint16_t port, const char *auth_token)
+{
+    if (!s_ctx.initialized) {
+        return -1;
+    }
+    xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
+    if (host && host[0] != '\0') {
+        snprintf(s_ctx.host_buf, sizeof(s_ctx.host_buf), "%s", host);
+        s_ctx.cfg.host = s_ctx.host_buf;
+    }
+    if (port > 0) {
+        s_ctx.cfg.port = port;
+    }
+    if (auth_token != NULL) {
+        snprintf(s_ctx.token_buf, sizeof(s_ctx.token_buf), "%s", auth_token);
+        s_ctx.cfg.auth_token = s_ctx.token_buf;
+    }
+    xSemaphoreGive(s_ctx.lock);
+    ESP_LOGI(TAG, "Endpoint updated -> %s:%u", s_ctx.host_buf, (unsigned)s_ctx.cfg.port);
+    return 0;
+}
+
 int echobean_streamer_register_device(int battery_pct)
 {
     if (!s_ctx.initialized) {
@@ -992,8 +1158,13 @@ int echobean_streamer_start(void)
     if (s_ctx.recording) {
         return 0;
     }
+    if (!endpoint_is_resolved()) {
+        ESP_LOGW(TAG, "Cannot start stream: Echooooo server IP not resolved yet");
+        notify_status(ECHOBEAN_STATE_ERROR, "NO MAC IP");
+        return -1;
+    }
 
-    notify_status(ECHOBEAN_STATE_CONNECTING, "Wi-Fi 同步中");
+    notify_status(ECHOBEAN_STATE_CONNECTING, NULL);
     xQueueReset(s_ctx.tx_queue);
     xEventGroupClearBits(s_ctx.ws_events, WS_CONNECTED_BIT | WS_CLOSED_BIT);
 
@@ -1066,7 +1237,7 @@ int echobean_streamer_start(void)
         xTaskCreate(audio_capture_task_fn, "eb_audio", 3584, NULL, 6, &s_ctx.audio_task);
     }
 
-    notify_status(ECHOBEAN_STATE_RECORDING, "录音中");
+    notify_status(ECHOBEAN_STATE_RECORDING, NULL);
     ESP_LOGI(TAG, "Streaming started (%s, 120ms micro-frames, 0 PSRAM)", s_ctx.cfg.use_adpcm ? "adpcm" : "pcm16");
     return 0;
 }
@@ -1115,7 +1286,7 @@ int echobean_streamer_send_flush(void)
     }
     if (s_ctx.cfg.init_audio_hw) {
         s_ctx.flush_requested = true;
-        notify_status(ECHOBEAN_STATE_SYNCING, "Wi-Fi 同步中");
+        notify_status(ECHOBEAN_STATE_SYNCING, NULL);
         return 0;
     }
 
@@ -1130,7 +1301,7 @@ int echobean_streamer_send_flush(void)
     bool ok = enqueue_packet(WS_PKT_TEXT, k_flush_cmd, sizeof(k_flush_cmd) - 1U, pdMS_TO_TICKS(50));
     xSemaphoreGive(s_ctx.lock);
     if (ok) {
-        notify_status(ECHOBEAN_STATE_SYNCING, "Wi-Fi 同步中");
+        notify_status(ECHOBEAN_STATE_SYNCING, NULL);
     }
     return ok ? 0 : -1;
 }
@@ -1141,7 +1312,7 @@ int echobean_streamer_stop(void)
         return 0;
     }
 
-    notify_status(ECHOBEAN_STATE_SYNCING, "Wi-Fi 同步中");
+    notify_status(ECHOBEAN_STATE_SYNCING, NULL);
     s_ctx.stop_requested = true;
 
     for (int i = 0; i < 40 && s_ctx.audio_task != NULL; ++i) {
@@ -1235,6 +1406,14 @@ int echobean_cw2017_read_soc(void *i2c_bus_handle, int *out_soc_pct, float *out_
 int echobean_streamer_init(const echobean_streamer_config_t *cfg)
 {
     (void)cfg;
+    return -1;
+}
+
+int echobean_streamer_update_endpoint(const char *host, uint16_t port, const char *auth_token)
+{
+    (void)host;
+    (void)port;
+    (void)auth_token;
     return -1;
 }
 

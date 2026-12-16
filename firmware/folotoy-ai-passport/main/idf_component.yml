@@ -1,6 +1,11 @@
 dependencies:
   idf: ">=5.2"
-  # WebSocket streaming transport to EchoBean WS /ws/ingest/stream
+  # WebSocket streaming transport to Echooooo WS /ws/ingest/stream
   espressif/esp_websocket_client: "^1.2.0"
   # Official ES8311 codec driver (or reuse FoloToy/ai-passport BSP codec handle)
   espressif/esp_codec_dev: "^1.3.0"
+  # mDNS auto-discovery of Echooooo Mac backend (_echobean._tcp.local)
+  espressif/mdns: "^1.4.0"
+  # LVGL 9 + ESP-IDF port for ST7789P3 240x320 display
+  lvgl/lvgl: "^9.2.0"
+  espressif/esp_lvgl_port: "^2.4.0"

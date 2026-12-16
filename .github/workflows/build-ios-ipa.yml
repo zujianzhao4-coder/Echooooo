@@ -1,0 +1,102 @@
+name: Build iOS Companion Unsigned IPA
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "ios/**"
+      - ".github/workflows/build-ios-ipa.yml"
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "ios/**"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag label for manual build artifact"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    name: Build Echooooo-iOS-unsigned.ipa
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run iOS Core SwiftPM unit tests
+        run: swift test --package-path ios/EchoBeanCore
+
+      - name: Ensure xcodegen is installed and generate Xcode project
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          cd ios
+          xcodegen generate
+
+      - name: Archive unsigned iOS app and package IPA
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH="${RUNNER_TEMP}/EchoBean.xcarchive"
+          rm -rf "$ARCHIVE_PATH" dist/Payload dist/Echooooo-iOS-unsigned.ipa dist/Echooooo-iOS-unsigned.ipa.sha256
+          mkdir -p dist/Payload
+
+          xcodebuild \
+            -project ios/EchoBean.xcodeproj \
+            -scheme EchoBean \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            archive
+
+          cp -R "${ARCHIVE_PATH}/Products/Applications/EchoBean.app" dist/Payload/EchoBean.app
+
+          cd dist
+          zip -qry Echooooo-iOS-unsigned.ipa Payload
+          rm -rf Payload
+
+          IPA_BYTES="$(wc -c < Echooooo-iOS-unsigned.ipa | tr -d '[:space:]')"
+          echo "Unsigned IPA size: ${IPA_BYTES} bytes"
+          if [ "$IPA_BYTES" -le 102400 ]; then
+            echo "Error: unsigned IPA is unexpectedly small (<= 100 KB): ${IPA_BYTES} bytes" >&2
+            exit 1
+          fi
+          unzip -l Echooooo-iOS-unsigned.ipa | grep -q "Payload/EchoBean.app/EchoBean"
+
+          shasum -a 256 Echooooo-iOS-unsigned.ipa > Echooooo-iOS-unsigned.ipa.sha256
+          shasum -a 256 -c Echooooo-iOS-unsigned.ipa.sha256
+          cat Echooooo-iOS-unsigned.ipa.sha256
+          ls -lh Echooooo-iOS-unsigned.ipa Echooooo-iOS-unsigned.ipa.sha256
+
+      - name: Upload unsigned IPA and checksum workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Echooooo-iOS-unsigned-${{ inputs.release_tag || github.ref_name }}
+          path: |
+            dist/Echooooo-iOS-unsigned.ipa
+            dist/Echooooo-iOS-unsigned.ipa.sha256
+          if-no-files-found: error
+
+      - name: Attach unsigned IPA to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/Echooooo-iOS-unsigned.ipa
+            dist/Echooooo-iOS-unsigned.ipa.sha256

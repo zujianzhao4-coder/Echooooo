@@ -3,6 +3,9 @@ import SwiftUI
 
 private enum LLMSummaryPreset: String, CaseIterable, Identifiable {
     case deepseek = "deepseek"
+    case doubao = "doubao"
+    case qwen = "qwen"
+    case kimi = "kimi"
     case openai = "openai"
     case custom = "custom"
 
@@ -11,8 +14,76 @@ private enum LLMSummaryPreset: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .deepseek: return "DeepSeek"
+        case .doubao: return "豆包（火山方舟）"
+        case .qwen: return "通义千问"
+        case .kimi: return "Kimi"
         case .openai: return "OpenAI"
-        case .custom: return "自定义"
+        case .custom: return "自定义 OpenAI 兼容"
+        }
+    }
+
+    var defaultBaseURL: String? {
+        switch self {
+        case .deepseek: return "https://api.deepseek.com/v1"
+        case .doubao: return "https://ark.cn-beijing.volces.com/api/v3"
+        case .qwen: return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        case .kimi: return "https://api.moonshot.cn/v1"
+        case .openai: return "https://api.openai.com/v1"
+        case .custom: return nil
+        }
+    }
+
+    var defaultModel: String? {
+        switch self {
+        case .deepseek: return "deepseek-chat"
+        case .doubao: return ""
+        case .qwen: return "qwen-plus"
+        case .kimi: return "moonshot-v1-8k"
+        case .openai: return "gpt-4o-mini"
+        case .custom: return nil
+        }
+    }
+
+    var modelPlaceholder: String {
+        switch self {
+        case .deepseek: return "deepseek-chat"
+        case .doubao: return "填写 Ark 接入点 ID（如 ep-...）或模型 ID"
+        case .qwen: return "qwen-plus"
+        case .kimi: return "moonshot-v1-8k"
+        case .openai: return "gpt-4o-mini"
+        case .custom: return "如 gpt-4o-mini / qwen-plus"
+        }
+    }
+
+    var showsInlineDetails: Bool {
+        switch self {
+        case .doubao, .qwen, .kimi, .custom:
+            return true
+        case .deepseek, .openai:
+            return false
+        }
+    }
+
+    var showsInlineBaseURL: Bool {
+        self == .custom || self == .doubao
+    }
+
+    func isLikelyCompatibleModel(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        switch self {
+        case .deepseek:
+            return lower.contains("deepseek")
+        case .doubao:
+            return lower.hasPrefix("ep-") || lower.contains("doubao")
+        case .qwen:
+            return lower.contains("qwen")
+        case .kimi:
+            return lower.contains("moonshot") || lower.contains("kimi")
+        case .openai:
+            return lower.contains("gpt") || lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4")
+        case .custom:
+            return true
         }
     }
 }
@@ -280,6 +351,58 @@ struct SetupSettingsView: View {
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                     }
+
+                    if llmPreset.showsInlineDetails {
+                        if llmPreset.showsInlineBaseURL {
+                            HStack(alignment: .center, spacing: 16) {
+                                Text("AI 接口地址")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: DesignTokens.Layout.settingsLabelWidth, alignment: .leading)
+
+                                TextField(
+                                    llmPreset.defaultBaseURL ?? "https://api.example.com/v1",
+                                    text: $draftConfig.llmBaseURL
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { autoSaveConfig() }
+                            }
+                        }
+
+                        HStack(alignment: .center, spacing: 16) {
+                            Text("AI 模型 / 接入点")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(width: DesignTokens.Layout.settingsLabelWidth, alignment: .leading)
+
+                            TextField(llmPreset.modelPlaceholder, text: $draftConfig.llmModel)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { autoSaveConfig() }
+
+                            Button(appState.isTestingLLM ? "测试中…" : "测试连接") {
+                                runInlineLLMTest()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(appState.isTestingLLM)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        if llmPreset == .doubao {
+                            Text("火山方舟需填写推理接入点 ID（ep-...）或已开通的模型 ID。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, DesignTokens.Layout.settingsLabelWidth + 16)
+                        }
+
+                        llmTestResultFeedback
+                            .padding(.leading, DesignTokens.Layout.settingsLabelWidth + 16)
+                    }
+
+                    Text("支持 DeepSeek / 豆包火山方舟 / 通义 / Kimi / 任意 OpenAI 兼容接口；不填 Key 时自动使用本地离线结构化总结。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, DesignTokens.Layout.settingsLabelWidth + 16)
                 }
                 .padding(16)
             }
@@ -319,7 +442,7 @@ struct SetupSettingsView: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("首次离线转写需下载语音模型（约 228 MB）")
+                        Text("首次离线转写需从国内镜像下载轻量语音模型（约 228 MB，¥0 永久本地运行）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -392,6 +515,11 @@ struct SetupSettingsView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
+
+            Text("支持 SiliconFlow / Groq / OpenAI 及任意 OpenAI 兼容语音转写接口（/audio/transcriptions）")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.leading, DesignTokens.Layout.settingsLabelWidth + 16)
         }
     }
 
@@ -448,13 +576,13 @@ struct SetupSettingsView: View {
                     Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
                         GridRow {
                             Text("AI 接口地址").font(.caption).foregroundStyle(.secondary)
-                            TextField("https://api.deepseek.com/v1", text: $draftConfig.llmBaseURL)
+                            TextField(llmPreset.defaultBaseURL ?? "https://api.deepseek.com/v1", text: $draftConfig.llmBaseURL)
                                 .textFieldStyle(.roundedBorder)
                                 .onSubmit { autoSaveConfig() }
                         }
                         GridRow {
                             Text("AI 模型名称").font(.caption).foregroundStyle(.secondary)
-                            TextField("deepseek-chat", text: $draftConfig.llmModel)
+                            TextField(llmPreset.modelPlaceholder, text: $draftConfig.llmModel)
                                 .textFieldStyle(.roundedBorder)
                                 .onSubmit { autoSaveConfig() }
                         }
@@ -512,11 +640,7 @@ struct SetupSettingsView: View {
                             .foregroundStyle(asrRes.ok ? .green : .red)
                     }
 
-                    if let llmRes = appState.lastLLMTestResult {
-                        Text(llmRes.ok ? "AI 总结检查通过（\(llmRes.latencyMs) ms）" : (ErrorMessageCleaner.clean(llmRes.error) ?? llmRes.error))
-                            .font(.caption)
-                            .foregroundStyle(llmRes.ok ? .green : .red)
-                    }
+                    llmTestResultFeedback
                 }
 
                 Divider()
@@ -606,8 +730,39 @@ struct SetupSettingsView: View {
 
     // MARK: - Helpers & Auto-Save
 
+    @ViewBuilder
+    private var llmTestResultFeedback: some View {
+        if let llmRes = appState.lastLLMTestResult {
+            Text(llmRes.ok ? "AI 总结检查通过（\(llmRes.latencyMs) ms）" : (ErrorMessageCleaner.clean(llmRes.error) ?? llmRes.error))
+                .font(.caption)
+                .foregroundStyle(llmRes.ok ? .green : .red)
+        }
+    }
+
+    private func runInlineLLMTest() {
+        let pendingKey = llmAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        autoSaveConfig(newLLMKey: pendingKey.isEmpty ? nil : pendingKey)
+        Task {
+            await appState.testLLMConnection(
+                provider: draftConfig.llmProvider,
+                baseURL: draftConfig.llmBaseURL,
+                model: draftConfig.llmModel,
+                apiKey: llmAPIKeyInput
+            )
+        }
+    }
+
     private func inferLLMPreset(from cfg: BackendConfig) -> LLMSummaryPreset {
-        let base = cfg.llmBaseURL.lowercased()
+        let base = cfg.llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if base.contains("volces.com") {
+            return .doubao
+        }
+        if base.contains("dashscope.aliyuncs.com") {
+            return .qwen
+        }
+        if base.contains("moonshot.cn") {
+            return .kimi
+        }
         if base.contains("openai.com") {
             return .openai
         }
@@ -619,19 +774,14 @@ struct SetupSettingsView: View {
 
     private func applyLLMPreset(_ preset: LLMSummaryPreset) {
         draftConfig.llmProvider = "openai_compat"
-        switch preset {
-        case .deepseek:
-            draftConfig.llmBaseURL = "https://api.deepseek.com/v1"
-            if draftConfig.llmModel.isEmpty || draftConfig.llmModel == "gpt-4o-mini" {
-                draftConfig.llmModel = "deepseek-chat"
+        if let defaultBaseURL = preset.defaultBaseURL {
+            draftConfig.llmBaseURL = defaultBaseURL
+        }
+        if let defaultModel = preset.defaultModel {
+            if draftConfig.llmModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !preset.isLikelyCompatibleModel(draftConfig.llmModel) {
+                draftConfig.llmModel = defaultModel
             }
-        case .openai:
-            draftConfig.llmBaseURL = "https://api.openai.com/v1"
-            if draftConfig.llmModel.isEmpty || draftConfig.llmModel.contains("deepseek") {
-                draftConfig.llmModel = "gpt-4o-mini"
-            }
-        case .custom:
-            break
         }
     }
 

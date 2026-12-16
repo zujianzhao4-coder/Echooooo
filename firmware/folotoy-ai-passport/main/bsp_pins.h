@@ -3,11 +3,11 @@
 /**
  * FoloToy AI Passport (ESP32-C3) Hardware Pinout & Bus Constants
  *
- * Target Hardware:
+ * Target Hardware (verified against FoloToy/ai-passport):
  *   - MCU        : ESP32-C3 (RISC-V, 8MB Flash, 0 PSRAM)
  *   - Audio Codec: ES8311 on I2C0 (0x18) + I2S0
  *   - Fuel Gauge : CW2017 on I2C0 (0x63)
- *   - Display    : ST7789P3 2.4" (240x320) on SPI2 (CS=1, BL=21)
+ *   - Display    : ST7789P3 2.4" (240x320) on SPI2 (MOSI=9, SCLK=8, CS=1, DC=20, RST=-1, BL=21)
  *   - Buttons    : 3-key resistive ladder on GPIO0 (ADC1_CH0: OK, UP, DOWN)
  *
  * When integrating inside FoloToy/ai-passport or xiaozhi-esp32, share the
@@ -50,10 +50,17 @@
 #define FOLOTOY_PCM16_FRAME_BYTES     3840  /* 1920 * 2 bytes */
 #define FOLOTOY_ADPCM_FRAME_BYTES     960   /* 1920 / 2 bytes (4:1 IMA-ADPCM) */
 
-/* ST7789P3 2.4" Display (SPI2); DC/RST/MOSI/SCLK inherit from FoloToy BSP if present */
+/* ST7789P3 2.4" Display (SPI2_HOST, official FoloToy/ai-passport pins) */
 #define FOLOTOY_LCD_SPI_HOST          1     /* SPI2_HOST */
+#define FOLOTOY_LCD_MOSI_GPIO         9
+#define FOLOTOY_LCD_SCLK_GPIO         8
 #define FOLOTOY_LCD_CS_GPIO           1
+#define FOLOTOY_LCD_DC_GPIO           20
+#define FOLOTOY_LCD_RST_GPIO          (-1)
 #define FOLOTOY_LCD_BL_GPIO           21
+#define FOLOTOY_LCD_PCLK_HZ           (80 * 1000 * 1000)
+#define FOLOTOY_LCD_SPI_MODE          0
+#define FOLOTOY_LCD_INVERT_COLOR      1
 #define FOLOTOY_LCD_WIDTH             240
 #define FOLOTOY_LCD_HEIGHT            320
 
@@ -62,24 +69,24 @@
 #define FOLOTOY_ADC_BTN_UNIT          0     /* ADC_UNIT_1 */
 #define FOLOTOY_ADC_BTN_CHANNEL       0     /* ADC_CHANNEL_0 */
 
-/* Reference calibrated mV bands for FoloToy AI Passport GPIO0 resistor ladder */
+/* Continuous mV bands matching official FoloToy/ai-passport BSP_BTN_MV_TABLE */
 #ifndef FOLOTOY_ADC_MV_UP_MAX
-#define FOLOTOY_ADC_MV_UP_MAX         150   /* UP key ~0-50 mV */
+#define FOLOTOY_ADC_MV_UP_MAX         150   /* UP: 0..150 mV */
 #endif
 #ifndef FOLOTOY_ADC_MV_DOWN_MIN
-#define FOLOTOY_ADC_MV_DOWN_MIN       220   /* DOWN key ~300-414 mV */
+#define FOLOTOY_ADC_MV_DOWN_MIN       151   /* DOWN: 151..447 mV */
 #endif
 #ifndef FOLOTOY_ADC_MV_DOWN_MAX
-#define FOLOTOY_ADC_MV_DOWN_MAX       480
+#define FOLOTOY_ADC_MV_DOWN_MAX       447
 #endif
 #ifndef FOLOTOY_ADC_MV_OK_MIN
-#define FOLOTOY_ADC_MV_OK_MIN         530   /* OK key ~605-823 mV */
+#define FOLOTOY_ADC_MV_OK_MIN         448   /* OK: 448..1899 mV (up to 1900 mV ceiling) */
 #endif
 #ifndef FOLOTOY_ADC_MV_OK_MAX
-#define FOLOTOY_ADC_MV_OK_MAX         950
+#define FOLOTOY_ADC_MV_OK_MAX         1900
 #endif
 #ifndef FOLOTOY_ADC_MV_RELEASE_MIN
-#define FOLOTOY_ADC_MV_RELEASE_MIN    2000  /* Released ~2.9-3.3 V */
+#define FOLOTOY_ADC_MV_RELEASE_MIN    1900  /* RELEASED: >= 1900 mV */
 #endif
 
 typedef enum {
