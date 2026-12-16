@@ -539,7 +539,6 @@ typedef struct {
     /* Optional standalone hardware handles */
     bool owns_i2c_bus;
     i2c_master_bus_handle_t i2c_bus;
-    i2c_master_dev_handle_t cw2017_dev;
     i2s_chan_handle_t i2s_rx_chan;
     esp_codec_dev_handle_t codec_dev;
 
@@ -547,6 +546,9 @@ typedef struct {
 } echobean_ctx_t;
 
 static echobean_ctx_t s_ctx;
+/* Independent of s_ctx so early-boot CW2017 reads survive echobean_streamer_init() */
+static i2c_master_bus_handle_t s_cw2017_bus;
+static i2c_master_dev_handle_t s_cw2017_dev;
 
 static void notify_status(echobean_stream_state_t new_state, const char *override_text)
 {
@@ -601,22 +603,31 @@ static esp_err_t ensure_cw2017_dev(i2c_master_bus_handle_t bus_handle)
     if (!bus_handle) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_ctx.cw2017_dev != NULL) {
+    if (s_cw2017_dev != NULL && s_cw2017_bus == bus_handle) {
         return ESP_OK;
+    }
+    if (s_cw2017_dev != NULL) {
+        i2c_master_bus_rm_device(s_cw2017_dev);
+        s_cw2017_dev = NULL;
+        s_cw2017_bus = NULL;
     }
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = FOLOTOY_CW2017_I2C_ADDR,
         .scl_speed_hz = FOLOTOY_I2C_FREQ_HZ,
     };
-    return i2c_master_bus_add_device(bus_handle, &dev_cfg, &s_ctx.cw2017_dev);
+    esp_err_t err = i2c_master_bus_add_device(bus_handle, &dev_cfg, &s_cw2017_dev);
+    if (err == ESP_OK) {
+        s_cw2017_bus = bus_handle;
+    }
+    return err;
 }
 
 int echobean_cw2017_read_soc(void *i2c_bus_handle, int *out_soc_pct, float *out_vcell_mv)
 {
     i2c_master_bus_handle_t bus = (i2c_master_bus_handle_t)i2c_bus_handle;
     if (!bus) {
-        bus = s_ctx.i2c_bus;
+        bus = s_ctx.i2c_bus ? s_ctx.i2c_bus : s_cw2017_bus;
     }
     if (!bus || ensure_cw2017_dev(bus) != ESP_OK) {
         return -1;
@@ -625,17 +636,17 @@ int echobean_cw2017_read_soc(void *i2c_bus_handle, int *out_soc_pct, float *out_
     /* Check MODE register (0x08); wake from sleep (0x30) to normal mode (0x00) if needed */
     uint8_t mode_reg = FOLOTOY_CW2017_REG_MODE;
     uint8_t mode_val = 0;
-    if (i2c_master_transmit_receive(s_ctx.cw2017_dev, &mode_reg, 1, &mode_val, 1, 100) == ESP_OK) {
+    if (i2c_master_transmit_receive(s_cw2017_dev, &mode_reg, 1, &mode_val, 1, 100) == ESP_OK) {
         if ((mode_val & 0x30U) != 0) {
             uint8_t wake_cmd[2] = {FOLOTOY_CW2017_REG_MODE, 0x00};
-            i2c_master_transmit(s_ctx.cw2017_dev, wake_cmd, sizeof(wake_cmd), 100);
-            vTaskDelay(pdMS_TO_TICKS(10));
+            i2c_master_transmit(s_cw2017_dev, wake_cmd, sizeof(wake_cmd), 100);
+            vTaskDelay(pdMS_TO_TICKS(45));
         }
     }
 
     uint8_t soc_reg = FOLOTOY_CW2017_REG_SOC_INT;
     uint8_t soc_buf[2] = {0};
-    if (i2c_master_transmit_receive(s_ctx.cw2017_dev, &soc_reg, 1, soc_buf, 2, 100) != ESP_OK) {
+    if (i2c_master_transmit_receive(s_cw2017_dev, &soc_reg, 1, soc_buf, 2, 100) != ESP_OK) {
         return -1;
     }
     int pct = echobean_cw2017_soc_from_regs(soc_buf[0], soc_buf[1]);
@@ -647,7 +658,7 @@ int echobean_cw2017_read_soc(void *i2c_bus_handle, int *out_soc_pct, float *out_
     if (out_vcell_mv) {
         uint8_t v_reg = FOLOTOY_CW2017_REG_VCELL_H;
         uint8_t v_buf[2] = {0};
-        if (i2c_master_transmit_receive(s_ctx.cw2017_dev, &v_reg, 1, v_buf, 2, 100) == ESP_OK) {
+        if (i2c_master_transmit_receive(s_cw2017_dev, &v_reg, 1, v_buf, 2, 100) == ESP_OK) {
             *out_vcell_mv = echobean_cw2017_vcell_mv_from_regs(v_buf[0], v_buf[1]);
         }
     }
@@ -1370,11 +1381,12 @@ void echobean_streamer_deinit(void)
         i2s_del_channel(s_ctx.i2s_rx_chan);
         s_ctx.i2s_rx_chan = NULL;
     }
-    if (s_ctx.cw2017_dev) {
-        i2c_master_bus_rm_device(s_ctx.cw2017_dev);
-        s_ctx.cw2017_dev = NULL;
-    }
     if (s_ctx.owns_i2c_bus && s_ctx.i2c_bus) {
+        if (s_cw2017_dev && s_cw2017_bus == s_ctx.i2c_bus) {
+            i2c_master_bus_rm_device(s_cw2017_dev);
+            s_cw2017_dev = NULL;
+            s_cw2017_bus = NULL;
+        }
         i2c_del_master_bus(s_ctx.i2c_bus);
         s_ctx.i2c_bus = NULL;
     }

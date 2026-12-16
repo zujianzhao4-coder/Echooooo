@@ -177,6 +177,7 @@ typedef struct {
 
     /* Runtime UI state */
     bool in_setup_ap;
+    bool in_setup_easy;
     bool mac_connected;
     echobean_stream_state_t last_state;
     uint32_t last_chunks;
@@ -548,9 +549,9 @@ static void build_lvgl_widgets(void)
     lv_obj_set_style_text_color(s_ui.lbl_hero_prompt, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
     lv_obj_align(s_ui.lbl_hero_prompt, LV_ALIGN_BOTTOM_MID, 0, -8);
 
-    /* SoftAP Setup Guide Box (hidden until setup mode) */
+    /* Setup Guide Box (shared by Easy USB+BLUFI Setup and SoftAP Fallback) */
     s_ui.setup_box = lv_obj_create(s_ui.hero_card);
-    lv_obj_set_size(s_ui.setup_box, 180, 96);
+    lv_obj_set_size(s_ui.setup_box, 184, 96);
     lv_obj_set_pos(s_ui.setup_box, 0, 30);
     lv_obj_set_style_bg_opa(s_ui.setup_box, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_ui.setup_box, 0, 0);
@@ -559,28 +560,36 @@ static void build_lvgl_widgets(void)
     lv_obj_add_flag(s_ui.setup_box, LV_OBJ_FLAG_HIDDEN);
 
     s_ui.lbl_ap_step1 = lv_label_create(s_ui.setup_box);
-    lv_label_set_text(s_ui.lbl_ap_step1, "1. 手机连热点");
+    lv_label_set_text(s_ui.lbl_ap_step1, "1. 插线直连 Mac");
+    lv_label_set_long_mode(s_ui.lbl_ap_step1, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_ui.lbl_ap_step1, 184);
     lv_obj_set_style_text_font(s_ui.lbl_ap_step1, cn_font, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ap_step1, lv_color_hex(COLOR_TEXT_MUTED), 0);
-    lv_obj_set_pos(s_ui.lbl_ap_step1, 0, 2);
+    lv_obj_set_pos(s_ui.lbl_ap_step1, 0, 1);
 
     s_ui.lbl_ap_ssid = lv_label_create(s_ui.setup_box);
-    lv_label_set_text(s_ui.lbl_ap_ssid, "Echooooo-Passport");
-    lv_obj_set_style_text_font(s_ui.lbl_ap_ssid, &lv_font_montserrat_14, 0);
+    lv_label_set_text(s_ui.lbl_ap_ssid, "打开 Echooooo 一键配网");
+    lv_label_set_long_mode(s_ui.lbl_ap_ssid, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_ui.lbl_ap_ssid, 184);
+    lv_obj_set_style_text_font(s_ui.lbl_ap_ssid, cn_font, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ap_ssid, lv_color_hex(COLOR_MINT), 0);
-    lv_obj_set_pos(s_ui.lbl_ap_ssid, 0, 23);
+    lv_obj_set_pos(s_ui.lbl_ap_ssid, 0, 22);
 
     s_ui.lbl_ap_step2 = lv_label_create(s_ui.setup_box);
-    lv_label_set_text(s_ui.lbl_ap_step2, "2. 浏览器打开配网");
+    lv_label_set_text(s_ui.lbl_ap_step2, "2. 微信蓝牙配网");
+    lv_label_set_long_mode(s_ui.lbl_ap_step2, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_ui.lbl_ap_step2, 184);
     lv_obj_set_style_text_font(s_ui.lbl_ap_step2, cn_font, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ap_step2, lv_color_hex(COLOR_TEXT_MUTED), 0);
-    lv_obj_set_pos(s_ui.lbl_ap_step2, 0, 48);
+    lv_obj_set_pos(s_ui.lbl_ap_step2, 0, 49);
 
     s_ui.lbl_ap_url = lv_label_create(s_ui.setup_box);
-    lv_label_set_text(s_ui.lbl_ap_url, "http://192.168.4.1");
+    lv_label_set_text(s_ui.lbl_ap_url, ECHOBEAN_BLUFI_DEVICE_NAME);
+    lv_label_set_long_mode(s_ui.lbl_ap_url, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_ui.lbl_ap_url, 184);
     lv_obj_set_style_text_font(s_ui.lbl_ap_url, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ap_url, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
-    lv_obj_set_pos(s_ui.lbl_ap_url, 0, 70);
+    lv_obj_set_pos(s_ui.lbl_ap_url, 0, 71);
 
     /* ---- Row 3: Context & Segment Info Strip (y=188..234, h=46) ---- */
     s_ui.info_card = lv_obj_create(s_ui.root);
@@ -626,8 +635,10 @@ static void build_lvgl_widgets(void)
     s_ui.key_ok_pill = make_dock_pill(s_ui.dock_box, 72, 64, &s_ui.lbl_key_ok);
     s_ui.key_dn_pill = make_dock_pill(s_ui.dock_box, 140, 64, &s_ui.lbl_key_dn);
 
-    s_ui.setup_exit_pill = make_dock_pill(s_ui.dock_box, 14, 180, &s_ui.lbl_setup_exit);
-    lv_label_set_text(s_ui.lbl_setup_exit, "长按 DN 退出配网并重启");
+    /* Generous horizontal margin & short label so text never hugs pill borders */
+    s_ui.setup_exit_pill = make_dock_pill(s_ui.dock_box, 10, 188, &s_ui.lbl_setup_exit);
+    lv_obj_set_style_pad_hor(s_ui.setup_exit_pill, 12, 0);
+    lv_label_set_text(s_ui.lbl_setup_exit, "长按 DN 热点配网");
     lv_obj_add_flag(s_ui.setup_exit_pill, LV_OBJ_FLAG_HIDDEN);
 
     apply_dock_mode_locked(false, false);
@@ -818,6 +829,7 @@ void passport_ui_set_status(
         return;
     }
     s_ui.in_setup_ap = false;
+    s_ui.in_setup_easy = false;
     s_ui.last_state = state;
     s_ui.last_chunks = committed_chunks;
     if (battery_pct >= 0) {
@@ -1024,36 +1036,143 @@ void passport_ui_set_last_segment(
     s_ui.toast_until_ms = (esp_timer_get_time() / 1000LL) + 2500LL;
 }
 
-void passport_ui_show_setup_ap(const char *ap_ssid, const char *portal_url)
+void passport_ui_show_setup_easy(const char *blufi_name)
 {
     if (!s_ui.initialized) {
         return;
     }
     s_ui.in_setup_ap = true;
+    s_ui.in_setup_easy = true;
     s_ui.highlight_until_ms = 0;
     s_ui.toast_until_ms = 0;
 
     if (lvgl_port_lock(0)) {
-        lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_INDIGO), 0);
+        const lv_font_t *cn_font = ui_cn_font();
 
-        lv_label_set_text(s_ui.lbl_badge, "Wi-Fi 配网");
+        lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_BLUE), 0);
+
+        lv_label_set_text(s_ui.lbl_badge, "快速配网");
         lv_obj_set_style_bg_color(s_ui.badge_pill, lv_color_hex(COLOR_INDIGO), 0);
         lv_obj_set_style_text_color(s_ui.lbl_badge, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
         lv_obj_set_style_border_color(s_ui.hero_card, lv_color_hex(COLOR_INDIGO), 0);
-        lv_label_set_text(s_ui.lbl_seg_count, "AP 模式");
+        lv_label_set_text(s_ui.lbl_seg_count, "USB+蓝牙");
 
         lv_obj_add_flag(s_ui.wave_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_ui.lbl_timer, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_ui.lbl_hero_prompt, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_ui.setup_box, LV_OBJ_FLAG_HIDDEN);
 
-        lv_label_set_text(s_ui.lbl_ap_ssid, ap_ssid ? ap_ssid : "Echooooo-Passport");
-        lv_label_set_text(s_ui.lbl_ap_url, portal_url ? portal_url : "http://192.168.4.1");
+        lv_label_set_text(s_ui.lbl_ap_step1, "1. 插线直连 Mac");
+        lv_obj_set_style_text_font(s_ui.lbl_ap_ssid, cn_font, 0);
+        lv_obj_set_style_text_color(s_ui.lbl_ap_ssid, lv_color_hex(COLOR_MINT), 0);
+        lv_label_set_text(s_ui.lbl_ap_ssid, "打开 Echooooo 一键配网");
 
-        lv_label_set_text(s_ui.lbl_net_line, LV_SYMBOL_WIFI " 配好 2.4G Wi-Fi 后");
-        lv_label_set_text(s_ui.lbl_seg_line, "将自动查找局域网 Mac");
+        lv_label_set_text(s_ui.lbl_ap_step2, "2. 微信蓝牙配网");
+        lv_obj_set_style_text_font(s_ui.lbl_ap_url, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(s_ui.lbl_ap_url, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
+        lv_label_set_text(
+            s_ui.lbl_ap_url,
+            (blufi_name && blufi_name[0] != '\0') ? blufi_name : ECHOBEAN_BLUFI_DEVICE_NAME);
+
+        lv_label_set_text(s_ui.lbl_net_line, LV_SYMBOL_BLUETOOTH " 微信: 蓝牙配网-FoloToy");
+        lv_label_set_text(s_ui.lbl_seg_line, "等待 USB 或蓝牙连接...");
         lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_MUTED), 0);
 
+        lv_label_set_text(s_ui.lbl_setup_exit, "长按 DN 热点配网");
+        apply_dock_mode_locked(true, false);
+        lvgl_port_unlock();
+    }
+}
+
+void passport_ui_set_blufi_state(echobean_blufi_state_t state, const char *detail)
+{
+    (void)detail;
+    if (!s_ui.initialized || !s_ui.in_setup_easy) {
+        return;
+    }
+
+    if (lvgl_port_lock(0)) {
+        switch (state) {
+        case ECHOBEAN_BLUFI_STATE_ADVERTISING:
+            lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_BLUE), 0);
+            lv_label_set_text(s_ui.lbl_seg_line, "等待 USB 或蓝牙连接...");
+            lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_MUTED), 0);
+            break;
+        case ECHOBEAN_BLUFI_STATE_BLE_CONNECTED:
+            lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_MINT), 0);
+            lv_label_set_text(s_ui.lbl_seg_line, "蓝牙已连，微信选 Wi-Fi");
+            lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_MINT), 0);
+            break;
+        case ECHOBEAN_BLUFI_STATE_WIFI_CONNECTING:
+            lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_AMBER), 0);
+            lv_label_set_text(s_ui.lbl_seg_line, "正在连接 Wi-Fi...");
+            lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_AMBER), 0);
+            break;
+        case ECHOBEAN_BLUFI_STATE_WIFI_CONNECTED:
+            lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_TEAL), 0);
+            lv_label_set_text(s_ui.lbl_badge, "配网成功");
+            lv_obj_set_style_bg_color(s_ui.badge_pill, lv_color_hex(COLOR_TEAL), 0);
+            lv_obj_set_style_text_color(s_ui.lbl_badge, lv_color_hex(COLOR_BG_DEEP), 0);
+            lv_obj_set_style_border_color(s_ui.hero_card, lv_color_hex(COLOR_TEAL), 0);
+            lv_label_set_text(s_ui.lbl_seg_line, "Wi-Fi 已保存，重启中...");
+            lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_MINT), 0);
+            break;
+        case ECHOBEAN_BLUFI_STATE_WIFI_FAILED:
+            lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_RED), 0);
+            lv_label_set_text(s_ui.lbl_seg_line, "Wi-Fi 连接失败，请重试");
+            lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_AMBER), 0);
+            break;
+        case ECHOBEAN_BLUFI_STATE_ERROR:
+            lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_RED), 0);
+            lv_label_set_text(s_ui.lbl_seg_line, "蓝牙异常，长按 DN 切热点");
+            lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_AMBER), 0);
+            break;
+        default:
+            break;
+        }
+        lvgl_port_unlock();
+    }
+}
+
+void passport_ui_show_setup_ap(const char *ap_ssid, const char *portal_url)
+{
+    if (!s_ui.initialized) {
+        return;
+    }
+    s_ui.in_setup_ap = true;
+    s_ui.in_setup_easy = false;
+    s_ui.highlight_until_ms = 0;
+    s_ui.toast_until_ms = 0;
+
+    if (lvgl_port_lock(0)) {
+        lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_INDIGO), 0);
+
+        lv_label_set_text(s_ui.lbl_badge, "热点配网");
+        lv_obj_set_style_bg_color(s_ui.badge_pill, lv_color_hex(COLOR_INDIGO), 0);
+        lv_obj_set_style_text_color(s_ui.lbl_badge, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
+        lv_obj_set_style_border_color(s_ui.hero_card, lv_color_hex(COLOR_INDIGO), 0);
+        lv_label_set_text(s_ui.lbl_seg_count, "备用模式");
+
+        lv_obj_add_flag(s_ui.wave_box, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_ui.lbl_timer, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_ui.lbl_hero_prompt, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_ui.setup_box, LV_OBJ_FLAG_HIDDEN);
+
+        lv_label_set_text(s_ui.lbl_ap_step1, "1. 手机连热点");
+        lv_obj_set_style_text_font(s_ui.lbl_ap_ssid, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(s_ui.lbl_ap_ssid, lv_color_hex(COLOR_MINT), 0);
+        lv_label_set_text(s_ui.lbl_ap_ssid, ap_ssid ? ap_ssid : "Echooooo-Passport");
+
+        lv_label_set_text(s_ui.lbl_ap_step2, "2. 浏览器打开");
+        lv_obj_set_style_text_font(s_ui.lbl_ap_url, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(s_ui.lbl_ap_url, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
+        lv_label_set_text(s_ui.lbl_ap_url, portal_url ? portal_url : "http://192.168.4.1");
+
+        lv_label_set_text(s_ui.lbl_net_line, LV_SYMBOL_WIFI " 仅支持 2.4GHz Wi-Fi");
+        lv_label_set_text(s_ui.lbl_seg_line, "配好后自动发现局域网 Mac");
+        lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_MUTED), 0);
+
+        lv_label_set_text(s_ui.lbl_setup_exit, "长按 DN 退出重启");
         apply_dock_mode_locked(true, false);
         lvgl_port_unlock();
     }
@@ -1102,6 +1221,15 @@ void passport_ui_set_last_segment(uint32_t seg_num, bool is_highlight, const cha
     (void)seg_num;
     (void)is_highlight;
     (void)transcript;
+}
+void passport_ui_show_setup_easy(const char *blufi_name)
+{
+    (void)blufi_name;
+}
+void passport_ui_set_blufi_state(echobean_blufi_state_t state, const char *detail)
+{
+    (void)state;
+    (void)detail;
 }
 void passport_ui_show_setup_ap(const char *ap_ssid, const char *portal_url)
 {

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../main/bsp_pins.h"
+#include "../main/echobean_blufi.h"
 #include "../main/echobean_provisioning.h"
 #include "../main/echobean_streamer.h"
 #include "../main/passport_ui.h"
@@ -300,6 +301,19 @@ static void test_serial_provisioning_protocol(void)
     assert(strcmp(cfg.server_host, "192.168.1.42") == 0);
     assert(cfg.server_port == 8800);
     assert(strcmp(reply, "ECHOBEAN_PROV_ACK {\"ok\":true,\"saved\":true,\"rebooting\":true,\"host\":\"192.168.1.42\"}") == 0);
+
+    /* 8. BLUFI credential merge preserves mDNS auto-discovery & device metadata */
+    assert(strncmp(ECHOBEAN_BLUFI_DEVICE_NAME, "BLUFI", 5) == 0);
+    echobean_prov_config_t blufi_base = {0};
+    snprintf(blufi_base.pairing_token, sizeof(blufi_base.pairing_token), "tok-blufi");
+    echobean_prov_config_t blufi_merged = {0};
+    echobean_blufi_merge_wifi_creds(&blufi_base, "Cafe-2.4G", "coffee99", &blufi_merged);
+    assert(strcmp(blufi_merged.wifi_ssid, "Cafe-2.4G") == 0);
+    assert(strcmp(blufi_merged.wifi_pass, "coffee99") == 0);
+    assert(strcmp(blufi_merged.server_host, "auto") == 0);
+    assert(blufi_merged.server_port == ECHOBEAN_PROV_DEFAULT_PORT);
+    assert(strcmp(blufi_merged.pairing_token, "tok-blufi") == 0);
+    assert(strcmp(blufi_merged.device_name, "FoloToy AI Passport") == 0);
 }
 
 int main(void)

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "echobean_blufi.h"
 #include "echobean_streamer.h"
 
 #ifdef __cplusplus
@@ -50,6 +51,8 @@ void passport_ui_set_last_segment(
     bool is_highlight,
     const char *transcript);
 
+void passport_ui_show_setup_easy(const char *blufi_name);
+void passport_ui_set_blufi_state(echobean_blufi_state_t state, const char *detail);
 void passport_ui_show_setup_ap(const char *ap_ssid, const char *portal_url);
 
 /* Pure-C helper ensuring safe single-line segment summary text */
