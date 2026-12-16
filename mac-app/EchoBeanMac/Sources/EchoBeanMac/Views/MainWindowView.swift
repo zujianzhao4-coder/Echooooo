@@ -56,8 +56,8 @@ struct MainWindowView: View {
                         backendWarningBar
                     }
 
-                    if let usbDevice = discovery.detectedSerialDevices.first {
-                        usbHardwareReadyBar(usbDevice)
+                    if !discovery.detectedSerialDevices.isEmpty {
+                        usbHardwareReadyBar(discovery.detectedSerialDevices)
                     }
 
                     detailContent
@@ -235,14 +235,17 @@ struct MainWindowView: View {
                         )
                         .clipShape(Capsule())
                 } else if tab == .devices {
-                    let usbCount = discovery.detectedSerialDevices.count
+                    let serialCount = discovery.detectedSerialDevices.count
                     let onlineCount = appState.devicesOnlineCount
-                    if usbCount > 0 || onlineCount > 0 {
+                    let usbVolCount = discovery.detectedUSBVolumes.count
+                    let watchActive = (appState.watchFolderStatus?.enabled == true && !(appState.watchFolderStatus?.folders.isEmpty ?? true)) ? 1 : 0
+                    let totalActive = max(serialCount, onlineCount) + usbVolCount + watchActive
+                    if totalActive > 0 {
                         HStack(spacing: 3) {
                             Circle()
                                 .fill(DesignTokens.Colors.accent)
                                 .frame(width: 5, height: 5)
-                            Text("\(max(usbCount, onlineCount))")
+                            Text("\(totalActive)")
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(DesignTokens.Colors.accent)
                         }
@@ -286,42 +289,68 @@ struct MainWindowView: View {
 
     private var studioPulseDock: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Today's Acoustic Rhythm Mini-Card
+            // Today's Acoustic Rhythm Mini-Card (Interactive!)
             VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center) {
-                    Text(audioRecorder.isRecording ? "正在收录声纹" : "今日声纹")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(audioRecorder.isRecording ? DesignTokens.Colors.coral : .secondary)
-                    Spacer()
-                    Text(
-                        audioRecorder.isRecording
-                            ? EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds)
-                            : EchoTheme.formatDurationMMSS(todayStats.speechSec)
-                    )
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(audioRecorder.isRecording ? DesignTokens.Colors.coral : .primary)
-                }
+                Button {
+                    appState.selectedTab = .records
+                    if !appState.isSelectedDateToday {
+                        appState.goToToday()
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center) {
+                            Text(audioRecorder.isRecording ? "正在收录声纹" : "今日声纹")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(audioRecorder.isRecording ? DesignTokens.Colors.coral : .secondary)
+                            Spacer()
+                            Text(
+                                audioRecorder.isRecording
+                                    ? EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds)
+                                    : EchoTheme.formatDurationMMSS(todayStats.speechSec)
+                            )
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(audioRecorder.isRecording ? DesignTokens.Colors.coral : .primary)
+                        }
 
-                StudioAcousticCrest(
-                    isRecording: audioRecorder.isRecording,
-                    level: audioRecorder.currentLevel,
-                    activityCount: appState.workbenchTasks.count
-                )
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 2)
-
-                HStack(spacing: 6) {
-                    PulsingStatusDot(
-                        isOnline: appState.processManager.runState.isRunning || appState.health != nil,
-                        onlineColor: DesignTokens.Colors.accent
-                    )
-                    Text(activeASRBadgeLabel)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
+                        StudioAcousticCrest(
+                            isRecording: audioRecorder.isRecording,
+                            level: audioRecorder.currentLevel,
+                            activityCount: appState.workbenchTasks.count
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 2)
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("点击回到今日记录")
+
+                // Engine status row -> 1-click jump to Settings (local model / BYOK API)
+                Button {
+                    appState.selectedTab = .settings
+                } label: {
+                    HStack(spacing: 6) {
+                        PulsingStatusDot(
+                            isOnline: appState.processManager.runState.isRunning || appState.health != nil,
+                            onlineColor: DesignTokens.Colors.accent
+                        )
+                        Text(activeASRBadgeLabel)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if appState.obsidianEnabled {
+                            Image(systemName: "book.closed.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(DesignTokens.Colors.indigo.opacity(0.75))
+                                .help("Obsidian 自动同步已开启")
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("点击切换本地 SenseVoice 或云端 BYOK 模型")
             }
             .padding(12)
             .background(
@@ -339,75 +368,18 @@ struct MainWindowView: View {
                     )
             )
 
-            // Quick Hardware Presence Chip
-            if let usb = discovery.detectedSerialDevices.first {
-                Button {
-                    discovery.openProvisionSheet(for: usb)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "bolt.horizontal.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(DesignTokens.Colors.accent)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(usb.displayName)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(usb.probedInfo?.hasWifi == false ? "点击一键配对 Wi-Fi" : "USB 已连接")
-                                .font(.system(size: 10))
-                                .foregroundStyle(DesignTokens.Colors.accent)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(DesignTokens.Colors.accent.opacity(0.09))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(DesignTokens.Colors.accent.opacity(0.24), lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
-            } else {
-                Button {
-                    appState.selectedTab = .devices
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "antenna.radiowaves.left.and.right")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                        Text(appState.devicesOnlineCount > 0 ? "\(appState.devicesOnlineCount) 台随身硬件在线" : "连接随身硬件 / Plaud")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(Color.primary.opacity(0.04))
-                    )
-                }
-                .buttonStyle(.plain)
-            }
+            // Expandable Multi-Device & Multi-Source Presence Hub
+            SidebarDeviceHubCard(appState: appState, discovery: discovery)
         }
     }
 
     // MARK: - Banners & Overlays
 
-    private func usbHardwareReadyBar(_ device: DetectedSerialHardware) -> some View {
-        let needsWifi = (device.probedInfo?.hasWifi == false)
+    private func usbHardwareReadyBar(_ devices: [DetectedSerialHardware]) -> some View {
+        let primary = devices[0]
+        let isMulti = devices.count > 1
+        let anyNeedsWifi = devices.contains { $0.probedInfo?.hasWifi == false }
+
         return HStack(spacing: 10) {
             ZStack {
                 Circle()
@@ -418,13 +390,15 @@ struct MainWindowView: View {
                     .foregroundStyle(DesignTokens.Colors.accent)
             }
             Text(
-                needsWifi
-                    ? "已识别 \(device.displayName)（USB 已连 · 等待无感配网）"
-                    : "已检测到 \(device.displayName)（USB 已连）"
+                isMulti
+                    ? "已识别 \(devices.count) 台 USB 随身硬件（\(primary.displayName) 等）"
+                    : (anyNeedsWifi
+                        ? "已识别 \(primary.displayName)（USB 已连 · 等待无感配网）"
+                        : "已检测到 \(primary.displayName)（USB 已连）")
             )
             .font(.caption.weight(.semibold))
             .foregroundStyle(.primary)
-            if let fw = device.probedInfo?.firmware, !fw.isEmpty {
+            if !isMulti, let fw = primary.probedInfo?.firmware, !fw.isEmpty {
                 Text("v\(fw)")
                     .font(.caption2.monospaced())
                     .foregroundStyle(DesignTokens.Colors.accent)
@@ -434,17 +408,36 @@ struct MainWindowView: View {
                     .clipShape(Capsule())
             }
             Spacer()
-            Button {
-                discovery.openProvisionSheet(for: device)
-            } label: {
-                Label(needsWifi ? "一键配对" : "重新配网", systemImage: "bolt.fill")
-                    .font(.caption.weight(.semibold))
+            if isMulti {
+                Menu {
+                    ForEach(devices) { dev in
+                        Button {
+                            discovery.openProvisionSheet(for: dev)
+                        } label: {
+                            let status = (dev.probedInfo?.hasWifi == false) ? "待配网" : "重新配网"
+                            Text("\(dev.displayName) (\(status))")
+                        }
+                    }
+                } label: {
+                    Label("选择设备配对", systemImage: "bolt.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+            } else {
+                Button {
+                    discovery.openProvisionSheet(for: primary)
+                } label: {
+                    Label(anyNeedsWifi ? "一键配对" : "重新配网", systemImage: "bolt.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.Colors.accent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(DesignTokens.Colors.accent)
-            .buttonBorderShape(.capsule)
-            .controlSize(.small)
-            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 9)

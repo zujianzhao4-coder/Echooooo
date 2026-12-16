@@ -249,21 +249,21 @@ struct SerialProvisioningSheet: View {
                         .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.banner, style: .continuous))
                     }
 
-                    // Wireless SoftAP fallback
+                    // Wireless BLUFI + SoftAP + BLE Outdoor Relay tips
                     ExpandableSectionCard(
-                        "不想插线？使用无线热点配网（FoloToy SoftAP）",
+                        "不想插线？使用微信蓝牙配网 / 热点 / 外出蓝牙模式",
                         icon: "wifi",
                         isExpanded: $showWirelessFallback,
                         isNested: true
                     ) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("1. 长按 FoloToy 机身向下键（或首次开机），等待设备发出 Wi-Fi 热点「Echooooo-Passport」。")
+                            Text("• 微信小程序（推荐）：打开「蓝牙配网-FoloToy AI PASSPORT」连接 BLUFI_FoloPassport 写入 2.4GHz Wi-Fi，自动重启并发现 Mac。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text("2. 用手机或电脑连接该热点，浏览器打开 http://192.168.4.1 填入家里 Wi-Fi，主机地址留空（自动发现）并保存。")
+                            Text("• 手机热点兜底：在工牌菜单选「手机热点配网」按 OK，连接 Echooooo-Passport 后浏览器打开 http://192.168.4.1。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text("3. 保存后设备自动重启，回家连上同局域网即可无感回传并同步至 Obsidian。")
+                            Text("• 外出无 Wi-Fi 长时录：待机长按 UP 键切入「蓝牙直连手机」模式，由 iPhone Echooooo App 接收上百小时音频，回家自动同步。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
