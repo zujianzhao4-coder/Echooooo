@@ -2,12 +2,16 @@ idf_component_register(
     SRCS
         "main_example.c"
         "echobean_streamer.c"
+        "echobean_provisioning.c"
+        "passport_ui.c"
     INCLUDE_DIRS
         "."
     REQUIRES
         driver
         esp_adc
         esp_http_client
+        esp_http_server
+        esp_lcd
         esp_wifi
         esp_event
         esp_netif
@@ -16,4 +20,7 @@ idf_component_register(
         lwip
         esp_websocket_client
         esp_codec_dev
+        mdns
+        esp_lvgl_port
+        lvgl
 )

@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 /**
- * EchoBean Streaming Client for FoloToy AI Passport (ESP32-C3, 0 PSRAM)
+ * Echooooo Streaming Client for FoloToy AI Passport (ESP32-C3, 0 PSRAM)
  *
  * Designed for internal-SRAM-only operation:
  *   - Frame size   : 120 ms @ 16 kHz mono (1920 samples = 3840 B PCM16)
@@ -42,6 +42,16 @@ typedef void (*echobean_status_cb_t)(
     const char *status_text,
     void *user_ctx);
 
+typedef void (*echobean_transcript_cb_t)(
+    uint32_t committed_chunks,
+    bool is_highlight,
+    const char *transcript,
+    void *user_ctx);
+
+typedef void (*echobean_level_cb_t)(
+    uint8_t level_pct,
+    void *user_ctx);
+
 typedef struct {
     int32_t predictor;
     int32_t step_index;
@@ -50,11 +60,11 @@ typedef struct {
 } echobean_ima_adpcm_state_t;
 
 typedef struct {
-    const char *host;             /* Mac backend LAN IP, e.g. "192.168.1.100" */
+    const char *host;             /* Mac backend LAN IP, or "auto" / "" for mDNS */
     uint16_t port;                /* Default 8765 */
     const char *device_id;        /* e.g. "folotoy-passport-01" */
     const char *device_name;      /* e.g. "FoloToy AI Passport" */
-    const char *firmware_version; /* e.g. "1.0.0" */
+    const char *firmware_version; /* e.g. "1.1.0" */
     const char *auth_token;       /* Optional X-Device-Token */
     uint16_t chunk_sec;           /* Auto-commit window in seconds (default 15) */
     bool use_adpcm;               /* true: 4:1 IMA-ADPCM (960B/frame); false: PCM16 */
@@ -62,10 +72,15 @@ typedef struct {
     void *shared_i2c_bus;         /* Optional i2c_master_bus_handle_t shared with FoloToy BSP */
     echobean_status_cb_t status_cb;
     void *status_user_ctx;
+    echobean_transcript_cb_t transcript_cb;
+    void *transcript_user_ctx;
+    echobean_level_cb_t level_cb;
+    void *level_user_ctx;
 } echobean_streamer_config_t;
 
 /* Core lifecycle & WS control API */
 int echobean_streamer_init(const echobean_streamer_config_t *cfg);
+int echobean_streamer_update_endpoint(const char *host, uint16_t port, const char *auth_token);
 int echobean_streamer_start(void);
 int echobean_streamer_stop(void);
 int echobean_streamer_send_highlight(const char *note);
@@ -96,12 +111,19 @@ size_t echobean_ima_adpcm_encode(
 int echobean_cw2017_soc_from_regs(uint8_t soc_int, uint8_t soc_dec);
 float echobean_cw2017_vcell_mv_from_regs(uint8_t msb, uint8_t lsb);
 folotoy_key_t echobean_adc_mv_to_key(int millivolts);
+uint8_t echobean_compute_audio_level_pct(const int16_t *pcm, size_t sample_count);
 
 int echobean_format_status_text(
     echobean_stream_state_t state,
     uint32_t committed_chunks,
     char *buf,
     size_t buf_size);
+
+int echobean_parse_chunk_committed_json(
+    const char *json,
+    char *out_transcript,
+    size_t out_cap,
+    bool *out_is_highlight);
 
 int echobean_build_start_frame_json(
     char *buf,

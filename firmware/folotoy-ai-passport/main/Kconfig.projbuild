@@ -1,22 +1,24 @@
 menu "Echooooo Configuration"
 
     config ECHOBEAN_WIFI_SSID
-        string "Wi-Fi SSID"
-        default "YourWiFiSSID"
+        string "Default Wi-Fi SSID (leave blank for SoftAP setup)"
+        default ""
         help
-            2.4GHz Wi-Fi SSID on the same LAN as your Echooooo Mac backend.
+            Optional compile-time 2.4GHz Wi-Fi SSID. Leave empty for zero-recompile
+            builds that boot directly into the Echooooo-Passport SoftAP setup portal.
 
     config ECHOBEAN_WIFI_PASS
-        string "Wi-Fi Password"
-        default "YourWiFiPassword"
+        string "Default Wi-Fi Password"
+        default ""
         help
-            Wi-Fi password (WPA2/WPA3).
+            Optional compile-time Wi-Fi password (WPA2/WPA3).
 
     config ECHOBEAN_SERVER_HOST
-        string "Echooooo Server LAN IP"
-        default "192.168.1.100"
+        string "Echooooo Server LAN IP (or 'auto' for mDNS)"
+        default "auto"
         help
-            LAN IP address of the Mac running Echooooo backend.
+            LAN IP address of the Mac running Echooooo backend, or "auto" to discover
+            _echobean._tcp.local automatically via mDNS.
 
     config ECHOBEAN_SERVER_PORT
         int "Echooooo Server Port"
