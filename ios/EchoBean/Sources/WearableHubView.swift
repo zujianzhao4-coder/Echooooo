@@ -167,12 +167,14 @@ struct WearableHubView: View {
 
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var watchRelay: WatchRelayManager
+    @ObservedObject var passportBLE: PassportBLERelayManager
     let onShowToast: (String) -> Void
 
     @State private var showFileImporter = false
     @State private var isImportingFiles = false
     @State private var lastImportFeedback: String?
     @State private var showPlaudSDKGuide = false
+    @State private var showPassportWiFiGuide = false
 
     private let plaudBridge: any PlaudHardwareBridgeAdapter = PlaudBridgeFactory.makeDefault()
 
@@ -192,10 +194,10 @@ struct WearableHubView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     heroHeaderCard
-                    directAudioImportCard
-                    appleWatchStatusCard
-                    plaudBridgeCard
                     folotoyPassportCard
+                    appleWatchStatusCard
+                    directAudioImportCard
+                    plaudBridgeCard
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
@@ -417,52 +419,316 @@ struct WearableHubView: View {
         )
     }
 
-    // MARK: - 4. FoloToy AI Passport Pairing Helper Tip
+    // MARK: - 4. FoloToy AI Passport v1.5.0 Live BLE 5.0 Pairing & Control Card
 
     private var folotoyPassportCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                Image(systemName: "cpu.fill")
+                Image(systemName: "wave.3.right.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(EchoBeanTheme.teal)
+                    .foregroundStyle(passportBLE.isConnected ? EchoBeanTheme.teal : EchoBeanTheme.indigo)
                     .frame(width: 36, height: 36)
-                    .background(EchoBeanTheme.teal.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(
+                        (passportBLE.isConnected ? EchoBeanTheme.teal : EchoBeanTheme.indigo).opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("FoloToy AI Passport 硬件配网提示")
-                        .font(.subheadline.weight(.bold))
-                    Text("支持微信 BLUFI 小程序蓝牙配网 / Mac USB 一键配对")
+                    HStack(spacing: 6) {
+                        Text("AI Passport 蓝牙工牌")
+                            .font(.subheadline.weight(.bold))
+                        passportStatusPill
+                    }
+                    Text(passportBLE.statusHeadline)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                Spacer()
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                tipStep("1", "长按 AI Passport 配网键进入蓝牙配网模式（屏幕显示 BLUFI / 等待配网）。")
-                tipStep("2", "打开微信搜索「EspBlufi」或 FoloToy BLUFI 配网小程序，输入家庭 2.4GHz Wi-Fi 密码下发。")
-                tipStep("3", "也可直接用 USB-C 线连接 Mac，在 Echooooo 桌面端「硬件配对」页面自动写入当前局域网地址。")
-            }
+            Text(passportBLE.statusSubtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
-            if case .connected(let macName, let host, let port) = syncManager.connectionState {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.seal.fill")
-                        .font(.caption)
-                        .foregroundStyle(.green)
-                    Text("当前 Mac 接收端：\(macName)（\(host):\(port)）")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
+            if passportBLE.isConnected {
+                // Telemetry & live audio level bar
+                HStack(spacing: 10) {
+                    if let bat = passportBLE.batteryPercent {
+                        Label("\(bat)%", systemImage: passportBatteryIcon(bat))
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(EchoBeanTheme.subtleSurface, in: Capsule())
+                            .foregroundStyle(bat <= 20 ? EchoBeanTheme.coral : .primary)
+                    }
+
+                    if let fw = passportBLE.firmwareVersion, !fw.isEmpty {
+                        Label("v\(fw)", systemImage: "cpu")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(EchoBeanTheme.subtleSurface, in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if passportBLE.receivedSegmentsCount > 0 {
+                        Label("已收 \(passportBLE.receivedSegmentsCount) 段", systemImage: "waveform")
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(EchoBeanTheme.teal.opacity(0.12), in: Capsule())
+                            .foregroundStyle(EchoBeanTheme.teal)
+                    }
+
+                    if passportBLE.offlinePendingCount > 0 {
+                        Label("机身缓存 \(passportBLE.offlinePendingCount)", systemImage: "internaldrive")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(EchoBeanTheme.amber.opacity(0.14), in: Capsule())
+                            .foregroundStyle(EchoBeanTheme.amber)
+                    }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(EchoBeanTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                if passportBLE.isRemoteRecording {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(EchoBeanTheme.coral)
+                                    .frame(width: 8, height: 8)
+                                Text("户外蓝牙串流录音中")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(EchoBeanTheme.coral)
+                            }
+                            Spacer()
+                            Text(EchoBeanTheme.formatDuration(passportBLE.activeSessionDurationSec))
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.primary)
+                        }
+
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(EchoBeanTheme.subtleSurface)
+                                Capsule()
+                                    .fill(passportBLE.isHighlightActive ? EchoBeanTheme.amber : EchoBeanTheme.teal)
+                                    .frame(width: max(8, geo.size.width * CGFloat(passportBLE.liveAudioLevel)))
+                                    .animation(.easeOut(duration: 0.1), value: passportBLE.liveAudioLevel)
+                            }
+                        }
+                        .frame(height: 7)
+                    }
+                    .padding(10)
+                    .background(EchoBeanTheme.coral.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        if passportBLE.isRemoteRecording {
+                            passportBLE.stopRemoteRecording()
+                            onShowToast("已停止工牌蓝牙录音")
+                        } else {
+                            passportBLE.startRemoteRecording()
+                            onShowToast("已遥控 AI Passport 开始户外录音")
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: passportBLE.isRemoteRecording ? "stop.fill" : "record.circle")
+                            Text(passportBLE.isRemoteRecording ? "停止工牌录音" : "遥控开始录音")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            passportBLE.isRemoteRecording ? EchoBeanTheme.coral : EchoBeanTheme.teal,
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+
+                    if passportBLE.isRemoteRecording {
+                        Button {
+                            passportBLE.markRemoteHighlight()
+                            onShowToast("已向工牌发送标重点指令")
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "star.fill")
+                                Text("标重点")
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(EchoBeanTheme.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(EchoBeanTheme.amber)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        passportBLE.requestTelemetryStatus()
+                    } label: {
+                        Label("刷新电量状态", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(EchoBeanTheme.teal)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button(role: .destructive) {
+                        passportBLE.disconnect()
+                        onShowToast("已断开 AI Passport 蓝牙连接")
+                    } label: {
+                        Text("断开蓝牙")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(EchoBeanTheme.coral)
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Button {
+                        if passportBLE.isScanning {
+                            passportBLE.stopScanning()
+                        } else {
+                            passportBLE.startScanning()
+                            onShowToast("正在扫描附近的 AI Passport…")
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if passportBLE.connectionState.isBusy {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            Text(passportBLE.isScanning ? "停止扫描" : "扫描并连接 AI Passport (BLE 5.0)")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(EchoBeanTheme.teal, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !passportBLE.discoveredDevices.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("发现附近的工牌")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        ForEach(passportBLE.discoveredDevices) { device in
+                            Button {
+                                passportBLE.connect(to: device.id)
+                            } label: {
+                                HStack {
+                                    Image(systemName: "cpu.fill")
+                                        .foregroundStyle(EchoBeanTheme.teal)
+                                    Text(device.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Text("信号 \(device.rssi) dBm")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Text("连接")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(EchoBeanTheme.teal)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(EchoBeanTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
+
+            if let bleError = passportBLE.lastErrorMessage {
+                Text(bleError)
+                    .font(.caption)
+                    .foregroundStyle(EchoBeanTheme.coral)
+            }
+
+            DisclosureGroup("家庭 Wi-Fi 直连 / USB 配对说明", isExpanded: $showPassportWiFiGuide) {
+                VStack(alignment: .leading, spacing: 6) {
+                    tipStep("1", "户外场景：直接点上方「扫描并连接」，工牌通过 BLE 5.0 实时串流到 iPhone，脱离 Wi-Fi 也能无限时长录音。")
+                    tipStep("2", "家庭 Wi-Fi 场景：长按 AI Passport 配网键，通过微信 EspBlufi 小程序或 Mac USB 线写入家庭 2.4GHz Wi-Fi。")
+                    if case .connected(let macName, let host, let port) = syncManager.connectionState {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                            Text("当前 Mac 接收端：\(macName)（\(host):\(port)）")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(EchoBeanTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                .padding(.top, 6)
+            }
+            .font(.caption.weight(.semibold))
+            .tint(EchoBeanTheme.teal)
         }
         .padding(16)
         .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                .strokeBorder(
+                    passportBLE.isConnected ? EchoBeanTheme.teal.opacity(0.35) : EchoBeanTheme.cardBorder,
+                    lineWidth: 1
+                )
         )
+    }
+
+    private var passportStatusPill: some View {
+        let (text, tint): (String, Color) = {
+            switch passportBLE.connectionState {
+            case .connected:
+                return passportBLE.isRemoteRecording ? ("录音中", EchoBeanTheme.coral) : ("已连接", .green)
+            case .connecting:
+                return ("连接中", EchoBeanTheme.amber)
+            case .scanning:
+                return ("扫描中", EchoBeanTheme.teal)
+            case .disconnected:
+                return ("未连接", .secondary)
+            case .bluetoothUnavailable:
+                return ("蓝牙不可用", EchoBeanTheme.coral)
+            }
+        }()
+        return Text(text)
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.14), in: Capsule())
+            .foregroundStyle(tint)
+    }
+
+    private func passportBatteryIcon(_ pct: Int) -> String {
+        switch pct {
+        case 85...100: return "battery.100"
+        case 60..<85: return "battery.75"
+        case 35..<60: return "battery.50"
+        case 15..<35: return "battery.25"
+        default: return "battery.0"
+        }
     }
 
     private func tipStep(_ number: String, _ text: String) -> some View {

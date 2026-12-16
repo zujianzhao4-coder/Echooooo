@@ -152,10 +152,10 @@ typedef struct {
     lv_obj_t *lbl_timer;
     lv_obj_t *lbl_hero_prompt;
 
-    /* Setup menu inside hero card (3 selectable options) */
+    /* Setup menu inside hero card (4 selectable options) */
     lv_obj_t *setup_menu_box;
-    lv_obj_t *setup_opt_card[3];
-    lv_obj_t *lbl_setup_opt[3];
+    lv_obj_t *setup_opt_card[4];
+    lv_obj_t *lbl_setup_opt[4];
 
     /* Setup AP guide inside hero card */
     lv_obj_t *setup_box;
@@ -186,6 +186,9 @@ typedef struct {
     passport_setup_option_t setup_opt;
     char blufi_name[36];
     bool mac_connected;
+    bool ble_mode;
+    bool ble_phone_connected;
+    bool ble_audio_subscribed;
     echobean_stream_state_t last_state;
     uint32_t last_chunks;
     size_t offline_pending;
@@ -423,20 +426,21 @@ static void make_single_line(lv_obj_t *lbl, int32_t width, int32_t height)
 
 static void apply_setup_selection_locked(passport_setup_option_t opt)
 {
-    static const char *k_opt_labels[3] = {
+    static const char *k_opt_labels[4] = {
         "USB 直连 Mac 配网",
         "微信蓝牙配网",
         "手机热点配网",
+        "蓝牙直连手机 (外出)",
     };
 
-    if ((int)opt < 0 || (int)opt > 2) {
+    if ((int)opt < 0 || (int)opt > 3) {
         opt = PASSPORT_SETUP_OPT_USB;
     }
     s_ui.setup_opt = opt;
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         bool selected = (i == (int)opt);
-        char line[48];
+        char line[56];
         if (selected) {
             snprintf(line, sizeof(line), LV_SYMBOL_RIGHT " %s", k_opt_labels[i]);
             lv_obj_set_style_bg_color(s_ui.setup_opt_card[i], lv_color_hex(COLOR_TEAL_BG), 0);
@@ -469,11 +473,16 @@ static void apply_setup_selection_locked(passport_setup_option_t opt)
         lv_obj_set_style_text_color(s_ui.lbl_net_line, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
         lv_label_set_text(s_ui.lbl_seg_line, "微信搜: 蓝牙配网-FoloToy");
         lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_SOFT), 0);
-    } else {
+    } else if (opt == PASSPORT_SETUP_OPT_SOFTAP) {
         lv_label_set_text(s_ui.lbl_net_line, LV_SYMBOL_WIFI " 热点 Echooooo-Passport");
         lv_obj_set_style_text_color(s_ui.lbl_net_line, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
         lv_label_set_text(s_ui.lbl_seg_line, "按 OK 开启热点 192.168.4.1");
         lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_AMBER), 0);
+    } else {
+        lv_label_set_text(s_ui.lbl_net_line, LV_SYMBOL_BLUETOOTH " Echooooo-Passport");
+        lv_obj_set_style_text_color(s_ui.lbl_net_line, lv_color_hex(COLOR_BLUE), 0);
+        lv_label_set_text(s_ui.lbl_seg_line, "按 OK 进入手机蓝牙随身模式");
+        lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_MINT), 0);
     }
 }
 
@@ -637,7 +646,7 @@ static void build_lvgl_widgets(void)
     lv_obj_set_style_text_color(s_ui.lbl_hero_prompt, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
     lv_obj_align(s_ui.lbl_hero_prompt, LV_ALIGN_BOTTOM_MID, 0, -8);
 
-    /* Setup Interactive Menu Box (3 selectable options, zero overlap) */
+    /* Setup Interactive Menu Box (4 selectable options, zero overlap: 4x22 + 3x2 = 94px <= 96px) */
     s_ui.setup_menu_box = lv_obj_create(s_ui.hero_card);
     lv_obj_set_size(s_ui.setup_menu_box, 184, 96);
     lv_obj_set_pos(s_ui.setup_menu_box, 0, 29);
@@ -647,23 +656,23 @@ static void build_lvgl_widgets(void)
     lv_obj_remove_flag(s_ui.setup_menu_box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_ui.setup_menu_box, LV_OBJ_FLAG_HIDDEN);
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         lv_obj_t *card = lv_obj_create(s_ui.setup_menu_box);
-        lv_obj_set_size(card, 184, 30);
-        lv_obj_set_pos(card, 0, i * 33);
-        lv_obj_set_style_radius(card, 9, 0);
+        lv_obj_set_size(card, 184, 22);
+        lv_obj_set_pos(card, 0, i * 24);
+        lv_obj_set_style_radius(card, 7, 0);
         lv_obj_set_style_bg_color(card, lv_color_hex(COLOR_WELL_BG), 0);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
         lv_obj_set_style_border_color(card, lv_color_hex(COLOR_BORDER), 0);
         lv_obj_set_style_border_width(card, 1, 0);
-        lv_obj_set_style_pad_hor(card, 8, 0);
+        lv_obj_set_style_pad_hor(card, 6, 0);
         lv_obj_set_style_pad_ver(card, 0, 0);
         lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *lbl = lv_label_create(card);
         lv_obj_set_style_text_font(lbl, cn_font, 0);
         lv_obj_set_style_text_color(lbl, lv_color_hex(COLOR_TEXT_SOFT), 0);
-        make_single_line(lbl, 162, 20);
+        make_single_line(lbl, 168, 18);
         lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
 
         s_ui.setup_opt_card[i] = card;
@@ -886,10 +895,17 @@ static void apply_status_visuals_locked(
         border = COLOR_AMBER;
         is_rec = true;
         break;
+    case ECHOBEAN_STATE_BLE_RECORDING:
+        badge = "● 蓝牙录音";
+        pill_bg = COLOR_BLUE;
+        pill_fg = COLOR_TEXT_PRIMARY;
+        border = COLOR_BLUE;
+        is_rec = true;
+        break;
     case ECHOBEAN_STATE_CONNECTING:
     case ECHOBEAN_STATE_SYNCING:
-        badge = "同步中";
-        prompt = "正在传回 Mac...";
+        badge = s_ui.ble_mode ? "蓝牙同步" : "同步中";
+        prompt = s_ui.ble_mode ? "正在传回 iPhone..." : "正在传回 Mac...";
         pill_bg = COLOR_INDIGO;
         pill_fg = COLOR_TEXT_PRIMARY;
         border = COLOR_INDIGO;
@@ -903,11 +919,20 @@ static void apply_status_visuals_locked(
         break;
     case ECHOBEAN_STATE_IDLE:
     default:
-        badge = s_ui.mac_connected ? "待机就绪" : "离线就绪";
-        prompt = s_ui.mac_connected ? "按 OK 开始录音" : "按 OK 离线录音";
-        pill_bg = s_ui.mac_connected ? COLOR_TEAL : COLOR_AMBER;
-        pill_fg = COLOR_BG_DEEP;
-        border = s_ui.mac_connected ? COLOR_TEAL_BG : COLOR_BORDER;
+        if (s_ui.ble_mode) {
+            bool phone_ready = s_ui.ble_audio_subscribed || s_ui.ble_phone_connected;
+            badge = phone_ready ? "手机已连" : "蓝牙待机";
+            prompt = s_ui.ble_audio_subscribed ? "按 OK 蓝牙录音" : "按 OK 离线录音";
+            pill_bg = phone_ready ? COLOR_BLUE : COLOR_INDIGO;
+            pill_fg = COLOR_TEXT_PRIMARY;
+            border = phone_ready ? COLOR_BLUE : COLOR_BORDER;
+        } else {
+            badge = s_ui.mac_connected ? "待机就绪" : "离线就绪";
+            prompt = s_ui.mac_connected ? "按 OK 开始录音" : "按 OK 离线录音";
+            pill_bg = s_ui.mac_connected ? COLOR_TEAL : COLOR_AMBER;
+            pill_fg = COLOR_BG_DEEP;
+            border = s_ui.mac_connected ? COLOR_TEAL_BG : COLOR_BORDER;
+        }
         break;
     }
 
@@ -964,7 +989,9 @@ void passport_ui_set_status(
     if (battery_pct >= 0) {
         s_ui.last_bat = battery_pct;
     }
-    if (state != ECHOBEAN_STATE_RECORDING && state != ECHOBEAN_STATE_OFFLINE_RECORDING) {
+    if (state != ECHOBEAN_STATE_RECORDING &&
+        state != ECHOBEAN_STATE_OFFLINE_RECORDING &&
+        state != ECHOBEAN_STATE_BLE_RECORDING) {
         s_ui.highlight_until_ms = 0;
         s_ui.smooth_level = 0;
     }
@@ -1010,6 +1037,57 @@ void passport_ui_set_network(
     }
 }
 
+void passport_ui_set_ble_mode(
+    bool enabled,
+    bool phone_connected,
+    bool audio_subscribed)
+{
+    if (!s_ui.initialized) {
+        return;
+    }
+    s_ui.ble_mode = enabled;
+    s_ui.ble_phone_connected = phone_connected;
+    s_ui.ble_audio_subscribed = audio_subscribed;
+
+    const char *net_line = LV_SYMBOL_BLUETOOTH " 等待 iPhone 连接";
+    uint32_t dot_col = COLOR_AMBER;
+    if (audio_subscribed) {
+        net_line = LV_SYMBOL_BLUETOOTH " 手机已连 · 实时传 iPhone";
+        dot_col = COLOR_BLUE;
+    } else if (phone_connected) {
+        net_line = LV_SYMBOL_BLUETOOTH " 手机已连 · 准备就绪";
+        dot_col = COLOR_TEAL;
+    }
+
+    if (enabled && s_ui.offline_pending == 0 && !s_ui.in_setup_ap && !s_ui.in_setup_easy) {
+        snprintf(s_ui.saved_seg_line, sizeof(s_ui.saved_seg_line), "长按 UP 切 Wi-Fi · DN 配网");
+    }
+
+    if (lvgl_port_lock(0)) {
+        if (enabled && !s_ui.in_setup_ap && !s_ui.in_setup_easy) {
+            lv_label_set_text(s_ui.lbl_net_line, net_line);
+            lv_obj_set_style_text_color(
+                s_ui.lbl_net_line,
+                lv_color_hex(audio_subscribed ? COLOR_MINT : COLOR_TEXT_SOFT),
+                0);
+            lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(dot_col), 0);
+
+            int64_t now_ms = esp_timer_get_time() / 1000LL;
+            if (s_ui.toast_until_ms <= now_ms) {
+                lv_label_set_text(s_ui.lbl_seg_line, s_ui.saved_seg_line);
+                lv_obj_set_style_text_color(
+                    s_ui.lbl_seg_line,
+                    lv_color_hex(s_ui.offline_pending > 0 ? COLOR_AMBER : COLOR_TEXT_MUTED),
+                    0);
+            }
+            if (s_ui.last_state == ECHOBEAN_STATE_IDLE) {
+                apply_status_visuals_locked(s_ui.last_state, s_ui.last_chunks, -1);
+            }
+        }
+        lvgl_port_unlock();
+    }
+}
+
 void passport_ui_set_recording_elapsed(uint32_t elapsed_sec)
 {
     if (!s_ui.initialized || s_ui.in_setup_ap) {
@@ -1030,7 +1108,8 @@ void passport_ui_set_audio_level(uint8_t level_pct)
 {
     if (!s_ui.initialized || s_ui.in_setup_ap ||
         (s_ui.last_state != ECHOBEAN_STATE_RECORDING &&
-         s_ui.last_state != ECHOBEAN_STATE_OFFLINE_RECORDING)) {
+         s_ui.last_state != ECHOBEAN_STATE_OFFLINE_RECORDING &&
+         s_ui.last_state != ECHOBEAN_STATE_BLE_RECORDING)) {
         return;
     }
     /* Fast attack, smooth decay for tactile meter feel */
@@ -1061,10 +1140,13 @@ void passport_ui_set_offline_pending(size_t pending_count)
             snprintf(
                 s_ui.saved_seg_line,
                 sizeof(s_ui.saved_seg_line),
-                "离线待传 %u 段 · 连网自动传",
+                s_ui.ble_mode ? "离线待传 %u 段 · 连手机自动传" : "离线待传 %u 段 · 连网自动传",
                 (unsigned)pending_count);
         } else {
-            snprintf(s_ui.saved_seg_line, sizeof(s_ui.saved_seg_line), "长按 DN 进入 Wi-Fi 配网");
+            snprintf(
+                s_ui.saved_seg_line,
+                sizeof(s_ui.saved_seg_line),
+                s_ui.ble_mode ? "长按 UP 切 Wi-Fi · DN 配网" : "长按 UP 蓝牙手机 · DN 配网");
         }
     }
 
@@ -1412,6 +1494,15 @@ void passport_ui_set_network(
     (void)mac_host;
     (void)port;
     (void)mdns_scanning;
+}
+void passport_ui_set_ble_mode(
+    bool enabled,
+    bool phone_connected,
+    bool audio_subscribed)
+{
+    (void)enabled;
+    (void)phone_connected;
+    (void)audio_subscribed;
 }
 void passport_ui_set_recording_elapsed(uint32_t elapsed_sec) { (void)elapsed_sec; }
 void passport_ui_set_audio_level(uint8_t level_pct) { (void)level_pct; }

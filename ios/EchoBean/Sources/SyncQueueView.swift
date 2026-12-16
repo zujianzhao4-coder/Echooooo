@@ -130,7 +130,7 @@ struct SyncQueueView: View {
                 HStack(spacing: 6) {
                     Text("录音 \(EchoBeanTheme.formatChineseDuration(chunk.durationSec))")
                         .font(.subheadline.weight(.semibold))
-                    if let badge = EchoBeanTheme.deviceDisplayBadge(chunk.deviceName) {
+                    if let badge = EchoBeanTheme.deviceDisplayBadge(chunk.deviceName, deviceType: chunk.deviceType) {
                         Label(badge.label, systemImage: badge.symbol)
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 6)

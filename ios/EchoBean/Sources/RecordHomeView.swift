@@ -8,10 +8,12 @@ struct RecordHomeView: View {
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
     @ObservedObject var watchRelay: WatchRelayManager
+    @ObservedObject var passportBLE: PassportBLERelayManager
 
     let onSwitchToSettings: () -> Void
     let onOpenManualClipSheet: () -> Void
     let onOpenWearableHub: () -> Void
+    let onOpenAskEchoes: () -> Void
     let onShowToast: (String) -> Void
 
     @AppStorage("echobean.onboarding.dismissed.v1") private var onboardingDismissed = false
@@ -44,6 +46,10 @@ struct RecordHomeView: View {
 
             VStack(spacing: 0) {
                 headerBar
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+
+                liveHardwareStrip
                     .padding(.horizontal, 20)
                     .padding(.top, 10)
 
@@ -116,30 +122,28 @@ struct RecordHomeView: View {
 
             Spacer()
 
-            if watchRelay.isPaired && watchRelay.isWatchAppInstalled {
-                Button {
-                    onOpenWearableHub()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "applewatch")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(watchRelay.isReachable ? EchoBeanTheme.teal : EchoBeanTheme.indigo)
-                        if watchRelay.receivedRecordingsCount > 0 {
-                            Text("\(watchRelay.receivedRecordingsCount)")
-                                .font(.caption2.weight(.bold))
-                                .monospacedDigit()
-                        }
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 7)
-                    .background(EchoBeanTheme.cardBackground, in: Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-                    )
+            Button {
+                let generator = UIImpactFeedbackGenerator(style: .light)
+                generator.impactOccurred()
+                onOpenAskEchoes()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(EchoBeanTheme.teal)
+                    Text("问过去")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Apple Watch 伴侣状态")
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(EchoBeanTheme.cardBackground, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                )
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("问问过去的语音记忆")
 
             Button {
                 onSwitchToSettings()
@@ -149,8 +153,8 @@ struct RecordHomeView: View {
                         .fill(syncManager.connectionState.isConnected ? Color.green : EchoBeanTheme.amber)
                         .frame(width: 8, height: 8)
                     Text(syncManager.connectionState.isConnected
-                         ? "已连电脑 · 自动出文字"
-                         : "离线可录 · 连网自动传")
+                         ? "已连电脑"
+                         : "离线可录")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -164,6 +168,200 @@ struct RecordHomeView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("查看电脑连接状态")
+        }
+    }
+
+    // MARK: - Live Connected Hardware Strip (AI Passport BLE + Apple Watch)
+
+    private var liveHardwareStrip: some View {
+        HStack(spacing: 8) {
+            passportHardwarePill
+
+            if watchRelay.isPaired && watchRelay.isWatchAppInstalled {
+                Button {
+                    onOpenWearableHub()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "applewatch")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(watchRelay.isReachable ? .green : EchoBeanTheme.indigo)
+                        Text(watchRelay.isReachable ? "Watch" : "Watch 已连")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if watchRelay.receivedRecordingsCount > 0 {
+                            Text("+\(watchRelay.receivedRecordingsCount)")
+                                .font(.caption2.weight(.bold))
+                                .monospacedDigit()
+                                .foregroundStyle(EchoBeanTheme.teal)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(EchoBeanTheme.cardBackground, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Apple Watch 伴侣状态")
+            }
+        }
+    }
+
+    private var passportHardwarePill: some View {
+        HStack(spacing: 8) {
+            Button {
+                onOpenWearableHub()
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(passportStatusDotColor)
+                        .frame(width: 7, height: 7)
+
+                    Image(systemName: "wave.3.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(passportBLE.isConnected ? EchoBeanTheme.teal : .secondary)
+
+                    Text(passportBLE.isConnected ? passportBLE.deviceName : "AI Passport")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if let bat = passportBLE.batteryPercent, passportBLE.isConnected {
+                        HStack(spacing: 2) {
+                            Image(systemName: batterySymbolName(bat))
+                                .font(.caption2)
+                            Text("\(bat)%")
+                                .font(.caption2.weight(.semibold))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(bat <= 20 ? EchoBeanTheme.coral : .secondary)
+                    }
+
+                    if passportBLE.isRemoteRecording {
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(EchoBeanTheme.coral)
+                                .frame(width: 6, height: 6)
+                            Text(EchoBeanTheme.formatDuration(passportBLE.activeSessionDurationSec))
+                                .font(.caption2.weight(.bold))
+                                .monospacedDigit()
+                                .foregroundStyle(EchoBeanTheme.coral)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(EchoBeanTheme.coral.opacity(0.12), in: Capsule())
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            if passportBLE.isConnected {
+                if passportBLE.isRemoteRecording {
+                    Button {
+                        let generator = UIImpactFeedbackGenerator(style: .light)
+                        generator.impactOccurred()
+                        passportBLE.markRemoteHighlight()
+                        onShowToast("已向工牌发送标重点指令")
+                    } label: {
+                        Image(systemName: "star.fill")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(EchoBeanTheme.amber)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(EchoBeanTheme.amber.opacity(0.15), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("AI Passport 远程标重点")
+
+                    Button {
+                        let generator = UIImpactFeedbackGenerator(style: .medium)
+                        generator.impactOccurred()
+                        passportBLE.stopRemoteRecording()
+                        onShowToast("已停止工牌蓝牙录音")
+                    } label: {
+                        Text("停录")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(EchoBeanTheme.coral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        let generator = UIImpactFeedbackGenerator(style: .medium)
+                        generator.impactOccurred()
+                        passportBLE.startRemoteRecording()
+                        onShowToast("已启动工牌蓝牙户外录音")
+                    } label: {
+                        Text("遥控开录")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(EchoBeanTheme.teal, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else if passportBLE.connectionState.isBusy {
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("连接中")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Button {
+                    let generator = UIImpactFeedbackGenerator(style: .light)
+                    generator.impactOccurred()
+                    if passportBLE.isBluetoothPoweredOn {
+                        passportBLE.startScanning()
+                        onShowToast("正在扫描附近的 AI Passport…")
+                    } else {
+                        onOpenWearableHub()
+                    }
+                } label: {
+                    Text("连工牌")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(EchoBeanTheme.teal)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(EchoBeanTheme.teal.opacity(0.13), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity)
+        .background(EchoBeanTheme.cardBackground, in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(
+                passportBLE.isRemoteRecording ? EchoBeanTheme.coral.opacity(0.35) : EchoBeanTheme.cardBorder,
+                lineWidth: 1
+            )
+        )
+    }
+
+    private var passportStatusDotColor: Color {
+        if passportBLE.isRemoteRecording { return EchoBeanTheme.coral }
+        if passportBLE.isConnected { return .green }
+        if passportBLE.connectionState.isBusy { return EchoBeanTheme.amber }
+        return .secondary.opacity(0.45)
+    }
+
+    private func batterySymbolName(_ pct: Int) -> String {
+        switch pct {
+        case 85...100: return "battery.100"
+        case 60..<85: return "battery.75"
+        case 35..<60: return "battery.50"
+        case 15..<35: return "battery.25"
+        default: return "battery.0"
         }
     }
 

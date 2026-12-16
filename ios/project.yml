@@ -17,6 +17,7 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: EchoBean/Sources
+        # Includes PassportBLERelayManager.swift & AskEchoesMobileView.swift
       - path: EchoBean/Assets.xcassets
     settings:
       base:

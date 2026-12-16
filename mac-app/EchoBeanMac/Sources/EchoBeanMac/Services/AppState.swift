@@ -265,11 +265,17 @@ final class AppState: ObservableObject {
         }
     }
 
-    func askMemories(question: String, days: Int = 90, limit: Int = 8) async throws -> AskMemoryResponse {
+    func askMemories(
+        question: String,
+        days: Int = 90,
+        limit: Int = 8,
+        includeObsidian: Bool = true
+    ) async throws -> AskMemoryResponse {
         try await apiClient.askMemories(
             question: question,
             days: days,
             limit: limit,
+            includeObsidian: includeObsidian,
             token: localPairingToken
         )
     }

@@ -2226,6 +2226,11 @@ struct WorkbenchView: View {
     }
 
     private func jumpToCitation(_ citation: AskCitationItem) {
+        if citation.isObsidian {
+            AskEchoesSheet.openObsidianCitation(citation)
+            return
+        }
+
         let targetDate = citation.date.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetTaskId = citation.taskId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetDate.isEmpty else { return }

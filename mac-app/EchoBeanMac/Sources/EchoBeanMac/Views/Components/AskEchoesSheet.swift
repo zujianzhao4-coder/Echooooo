@@ -18,6 +18,7 @@ struct AskEchoesSheet: View {
 
     @State private var question: String = ""
     @State private var selectedDays: Int = 90
+    @State private var includeObsidian: Bool = true
     @State private var isAsking: Bool = false
     @State private var response: AskMemoryResponse?
     @State private var errorMessage: String?
@@ -34,14 +35,14 @@ struct AskEchoesSheet: View {
         ),
         AskStarterPrompt(
             title: "帮我整理近期的待办事项",
-            subtitle: "梳理对话里提到的任务、会议与跟进项",
+            subtitle: "梳理对话与笔记里提到的任务与跟进项",
             icon: "checklist",
             color: DesignTokens.Colors.accent
         ),
         AskStarterPrompt(
-            title: "总结这周聊过的核心想法",
-            subtitle: "提炼近期高频主题与每日核心脉络",
-            icon: "lightbulb.fill",
+            title: "结合 Obsidian 笔记，梳理近期核心想法",
+            subtitle: "融合语音记忆与 Obsidian 知识库提炼主题脉络",
+            icon: "book.closed.fill",
             color: DesignTokens.Colors.indigo
         )
     ]
@@ -201,7 +202,46 @@ struct AskEchoesSheet: View {
                     .buttonStyle(.plain)
                 }
 
-                Spacer(minLength: 8)
+                Rectangle()
+                    .fill(DesignTokens.Colors.nestedBorder)
+                    .frame(width: 1, height: 12)
+
+                Button {
+                    includeObsidian.toggle()
+                    if response != nil {
+                        submitQuery()
+                    }
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: "book.closed.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("联合检索 Obsidian")
+                            .font(.caption.weight(includeObsidian ? .semibold : .medium))
+                        if includeObsidian {
+                            Circle()
+                                .fill(DesignTokens.Colors.indigo)
+                                .frame(width: 5, height: 5)
+                        }
+                    }
+                    .foregroundStyle(includeObsidian ? DesignTokens.Colors.indigo : .secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(includeObsidian ? DesignTokens.Colors.indigo.opacity(0.13) : DesignTokens.Colors.subtleSurface)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                includeObsidian ? DesignTokens.Colors.indigo.opacity(0.32) : DesignTokens.Colors.nestedBorder,
+                                lineWidth: 0.75
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(includeObsidian ? "已开启 Obsidian 知识库联合检索，点击关闭" : "点击开启 Obsidian 知识库联合检索")
+
+                Spacer(minLength: 6)
 
                 Text("Ask My Echoes · ⌘J")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -218,10 +258,10 @@ struct AskEchoesSheet: View {
     private var starterPromptsSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("跨天检索你的全部本地声纹记忆")
+                Text("跨天检索声纹记忆与 Obsidian 笔记")
                     .font(.system(size: 15, weight: .bold, design: .rounded))
                     .foregroundStyle(.primary)
-                Text("直接搜索历史语音转写、重点标记与每日总结；无需云端 API 也可 ¥0 离线作答，配置模型后自动启用 AI 提炼。")
+                Text("同时搜索历史语音转写、重点标记、每日总结与本地 Obsidian 知识库；无需云端 API 也可 ¥0 离线作答，配置模型后自动启用 AI 提炼。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -302,10 +342,10 @@ struct AskEchoesSheet: View {
             ProgressView()
                 .controlSize(.regular)
                 .tint(DesignTokens.Colors.accent)
-            Text("正在翻阅近 \(selectedDays) 天的本地声纹与每日总结…")
+            Text(includeObsidian ? "正在联查近 \(selectedDays) 天语音记忆与 Obsidian 笔记…" : "正在翻阅近 \(selectedDays) 天的本地声纹与每日总结…")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.primary)
-            Text("匹配时间线、高光标记与关键词出处")
+            Text(includeObsidian ? "匹配时间线、高光标记与本地 Markdown 笔记出处" : "匹配时间线、高光标记与关键词出处")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -375,6 +415,14 @@ struct AskEchoesSheet: View {
                     color: isLLM ? DesignTokens.Colors.indigo : DesignTokens.Colors.accent,
                     icon: isLLM ? "sparkles" : "bolt.shield.fill"
                 )
+
+                if let obsMatched = res.obsidianMatched, obsMatched > 0 {
+                    StatusPill(
+                        text: "Obsidian +\(obsMatched)",
+                        color: DesignTokens.Colors.indigo,
+                        icon: "book.closed.fill"
+                    )
+                }
 
                 Spacer(minLength: 8)
 
@@ -446,7 +494,7 @@ struct AskEchoesSheet: View {
                 }
                 Spacer(minLength: 4)
                 if !citations.isEmpty {
-                    Text("点击跳转对应日期与原文")
+                    Text(citations.contains(where: \.isObsidian) ? "点击跳转原文或打开 Obsidian 笔记" : "点击跳转对应日期与原文")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -483,7 +531,9 @@ struct AskEchoesSheet: View {
 
         return Button {
             onSelectCitation(citation)
-            dismiss()
+            if !citation.isObsidian {
+                dismiss()
+            }
         } label: {
             HStack(alignment: .top, spacing: 11) {
                 ZStack {
@@ -498,26 +548,55 @@ struct AskEchoesSheet: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text(citation.time.isEmpty || citation.time == "每日总结" ? citation.date : "\(citation.date) · \(citation.time)")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .monospacedDigit()
+                        if citation.isObsidian {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "book.closed.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("Obsidian 笔记")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
                             .foregroundStyle(toneColor)
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 7.5)
                             .padding(.vertical, 2)
-                            .background(toneColor.opacity(0.10))
+                            .background(toneColor.opacity(0.12))
                             .clipShape(Capsule())
 
-                        Text(citation.kindDisplayLabel)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
+                            Text(citation.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
 
-                        Text(citation.title)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                            Spacer(minLength: 4)
 
-                        Spacer(minLength: 4)
+                            if !citation.date.isEmpty {
+                                Text(citation.date)
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text(citation.time.isEmpty || citation.time == "每日总结" ? citation.date : "\(citation.date) · \(citation.time)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(toneColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(toneColor.opacity(0.10))
+                                .clipShape(Capsule())
+
+                            Text(citation.kindDisplayLabel)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+
+                            Text(citation.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            Spacer(minLength: 4)
+                        }
                     }
 
                     if !citation.snippet.isEmpty {
@@ -534,7 +613,7 @@ struct AskEchoesSheet: View {
                     Spacer(minLength: 0)
                     Image(systemName: "arrow.up.right.circle.fill")
                         .font(.system(size: 15))
-                        .foregroundStyle(isHovered ? DesignTokens.Colors.accent : Color.secondary.opacity(0.45))
+                        .foregroundStyle(isHovered ? toneColor : Color.secondary.opacity(0.45))
                     Spacer(minLength: 0)
                 }
             }
@@ -551,13 +630,14 @@ struct AskEchoesSheet: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .strokeBorder(
-                        isHovered ? DesignTokens.Colors.hoverBorder : DesignTokens.Colors.hairlineBorder,
+                        isHovered ? (citation.isObsidian ? toneColor.opacity(0.42) : DesignTokens.Colors.hoverBorder) : DesignTokens.Colors.hairlineBorder,
                         lineWidth: 1
                     )
             )
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
         }
         .buttonStyle(.plain)
+        .help(citation.isObsidian ? "在 Obsidian 中打开此笔记（未安装时在访达中定位）" : "跳转至该日期与记录")
         .onHover { hovering in
             if hovering {
                 hoveredCitationId = citation.id
@@ -572,7 +652,32 @@ struct AskEchoesSheet: View {
         case "highlight": return DesignTokens.Colors.amber
         case "clip": return DesignTokens.Colors.indigo
         case "summary": return DesignTokens.Colors.indigo
+        case "obsidian": return DesignTokens.Colors.indigo
         default: return DesignTokens.Colors.accent
+        }
+    }
+
+    static func openObsidianCitation(_ citation: AskCitationItem) {
+        let rawURL = (citation.obsidianURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPath = (citation.sourcePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !rawURL.isEmpty,
+           let url = URL(string: rawURL),
+           NSWorkspace.shared.urlForApplication(toOpen: url) != nil,
+           NSWorkspace.shared.open(url) {
+            return
+        }
+
+        if !rawPath.isEmpty {
+            let fileURL = URL(fileURLWithPath: rawPath)
+            if FileManager.default.fileExists(atPath: rawPath) {
+                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+                return
+            }
+        }
+
+        if !rawURL.isEmpty, let url = URL(string: rawURL) {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -584,7 +689,7 @@ struct AskEchoesSheet: View {
                 Image(systemName: "lock.shield.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(DesignTokens.Colors.accent)
-                Text("仅检索本机数据库，严格附带日期时间出处")
+                Text("本地隐私检索")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -613,7 +718,12 @@ struct AskEchoesSheet: View {
         Task {
             defer { isAsking = false }
             do {
-                let res = try await appState.askMemories(question: trimmed, days: selectedDays, limit: 8)
+                let res = try await appState.askMemories(
+                    question: trimmed,
+                    days: selectedDays,
+                    limit: 8,
+                    includeObsidian: includeObsidian
+                )
                 response = res
             } catch {
                 errorMessage = error.localizedDescription

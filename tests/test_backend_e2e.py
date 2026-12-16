@@ -3347,6 +3347,119 @@ def test_ask_memories_cjk_english_local_and_byok_llm(
         assert len(body_fb["citations"]) >= 1
 
 
+def test_ask_memories_obsidian_joint_search(
+    isolated_env: dict[str, Path],
+) -> None:
+    """Verify POST /api/ask joint search over Obsidian Vault Markdown notes and voice memories."""
+    today = datetime.now().astimezone().date()
+    d0 = today.strftime("%Y-%m-%d")
+
+    # Simulate realistic Obsidian Vault root with `.obsidian/` and `EchoBean/` subfolder
+    vault_root = isolated_env["obsidian"].parent
+    (vault_root / ".obsidian").mkdir(parents=True, exist_ok=True)
+    (vault_root / ".obsidian" / "ignored.md").write_text("# Hidden\n声纹胶囊架构机密", encoding="utf-8")
+    (vault_root / ".trash").mkdir(parents=True, exist_ok=True)
+    (vault_root / ".trash" / "deleted.md").write_text("# Deleted\n声纹胶囊架构回收站", encoding="utf-8")
+    (vault_root / "node_modules").mkdir(parents=True, exist_ok=True)
+    (vault_root / "node_modules" / "pkg.md").write_text("# Pkg\n声纹胶囊架构依赖", encoding="utf-8")
+
+    # Oversized file (> 512 KB) should be skipped
+    oversized = vault_root / "Projects" / "huge_dump.md"
+    oversized.parent.mkdir(parents=True, exist_ok=True)
+    oversized.write_text("# Huge Dump\n" + ("声纹胶囊架构 " * 45000), encoding="utf-8")
+    assert oversized.stat().st_size > 512 * 1024
+
+    # Real user Obsidian note with YAML frontmatter & markdown syntax
+    project_note = vault_root / "Projects" / "EchoCapsule_Architecture.md"
+    project_note.write_text(
+        "---\n"
+        f"date: {d0}\n"
+        'title: "声纹胶囊架构设计"\n'
+        "tags: [architecture, echo]\n"
+        "---\n\n"
+        "# 声纹胶囊架构设计\n\n"
+        "核心目标：实现 **零云端依赖** 的 [[本地声纹检索]] 与离线知识图谱联合问答。\n\n"
+        "- [ ] 完成 ESP32 低功耗唤醒与 5MB SPIFFS 断网缓存验证。\n",
+        encoding="utf-8",
+    )
+
+    # Echooooo's own exported daily summary file matching `daily_summaries` should not duplicate
+    daily_export = isolated_env["obsidian"] / "Daily" / f"{d0}.md"
+    daily_export.parent.mkdir(parents=True, exist_ok=True)
+    daily_export.write_text(
+        f"---\ndate: {d0}\ntags: [echobean, daily]\n---\n\n# Echooooo 日报 · {d0}\n\n讨论了声纹胶囊架构设计方案。\n",
+        encoding="utf-8",
+    )
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        t_voice = storage.create_simulated_audio_task(
+            device_id="passport-obs-01",
+            device_name="AI Passport",
+            vendor="folotoy",
+            transcript="刚才散步时想到声纹胶囊架构可以先在 macOS 本地完成检索融合。",
+            duration_sec=28.0,
+            recorded_at=f"{d0}T14:15:00+08:00",
+        )
+        storage.save_daily_summary(
+            date_str=d0,
+            summary_markdown="## 每日总结\n- 讨论了声纹胶囊架构设计方案。",
+            used_llm=False,
+            llm_backend="offline-structured",
+            written_paths=[str(daily_export)],
+        )
+
+        # 1. include_obsidian=True (default) finds both voice memory and custom Obsidian note
+        r_joint = client.post(
+            "/api/ask",
+            json={"question": "声纹胶囊架构", "days": 90, "limit": 8, "include_obsidian": True},
+        )
+        assert r_joint.status_code == 200, r_joint.text
+        body_joint = r_joint.json()
+        assert body_joint["ok"] is True
+        assert body_joint["obsidian_scanned"] == 1  # Only project_note (hidden/trash/node_modules/oversized/daily skipped)
+        assert body_joint["obsidian_matched"] >= 1
+
+        obs_citations = [c for c in body_joint["citations"] if c["kind"] == "obsidian"]
+        voice_citations = [c for c in body_joint["citations"] if c["task_id"] == t_voice["id"]]
+        assert len(obs_citations) == 1
+        assert len(voice_citations) == 1
+
+        obs_c = obs_citations[0]
+        assert obs_c["title"] == "声纹胶囊架构设计"
+        assert obs_c["date"] == d0
+        assert obs_c["source_path"] == str(project_note.resolve())
+        assert obs_c["obsidian_url"].startswith("obsidian://open?path=")
+        assert "[[" not in obs_c["snippet"] and "**" not in obs_c["snippet"]
+        assert "[Obsidian · 声纹胶囊架构设计]" in body_joint["answer"]
+        assert f"[{d0} 14:15 · 语音]" in body_joint["answer"]
+
+        # 2. Cross-source overview starter prompt returns both voice and Obsidian notes
+        r_cross = client.post(
+            "/api/ask",
+            json={"question": "结合 Obsidian 笔记，梳理近期核心想法", "days": 90, "include_obsidian": True},
+        )
+        assert r_cross.status_code == 200, r_cross.text
+        body_cross = r_cross.json()
+        assert body_cross["obsidian_matched"] >= 1
+        assert any(c["kind"] == "obsidian" for c in body_cross["citations"])
+        assert any(c["kind"] != "obsidian" for c in body_cross["citations"])
+
+        # 3. include_obsidian=False excludes Obsidian notes completely
+        r_no_obs = client.post(
+            "/api/ask",
+            json={"question": "声纹胶囊架构", "days": 90, "limit": 8, "include_obsidian": False},
+        )
+        assert r_no_obs.status_code == 200, r_no_obs.text
+        body_no_obs = r_no_obs.json()
+        assert body_no_obs["obsidian_scanned"] == 0
+        assert body_no_obs["obsidian_matched"] == 0
+        assert all(c["kind"] != "obsidian" for c in body_no_obs["citations"])
+        assert any(c["task_id"] == t_voice["id"] for c in body_no_obs["citations"])
+
+
+
 
 
 
