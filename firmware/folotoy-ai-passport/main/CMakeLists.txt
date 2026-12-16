@@ -3,12 +3,15 @@ idf_component_register(
         "main_example.c"
         "echobean_streamer.c"
         "echobean_provisioning.c"
+        "echobean_blufi.c"
         "passport_ui.c"
         "echooooo_font_16.c"
     INCLUDE_DIRS
         "."
     REQUIRES
+        bt
         driver
+        esp_driver_usb_serial_jtag
         esp_adc
         esp_http_client
         esp_http_server
@@ -16,6 +19,7 @@ idf_component_register(
         esp_wifi
         esp_event
         esp_netif
+        mbedtls
         nvs_flash
         esp_timer
         lwip

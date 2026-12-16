@@ -7,12 +7,13 @@
 
 #ifdef ESP_PLATFORM
 #include <errno.h>
-#include <fcntl.h>
 #include <unistd.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -997,13 +998,24 @@ int echobean_prov_discover_server(
     return found;
 }
 
+static void serial_write_reply_line(const char *reply)
+{
+    if (!reply) {
+        return;
+    }
+    /* Leading newline isolates ACK even if an ESP_LOG line was mid-flush */
+    (void)usb_serial_jtag_write_bytes("\r\n", 2, pdMS_TO_TICKS(100));
+    size_t len = strlen(reply);
+    if (len > 0) {
+        (void)usb_serial_jtag_write_bytes(reply, len, pdMS_TO_TICKS(200));
+    }
+    (void)usb_serial_jtag_write_bytes("\r\n", 2, pdMS_TO_TICKS(100));
+    (void)usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(200));
+}
+
 static void serial_listener_task_fn(void *arg)
 {
     (void)arg;
-    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-    if (flags >= 0) {
-        (void)fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-    }
 
     static char line_buf[512];
     static char reply_buf[384];
@@ -1012,9 +1024,9 @@ static void serial_listener_task_fn(void *arg)
     uint8_t rx_buf[64];
 
     while (true) {
-        ssize_t n = read(STDIN_FILENO, rx_buf, sizeof(rx_buf));
+        int n = usb_serial_jtag_read_bytes(rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(50));
         if (n > 0) {
-            for (ssize_t i = 0; i < n; ++i) {
+            for (int i = 0; i < n; ++i) {
                 char c = (char)rx_buf[i];
                 if (c == '\r' || c == '\n') {
                     if (line_len > 0 && !overflow) {
@@ -1031,17 +1043,15 @@ static void serial_listener_task_fn(void *arg)
                         if (rc == 1) {
                             if (should_save_reboot) {
                                 if (echobean_prov_save_config(&s_serial_cfg) == 0) {
-                                    printf("%s\n", reply_buf);
-                                    fflush(stdout);
-                                    vTaskDelay(pdMS_TO_TICKS(400));
+                                    serial_write_reply_line(reply_buf);
+                                    vTaskDelay(pdMS_TO_TICKS(350));
                                     esp_restart();
                                 } else {
-                                    printf("ECHOBEAN_PROV_ACK {\"ok\":false,\"error\":\"nvs_save_failed\"}\n");
-                                    fflush(stdout);
+                                    serial_write_reply_line(
+                                        "ECHOBEAN_PROV_ACK {\"ok\":false,\"error\":\"nvs_save_failed\"}");
                                 }
                             } else {
-                                printf("%s\n", reply_buf);
-                                fflush(stdout);
+                                serial_write_reply_line(reply_buf);
                             }
                         }
                     }
@@ -1055,9 +1065,7 @@ static void serial_listener_task_fn(void *arg)
                     }
                 }
             }
-            continue;
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
@@ -1068,6 +1076,18 @@ int echobean_prov_start_serial_listener(
 {
     if (s_serial_task != NULL) {
         return 0;
+    }
+    if (!usb_serial_jtag_is_driver_installed()) {
+        usb_serial_jtag_driver_config_t usj_cfg = {
+            .tx_buffer_size = 512,
+            .rx_buffer_size = 1024,
+        };
+        esp_err_t err = usb_serial_jtag_driver_install(&usj_cfg);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "usb_serial_jtag_driver_install failed: %s", esp_err_to_name(err));
+            return -1;
+        }
+        usb_serial_jtag_vfs_use_driver();
     }
     if (device_id && device_id[0] != '\0') {
         snprintf(s_serial_device_id, sizeof(s_serial_device_id), "%s", device_id);
@@ -1092,7 +1112,7 @@ int echobean_prov_start_serial_listener(
         ESP_LOGW(TAG, "Failed to start serial provisioning task");
         return -1;
     }
-    ESP_LOGI(TAG, "USB serial provisioning listener ready (115200 8N1)");
+    ESP_LOGI(TAG, "USB-Serial/JTAG provisioning listener ready (interrupt driver)");
     return 0;
 }
 

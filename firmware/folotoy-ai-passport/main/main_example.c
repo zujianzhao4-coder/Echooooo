@@ -8,9 +8,11 @@
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
+#include "esp_attr.h"
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -21,9 +23,13 @@
 #include "nvs_flash.h"
 
 #include "bsp_pins.h"
+#include "echobean_blufi.h"
 #include "echobean_provisioning.h"
 #include "echobean_streamer.h"
 #include "passport_ui.h"
+
+#define ECHOBEAN_FW_VERSION   "1.3.0"
+#define SETUP_BOOT_MAGIC      0xE5B00701UL
 
 #ifndef CONFIG_ECHOBEAN_DEVICE_ID
 #define CONFIG_ECHOBEAN_DEVICE_ID "folotoy-passport-01"
@@ -42,9 +48,11 @@ static const char *TAG = "passport_main";
 static const uint8_t k_brightness_steps[3] = {90, 55, 28};
 
 static EventGroupHandle_t s_wifi_events;
+static i2c_master_bus_handle_t s_i2c_bus;
 static adc_oneshot_unit_handle_t s_adc_handle;
 static adc_cali_handle_t s_adc_cali_handle;
 static bool s_adc_calibrated;
+static RTC_NOINIT_ATTR uint32_t s_setup_boot_magic;
 
 /* 2-sample ADC resistor-ladder stability filter (prevents sweep-across glitches) */
 static folotoy_key_t s_raw_prev_key = FOLOTOY_KEY_NONE;
@@ -90,6 +98,43 @@ static void on_echobean_level(uint8_t level_pct, void *user_ctx)
 {
     (void)user_ctx;
     passport_ui_set_audio_level(level_pct);
+}
+
+static void init_shared_i2c_bus(void)
+{
+    if (s_i2c_bus != NULL) {
+        return;
+    }
+    i2c_master_bus_config_t i2c_cfg = {
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = FOLOTOY_I2C_PORT,
+        .scl_io_num = FOLOTOY_I2C_SCL_GPIO,
+        .sda_io_num = FOLOTOY_I2C_SDA_GPIO,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    esp_err_t err = i2c_new_master_bus(&i2c_cfg, &s_i2c_bus);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Early I2C0 init failed: %s", esp_err_to_name(err));
+        s_i2c_bus = NULL;
+    }
+}
+
+static int refresh_battery_ui(void)
+{
+    int pct = -1;
+    float vcell_mv = 0.0f;
+    if (echobean_cw2017_read_soc(s_i2c_bus, &pct, &vcell_mv) == 0) {
+        ESP_LOGI(TAG, "CW2017 SOC: %d%% (%.1f mV)", pct, vcell_mv);
+        passport_ui_set_battery(pct);
+    }
+    return pct;
+}
+
+static void on_blufi_state(echobean_blufi_state_t state, const char *detail, void *user_ctx)
+{
+    (void)user_ctx;
+    passport_ui_set_blufi_state(state, detail);
 }
 
 static void init_gpio0_adc_buttons(void)
@@ -172,7 +217,7 @@ static void init_wifi_sta(const echobean_prov_config_t *prov)
     size_t pass_len = strnlen(prov->wifi_pass, sizeof(wifi_cfg.sta.password));
     memcpy(wifi_cfg.sta.ssid, prov->wifi_ssid, ssid_len);
     memcpy(wifi_cfg.sta.password, prov->wifi_pass, pass_len);
-    wifi_cfg.sta.threshold.authmode = (pass_len > 0) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    wifi_cfg.sta.threshold.authmode = (pass_len > 0) ? WIFI_AUTH_WPA_WPA2_PSK : WIFI_AUTH_OPEN;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
@@ -180,30 +225,63 @@ static void init_wifi_sta(const echobean_prov_config_t *prov)
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 }
 
-static void __attribute__((noreturn)) enter_softap_setup_mode(const echobean_prov_config_t *cfg)
+static void __attribute__((noreturn)) reboot_into_setup_mode(void)
 {
-    ESP_LOGI(TAG, "Entering SoftAP provisioning mode (SSID=%s)", ECHOBEAN_PROV_AP_SSID);
+    ESP_LOGI(TAG, "Rebooting into effortless Setup Mode (USB + BLUFI)...");
+    s_setup_boot_magic = SETUP_BOOT_MAGIC;
+    esp_restart();
+}
+
+static void __attribute__((noreturn)) enter_setup_mode(const echobean_prov_config_t *cfg)
+{
+    ESP_LOGI(TAG, "Entering effortless Setup Mode (USB + WeChat BLUFI %s)", ECHOBEAN_BLUFI_DEVICE_NAME);
     passport_ui_set_brightness(k_brightness_steps[0]);
-    passport_ui_show_setup_ap(ECHOBEAN_PROV_AP_SSID, "http://" ECHOBEAN_PROV_AP_IP);
-    echobean_prov_start_softap_portal(cfg);
+    passport_ui_show_setup_easy(ECHOBEAN_BLUFI_DEVICE_NAME);
+
+    bool in_softap_fallback = false;
+    if (echobean_blufi_start(cfg, on_blufi_state, NULL) != 0) {
+        ESP_LOGW(TAG, "BLUFI start failed, falling back to SoftAP portal");
+        echobean_blufi_release_bt_mem();
+        passport_ui_show_setup_ap(ECHOBEAN_PROV_AP_SSID, "http://" ECHOBEAN_PROV_AP_IP);
+        echobean_prov_start_softap_portal(cfg);
+        in_softap_fallback = true;
+    }
 
     /* Wait until user releases DOWN if they entered by holding DOWN */
     while (sample_raw_key() == FOLOTOY_KEY_DOWN) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 
-    int64_t exit_hold_start_ms = -1;
+    int64_t dn_hold_start_ms = -1;
+    int64_t last_bat_ms = esp_timer_get_time() / 1000LL;
+
     while (true) {
         int64_t now_ms = esp_timer_get_time() / 1000LL;
+        if ((now_ms - last_bat_ms) >= 30000) {
+            last_bat_ms = now_ms;
+            (void)refresh_battery_ui();
+        }
+
         if (read_stable_key() == FOLOTOY_KEY_DOWN) {
-            if (exit_hold_start_ms < 0) {
-                exit_hold_start_ms = now_ms;
-            } else if ((now_ms - exit_hold_start_ms) >= 1500) {
-                ESP_LOGI(TAG, "Long DOWN in Setup AP -> rebooting");
+            if (dn_hold_start_ms < 0) {
+                dn_hold_start_ms = now_ms;
+            } else if (!in_softap_fallback && (now_ms - dn_hold_start_ms) >= HOLD_DOWN_SETUP_MS) {
+                ESP_LOGI(TAG, "Long DOWN in Easy Setup -> switching to SoftAP fallback");
+                echobean_blufi_stop();
+                echobean_blufi_release_bt_mem();
+                passport_ui_show_setup_ap(ECHOBEAN_PROV_AP_SSID, "http://" ECHOBEAN_PROV_AP_IP);
+                echobean_prov_start_softap_portal(cfg);
+                in_softap_fallback = true;
+                dn_hold_start_ms = -1;
+                while (sample_raw_key() == FOLOTOY_KEY_DOWN) {
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                }
+            } else if (in_softap_fallback && (now_ms - dn_hold_start_ms) >= 1500) {
+                ESP_LOGI(TAG, "Long DOWN in SoftAP fallback -> rebooting");
                 esp_restart();
             }
         } else {
-            exit_hold_start_ms = -1;
+            dn_hold_start_ms = -1;
         }
         vTaskDelay(pdMS_TO_TICKS(40));
     }
@@ -217,18 +295,28 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
 
+    bool requested_setup = (esp_reset_reason() == ESP_RST_SW && s_setup_boot_magic == SETUP_BOOT_MAGIC);
+    s_setup_boot_magic = 0;
+
     init_gpio0_adc_buttons();
+    init_shared_i2c_bus();
     passport_ui_init();
+
+    /* Immediately display real CW2017 battery % on first screen (even in Setup Mode) */
+    int boot_battery_pct = refresh_battery_ui();
 
     echobean_prov_config_t prov_cfg;
     echobean_prov_load_config(&prov_cfg);
 
-    /* Start USB Serial/JTAG provisioning listener early so 1-click Mac setup works even before Wi-Fi */
-    echobean_prov_start_serial_listener(CONFIG_ECHOBEAN_DEVICE_ID, "1.2.0", &prov_cfg);
+    /* Start USB-Serial/JTAG provisioning listener early so 1-click Mac setup always works */
+    echobean_prov_start_serial_listener(CONFIG_ECHOBEAN_DEVICE_ID, ECHOBEAN_FW_VERSION, &prov_cfg);
 
-    if (!echobean_prov_has_wifi_creds(&prov_cfg) || sample_raw_key() == FOLOTOY_KEY_DOWN) {
-        enter_softap_setup_mode(&prov_cfg);
+    if (requested_setup || !echobean_prov_has_wifi_creds(&prov_cfg) || sample_raw_key() == FOLOTOY_KEY_DOWN) {
+        enter_setup_mode(&prov_cfg);
     }
+
+    /* Normal recording boot: free BLE controller + host SRAM (~40KB) before Wi-Fi/WS/Audio */
+    echobean_blufi_release_bt_mem();
 
     passport_ui_set_network(prov_cfg.wifi_ssid, NULL, prov_cfg.server_port, false);
     init_wifi_sta(&prov_cfg);
@@ -241,7 +329,7 @@ void app_main(void)
             if (down_hold_start_ms < 0) {
                 down_hold_start_ms = now_ms;
             } else if ((now_ms - down_hold_start_ms) >= HOLD_DOWN_SETUP_MS) {
-                enter_softap_setup_mode(&prov_cfg);
+                reboot_into_setup_mode();
             }
         } else {
             down_hold_start_ms = -1;
@@ -268,12 +356,12 @@ void app_main(void)
         .port = resolved_port,
         .device_id = CONFIG_ECHOBEAN_DEVICE_ID,
         .device_name = prov_cfg.device_name,
-        .firmware_version = "1.2.0",
+        .firmware_version = ECHOBEAN_FW_VERSION,
         .auth_token = prov_cfg.pairing_token,
         .chunk_sec = (uint16_t)CONFIG_ECHOBEAN_CHUNK_SEC,
         .use_adpcm = true,
         .init_audio_hw = true,
-        .shared_i2c_bus = NULL,
+        .shared_i2c_bus = s_i2c_bus,
         .status_cb = on_echobean_status,
         .status_user_ctx = NULL,
         .transcript_cb = on_echobean_transcript,
@@ -287,11 +375,10 @@ void app_main(void)
         return;
     }
 
-    int battery_pct = 100;
-    float vcell_mv = 0.0f;
-    if (echobean_cw2017_read_soc(NULL, &battery_pct, &vcell_mv) == 0) {
-        ESP_LOGI(TAG, "CW2017 initial SOC: %d%% (%.1f mV)", battery_pct, vcell_mv);
-        passport_ui_set_battery(battery_pct);
+    int battery_pct = (boot_battery_pct >= 0) ? boot_battery_pct : 100;
+    int fresh_bat = refresh_battery_ui();
+    if (fresh_bat >= 0) {
+        battery_pct = fresh_bat;
     }
 
     bool registered = false;
@@ -329,13 +416,13 @@ void app_main(void)
             }
         }
 
-        /* Hold DOWN > 1200ms while idle launches SoftAP Wi-Fi provisioning */
+        /* Hold DOWN > 1200ms while idle reboots cleanly into Setup Mode (USB + BLUFI) */
         if (key == FOLOTOY_KEY_DOWN && !echobean_streamer_is_recording()) {
             if (down_hold_start_ms < 0) {
                 down_hold_start_ms = now_ms;
             } else if ((now_ms - down_hold_start_ms) >= HOLD_DOWN_SETUP_MS) {
                 echobean_streamer_deinit();
-                enter_softap_setup_mode(&prov_cfg);
+                reboot_into_setup_mode();
             }
         } else {
             down_hold_start_ms = -1;
@@ -425,9 +512,9 @@ void app_main(void)
         /* Periodic CW2017 battery telemetry every 30 seconds */
         if ((now_ms - last_heartbeat_ms) >= 30000) {
             last_heartbeat_ms = now_ms;
-            if (echobean_cw2017_read_soc(NULL, &battery_pct, &vcell_mv) == 0) {
-                ESP_LOGD(TAG, "CW2017 SOC=%d%% (%.1f mV)", battery_pct, vcell_mv);
-                passport_ui_set_battery(battery_pct);
+            int fresh = refresh_battery_ui();
+            if (fresh >= 0) {
+                battery_pct = fresh;
             }
             if (endpoint_resolved) {
                 if (!registered) {
