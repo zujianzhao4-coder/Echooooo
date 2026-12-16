@@ -56,7 +56,6 @@ jobs:
             -project ios/EchoBean.xcodeproj \
             -scheme EchoBean \
             -configuration Release \
-            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -archivePath "$ARCHIVE_PATH" \
             CODE_SIGN_IDENTITY="" \

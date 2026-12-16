@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -2908,6 +2908,445 @@ def test_stage14_legacy_sensevoice_model_cache_reuse(
     (echooooo_sv / "tokens.txt").write_text("0 <blk>\n1 test\n", encoding="utf-8")
     assert transcriber._cache_models_dir() == echooooo_models
     assert models_manager.get_models_status()["sensevoice_ready"] is True
+
+
+def test_health_mdns_and_auto_summarize_config(isolated_env: dict[str, Path]) -> None:
+    """Verify /api/health exposes Bonjour/mDNS & auto-summarize metadata and /api/config updates/clamps it."""
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        h = client.get("/api/health").json()
+        assert h["bonjour_service"] == "_echobean._tcp.local."
+        assert h["mdns_hostname"].endswith(".local")
+        assert h["auto_summarize_enabled"] is True
+        assert h["auto_summarize_debounce_sec"] == 45
+        st = h["auto_summarize_status"]
+        assert st["enabled"] is True
+        assert st["debounce_sec"] == 45
+        assert st["pending_dates"] == []
+        assert st["running"] is False
+        assert st["last_triggered_at"] is None
+        assert st["last_date"] is None
+        assert st["last_error"] == ""
+
+        # Update via POST /api/config and check clamping (0 -> 1, 9999 -> 1800)
+        p1 = client.post(
+            "/api/config",
+            json={"auto_summarize_enabled": False, "auto_summarize_debounce_sec": 0},
+        )
+        assert p1.status_code == 200
+        assert p1.json()["auto_summarize_enabled"] is False
+        assert p1.json()["auto_summarize_debounce_sec"] == 1
+
+        p2 = client.post(
+            "/api/config",
+            json={"auto_summarize_enabled": True, "auto_summarize_debounce_sec": 9999},
+        )
+        assert p2.status_code == 200
+        assert p2.json()["auto_summarize_enabled"] is True
+        assert p2.json()["auto_summarize_debounce_sec"] == 1800
+
+        h2 = client.get("/api/health").json()
+        assert h2["auto_summarize_enabled"] is True
+        assert h2["auto_summarize_debounce_sec"] == 1800
+        assert h2["auto_summarize_status"]["debounce_sec"] == 1800
+
+
+def test_devices_simulate_and_hardware_events(isolated_env: dict[str, Path]) -> None:
+    """Verify POST /api/devices/simulate and GET /api/hardware/events live diagnostics."""
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        client.post(
+            "/api/config",
+            json={"pairing_token": "sim-tok", "auto_summarize_debounce_sec": 60},
+        )
+        headers = {"X-EchoBean-Token": "sim-tok"}
+
+        # Protected endpoints require token
+        assert client.get("/api/hardware/events").status_code == 401
+        assert client.post("/api/devices/simulate", json={}).status_code == 401
+
+        # Trigger hardware registration + heartbeat + simulate
+        reg = client.post(
+            "/api/devices/register",
+            headers=headers,
+            json={"device_id": "esp32-s3-desk01", "vendor": "esp32", "device_name": "Desk Node"},
+        )
+        assert reg.status_code == 200
+
+        sim = client.post(
+            "/api/devices/simulate",
+            headers=headers,
+            json={
+                "device_id": "sim-passport-01",
+                "device_name": "模拟随身录音器 (测试)",
+                "vendor": "folotoy",
+                "text": "Echooooo 模拟链路验证：准备自动写入 Obsidian 日报并生成总结。",
+                "trigger_summary": True,
+            },
+        )
+        assert sim.status_code == 200, sim.text
+        sb = sim.json()
+        assert sb["ok"] is True
+        assert sb["device"]["device_id"] == "sim-passport-01"
+        assert sb["device"]["vendor"] == "folotoy"
+        assert sb["device"]["chunks_ingested"] == 1
+        assert sb["device"]["online"] is True
+        assert sb["obsidian_synced"] is True
+        assert sb["summary_triggered"] is True
+        date_str = sb["date"]
+
+        # Task appears cleanly in /api/tasks and /api/daily
+        tasks_resp = client.get(f"/api/tasks?date={date_str}", headers=headers)
+        assert tasks_resp.status_code == 200
+        tasks = tasks_resp.json()["tasks"]
+        sim_task = next(t for t in tasks if t["id"] == sb["task_id"])
+        assert sim_task["status"] == "done"
+        assert sim_task["device_id"] == "sim-passport-01"
+        assert "模拟链路验证" in sim_task["transcript"]
+
+        daily_resp = client.get(f"/api/daily?date={date_str}", headers=headers)
+        assert daily_resp.status_code == 200
+        assert "模拟链路验证" in daily_resp.json()["summary_markdown"]
+
+        obsidian_daily = isolated_env["obsidian"] / "Daily" / f"{date_str}.md"
+        assert obsidian_daily.is_file()
+        assert "模拟链路验证" in obsidian_daily.read_text(encoding="utf-8")
+
+        # Live hardware events are newest-first
+        ev_resp = client.get("/api/hardware/events?limit=10", headers=headers)
+        assert ev_resp.status_code == 200
+        ev_body = ev_resp.json()
+        assert ev_body["ok"] is True
+        kinds = [e["kind"] for e in ev_body["events"]]
+        assert kinds[0] == "simulate"
+        assert "device_register" in kinds
+        assert "auto_summarize" in ev_body
+
+
+def test_auto_summarize_debounced_pipeline_and_deferral(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify debounced auto-summarize triggers after webhook/audio ingest, defers for queued work, and writes Obsidian."""
+    m4a_path = _generate_chinese_m4a(
+        isolated_env["tmp"],
+        text="今天测试自动发现与自动汇总写入知识库。",
+    )
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        cfg_r = client.post(
+            "/api/config",
+            json={"auto_summarize_enabled": True, "auto_summarize_debounce_sec": 1},
+        )
+        assert cfg_r.status_code == 200
+        assert cfg_r.json()["auto_summarize_debounce_sec"] == 1
+
+        # 1. Test deferral when an active queued task exists for the same date
+        recorded_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        today_str = storage.parse_date_str(recorded_at)
+        pending_task, _ = storage.create_audio_task(
+            chunk_id=f"queued_{uuid.uuid4().hex[:8]}",
+            recorded_at=recorded_at,
+            audio_path="/tmp/nonexistent.wav",
+            duration_sec=2.0,
+            saved_silence_sec=0.0,
+            is_highlight=False,
+            highlight_note="",
+            device_name="test-defer",
+        )
+        assert pending_task["status"] == "queued"
+
+        # Webhook text ingest schedules debounced auto-summarize (1s)
+        wh = client.post(
+            "/api/ingest/webhook",
+            json={
+                "title": "散步灵感笔记",
+                "text": "回家后记得检查 Obsidian 自动汇总。",
+                "source_app": "shortcut",
+                "device_id": "iphone-test",
+                "recorded_at": recorded_at,
+            },
+        )
+        assert wh.status_code == 200, wh.text
+
+        # While pending_task stays queued, auto-summarize defers instead of summarizing prematurely
+        time.sleep(1.3)
+        assert storage.get_daily_summary(today_str) is None
+
+        # Mark queued task done -> deferred timer runs within ~1s and summarizes!
+        storage.update_task(pending_task["id"], status="done", transcript="补充测试语音内容。")
+
+        deadline = time.time() + 5.0
+        summary_rec = None
+        while time.time() < deadline:
+            summary_rec = storage.get_daily_summary(today_str)
+            if summary_rec is not None:
+                break
+            time.sleep(0.15)
+        assert summary_rec is not None, "Expected deferred auto-summarize to complete"
+        assert "补充测试语音内容" in summary_rec["summary_markdown"]
+
+        obsidian_daily = isolated_env["obsidian"] / "Daily" / f"{today_str}.md"
+        assert obsidian_daily.is_file()
+        assert "补充测试语音内容" in obsidian_daily.read_text(encoding="utf-8")
+
+        ev_body = client.get("/api/hardware/events").json()
+        assert any(e["kind"] == "auto_summary" and e["status"] == "ok" for e in ev_body["events"])
+        assert ev_body["auto_summarize"]["last_date"] == today_str
+        assert ev_body["auto_summarize"]["last_triggered_at"] is not None
+
+        # 2. Audio upload also triggers debounced auto-summarize when completed
+        with m4a_path.open("rb") as fh:
+            up = client.post(
+                "/api/audio/upload?sync=1",
+                data={
+                    "chunk_id": f"auto_sum_audio_{uuid.uuid4().hex[:8]}",
+                    "recorded_at": "2026-12-10T10:00:00+08:00",
+                    "duration_sec": "3.0",
+                },
+                files={"file": ("speech.m4a", fh, "audio/mp4")},
+            )
+        assert up.status_code == 200
+        assert up.json()["status"] == "done"
+
+        deadline2 = time.time() + 5.0
+        audio_day_summary = None
+        while time.time() < deadline2:
+            audio_day_summary = storage.get_daily_summary("2026-12-10")
+            if audio_day_summary is not None:
+                break
+            time.sleep(0.15)
+        assert audio_day_summary is not None
+        assert (isolated_env["obsidian"] / "Daily" / "2026-12-10.md").is_file()
+
+        # 3. ECHOBEAN_DISABLE_AUTO_SUMMARIZE=1 skips scheduling
+        monkeypatch.setenv("ECHOBEAN_DISABLE_AUTO_SUMMARIZE", "1")
+        assert server._schedule_auto_summarize("2026-12-09") is False
+
+
+def test_activity_heatmap_metrics_clamping_and_streak(isolated_env: dict[str, Path]) -> None:
+    """Verify GET /api/activity aggregates daily counts, speech_sec, highlights, clips, levels, and streak."""
+    from datetime import timedelta
+
+    today = datetime.now().astimezone().date()
+    d0 = today.strftime("%Y-%m-%d")
+    d1 = (today - timedelta(days=1)).strftime("%Y-%m-%d")
+    d3 = (today - timedelta(days=3)).strftime("%Y-%m-%d")
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        # Today: 2 audio chunks (150s total) + 1 highlight
+        t_today_1 = storage.create_simulated_audio_task(
+            device_id="sim-01",
+            device_name="Passport",
+            vendor="folotoy",
+            transcript="今天讨论了声纹记忆热力图和产品节奏。",
+            duration_sec=90.0,
+            recorded_at=f"{d0}T10:00:00+08:00",
+        )
+        assert t_today_1["date_str"] == d0
+        storage.create_simulated_audio_task(
+            device_id="sim-01",
+            device_name="Passport",
+            vendor="folotoy",
+            transcript="下午复盘录音质量。",
+            duration_sec=60.0,
+            recorded_at=f"{d0}T14:30:00+08:00",
+        )
+        storage.create_highlight_task(
+            timestamp=f"{d0}T15:00:00+08:00",
+            note="重点：本周完成 macOS 声纹热力图上线",
+        )
+
+        # Yesterday: 1 clip task
+        storage.create_webhook_note_task(
+            title="视频选题灵感",
+            transcript="记录一个关于 Plaud 和本地隐私的短视频选题。",
+            source_app="shortcut",
+            recorded_at=f"{d1}T19:00:00+08:00",
+        )
+
+        # 3 days ago (gap on 2 days ago breaks streak at 2): 1 audio chunk
+        storage.create_simulated_audio_task(
+            device_id="sim-01",
+            device_name="Passport",
+            vendor="folotoy",
+            transcript="三天前的散步想法。",
+            duration_sec=25.0,
+            recorded_at=f"{d3}T09:15:00+08:00",
+        )
+
+        # Default days=84
+        r = client.get("/api/activity")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["ok"] is True
+        assert body["days"] == 84
+        assert len(body["items"]) == 84
+        assert body["total_records"] == 5
+        assert body["total_speech_sec"] == pytest.approx(175.0, abs=0.01)
+        assert body["active_days"] == 3
+        assert body["streak_days"] == 2
+
+        by_date = {item["date"]: item for item in body["items"]}
+        assert by_date[d0]["count"] == 3
+        assert by_date[d0]["speech_sec"] == pytest.approx(150.0, abs=0.01)
+        assert by_date[d0]["highlights"] == 1
+        assert by_date[d0]["clips"] == 0
+        assert by_date[d0]["level"] >= 2
+
+        assert by_date[d1]["count"] == 1
+        assert by_date[d1]["clips"] == 1
+        assert by_date[d1]["level"] == 1
+
+        assert by_date[d3]["count"] == 1
+        assert by_date[d3]["level"] == 1
+
+        # Clamping checks: min=7, max=365
+        assert client.get("/api/activity?days=2").json()["days"] == 7
+        assert client.get("/api/activity?days=999").json()["days"] == 365
+
+
+def test_ask_memories_cjk_english_local_and_byok_llm(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify POST /api/ask supports CJK/English retrieval, intent prompts, offline fallback, and BYOK LLM."""
+    from datetime import timedelta
+
+    today = datetime.now().astimezone().date()
+    d0 = today.strftime("%Y-%m-%d")
+    d2 = (today - timedelta(days=2)).strftime("%Y-%m-%d")
+    d5 = (today - timedelta(days=5)).strftime("%Y-%m-%d")
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        t_passport = storage.create_simulated_audio_task(
+            device_id="passport-01",
+            device_name="AI Passport",
+            vendor="folotoy",
+            transcript="今天调试了 AI 护照的蓝牙配网流程，记得明天测试断网缓存续传。",
+            duration_sec=35.0,
+            recorded_at=f"{d0}T11:20:00+08:00",
+        )
+        t_plaud = storage.create_webhook_note_task(
+            title="Plaud 硬件对比笔记",
+            transcript="对比了 Plaud Note 的录音体验，我们的本地零费用架构更有优势。",
+            source_app="webhook",
+            recorded_at=f"{d2}T16:40:00+08:00",
+        )
+        t_topic = storage.create_highlight_task(
+            timestamp=f"{d5}T20:10:00+08:00",
+            note="视频选题：为什么全天候随身录音必须本地优先？",
+        )
+        storage.save_daily_summary(
+            date_str=d2,
+            summary_markdown="## 每日总结\n- 讨论了 Plaud 硬件差异与视频选题方向。",
+            used_llm=False,
+            llm_backend="offline-structured",
+            written_paths=[],
+        )
+
+        # Empty question -> 400
+        assert client.post("/api/ask", json={"question": "   "}).status_code == 400
+
+        # 1. Chinese query: "护照" -> local offline mode
+        r_cn = client.post("/api/ask", json={"question": "护照", "days": 90, "limit": 8})
+        assert r_cn.status_code == 200, r_cn.text
+        body_cn = r_cn.json()
+        assert body_cn["ok"] is True
+        assert body_cn["mode"] == "local"
+        assert body_cn["question"] == "护照"
+        assert len(body_cn["citations"]) >= 1
+        assert body_cn["citations"][0]["task_id"] == t_passport["id"]
+        assert body_cn["citations"][0]["date"] == d0
+        assert "护照" in body_cn["citations"][0]["snippet"]
+        assert d0 in body_cn["answer"]
+
+        # 2. English query: "Plaud" (case-insensitive)
+        r_en = client.post("/api/ask", json={"question": "plaud", "days": 90})
+        assert r_en.status_code == 200
+        body_en = r_en.json()
+        assert body_en["mode"] == "local"
+        cited_ids = [c["task_id"] for c in body_en["citations"]]
+        assert t_plaud["id"] in cited_ids
+
+        # 3. Multi-char Chinese query: "视频选题"
+        r_topic = client.post("/api/ask", json={"question": "视频选题", "days": 90})
+        assert r_topic.status_code == 200
+        body_topic = r_topic.json()
+        assert any(c["task_id"] == t_topic["id"] for c in body_topic["citations"])
+
+        # 4. Starter prompt: highlight intent
+        r_hl = client.post("/api/ask", json={"question": "最近我标了哪些重点？", "days": 90})
+        assert r_hl.status_code == 200
+        assert any(c["task_id"] == t_topic["id"] for c in r_hl.json()["citations"])
+
+        # 5. Unmatched specific query -> clean empty citations
+        r_none = client.post("/api/ask", json={"question": "量子纠缠火星移民", "days": 90})
+        assert r_none.status_code == 200
+        assert r_none.json()["citations"] == []
+        assert r_none.json()["mode"] == "local"
+
+        # 6. BYOK LLM mode (mocked httpx.post) + graceful fallback on failure
+        cfg_resp = client.post(
+            "/api/config",
+            json={
+                "llm_provider": "openai_compat",
+                "llm_base_url": "https://api.example.test/v1",
+                "llm_model": "deepseek-chat",
+                "llm_api_key": "sk-test-ask-key",
+            },
+        )
+        assert cfg_resp.status_code == 200
+
+        class _FakeResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": f"你在 [{d0} 11:20] 调试了 AI 护照蓝牙配网，并计划次日测试断网续传。"
+                            }
+                        }
+                    ]
+                }
+
+        captured_payload: dict[str, Any] = {}
+
+        def _fake_post(url: str, json: dict[str, Any], headers: dict[str, str], timeout: float) -> _FakeResp:
+            captured_payload["url"] = url
+            captured_payload["json"] = json
+            captured_payload["headers"] = headers
+            return _FakeResp()
+
+        monkeypatch.setattr(server.httpx, "post", _fake_post)
+        r_llm = client.post("/api/ask", json={"question": "AI护照最近进展是什么？", "days": 90})
+        assert r_llm.status_code == 200
+        body_llm = r_llm.json()
+        assert body_llm["mode"] == "llm"
+        assert d0 in body_llm["answer"]
+        assert captured_payload["url"] == "https://api.example.test/v1/chat/completions"
+        assert captured_payload["headers"]["Authorization"] == "Bearer sk-test-ask-key"
+
+        # Simulate LLM failure -> graceful fallback to local mode
+        def _failing_post(*args: Any, **kwargs: Any) -> Any:
+            raise httpx.ConnectError("network down")
+
+        monkeypatch.setattr(server.httpx, "post", _failing_post)
+        r_fb = client.post("/api/ask", json={"question": "护照", "days": 90})
+        assert r_fb.status_code == 200
+        body_fb = r_fb.json()
+        assert body_fb["mode"] == "local"
+        assert len(body_fb["citations"]) >= 1
+
+
 
 
 

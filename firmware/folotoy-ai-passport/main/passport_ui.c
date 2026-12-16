@@ -188,6 +188,7 @@ typedef struct {
     bool mac_connected;
     echobean_stream_state_t last_state;
     uint32_t last_chunks;
+    size_t offline_pending;
     int last_bat;
     uint8_t smooth_level;
     uint32_t wave_phase;
@@ -878,6 +879,13 @@ static void apply_status_visuals_locked(
         border = COLOR_RED;
         is_rec = true;
         break;
+    case ECHOBEAN_STATE_OFFLINE_RECORDING:
+        badge = "● 离线录音";
+        pill_bg = COLOR_AMBER;
+        pill_fg = COLOR_BG_DEEP;
+        border = COLOR_AMBER;
+        is_rec = true;
+        break;
     case ECHOBEAN_STATE_CONNECTING:
     case ECHOBEAN_STATE_SYNCING:
         badge = "同步中";
@@ -888,15 +896,15 @@ static void apply_status_visuals_locked(
         break;
     case ECHOBEAN_STATE_ERROR:
         badge = "未连接";
-        prompt = "按 OK 重试连接";
+        prompt = "按 OK 离线录音";
         pill_bg = COLOR_AMBER;
         pill_fg = COLOR_BG_DEEP;
         border = COLOR_AMBER;
         break;
     case ECHOBEAN_STATE_IDLE:
     default:
-        badge = s_ui.mac_connected ? "待机就绪" : "等待 Mac";
-        prompt = s_ui.mac_connected ? "按 OK 开始录音" : "打开 Mac Echooooo";
+        badge = s_ui.mac_connected ? "待机就绪" : "离线就绪";
+        prompt = s_ui.mac_connected ? "按 OK 开始录音" : "按 OK 离线录音";
         pill_bg = s_ui.mac_connected ? COLOR_TEAL : COLOR_AMBER;
         pill_fg = COLOR_BG_DEEP;
         border = s_ui.mac_connected ? COLOR_TEAL_BG : COLOR_BORDER;
@@ -913,7 +921,13 @@ static void apply_status_visuals_locked(
     lv_obj_set_style_border_color(s_ui.hero_card, lv_color_hex(border), 0);
 
     char seg_cnt[32];
-    snprintf(seg_cnt, sizeof(seg_cnt), "已存 %lu 段", (unsigned long)committed_chunks);
+    if (s_ui.offline_pending > 0) {
+        snprintf(seg_cnt, sizeof(seg_cnt), "待传 %u 段", (unsigned)s_ui.offline_pending);
+        lv_obj_set_style_text_color(s_ui.lbl_seg_count, lv_color_hex(COLOR_AMBER), 0);
+    } else {
+        snprintf(seg_cnt, sizeof(seg_cnt), "已存 %lu 段", (unsigned long)committed_chunks);
+        lv_obj_set_style_text_color(s_ui.lbl_seg_count, lv_color_hex(COLOR_TEXT_MUTED), 0);
+    }
     lv_label_set_text(s_ui.lbl_seg_count, seg_cnt);
 
     if (is_rec) {
@@ -950,7 +964,7 @@ void passport_ui_set_status(
     if (battery_pct >= 0) {
         s_ui.last_bat = battery_pct;
     }
-    if (state != ECHOBEAN_STATE_RECORDING) {
+    if (state != ECHOBEAN_STATE_RECORDING && state != ECHOBEAN_STATE_OFFLINE_RECORDING) {
         s_ui.highlight_until_ms = 0;
         s_ui.smooth_level = 0;
     }
@@ -972,15 +986,15 @@ void passport_ui_set_network(
     }
     s_ui.mac_connected = (mac_host && mac_host[0] != '\0');
 
-    char net_buf[96];
+    char net_buf[128];
     if (s_ui.mac_connected) {
-        snprintf(net_buf, sizeof(net_buf), LV_SYMBOL_WIFI " Mac %s:%u", mac_host, (unsigned)port);
+        snprintf(net_buf, sizeof(net_buf), LV_SYMBOL_WIFI " Mac %.64s:%u", mac_host, (unsigned)port);
     } else if (mdns_scanning) {
         snprintf(net_buf, sizeof(net_buf), LV_SYMBOL_WIFI " 正在查找 Mac...");
     } else if (wifi_ssid && wifi_ssid[0] != '\0') {
-        snprintf(net_buf, sizeof(net_buf), LV_SYMBOL_WIFI " %s", wifi_ssid);
+        snprintf(net_buf, sizeof(net_buf), LV_SYMBOL_WIFI " %.48s", wifi_ssid);
     } else {
-        snprintf(net_buf, sizeof(net_buf), LV_SYMBOL_WIFI " 未连接网络");
+        snprintf(net_buf, sizeof(net_buf), LV_SYMBOL_WIFI " 离线模式 · 闪存可用");
     }
 
     if (lvgl_port_lock(0)) {
@@ -1014,7 +1028,9 @@ void passport_ui_set_recording_elapsed(uint32_t elapsed_sec)
 
 void passport_ui_set_audio_level(uint8_t level_pct)
 {
-    if (!s_ui.initialized || s_ui.in_setup_ap || s_ui.last_state != ECHOBEAN_STATE_RECORDING) {
+    if (!s_ui.initialized || s_ui.in_setup_ap ||
+        (s_ui.last_state != ECHOBEAN_STATE_RECORDING &&
+         s_ui.last_state != ECHOBEAN_STATE_OFFLINE_RECORDING)) {
         return;
     }
     /* Fast attack, smooth decay for tactile meter feel */
@@ -1030,6 +1046,49 @@ void passport_ui_set_audio_level(uint8_t level_pct)
 
     if (lvgl_port_lock(0)) {
         apply_waveform_bars_locked(true, s_ui.smooth_level, hl_active);
+        lvgl_port_unlock();
+    }
+}
+
+void passport_ui_set_offline_pending(size_t pending_count)
+{
+    if (!s_ui.initialized) {
+        return;
+    }
+    s_ui.offline_pending = pending_count;
+    if (!s_ui.in_setup_ap && !s_ui.in_setup_easy) {
+        if (pending_count > 0) {
+            snprintf(
+                s_ui.saved_seg_line,
+                sizeof(s_ui.saved_seg_line),
+                "离线待传 %u 段 · 连网自动传",
+                (unsigned)pending_count);
+        } else {
+            snprintf(s_ui.saved_seg_line, sizeof(s_ui.saved_seg_line), "长按 DN 进入 Wi-Fi 配网");
+        }
+    }
+
+    if (lvgl_port_lock(0)) {
+        if (!s_ui.in_setup_ap && !s_ui.in_setup_easy) {
+            char seg_cnt[32];
+            if (pending_count > 0) {
+                snprintf(seg_cnt, sizeof(seg_cnt), "待传 %u 段", (unsigned)pending_count);
+                lv_obj_set_style_text_color(s_ui.lbl_seg_count, lv_color_hex(COLOR_AMBER), 0);
+            } else {
+                snprintf(seg_cnt, sizeof(seg_cnt), "已存 %lu 段", (unsigned long)s_ui.last_chunks);
+                lv_obj_set_style_text_color(s_ui.lbl_seg_count, lv_color_hex(COLOR_TEXT_MUTED), 0);
+            }
+            lv_label_set_text(s_ui.lbl_seg_count, seg_cnt);
+
+            int64_t now_ms = esp_timer_get_time() / 1000LL;
+            if (s_ui.toast_until_ms <= now_ms) {
+                lv_label_set_text(s_ui.lbl_seg_line, s_ui.saved_seg_line);
+                lv_obj_set_style_text_color(
+                    s_ui.lbl_seg_line,
+                    lv_color_hex(pending_count > 0 ? COLOR_AMBER : COLOR_TEXT_MUTED),
+                    0);
+            }
+        }
         lvgl_port_unlock();
     }
 }
@@ -1356,6 +1415,7 @@ void passport_ui_set_network(
 }
 void passport_ui_set_recording_elapsed(uint32_t elapsed_sec) { (void)elapsed_sec; }
 void passport_ui_set_audio_level(uint8_t level_pct) { (void)level_pct; }
+void passport_ui_set_offline_pending(size_t pending_count) { (void)pending_count; }
 void passport_ui_flash_highlight(void) {}
 void passport_ui_show_toast(const char *msg, uint32_t accent_hex, uint32_t duration_ms)
 {

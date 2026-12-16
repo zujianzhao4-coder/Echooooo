@@ -144,6 +144,8 @@ class EchoBeanConfig:
     plaud_client_id: str = ""
     plaud_api_key: str = ""
     plaud_api_base: str = "https://platform.plaud.cn/api"
+    auto_summarize_enabled: bool = True
+    auto_summarize_debounce_sec: int = 45
 
     def to_public_dict(self) -> dict[str, Any]:
         """Return config dict with secrets masked for GET /api/config."""
@@ -192,6 +194,12 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         poll_sec = max(2, min(300, int(poll_raw)))
     except (TypeError, ValueError):
         poll_sec = defaults.watch_folder_poll_sec
+
+    auto_sum_raw = raw.get("auto_summarize_debounce_sec", defaults.auto_summarize_debounce_sec)
+    try:
+        auto_sum_sec = max(1, min(1800, int(auto_sum_raw)))
+    except (TypeError, ValueError):
+        auto_sum_sec = defaults.auto_summarize_debounce_sec
 
     return EchoBeanConfig(
         obsidian_enabled=_coerce_bool(raw.get("obsidian_enabled"), defaults.obsidian_enabled),
@@ -245,6 +253,10 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         .strip()
         .rstrip("/")
         or defaults.plaud_api_base,
+        auto_summarize_enabled=_coerce_bool(
+            raw.get("auto_summarize_enabled"), defaults.auto_summarize_enabled
+        ),
+        auto_summarize_debounce_sec=auto_sum_sec,
     )
 
 

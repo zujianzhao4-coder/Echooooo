@@ -35,6 +35,8 @@ struct WorkbenchView: View {
     @State private var hasUserToggledMode: Bool = false
 
     @State private var showClipSheet: Bool = false
+    @State private var showAskEchoesSheet: Bool = false
+    @State private var pendingJumpTaskId: String? = nil
     @State private var clipSheetInput: String = ""
     @State private var clipSheetNote: String = ""
     @State private var recordingPulse: Bool = false
@@ -160,40 +162,59 @@ struct WorkbenchView: View {
     var body: some View {
         VStack(spacing: 0) {
             topHeaderBar
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .padding(.horizontal, 22)
+                .padding(.top, 16)
+                .padding(.bottom, 13)
+                .background(DesignTokens.Colors.windowBackground)
 
             if shouldShowModelInitBanner, let modelStatus = appState.modelStatus {
                 firstRunModelInitBanner(modelStatus)
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, 22)
                     .padding(.bottom, 12)
-                    .background(Color(nsColor: .windowBackgroundColor))
+                    .background(DesignTokens.Colors.windowBackground)
             }
 
-            Divider()
+            Rectangle()
+                .fill(DesignTokens.Colors.hairlineBorder)
+                .frame(height: 1)
 
             HSplitView {
                 timelinePane
-                    .frame(minWidth: 340, idealWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 350, idealWidth: 445, maxWidth: .infinity, maxHeight: .infinity)
 
                 summaryCanvasPane
-                    .frame(minWidth: 340, idealWidth: 470, maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 350, idealWidth: 475, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DesignTokens.Colors.windowBackground)
         .background(
-            Button("") {
-                focusedField = .search
+            ZStack {
+                Button("") {
+                    focusedField = .search
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                .labelsHidden()
+                .frame(width: 0, height: 0)
+                .opacity(0.001)
+                .accessibilityHidden(true)
+
+                Button("") {
+                    showAskEchoesSheet = true
+                }
+                .keyboardShortcut("j", modifiers: .command)
+                .labelsHidden()
+                .frame(width: 0, height: 0)
+                .opacity(0.001)
+                .accessibilityHidden(true)
             }
-            .keyboardShortcut("k", modifiers: .command)
-            .labelsHidden()
-            .frame(width: 0, height: 0)
-            .opacity(0.001)
-            .accessibilityHidden(true)
         )
         .sheet(isPresented: $showClipSheet) {
             clipLinkSheet
+        }
+        .sheet(isPresented: $showAskEchoesSheet) {
+            AskEchoesSheet(appState: appState) { citation in
+                jumpToCitation(citation)
+            }
         }
         .onAppear {
             applyAutoCanvasModeIfNeeded()
@@ -204,8 +225,15 @@ struct WorkbenchView: View {
         }
         .onChange(of: appState.selectedDate) { _, _ in
             selectedSessionFilter = nil
-            hasUserToggledMode = false
-            applyAutoCanvasModeIfNeeded()
+            if let jumpTaskId = pendingJumpTaskId {
+                pendingJumpTaskId = nil
+                appState.selectedTaskId = jumpTaskId
+                hasUserToggledMode = true
+                canvasMode = .singleRead
+            } else {
+                hasUserToggledMode = false
+                applyAutoCanvasModeIfNeeded()
+            }
         }
         .onChange(of: allTasks.count) { _, _ in
             if let s = selectedSessionFilter, !availableSessionLabels.contains(s) {
@@ -232,8 +260,9 @@ struct WorkbenchView: View {
 
     private var topHeaderBar: some View {
         HStack(alignment: .center, spacing: 14) {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 dateStepper
+                AcousticHeatmapTriggerButton(appState: appState)
 
                 if allTasks.count > 0 || stats.speechSec > 0 {
                     Text(headerStatsSummaryText)
@@ -247,11 +276,49 @@ struct WorkbenchView: View {
             Spacer(minLength: 8)
 
             HStack(spacing: 8) {
+                askEchoesTriggerButton
                 primaryRecordButton
                 addImportMenuButton
             }
             .fixedSize(horizontal: true, vertical: false)
         }
+    }
+
+    private var askEchoesTriggerButton: some View {
+        Button {
+            showAskEchoesSheet = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(DesignTokens.Colors.accent)
+                Text("问问过去")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text("⌘J")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(DesignTokens.Colors.subtleSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            .padding(.horizontal, 11)
+            .frame(height: DesignTokens.Layout.controlHeight)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(DesignTokens.Colors.cardBackground)
+                    .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 5, y: 1.5)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.accent.opacity(0.24), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .help("跨天检索全部历史声纹与每日总结 (⌘J)")
+        .accessibilityLabel("问问过去的自己")
     }
 
     private var dateStepper: some View {
@@ -299,13 +366,16 @@ struct WorkbenchView: View {
             .help("后一天")
             .accessibilityLabel("后一天")
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 2)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(.horizontal, 5)
+        .padding(.vertical, 3)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(DesignTokens.Colors.cardBackground)
+                .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 5, y: 1.5)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 1)
         )
     }
 
@@ -321,33 +391,31 @@ struct WorkbenchView: View {
     private var primaryRecordButton: some View {
         Group {
             if appState.isUploadingRecording {
-                Button {} label: {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("转写中...")
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 6)
+                HStack(spacing: 7) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text("转写中...")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(DesignTokens.Colors.accent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.regular)
-                .frame(minHeight: DesignTokens.Layout.controlHeight)
-                .disabled(true)
+                .padding(.horizontal, 14)
+                .frame(height: DesignTokens.Layout.controlHeight)
+                .background(EchoTheme.recordIdleGradient.opacity(0.75))
+                .clipShape(Capsule(style: .continuous))
             } else if audioRecorder.isRecording {
                 Button {
                     Task { await appState.toggleRecording() }
                 } label: {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         ZStack {
                             if !reduceMotion {
                                 Circle()
-                                    .fill(Color.white.opacity(0.32))
+                                    .fill(Color.white.opacity(0.35))
                                     .frame(width: 14, height: 14)
-                                    .scaleEffect(recordingPulse ? 1.45 : 0.85)
-                                    .opacity(recordingPulse ? 0.15 : 0.65)
+                                    .scaleEffect(recordingPulse ? 1.5 : 0.85)
+                                    .opacity(recordingPulse ? 0.12 : 0.68)
                             }
                             Circle()
                                 .fill(Color.white)
@@ -360,39 +428,50 @@ struct WorkbenchView: View {
                         }
 
                         Text("停止并转写")
-                            .fontWeight(.semibold)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
                             .lineLimit(1)
 
                         Text(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds))
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
                             .background(Color.white.opacity(0.22))
                             .clipShape(Capsule())
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 14)
+                    .frame(height: DesignTokens.Layout.controlHeight)
+                    .background(EchoTheme.recordActiveGradient)
+                    .clipShape(Capsule(style: .continuous))
+                    .shadow(color: DesignTokens.Colors.coral.opacity(0.34), radius: 10, y: 3)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .buttonBorderShape(.capsule)
-                .controlSize(.regular)
-                .frame(minHeight: DesignTokens.Layout.controlHeight)
+                .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
             } else {
                 Button {
                     Task { await appState.toggleRecording() }
                 } label: {
-                    Label("开始录音", systemImage: "mic.fill")
-                        .fontWeight(.semibold)
-                        .lineLimit(1)
-                        .padding(.horizontal, 4)
+                    HStack(spacing: 7) {
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text("开始录音")
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 15)
+                    .frame(height: DesignTokens.Layout.controlHeight)
+                    .background(EchoTheme.recordIdleGradient)
+                    .clipShape(Capsule(style: .continuous))
+                    .shadow(color: DesignTokens.Colors.accent.opacity(0.28), radius: 9, y: 3)
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                    )
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(DesignTokens.Colors.accent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.regular)
-                .frame(minHeight: DesignTokens.Layout.controlHeight)
+                .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
             }
         }
@@ -419,18 +498,22 @@ struct WorkbenchView: View {
             }
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.primary)
                 .frame(width: 24, height: 22)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .padding(.horizontal, 4)
-        .frame(minWidth: 32, minHeight: 32)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 5)
+        .frame(minWidth: 34, minHeight: 34)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(DesignTokens.Colors.cardBackground)
+                .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 5, y: 1.5)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 1)
         )
         .help("导入音频文件或粘贴链接")
         .accessibilityLabel("导入或剪藏")
@@ -558,7 +641,7 @@ struct WorkbenchView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+                .fill(DesignTokens.Colors.cardBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(EchoTheme.indigoAccent.opacity(0.04))
@@ -599,13 +682,21 @@ struct WorkbenchView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(DesignTokens.Colors.cardBackground)
+                        .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 4, y: 1)
+                )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(
+                            focusedField == .search
+                                ? DesignTokens.Colors.accent.opacity(0.42)
+                                : DesignTokens.Colors.hairlineBorder,
+                            lineWidth: 1
+                        )
                 )
 
                 // Filter Pills
@@ -654,13 +745,15 @@ struct WorkbenchView: View {
             .padding(.top, 14)
             .padding(.bottom, 10)
 
-            Divider()
+            Rectangle()
+                .fill(DesignTokens.Colors.hairlineBorder)
+                .frame(height: 1)
 
             if filteredTasks.isEmpty {
                 timelineEmptyState
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 11) {
+                    LazyVStack(spacing: 12) {
                         ForEach(filteredTasks) { task in
                             let cardSelected = (appState.selectedTaskId == task.id)
                                 || (canvasMode == .singleRead && effectiveSelectedTask?.id == task.id)
@@ -696,12 +789,87 @@ struct WorkbenchView: View {
                                 onCopyText: { text, label in appState.copyToClipboard(text, label: label) }
                             )
                         }
+
+                        if searchText.isEmpty {
+                            timelineStudioFooter
+                                .padding(.top, 8)
+                        }
                     }
                     .padding(16)
                 }
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DesignTokens.Colors.windowBackground)
+    }
+
+    private var timelineStudioFooter: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(DesignTokens.Colors.accent.opacity(0.11))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "waveform.badge.plus")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DesignTokens.Colors.accent)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("随时投喂灵感与声音")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary.opacity(0.86))
+                    Text("拖入音频文件 · ⌘V 粘贴视频链接 · 或按 AI Passport 实体键开录")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    Task { await appState.pickAndUploadAudioFiles() }
+                } label: {
+                    Label("导入音频", systemImage: "square.and.arrow.down")
+                        .font(.caption2.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    clipSheetInput = ""
+                    clipSheetNote = ""
+                    showClipSheet = true
+                } label: {
+                    Label("剪藏链接", systemImage: "link")
+                        .font(.caption2.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    appState.selectedTab = .devices
+                } label: {
+                    Label("随身硬件", systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.caption2.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer()
+            }
+        }
+        .padding(13)
+        .background(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .fill(DesignTokens.Colors.subtleSurface.opacity(0.85))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(
+                    style: StrokeStyle(lineWidth: 1, dash: [5, 4])
+                )
+                .foregroundStyle(DesignTokens.Colors.hairlineBorder.opacity(1.5))
+        )
     }
 
     private func sessionFilterPill(label: String?, title: String) -> some View {
@@ -722,7 +890,7 @@ struct WorkbenchView: View {
             .foregroundStyle(isSelected ? EchoTheme.tealAccent : .secondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 3.5)
-            .background(isSelected ? EchoTheme.tealAccent.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+            .background(isSelected ? EchoTheme.tealAccent.opacity(0.12) : DesignTokens.Colors.cardBackground)
             .clipShape(Capsule(style: .continuous))
             .overlay(
                 Capsule(style: .continuous)
@@ -759,10 +927,16 @@ struct WorkbenchView: View {
             }
             .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(isSelected ? .white : .primary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(isSelected ? DesignTokens.Colors.accent : DesignTokens.Colors.cardBackground)
-            .clipShape(Capsule(style: .continuous))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(
+                        isSelected
+                            ? AnyShapeStyle(EchoTheme.recordIdleGradient)
+                            : AnyShapeStyle(DesignTokens.Colors.cardBackground)
+                    )
+            )
             .overlay(
                 Capsule(style: .continuous)
                     .strokeBorder(isSelected ? Color.clear : DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
@@ -863,20 +1037,53 @@ struct WorkbenchView: View {
     private var summaryCanvasPane: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Picker("阅读视图", selection: Binding(
-                    get: { canvasMode },
-                    set: { newMode in
-                        hasUserToggledMode = true
-                        canvasMode = newMode
-                    }
-                )) {
+                // Custom Tactile Sliding Pill Mode Switcher
+                HStack(spacing: 3) {
                     ForEach(WorkbenchCanvasMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
+                        let active = canvasMode == mode
+                        Button {
+                            hasUserToggledMode = true
+                            if reduceMotion {
+                                canvasMode = mode
+                            } else {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                    canvasMode = mode
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: mode == .dailyReview ? "sparkles" : "doc.text")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(mode.rawValue)
+                                    .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                            }
+                            .foregroundStyle(active ? .primary : .secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(active ? DesignTokens.Colors.cardBackground : Color.clear)
+                                    .shadow(
+                                        color: active ? DesignTokens.Elevation.cardShadowColor : Color.clear,
+                                        radius: active ? 4 : 0,
+                                        y: active ? 1 : 0
+                                    )
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(active ? DesignTokens.Colors.hairlineBorder : Color.clear, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 210)
+                .padding(3)
+                .background(DesignTokens.Colors.subtleSurface)
+                .clipShape(Capsule(style: .continuous))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(DesignTokens.Colors.nestedBorder, lineWidth: 1)
+                )
 
                 Spacer(minLength: 4)
 
@@ -884,13 +1091,24 @@ struct WorkbenchView: View {
                     Text(selected.displayLocalTime)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(DesignTokens.Colors.subtleSurface)
+                        .clipShape(Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Text(EchoTheme.friendlyStepperDateTitle(appState.selectedDate))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 11)
+            .padding(.vertical, 10)
 
-            Divider()
+            Rectangle()
+                .fill(DesignTokens.Colors.hairlineBorder)
+                .frame(height: 1)
 
             if canvasMode == .singleRead {
                 singleReadCanvas
@@ -898,14 +1116,16 @@ struct WorkbenchView: View {
                 dailyReviewCanvas
             }
 
-            Divider()
+            Rectangle()
+                .fill(DesignTokens.Colors.hairlineBorder)
+                .frame(height: 1)
 
             bottomCanvasToolbar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .background(DesignTokens.Colors.windowBackground)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DesignTokens.Colors.windowBackground)
     }
 
     private var hasSummaryOverviewOrKeyPoints: Bool {
@@ -991,47 +1211,85 @@ struct WorkbenchView: View {
     }
 
     private var overviewAndKeyPointsCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Image(systemName: "text.justify.left")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(EchoTheme.indigoAccent)
-                Text("今日总结")
-                    .font(.headline)
+        VStack(alignment: .leading, spacing: 15) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(EchoTheme.heroGradient)
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("今日声纹总结")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                    Text("由本地引擎自动提炼 · 可一键同步 Obsidian")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 summaryRegenerateButton
+            }
+
+            // Glanceable Studio Metric Strip
+            if stats.audioChunks > 0 || stats.clipsCount > 0 || stats.highlightsCount > 0 {
+                HStack(spacing: 8) {
+                    journalMetricTile(
+                        icon: "waveform",
+                        label: "录音片段",
+                        value: "\(stats.audioChunks) 段",
+                        tint: DesignTokens.Colors.accent
+                    )
+                    journalMetricTile(
+                        icon: "clock.fill",
+                        label: "有效时长",
+                        value: EchoTheme.formatSeconds(stats.speechSec),
+                        tint: DesignTokens.Colors.indigo
+                    )
+                    journalMetricTile(
+                        icon: stats.clipsCount > 0 ? "play.rectangle.fill" : "star.fill",
+                        label: stats.clipsCount > 0 ? "视频笔记" : "重点标记",
+                        value: stats.clipsCount > 0 ? "\(stats.clipsCount) 个" : "\(stats.highlightsCount) 条",
+                        tint: DesignTokens.Colors.amber
+                    )
+                }
             }
 
             let cleanOverview = resolvedSummary.overview.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanOverview.isEmpty {
                 Text(cleanOverview)
                     .font(.system(size: 13.5))
-                    .lineSpacing(5)
+                    .lineSpacing(5.5)
                     .foregroundStyle(.primary.opacity(0.92))
                     .textSelection(.enabled)
-                    .padding(12)
+                    .padding(13)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(EchoTheme.indigoAccent.opacity(0.05))
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(DesignTokens.Colors.subtleSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(DesignTokens.Colors.nestedBorder, lineWidth: 1)
                     )
             }
 
             if !resolvedSummary.keyPoints.isEmpty {
-                VStack(alignment: .leading, spacing: 9) {
+                VStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(resolvedSummary.keyPoints.enumerated()), id: \.offset) { idx, point in
                         HStack(alignment: .top, spacing: 10) {
                             Text("\(idx + 1)")
-                                .font(.system(size: 10, weight: .bold, design: .rounded))
-                                .foregroundStyle(EchoTheme.indigoAccent)
-                                .frame(width: 18, height: 18)
-                                .background(EchoTheme.indigoAccent.opacity(0.12))
+                                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(DesignTokens.Colors.accent)
+                                .frame(width: 20, height: 20)
+                                .background(DesignTokens.Colors.accent.opacity(0.12))
                                 .clipShape(Circle())
                                 .padding(.top, 1)
 
                             Text(point)
                                 .font(.system(size: 13.5))
-                                .lineSpacing(4)
+                                .lineSpacing(4.5)
                                 .foregroundStyle(.primary.opacity(0.92))
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1040,14 +1298,58 @@ struct WorkbenchView: View {
                 }
             }
         }
-        .padding(16)
+        .padding(18)
         .background(
             RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
                 .fill(DesignTokens.Colors.cardBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                        .fill(EchoTheme.editorialWash)
+                )
+                .shadow(
+                    color: DesignTokens.Elevation.cardShadowColor,
+                    radius: DesignTokens.Elevation.cardShadowRadius,
+                    y: DesignTokens.Elevation.cardShadowY
+                )
         )
         .overlay(
             RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
                 .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
+        )
+    }
+
+    private func journalMetricTile(icon: String, label: String, value: String, tint: Color) -> some View {
+        HStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(tint.opacity(0.12))
+                    .frame(width: 26, height: 26)
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tint)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(value)
+                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(label)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(DesignTokens.Colors.subtleSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.nestedBorder, lineWidth: 1)
         )
     }
 
@@ -1262,34 +1564,63 @@ struct WorkbenchView: View {
             HStack(spacing: 6) {
                 Image(systemName: "tag.fill")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.accent)
                 Text("主题标签")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary.opacity(0.85))
+                Spacer()
+                Text("点击按标签筛选")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
 
-            FlowLayout(spacing: 7) {
+            FlowLayout(spacing: 8) {
                 ForEach(resolvedSummary.tags, id: \.self) { rawTag in
-                    let cleanTag = rawTag.hasPrefix("#") ? rawTag : "#\(rawTag)"
-                    Text(cleanTag)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(EchoTheme.indigoAccent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(EchoTheme.indigoAccent.opacity(0.10))
-                        .clipShape(Capsule(style: .continuous))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(EchoTheme.indigoAccent.opacity(0.20), lineWidth: 1)
-                        )
+                    let bareTag = rawTag.hasPrefix("#") ? String(rawTag.dropFirst()) : rawTag
+                    let cleanTag = "#\(bareTag)"
+                    let isFiltered = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == bareTag.lowercased()
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            searchText = isFiltered ? "" : bareTag
+                        }
+                    } label: {
+                        Text(cleanTag)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(isFiltered ? .white : DesignTokens.Colors.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(
+                                        isFiltered
+                                            ? AnyShapeStyle(EchoTheme.recordIdleGradient)
+                                            : AnyShapeStyle(DesignTokens.Colors.accent.opacity(0.09))
+                                    )
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(
+                                        isFiltered ? Color.clear : DesignTokens.Colors.accent.opacity(0.22),
+                                        lineWidth: 1
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(isFiltered ? "取消标签筛选" : "筛选含「\(bareTag)」的记录")
                 }
             }
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
                 .fill(DesignTokens.Colors.cardBackground)
+                .shadow(
+                    color: DesignTokens.Elevation.cardShadowColor,
+                    radius: DesignTokens.Elevation.cardShadowRadius,
+                    y: DesignTokens.Elevation.cardShadowY
+                )
         )
         .overlay(
             RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
@@ -1864,6 +2195,33 @@ struct WorkbenchView: View {
             }
         } else {
             canvasMode = .dailyReview
+        }
+    }
+
+    private func jumpToCitation(_ citation: AskCitationItem) {
+        let targetDate = citation.date.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetTaskId = citation.taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetDate.isEmpty else { return }
+
+        if targetDate == appState.selectedDate {
+            if !targetTaskId.isEmpty {
+                appState.selectedTaskId = targetTaskId
+                hasUserToggledMode = true
+                canvasMode = .singleRead
+            } else {
+                hasUserToggledMode = true
+                canvasMode = .dailyReview
+            }
+            Task { await appState.refreshAll() }
+            return
+        }
+
+        if !targetTaskId.isEmpty {
+            pendingJumpTaskId = targetTaskId
+            appState.selectDate(targetDate, taskId: targetTaskId)
+        } else {
+            pendingJumpTaskId = nil
+            appState.selectDate(targetDate)
         }
     }
 

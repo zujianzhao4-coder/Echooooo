@@ -43,6 +43,7 @@ jobs:
               firmware/folotoy-ai-passport/main/echobean_streamer.c \
               firmware/folotoy-ai-passport/main/echobean_provisioning.c \
               firmware/folotoy-ai-passport/main/echobean_blufi.c \
+              firmware/folotoy-ai-passport/main/echobean_offline_store.c \
               firmware/folotoy-ai-passport/main/passport_ui.c \
               -o "${RUNNER_TEMP}/test_host_logic" -lm
             "${RUNNER_TEMP}/test_host_logic"

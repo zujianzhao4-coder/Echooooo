@@ -1,13 +1,18 @@
 #pragma once
 
 /**
- * EchoBean ESP32 Firmware Configuration Template
+ * Echooooo DIY ESP32 Firmware Configuration Template
  *
- * Copy this file to `include/config.h` (gitignored) and fill in your local
- * Wi-Fi credentials and Mac EchoBean server IP before flashing.
+ * Zero-config options:
+ *   1. Recommended: Flash firmware as-is and plug USB-C into Mac running Echooooo.app.
+ *      Echooooo detects the device over USB Serial (ECHOBEAN_INFO / ECHOBEAN_PROV,
+ *      115200 8N1) and saves Wi-Fi + Mac discovery settings into NVS Preferences.
+ *   2. Or copy this file to `include/config.h` (gitignored) and fill in your
+ *      local Wi-Fi credentials before flashing.
  * NEVER commit real Wi-Fi passwords or pairing tokens!
  */
 
+// Primary 2.4GHz Wi-Fi (e.g. home / office router)
 #ifndef WIFI_SSID
 #define WIFI_SSID "YOUR_WIFI_SSID"
 #endif
@@ -16,43 +21,70 @@
 #define WIFI_PASS "YOUR_WIFI_PASSWORD"
 #endif
 
-// LAN IP of the Mac running EchoBean (check EchoBean Mac -> Connect & Pair)
+// Optional Backup 2.4GHz Wi-Fi (e.g. phone hotspot when on the go)
+// Leave empty ("") if you only use one Wi-Fi network.
+#ifndef WIFI_BACKUP_SSID
+#define WIFI_BACKUP_SSID ""
+#endif
+
+#ifndef WIFI_BACKUP_PASS
+#define WIFI_BACKUP_PASS ""
+#endif
+
+// Mac Echooooo server host:
+//   - "auto" (recommended): automatically discover Mac via Bonjour/mDNS (_echobean._tcp)
+//   - Explicit LAN IP (e.g. "192.168.1.100"): connect directly without mDNS
+//   - Can also be provisioned anytime over USB Serial (Preferences namespace "echobean_cfg")
 #ifndef ECHOBEAN_HOST
-#define ECHOBEAN_HOST "192.168.1.100"
+#define ECHOBEAN_HOST "auto"
 #endif
 
 #ifndef ECHOBEAN_PORT
 #define ECHOBEAN_PORT 8765
 #endif
 
-// Unique device identifier & friendly name shown in EchoBean device registry
+// Unique device identifier & friendly name shown in Echooooo device registry
 #ifndef ECHOBEAN_DEVICE_ID
-#define ECHOBEAN_DEVICE_ID "esp32-s3-desk01"
+#define ECHOBEAN_DEVICE_ID "esp32-diy-bean01"
 #endif
 
 #ifndef ECHOBEAN_DEVICE_NAME
-#define ECHOBEAN_DEVICE_NAME "EchoBean Desk Node"
+#define ECHOBEAN_DEVICE_NAME "Echooooo DIY 随身豆"
 #endif
 
-// Optional pairing token matching `pairing_token` in EchoBean Mac Settings
+// Optional pairing token matching `pairing_token` in Echooooo Mac Settings
 // Leave empty ("") if LAN pairing token is disabled.
 #ifndef ECHOBEAN_DEVICE_TOKEN
 #define ECHOBEAN_DEVICE_TOKEN ""
 #endif
 
-// Firmware version reported during /api/devices/register
+// Firmware version reported during /api/devices/register & ECHOBEAN_INFO_ACK
 #ifndef ECHOBEAN_FIRMWARE_VERSION
-#define ECHOBEAN_FIRMWARE_VERSION "1.0.0"
+#define ECHOBEAN_FIRMWARE_VERSION "1.1.0"
 #endif
 
-// Lightweight int16 RMS silence gate (0..32767).
+// Hacker Capture Mode (can also be toggled anytime by DOUBLE-CLICKING the button,
+// and persisted in NVS):
+//   0 = Hands-Free Energy VAD Auto-Record (records when you speak, slices on silence)
+//   1 = Push/Toggle Record (single-click to start/stop; long-press to highlight)
+#ifndef ECHOBEAN_DEFAULT_CAPTURE_MODE
+#define ECHOBEAN_DEFAULT_CAPTURE_MODE 0
+#endif
+
+// Lightweight int16 RMS silence gate (0..32767) for Hands-Free VAD mode.
 // Quiet rooms typically measure 40..120; speech typically measures 300..3000+.
 #ifndef VAD_RMS_THRESHOLD
 #define VAD_RMS_THRESHOLD 220
 #endif
 
-// Target voiced chunk duration in seconds (recommended 10..30s).
-// Note: non-PSRAM ESP32 boards automatically cap chunk duration to fit DRAM.
+// Trailing silence duration (ms) before Hands-Free VAD auto-slices & uploads a phrase.
+#ifndef VAD_SILENCE_SLICE_MS
+#define VAD_SILENCE_SLICE_MS 1800
+#endif
+
+// Maximum chunk duration in seconds (recommended 10..20s).
+// Note: non-PSRAM boards (ESP32-C3 SuperMini / Atom Echo / WROOM-32) automatically
+// cap chunk duration to fit safely inside DRAM while preserving Wi-Fi/HTTP headroom.
 #ifndef CHUNK_SEC
 #define CHUNK_SEC 15
 #endif

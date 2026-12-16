@@ -28,6 +28,11 @@ struct HealthResponse: Codable, Equatable {
     let plaudApiKey: String
     let plaudApiBase: String
     let runtimeMode: String?
+    let bonjourService: String
+    let mdnsHostname: String
+    let autoSummarizeEnabled: Bool
+    let autoSummarizeDebounceSec: Int
+    let autoSummarizeStatus: AutoSummarizeStatus?
 
     enum CodingKeys: String, CodingKey {
         case ok, service, version, port, hostname
@@ -51,6 +56,11 @@ struct HealthResponse: Codable, Equatable {
         case plaudApiKey = "plaud_api_key"
         case plaudApiBase = "plaud_api_base"
         case runtimeMode = "runtime_mode"
+        case bonjourService = "bonjour_service"
+        case mdnsHostname = "mdns_hostname"
+        case autoSummarizeEnabled = "auto_summarize_enabled"
+        case autoSummarizeDebounceSec = "auto_summarize_debounce_sec"
+        case autoSummarizeStatus = "auto_summarize_status"
     }
 
     init(from decoder: Decoder) throws {
@@ -80,6 +90,12 @@ struct HealthResponse: Codable, Equatable {
         plaudApiKey = try c.decodeIfPresent(String.self, forKey: .plaudApiKey) ?? ""
         plaudApiBase = try c.decodeIfPresent(String.self, forKey: .plaudApiBase) ?? ""
         runtimeMode = try c.decodeIfPresent(String.self, forKey: .runtimeMode)
+        bonjourService = try c.decodeIfPresent(String.self, forKey: .bonjourService) ?? "_echobean._tcp.local."
+        let fallbackShort = hostname.split(separator: ".").first.map(String.init) ?? hostname
+        mdnsHostname = try c.decodeIfPresent(String.self, forKey: .mdnsHostname) ?? "\(fallbackShort).local"
+        autoSummarizeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSummarizeEnabled) ?? true
+        autoSummarizeDebounceSec = try c.decodeIfPresent(Int.self, forKey: .autoSummarizeDebounceSec) ?? 45
+        autoSummarizeStatus = try c.decodeIfPresent(AutoSummarizeStatus.self, forKey: .autoSummarizeStatus)
     }
 }
 
@@ -1137,6 +1153,8 @@ struct ConfigPatchPayload: Encodable {
     var gdriveRemoteFolder: String?
     var asrMode: String?
     var asrEngine: String?
+    var autoSummarizeEnabled: Bool?
+    var autoSummarizeDebounceSec: Int?
 
     enum CodingKeys: String, CodingKey {
         case obsidianEnabled = "obsidian_enabled"
@@ -1150,6 +1168,8 @@ struct ConfigPatchPayload: Encodable {
         case gdriveRemoteFolder = "gdrive_remote_folder"
         case asrMode = "asr_mode"
         case asrEngine = "asr_engine"
+        case autoSummarizeEnabled = "auto_summarize_enabled"
+        case autoSummarizeDebounceSec = "auto_summarize_debounce_sec"
     }
 }
 
@@ -1180,6 +1200,8 @@ struct BackendConfig: Codable, Equatable {
     var plaudClientId: String?
     var plaudApiKey: String?
     var plaudApiBase: String?
+    var autoSummarizeEnabled: Bool?
+    var autoSummarizeDebounceSec: Int?
 
     enum CodingKeys: String, CodingKey {
         case obsidianVaultDir = "obsidian_vault_dir"
@@ -1208,6 +1230,8 @@ struct BackendConfig: Codable, Equatable {
         case plaudClientId = "plaud_client_id"
         case plaudApiKey = "plaud_api_key"
         case plaudApiBase = "plaud_api_base"
+        case autoSummarizeEnabled = "auto_summarize_enabled"
+        case autoSummarizeDebounceSec = "auto_summarize_debounce_sec"
     }
 
     static let `default` = BackendConfig(
@@ -1236,7 +1260,9 @@ struct BackendConfig: Codable, Equatable {
         watchFolderPollSec: 10,
         plaudClientId: "",
         plaudApiKey: nil,
-        plaudApiBase: ""
+        plaudApiBase: "",
+        autoSummarizeEnabled: true,
+        autoSummarizeDebounceSec: 45
     )
 
     init(
@@ -1265,7 +1291,9 @@ struct BackendConfig: Codable, Equatable {
         watchFolderPollSec: Int? = 10,
         plaudClientId: String? = "",
         plaudApiKey: String? = nil,
-        plaudApiBase: String? = ""
+        plaudApiBase: String? = "",
+        autoSummarizeEnabled: Bool? = true,
+        autoSummarizeDebounceSec: Int? = 45
     ) {
         self.obsidianVaultDir = obsidianVaultDir
         self.syncDirs = syncDirs
@@ -1293,6 +1321,8 @@ struct BackendConfig: Codable, Equatable {
         self.plaudClientId = plaudClientId
         self.plaudApiKey = plaudApiKey
         self.plaudApiBase = plaudApiBase
+        self.autoSummarizeEnabled = autoSummarizeEnabled
+        self.autoSummarizeDebounceSec = autoSummarizeDebounceSec
     }
 
     init(from decoder: Decoder) throws {
@@ -1323,6 +1353,8 @@ struct BackendConfig: Codable, Equatable {
         plaudClientId = try c.decodeIfPresent(String.self, forKey: .plaudClientId)
         plaudApiKey = try c.decodeIfPresent(String.self, forKey: .plaudApiKey)
         plaudApiBase = try c.decodeIfPresent(String.self, forKey: .plaudApiBase)
+        autoSummarizeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSummarizeEnabled)
+        autoSummarizeDebounceSec = try c.decodeIfPresent(Int.self, forKey: .autoSummarizeDebounceSec)
     }
 }
 
@@ -1782,5 +1814,342 @@ struct ModelDownloadResponse: Codable, Equatable {
         } else {
             status = nil
         }
+    }
+}
+
+// MARK: - Auto-Summarize Status & Hardware Live Diagnostics
+
+struct AutoSummarizeStatus: Codable, Equatable {
+    let enabled: Bool
+    let debounceSec: Int
+    let pendingDates: [String]
+    let running: Bool
+    let lastTriggeredAt: String?
+    let lastDate: String?
+    let lastError: String
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, running
+        case debounceSec = "debounce_sec"
+        case pendingDates = "pending_dates"
+        case lastTriggeredAt = "last_triggered_at"
+        case lastDate = "last_date"
+        case lastError = "last_error"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        debounceSec = try c.decodeIfPresent(Int.self, forKey: .debounceSec) ?? 45
+        pendingDates = try c.decodeIfPresent([String].self, forKey: .pendingDates) ?? []
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        lastTriggeredAt = try c.decodeIfPresent(String.self, forKey: .lastTriggeredAt)
+        lastDate = try c.decodeIfPresent(String.self, forKey: .lastDate)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError) ?? ""
+    }
+}
+
+struct HardwareEventItem: Codable, Identifiable, Equatable {
+    let id: String
+    let timestamp: String
+    let kind: String
+    let deviceId: String
+    let deviceName: String
+    let summary: String
+    let status: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, timestamp, kind, summary, status
+        case deviceId = "device_id"
+        case deviceName = "device_name"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        timestamp = try c.decodeIfPresent(String.self, forKey: .timestamp) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "event"
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "ok"
+    }
+
+    var displayTime: String {
+        EchoDateParser.formatLocalHHmm(from: timestamp) ?? "--:--"
+    }
+
+    var kindLabel: String {
+        switch kind.lowercased() {
+        case "device_register": return "设备注册"
+        case "heartbeat": return "心跳"
+        case "ingest": return "音频回传"
+        case "webhook": return "Webhook"
+        case "watch_folder": return "目录同步"
+        case "auto_summary": return "自动总结"
+        case "simulate": return "链路自检"
+        default: return kind
+        }
+    }
+}
+
+struct HardwareEventsResponse: Codable, Equatable {
+    let ok: Bool
+    let events: [HardwareEventItem]
+    let autoSummarize: AutoSummarizeStatus?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, events
+        case autoSummarize = "auto_summarize"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        events = try c.decodeIfPresent([HardwareEventItem].self, forKey: .events) ?? []
+        autoSummarize = try c.decodeIfPresent(AutoSummarizeStatus.self, forKey: .autoSummarize)
+    }
+}
+
+struct SimulateDeviceRequest: Encodable {
+    let deviceId: String
+    let deviceName: String
+    let vendor: String
+    let triggerSummary: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case vendor
+        case deviceId = "device_id"
+        case deviceName = "device_name"
+        case triggerSummary = "trigger_summary"
+    }
+}
+
+struct SimulateDeviceResponse: Codable, Equatable {
+    let ok: Bool
+    let device: HardwareDeviceItem?
+    let taskId: String?
+    let date: String?
+    let obsidianSynced: Bool
+    let summaryTriggered: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ok, device, date
+        case taskId = "task_id"
+        case obsidianSynced = "obsidian_synced"
+        case summaryTriggered = "summary_triggered"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        device = try c.decodeIfPresent(HardwareDeviceItem.self, forKey: .device)
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
+        date = try c.decodeIfPresent(String.self, forKey: .date)
+        obsidianSynced = try c.decodeIfPresent(Bool.self, forKey: .obsidianSynced) ?? false
+        summaryTriggered = try c.decodeIfPresent(Bool.self, forKey: .summaryTriggered) ?? false
+    }
+}
+
+// MARK: - GET /api/activity (Acoustic Memory Heatmap)
+
+struct ActivityDayItem: Codable, Identifiable, Equatable {
+    let date: String
+    let count: Int
+    let speechSec: Double
+    let highlights: Int
+    let clips: Int
+    let level: Int
+
+    var id: String { date }
+
+    enum CodingKeys: String, CodingKey {
+        case date, count, highlights, clips, level
+        case speechSec = "speech_sec"
+    }
+
+    init(
+        date: String,
+        count: Int = 0,
+        speechSec: Double = 0,
+        highlights: Int = 0,
+        clips: Int = 0,
+        level: Int = 0
+    ) {
+        self.date = date
+        self.count = count
+        self.speechSec = speechSec
+        self.highlights = highlights
+        self.clips = clips
+        self.level = level
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        date = try c.decodeIfPresent(String.self, forKey: .date) ?? ""
+        count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 0
+        speechSec = try c.decodeIfPresent(Double.self, forKey: .speechSec) ?? 0
+        highlights = try c.decodeIfPresent(Int.self, forKey: .highlights) ?? 0
+        clips = try c.decodeIfPresent(Int.self, forKey: .clips) ?? 0
+        level = try c.decodeIfPresent(Int.self, forKey: .level) ?? 0
+    }
+}
+
+struct ActivityResponse: Codable, Equatable {
+    let ok: Bool
+    let days: Int
+    let totalRecords: Int
+    let totalSpeechSec: Double
+    let activeDays: Int
+    let streakDays: Int
+    let items: [ActivityDayItem]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, days, items
+        case totalRecords = "total_records"
+        case totalSpeechSec = "total_speech_sec"
+        case activeDays = "active_days"
+        case streakDays = "streak_days"
+    }
+
+    init(
+        ok: Bool = true,
+        days: Int = 84,
+        totalRecords: Int = 0,
+        totalSpeechSec: Double = 0,
+        activeDays: Int = 0,
+        streakDays: Int = 0,
+        items: [ActivityDayItem] = []
+    ) {
+        self.ok = ok
+        self.days = days
+        self.totalRecords = totalRecords
+        self.totalSpeechSec = totalSpeechSec
+        self.activeDays = activeDays
+        self.streakDays = streakDays
+        self.items = items
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        days = try c.decodeIfPresent(Int.self, forKey: .days) ?? 84
+        totalRecords = try c.decodeIfPresent(Int.self, forKey: .totalRecords) ?? 0
+        totalSpeechSec = try c.decodeIfPresent(Double.self, forKey: .totalSpeechSec) ?? 0
+        activeDays = try c.decodeIfPresent(Int.self, forKey: .activeDays) ?? 0
+        streakDays = try c.decodeIfPresent(Int.self, forKey: .streakDays) ?? 0
+        items = try c.decodeIfPresent([ActivityDayItem].self, forKey: .items) ?? []
+    }
+}
+
+// MARK: - POST /api/ask (Ask My Echoes)
+
+struct AskMemoryRequest: Encodable {
+    let question: String
+    let days: Int
+    let limit: Int
+}
+
+struct AskCitationItem: Codable, Identifiable, Equatable {
+    let date: String
+    let time: String
+    let taskId: String
+    let kind: String
+    let title: String
+    let snippet: String
+    let score: Double
+
+    var id: String {
+        let key = taskId.isEmpty ? "\(date)_\(kind)_\(title)" : taskId
+        return "\(date)_\(time)_\(key)"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case date, time, kind, title, snippet, score
+        case taskId = "task_id"
+    }
+
+    init(
+        date: String,
+        time: String,
+        taskId: String,
+        kind: String,
+        title: String,
+        snippet: String,
+        score: Double
+    ) {
+        self.date = date
+        self.time = time
+        self.taskId = taskId
+        self.kind = kind
+        self.title = title
+        self.snippet = snippet
+        self.score = score
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        date = try c.decodeIfPresent(String.self, forKey: .date) ?? ""
+        time = try c.decodeIfPresent(String.self, forKey: .time) ?? ""
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "audio"
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? ""
+        score = try c.decodeIfPresent(Double.self, forKey: .score) ?? 0
+    }
+
+    var kindDisplayLabel: String {
+        switch kind.lowercased() {
+        case "audio": return "录音"
+        case "clip": return "剪藏"
+        case "highlight": return "重点"
+        case "summary": return "每日总结"
+        default: return kind
+        }
+    }
+
+    var kindIconName: String {
+        switch kind.lowercased() {
+        case "audio": return "waveform"
+        case "clip": return "link"
+        case "highlight": return "star.fill"
+        case "summary": return "doc.text.fill"
+        default: return "text.quote"
+        }
+    }
+}
+
+struct AskMemoryResponse: Codable, Equatable {
+    let ok: Bool
+    let question: String
+    let answer: String
+    let mode: String
+    let citations: [AskCitationItem]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, question, answer, mode, citations
+    }
+
+    init(
+        ok: Bool = true,
+        question: String = "",
+        answer: String = "",
+        mode: String = "local",
+        citations: [AskCitationItem] = []
+    ) {
+        self.ok = ok
+        self.question = question
+        self.answer = answer
+        self.mode = mode
+        self.citations = citations
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        question = try c.decodeIfPresent(String.self, forKey: .question) ?? ""
+        answer = try c.decodeIfPresent(String.self, forKey: .answer) ?? ""
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "local"
+        citations = try c.decodeIfPresent([AskCitationItem].self, forKey: .citations) ?? []
     }
 }

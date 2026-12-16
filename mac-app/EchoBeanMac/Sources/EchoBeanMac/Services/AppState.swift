@@ -39,12 +39,16 @@ final class AppState: ObservableObject {
     @Published var health: HealthResponse?
     @Published var tasks: [TaskItem] = []
     @Published var daily: DailyResponse?
+    @Published var activity: ActivityResponse?
     @Published var config: BackendConfig = .default
     @Published var gdriveStatus: GDriveStatusResponse?
     @Published var devices: [HardwareDeviceItem] = []
     @Published var devicesOnlineCount: Int = 0
     @Published var watchFolderStatus: WatchFolderStatus?
     @Published var modelStatus: ModelStatusResponse?
+    @Published var hardwareEvents: [HardwareEventItem] = []
+    @Published var autoSummarizeEnabled: Bool = true
+    @Published var autoSummarizeDebounceSec: Int = 45
 
     @Published var lastSummarizeInfo: SummarizeResponse?
     @Published var lastExportInfo: NotebookLMExportResponse?
@@ -71,6 +75,8 @@ final class AppState: ObservableObject {
     @Published var isRefreshingHardware: Bool = false
     @Published var isUpdatingWatchFolder: Bool = false
     @Published var isScanningWatchFolder: Bool = false
+    @Published var isLoadingHardwareEvents: Bool = false
+    @Published var isSimulatingHardware: Bool = false
     @Published var retranscribingIds: Set<String> = []
     @Published var deletingIds: Set<String> = []
 
@@ -112,6 +118,7 @@ final class AppState: ObservableObject {
 
     let processManager: BackendProcessManager
     let bonjourMonitor: BonjourMonitor
+    let hardwareDiscovery: HardwareDiscoveryService
     let apiClient: EchoBeanAPIClient
     let audioPlayer: AudioPlayerManager
     let audioRecorder: MacAudioRecorder
@@ -145,6 +152,7 @@ final class AppState: ObservableObject {
         let client = EchoBeanAPIClient(port: pm.port)
         self.processManager = pm
         self.bonjourMonitor = BonjourMonitor()
+        self.hardwareDiscovery = HardwareDiscoveryService()
         self.apiClient = client
         self.audioPlayer = AudioPlayerManager()
         self.audioRecorder = MacAudioRecorder()
@@ -240,6 +248,32 @@ final class AppState: ObservableObject {
         Task { await refreshAll() }
     }
 
+    func selectDate(_ dateStr: String, taskId: String? = nil) {
+        let trimmed = dateStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        selectedDate = trimmed
+        if let taskId, !taskId.isEmpty {
+            selectedTaskId = taskId
+        }
+        selectedTab = .records
+        Task { await refreshAll() }
+    }
+
+    func refreshActivity(days: Int = 84) async {
+        if let res = try? await apiClient.fetchActivity(days: days, token: localPairingToken) {
+            activity = res
+        }
+    }
+
+    func askMemories(question: String, days: Int = 90, limit: Int = 8) async throws -> AskMemoryResponse {
+        try await apiClient.askMemories(
+            question: question,
+            days: days,
+            limit: limit,
+            token: localPairingToken
+        )
+    }
+
     func isTaskHighlighted(_ task: TaskItem) -> Bool {
         if let override = localHighlightOverrides[task.id] {
             return override
@@ -326,6 +360,7 @@ final class AppState: ObservableObject {
 
     func startUp() {
         bonjourMonitor.start()
+        hardwareDiscovery.start()
         Task {
             await processManager.ensureStartedOnLaunch()
             await refreshAll(loadConfig: true)
@@ -341,6 +376,7 @@ final class AppState: ObservableObject {
         audioRecorder.cancelRecording()
         audioPlayer.stop()
         bonjourMonitor.stop()
+        hardwareDiscovery.stop()
         processManager.stopBackendSyncOnQuit()
     }
 
@@ -366,6 +402,8 @@ final class AppState: ObservableObject {
         do {
             let h = try await apiClient.fetchHealth(token: localPairingToken)
             health = h
+            autoSummarizeEnabled = h.autoSummarizeEnabled
+            autoSummarizeDebounceSec = h.autoSummarizeDebounceSec
             if case .stopped = processManager.runState {
                 processManager.runState = .runningExternal
             } else if case .starting = processManager.runState {
@@ -374,6 +412,7 @@ final class AppState: ObservableObject {
 
             async let tasksCall = apiClient.fetchTasks(date: selectedDate, limit: 80, token: localPairingToken)
             async let dailyCall = apiClient.fetchDaily(date: selectedDate, token: localPairingToken)
+            async let activityCall = try? apiClient.fetchActivity(days: 84, token: localPairingToken)
             async let gdriveCall = try? apiClient.fetchGDriveStatus(token: localPairingToken)
             async let devicesCall = try? apiClient.fetchDevices(token: localPairingToken)
             async let watchCall = try? apiClient.fetchWatchFolderStatus(token: localPairingToken)
@@ -383,6 +422,9 @@ final class AppState: ObservableObject {
             tasks = tRes.tasks
             daily = dRes
             hasCheckedInitialData = true
+            if let actRes = await activityCall {
+                activity = actRes
+            }
             if let gStatus = await gdriveCall {
                 gdriveStatus = gStatus
             }
@@ -403,6 +445,12 @@ final class AppState: ObservableObject {
             if loadConfig || !hasLoadedInitialConfig {
                 if let cfg = try? await apiClient.fetchConfig(token: localPairingToken) {
                     config = cfg
+                    if let enabled = cfg.autoSummarizeEnabled {
+                        autoSummarizeEnabled = enabled
+                    }
+                    if let debounce = cfg.autoSummarizeDebounceSec {
+                        autoSummarizeDebounceSec = debounce
+                    }
                     if !cfg.pairingToken.isEmpty {
                         localPairingToken = cfg.pairingToken
                     }
@@ -890,7 +938,9 @@ final class AppState: ObservableObject {
         notebooklmDir: String? = nil,
         gdriveRemoteFolder: String? = nil,
         asrMode: String? = nil,
-        asrEngine: String? = nil
+        asrEngine: String? = nil,
+        autoSummarizeEnabled: Bool? = nil,
+        autoSummarizeDebounceSec: Int? = nil
     ) async -> Bool {
         if let obsidianVaultDir {
             config.obsidianVaultDir = obsidianVaultDir
@@ -910,6 +960,14 @@ final class AppState: ObservableObject {
         if let asrEngine {
             config.asrEngine = asrEngine
         }
+        if let autoSummarizeEnabled {
+            self.autoSummarizeEnabled = autoSummarizeEnabled
+            config.autoSummarizeEnabled = autoSummarizeEnabled
+        }
+        if let autoSummarizeDebounceSec {
+            self.autoSummarizeDebounceSec = autoSummarizeDebounceSec
+            config.autoSummarizeDebounceSec = autoSummarizeDebounceSec
+        }
 
         let patch = ConfigPatchPayload(
             obsidianEnabled: obsidianEnabled,
@@ -917,7 +975,9 @@ final class AppState: ObservableObject {
             notebooklmDir: notebooklmDir,
             gdriveRemoteFolder: gdriveRemoteFolder,
             asrMode: asrMode,
-            asrEngine: asrEngine
+            asrEngine: asrEngine,
+            autoSummarizeEnabled: autoSummarizeEnabled,
+            autoSummarizeDebounceSec: autoSummarizeDebounceSec
         )
 
         isSavingConfig = true
@@ -955,9 +1015,17 @@ final class AppState: ObservableObject {
         async let healthCall = try? apiClient.fetchHealth(token: localPairingToken)
         async let devicesCall = apiClient.fetchDevices(token: localPairingToken)
         async let watchCall = apiClient.fetchWatchFolderStatus(token: localPairingToken)
+        async let eventsCall = try? apiClient.fetchHardwareEvents(limit: 30, token: localPairingToken)
+        await hardwareDiscovery.refreshAllNow()
 
         if let h = await healthCall {
             health = h
+            autoSummarizeEnabled = h.autoSummarizeEnabled
+            autoSummarizeDebounceSec = h.autoSummarizeDebounceSec
+        }
+
+        if let evRes = await eventsCall {
+            hardwareEvents = evRes.events
         }
 
         var loadedAny = false
@@ -982,6 +1050,70 @@ final class AppState: ObservableObject {
 
         if !loadedAny, let lastError {
             showBanner("刷新硬件状态失败：\(lastError.localizedDescription)", isError: true)
+        }
+    }
+
+    func toggleAutoSummarize(_ enabled: Bool) async {
+        let ok = await updateConfigPatch(autoSummarizeEnabled: enabled)
+        if ok {
+            showBanner(
+                enabled ? "已开启自动 AI 总结：回家同步完录音后将自动总结并写入 Obsidian" : "已暂停自动 AI 总结（仍会自动转写并同步原始记录）",
+                isError: false
+            )
+        }
+    }
+
+    func refreshHardwareEvents(limit: Int = 30) async {
+        isLoadingHardwareEvents = true
+        defer { isLoadingHardwareEvents = false }
+        if let res = try? await apiClient.fetchHardwareEvents(limit: limit, token: localPairingToken) {
+            hardwareEvents = res.events
+        }
+    }
+
+    func simulateHardwareTest(triggerSummary: Bool = false) async {
+        isSimulatingHardware = true
+        defer { isSimulatingHardware = false }
+
+        do {
+            let res = try await apiClient.simulateHardwareDevice(
+                triggerSummary: triggerSummary,
+                token: localPairingToken
+            )
+            if res.ok {
+                let obsidianNote = res.obsidianSynced ? "并同步至 Obsidian" : ""
+                let summaryNote = res.summaryTriggered ? "（已触发总结）" : ""
+                showBanner("模拟硬件推流成功：已生成测试记录\(obsidianNote)\(summaryNote)", isError: false)
+                await refreshHardwareEcosystem()
+                await refreshAll()
+            } else {
+                showBanner("模拟硬件推流未成功，请检查后端状态", isError: true)
+            }
+        } catch {
+            showBanner("模拟硬件推流失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func importUSBVolume(_ volume: DetectedUSBRecorderVolume) async {
+        guard !volume.audioFileURLs.isEmpty else {
+            showBanner("「\(volume.volumeName)」中暂未发现可导入的录音文件", isError: false)
+            return
+        }
+        await uploadDroppedAudioFiles(volume.audioFileURLs)
+        await refreshHardwareEcosystem()
+    }
+
+    func bindUSBVolumeForAutoSync(_ volume: DetectedUSBRecorderVolume) async {
+        await addWatchFolder(volume.volumePath, forceEnable: true)
+        await scanWatchFoldersNow()
+        await refreshHardwareEcosystem()
+    }
+
+    func ejectUSBVolume(_ volume: DetectedUSBRecorderVolume) {
+        if hardwareDiscovery.ejectVolume(at: volume.volumePath) {
+            showBanner("已安全弹出「\(volume.volumeName)」，现在可以拔掉数据线", isError: false)
+        } else {
+            showBanner("暂时无法弹出「\(volume.volumeName)」，请确认没有文件正在占用", isError: true)
         }
     }
 

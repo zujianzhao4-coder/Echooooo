@@ -155,7 +155,8 @@ struct SegmentCardView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
-        .padding(14)
+        .padding(15)
+        .padding(.leading, isSelected ? 4 : 0)
         .background(
             RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
                 .fill(DesignTokens.Colors.cardBackground)
@@ -163,20 +164,36 @@ struct SegmentCardView: View {
                     RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
                         .fill(
                             isSelected
-                                ? DesignTokens.Colors.accent.opacity(0.045)
-                                : (isHovered ? Color.primary.opacity(0.015) : Color.clear)
+                                ? DesignTokens.Colors.accent.opacity(0.032)
+                                : (isHovered ? Color.primary.opacity(0.012) : Color.clear)
                         )
                 )
+                .shadow(
+                    color: isSelected
+                        ? DesignTokens.Elevation.selectedShadowColor
+                        : DesignTokens.Elevation.cardShadowColor,
+                    radius: isSelected ? DesignTokens.Elevation.selectedShadowRadius : DesignTokens.Elevation.cardShadowRadius,
+                    y: isSelected ? DesignTokens.Elevation.selectedShadowY : DesignTokens.Elevation.cardShadowY
+                )
         )
+        .overlay(alignment: .leading) {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(EchoTheme.recordIdleGradient)
+                    .frame(width: 3.5)
+                    .padding(.vertical, 12)
+                    .padding(.leading, 4)
+            }
+        }
         .overlay(
             RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
                 .strokeBorder(
                     isSelected
-                        ? DesignTokens.Colors.accent
+                        ? DesignTokens.Colors.accent.opacity(0.34)
                         : (isHighlighted
-                            ? DesignTokens.Colors.amber.opacity(0.32)
+                            ? DesignTokens.Colors.amber.opacity(0.34)
                             : (isHovered ? DesignTokens.Colors.hoverBorder : DesignTokens.Colors.hairlineBorder)),
-                    lineWidth: isSelected ? 1.5 : DesignTokens.Layout.hairline
+                    lineWidth: isSelected ? 1.2 : DesignTokens.Layout.hairline
                 )
         )
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isSelected)

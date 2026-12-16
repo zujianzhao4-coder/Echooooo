@@ -7,6 +7,8 @@ struct SettingsView: View {
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var recorder: AudioRecorderManager
     @ObservedObject var playbackController: AudioPlaybackController
+    @ObservedObject var watchRelay: WatchRelayManager
+    let onOpenWearableHub: () -> Void
     let onScannedPairingURL: (String) -> Void
     let onShowToast: (String) -> Void
 
@@ -22,6 +24,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 connectMacSection
+                wearablesAndImportSection
                 syncStatusSection
                 shortcutShareSection
             }
@@ -187,6 +190,71 @@ struct SettingsView: View {
             return true
         }
         return service.displayName.caseInsensitiveCompare(macName) == .orderedSame
+    }
+
+    // MARK: - 1.5 穿戴硬件与音频导入
+
+    private var wearablesAndImportSection: some View {
+        Section {
+            HStack(spacing: 10) {
+                Image(systemName: "applewatch.radiowaves.left.and.right")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(watchRelay.isPaired && watchRelay.isWatchAppInstalled ? EchoBeanTheme.teal : EchoBeanTheme.indigo)
+                    .frame(width: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(watchRelay.statusHeadline)
+                        .font(.subheadline.weight(.semibold))
+                    Text(watchRelay.statusSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer()
+
+                if watchRelay.receivedRecordingsCount > 0 {
+                    Text("+\(watchRelay.receivedRecordingsCount)")
+                        .font(.caption2.weight(.bold))
+                        .monospacedDigit()
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(EchoBeanTheme.teal.opacity(0.14), in: Capsule())
+                        .foregroundStyle(EchoBeanTheme.teal)
+                }
+            }
+            .padding(.vertical, 2)
+
+            Button {
+                onOpenWearableHub()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "tray.and.arrow.down.fill")
+                        .font(.body)
+                        .foregroundStyle(EchoBeanTheme.teal)
+                        .frame(width: 24)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Plaud / 语音备忘录导入与硬件中心")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text("支持 .m4a/.mp3/.wav/.opus/.ogg/.flac，零订阅离线可用")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        } header: {
+            Text("穿戴硬件与录音导入")
+        } footer: {
+            Text("未连接 Mac 时，录音、本地回放、重点标记及音频导入均可完全独立运行。")
+        }
     }
 
     // MARK: - 2. 同步状态

@@ -1,9 +1,12 @@
 import SwiftUI
 
 enum EchoTheme {
+    /// Primary brand accent (Signature Acoustic Teal)
     static let indigoAccent = DesignTokens.Colors.accent
+    static let deepIndigo = DesignTokens.Colors.indigo
     static let tealAccent = DesignTokens.Colors.teal
     static let amberHighlight = DesignTokens.Colors.amber
+    static let coralRecord = DesignTokens.Colors.coral
 
     static let supportedAudioExtensions: Set<String> = [
         "m4a", "mp3", "wav", "opus", "ogg", "aac", "flac"
@@ -11,22 +14,54 @@ enum EchoTheme {
 
     static func sourceColor(for tone: SourceBadgeTone) -> Color {
         switch tone {
-        case .indigo: return indigoAccent
+        case .indigo: return deepIndigo
         case .teal: return tealAccent
-        case .blue: return .blue
-        case .orange: return .orange
-        case .purple: return .purple
-        case .pink: return Color(red: 0.95, green: 0.36, blue: 0.55)
-        case .red: return .red
+        case .blue: return Color(red: 0.16, green: 0.46, blue: 0.78)
+        case .orange: return amberHighlight
+        case .purple: return Color(red: 0.48, green: 0.34, blue: 0.78)
+        case .pink: return Color(red: 0.88, green: 0.34, blue: 0.52)
+        case .red: return coralRecord
         case .gray: return .secondary
         }
     }
 
+    /// Signature Midnight-Indigo → Ocean-Slate → Acoustic-Teal brand gradient
     static let heroGradient = LinearGradient(
         colors: [
-            Color(red: 0.08, green: 0.11, blue: 0.24),
-            Color(red: 0.10, green: 0.23, blue: 0.36),
-            Color(red: 0.06, green: 0.45, blue: 0.43)
+            Color(red: 0.08, green: 0.12, blue: 0.25),
+            Color(red: 0.09, green: 0.26, blue: 0.38),
+            Color(red: 0.06, green: 0.50, blue: 0.46)
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    /// Tactile capsule gradient for the studio record button (idle)
+    static let recordIdleGradient = LinearGradient(
+        colors: [
+            Color(red: 0.10, green: 0.18, blue: 0.36),
+            Color(red: 0.06, green: 0.48, blue: 0.45)
+        ],
+        startPoint: .leading,
+        endPoint: .trailing
+    )
+
+    /// Live recording coral-rose gradient
+    static let recordActiveGradient = LinearGradient(
+        colors: [
+            Color(red: 0.90, green: 0.24, blue: 0.31),
+            Color(red: 0.82, green: 0.16, blue: 0.34)
+        ],
+        startPoint: .leading,
+        endPoint: .trailing
+    )
+
+    /// Soft editorial header wash for journal cards
+    static let editorialWash = LinearGradient(
+        colors: [
+            DesignTokens.Colors.accent.opacity(0.08),
+            DesignTokens.Colors.indigo.opacity(0.04),
+            Color.clear
         ],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
@@ -153,6 +188,7 @@ enum EchoTheme {
 
 struct PulsingStatusDot: View {
     let isOnline: Bool
+    var onlineColor: Color = DesignTokens.Colors.accent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
 
@@ -160,15 +196,15 @@ struct PulsingStatusDot: View {
         ZStack {
             if isOnline && !reduceMotion {
                 Circle()
-                    .fill(Color.green.opacity(0.32))
+                    .fill(onlineColor.opacity(0.32))
                     .frame(width: 14, height: 14)
-                    .scaleEffect(pulse ? 1.35 : 0.75)
+                    .scaleEffect(pulse ? 1.4 : 0.72)
                     .opacity(pulse ? 0.0 : 0.85)
-                    .animation(.easeOut(duration: 1.6).repeatForever(autoreverses: false), value: pulse)
+                    .animation(.easeOut(duration: 1.8).repeatForever(autoreverses: false), value: pulse)
             }
             Circle()
-                .fill(isOnline ? Color.green : Color.orange)
-                .frame(width: 8, height: 8)
+                .fill(isOnline ? onlineColor : Color.orange)
+                .frame(width: 7.5, height: 7.5)
         }
         .frame(width: 14, height: 14)
         .onAppear {
@@ -233,6 +269,11 @@ struct EchoCard<Content: View>: View {
             .background(
                 RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
                     .fill(DesignTokens.Colors.cardBackground)
+                    .shadow(
+                        color: DesignTokens.Elevation.cardShadowColor,
+                        radius: DesignTokens.Elevation.cardShadowRadius,
+                        y: DesignTokens.Elevation.cardShadowY
+                    )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
@@ -248,33 +289,27 @@ struct StatusPill: View {
     var isSpinning: Bool = false
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             if isSpinning {
                 ProgressView()
                     .controlSize(.mini)
                     .scaleEffect(0.75)
-                    .tint(color)
             } else if let icon {
                 Image(systemName: icon)
                     .font(.caption2.weight(.semibold))
-            } else {
-                Circle()
-                    .fill(color)
-                    .frame(width: 7, height: 7)
             }
             Text(text)
-                .font(.caption.weight(.medium))
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
         }
         .foregroundStyle(color)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(
-            Capsule(style: .continuous)
-                .fill(color.opacity(0.12))
-        )
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(color.opacity(0.11))
+        .clipShape(Capsule(style: .continuous))
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(color.opacity(0.24), lineWidth: DesignTokens.Layout.hairline)
+                .strokeBorder(color.opacity(0.20), lineWidth: 0.75)
         )
     }
 }

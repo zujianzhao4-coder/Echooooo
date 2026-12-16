@@ -4,6 +4,7 @@ idf_component_register(
         "echobean_streamer.c"
         "echobean_provisioning.c"
         "echobean_blufi.c"
+        "echobean_offline_store.c"
         "passport_ui.c"
         "echooooo_font_16.c"
     INCLUDE_DIRS
@@ -16,6 +17,7 @@ idf_component_register(
         esp_http_client
         esp_http_server
         esp_lcd
+        esp_partition
         esp_wifi
         esp_event
         esp_netif

@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import EchoBeanCore
 import Foundation
@@ -374,6 +375,72 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         } catch {
             lastSyncMessage = "记录高光打标失败：\(error.localizedDescription)"
         }
+    }
+
+    /// Imports user-selected local audio files (Plaud App / Voice Memos / Files) into the standalone offline queue.
+    /// Works completely without Mac connection and auto-syncs when a paired Mac becomes reachable.
+    func importAudioFiles(_ urls: [URL], sourceLabel: String = "导入录音") async -> (imported: Int, failed: Int) {
+        let supportedExts: Set<String> = ["m4a", "mp3", "wav", "opus", "ogg", "flac", "mp4", "aac"]
+        let fm = FileManager.default
+        var imported = 0
+        var failed = 0
+
+        for sourceURL in urls {
+            let scoped = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    sourceURL.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            let ext = sourceURL.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let resolvedExt = supportedExts.contains(ext) ? ext : (ext.isEmpty ? "m4a" : ext)
+            let chunkId = UUID()
+            let destinationFileName = "import_\(chunkId.uuidString.lowercased()).\(resolvedExt)"
+            let destinationURL = queueStore.audioDirectoryURL.appendingPathComponent(destinationFileName, isDirectory: false)
+
+            do {
+                try fm.createDirectory(at: queueStore.audioDirectoryURL, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: destinationURL.path) {
+                    try fm.removeItem(at: destinationURL)
+                }
+                try fm.copyItem(at: sourceURL, to: destinationURL)
+
+                var durationSec: Double = 0
+                let asset = AVURLAsset(url: destinationURL)
+                if let cmDuration = try? await asset.load(.duration), cmDuration.isNumeric {
+                    let secs = CMTimeGetSeconds(cmDuration)
+                    if secs.isFinite && secs > 0 {
+                        durationSec = secs
+                    }
+                }
+
+                let originalName = sourceURL.deletingPathExtension().lastPathComponent
+                let item = ChunkQueueItem(
+                    chunkId: chunkId,
+                    fileName: destinationFileName,
+                    recordedAt: Date(),
+                    durationSec: max(durationSec, 1.0),
+                    savedSilenceSec: 0,
+                    isHighlight: false,
+                    highlightNote: originalName.isEmpty ? "" : "导入：\(originalName)",
+                    deviceName: sourceLabel,
+                    sessionLabel: sourceLabel,
+                    forceTranscribe: true
+                )
+                try queueStore.enqueueAudio(item)
+                imported += 1
+            } catch {
+                failed += 1
+            }
+        }
+
+        if imported > 0 {
+            reloadQueueState()
+            lastSyncMessage = "已导入 \(imported) 段音频，可本地回放并自动同步"
+            triggerSync()
+        }
+        return (imported, failed)
     }
 
     func removeAudioChunk(_ chunkId: UUID) {
@@ -780,7 +847,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
         body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(chunk.fileName)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: audio/mp4\r\n\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(EchoBeanTheme.audioMimeType(forFileName: chunk.fileName))\r\n\r\n".data(using: .utf8)!)
         body.append(audioData)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
 

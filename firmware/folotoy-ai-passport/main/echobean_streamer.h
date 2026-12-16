@@ -33,6 +33,7 @@ typedef enum {
     ECHOBEAN_STATE_RECORDING = 2,
     ECHOBEAN_STATE_SYNCING = 3,
     ECHOBEAN_STATE_ERROR = 4,
+    ECHOBEAN_STATE_OFFLINE_RECORDING = 5,
 } echobean_stream_state_t;
 
 typedef void (*echobean_status_cb_t)(
@@ -60,11 +61,12 @@ typedef struct {
 } echobean_ima_adpcm_state_t;
 
 typedef struct {
-    const char *host;             /* Mac backend LAN IP, or "auto" / "" for mDNS */
+    const char *host;             /* Mac backend LAN IP, remote host, or "auto" / "" for mDNS */
     uint16_t port;                /* Default 8765 */
+    bool use_tls;                 /* true for https:// / wss:// tunnel endpoints */
     const char *device_id;        /* e.g. "folotoy-passport-01" */
     const char *device_name;      /* e.g. "FoloToy AI Passport" */
-    const char *firmware_version; /* e.g. "1.1.0" */
+    const char *firmware_version; /* e.g. "1.4.0" */
     const char *auth_token;       /* Optional X-Device-Token */
     uint16_t chunk_sec;           /* Auto-commit window in seconds (default 15) */
     bool use_adpcm;               /* true: 4:1 IMA-ADPCM (960B/frame); false: PCM16 */
@@ -78,15 +80,24 @@ typedef struct {
     void *level_user_ctx;
 } echobean_streamer_config_t;
 
-/* Core lifecycle & WS control API */
+/* Core lifecycle, WS streaming, offline flash recording & auto-drain API */
 int echobean_streamer_init(const echobean_streamer_config_t *cfg);
 int echobean_streamer_update_endpoint(const char *host, uint16_t port, const char *auth_token);
+int echobean_streamer_update_endpoint_ex(
+    const char *host,
+    uint16_t port,
+    bool use_tls,
+    const char *auth_token);
 int echobean_streamer_start(void);
+int echobean_streamer_start_offline(void);
 int echobean_streamer_stop(void);
 int echobean_streamer_send_highlight(const char *note);
 int echobean_streamer_send_flush(void);
 bool echobean_streamer_is_recording(void);
+bool echobean_streamer_is_offline_recording(void);
 uint32_t echobean_streamer_get_committed_count(void);
+/* Upload oldest offline flash slot to /api/ingest/audio: 0=uploaded, 1=empty, <0=error */
+int echobean_streamer_upload_offline_slot(int battery_pct);
 void echobean_streamer_deinit(void);
 
 /* Feed 16kHz mono PCM16 directly when sharing FoloToy/ai-passport or xiaozhi audio pipeline */
@@ -118,6 +129,14 @@ int echobean_format_status_text(
     uint32_t committed_chunks,
     char *buf,
     size_t buf_size);
+
+int echobean_build_endpoint_url(
+    char *buf,
+    size_t buf_size,
+    const char *scheme,
+    const char *host,
+    uint16_t port,
+    const char *path);
 
 int echobean_parse_chunk_committed_json(
     const char *json,

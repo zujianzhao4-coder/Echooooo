@@ -101,7 +101,7 @@ struct SyncKnowledgeView: View {
             .frame(maxWidth: 760, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DesignTokens.Colors.windowBackground)
         .onAppear {
             syncGDriveDraftFromConfig()
         }

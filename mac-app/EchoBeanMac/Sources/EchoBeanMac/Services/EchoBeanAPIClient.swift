@@ -91,6 +91,28 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         return try await perform(url: url, method: "GET", token: token, bodyData: nil)
     }
 
+    func fetchActivity(days: Int = 84, token: String = "") async throws -> ActivityResponse {
+        let clamped = max(7, min(365, days))
+        var components = URLComponents(url: baseURL.appendingPathComponent("/api/activity"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "days", value: String(clamped))]
+        guard let url = components?.url else { throw APIError.invalidURL }
+        return try await perform(url: url, method: "GET", token: token, bodyData: nil)
+    }
+
+    func askMemories(
+        question: String,
+        days: Int = 90,
+        limit: Int = 8,
+        token: String = ""
+    ) async throws -> AskMemoryResponse {
+        let payload = AskMemoryRequest(
+            question: question,
+            days: max(1, min(365, days)),
+            limit: max(1, min(20, limit))
+        )
+        return try await request(path: "/api/ask", method: "POST", token: token, body: payload, timeout: 45)
+    }
+
     func submitClip(url clipURL: String, note: String, sourceApp: String = "mac_app", token: String = "") async throws -> ClipSubmitResponse {
         let iso = ISO8601DateFormatter()
         iso.timeZone = TimeZone.current
@@ -187,6 +209,38 @@ final class EchoBeanAPIClient: @unchecked Sendable {
 
     func fetchDevices(token: String = "") async throws -> DevicesListResponse {
         try await request(path: "/api/devices", method: "GET", token: token, body: Optional<String>.none)
+    }
+
+    func fetchHardwareEvents(limit: Int = 30, token: String = "") async throws -> HardwareEventsResponse {
+        let clamped = max(1, min(60, limit))
+        return try await request(
+            path: "/api/hardware/events?limit=\(clamped)",
+            method: "GET",
+            token: token,
+            body: Optional<String>.none
+        )
+    }
+
+    func simulateHardwareDevice(
+        deviceId: String = "sim-passport-01",
+        deviceName: String = "模拟随身录音器 (测试)",
+        vendor: String = "folotoy",
+        triggerSummary: Bool = false,
+        token: String = ""
+    ) async throws -> SimulateDeviceResponse {
+        let payload = SimulateDeviceRequest(
+            deviceId: deviceId,
+            deviceName: deviceName,
+            vendor: vendor,
+            triggerSummary: triggerSummary
+        )
+        return try await request(
+            path: "/api/devices/simulate",
+            method: "POST",
+            token: token,
+            body: payload,
+            timeout: 45
+        )
     }
 
     func fetchWatchFolderStatus(token: String = "") async throws -> WatchFolderStatus {
