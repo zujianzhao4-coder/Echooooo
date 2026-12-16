@@ -510,6 +510,14 @@ static TaskHandle_t s_serial_task = NULL;
 static char s_serial_device_id[64] = "folotoy-passport-01";
 static char s_serial_fw_ver[32] = "1.2.0";
 static echobean_prov_config_t s_serial_cfg;
+static echobean_serial_event_cb_t s_serial_evt_cb = NULL;
+static void *s_serial_evt_ctx = NULL;
+
+void echobean_prov_set_serial_event_cb(echobean_serial_event_cb_t cb, void *user_ctx)
+{
+    s_serial_evt_cb = cb;
+    s_serial_evt_ctx = user_ctx;
+}
 
 static void apply_kconfig_defaults(echobean_prov_config_t *cfg)
 {
@@ -1043,14 +1051,21 @@ static void serial_listener_task_fn(void *arg)
                         if (rc == 1) {
                             if (should_save_reboot) {
                                 if (echobean_prov_save_config(&s_serial_cfg) == 0) {
+                                    if (s_serial_evt_cb) {
+                                        s_serial_evt_cb(ECHOBEAN_SERIAL_EVT_SAVED, s_serial_evt_ctx);
+                                    }
                                     serial_write_reply_line(reply_buf);
-                                    vTaskDelay(pdMS_TO_TICKS(350));
+                                    vTaskDelay(pdMS_TO_TICKS(500));
                                     esp_restart();
                                 } else {
                                     serial_write_reply_line(
                                         "ECHOBEAN_PROV_ACK {\"ok\":false,\"error\":\"nvs_save_failed\"}");
                                 }
                             } else {
+                                if (s_serial_evt_cb &&
+                                    strncmp(reply_buf, "ECHOBEAN_INFO_ACK", 17) == 0) {
+                                    s_serial_evt_cb(ECHOBEAN_SERIAL_EVT_PROBED, s_serial_evt_ctx);
+                                }
                                 serial_write_reply_line(reply_buf);
                             }
                         }
@@ -1147,6 +1162,12 @@ int echobean_prov_discover_server(
     (void)out_port;
     (void)timeout_ms;
     return -1;
+}
+
+void echobean_prov_set_serial_event_cb(echobean_serial_event_cb_t cb, void *user_ctx)
+{
+    (void)cb;
+    (void)user_ctx;
 }
 
 int echobean_prov_start_serial_listener(

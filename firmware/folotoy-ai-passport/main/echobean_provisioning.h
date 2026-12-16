@@ -56,6 +56,16 @@ int echobean_prov_handle_serial_line(
 int echobean_prov_load_config(echobean_prov_config_t *out_cfg);
 int echobean_prov_save_config(const echobean_prov_config_t *cfg);
 
+/* Optional callback for UI feedback when Mac probes or provisions over USB */
+typedef enum {
+    ECHOBEAN_SERIAL_EVT_PROBED = 0,
+    ECHOBEAN_SERIAL_EVT_SAVED = 1,
+} echobean_serial_event_t;
+
+typedef void (*echobean_serial_event_cb_t)(echobean_serial_event_t evt, void *user_ctx);
+
+void echobean_prov_set_serial_event_cb(echobean_serial_event_cb_t cb, void *user_ctx);
+
 /* USB Serial/JTAG background listener for one-click Mac provisioning (115200 8N1) */
 int echobean_prov_start_serial_listener(
     const char *device_id,
