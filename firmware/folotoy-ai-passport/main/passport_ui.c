@@ -804,7 +804,7 @@ int passport_ui_init(void)
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
 
     lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    lvgl_cfg.task_stack = 5120;
+    lvgl_cfg.task_stack = 8192;
     lvgl_cfg.task_priority = 4;
     lvgl_cfg.timer_period_ms = 20;
     ESP_ERROR_CHECK(lvgl_port_init(&lvgl_cfg));

@@ -1118,7 +1118,7 @@ int echobean_prov_start_serial_listener(
     BaseType_t ok = xTaskCreate(
         serial_listener_task_fn,
         "eb_serial_prov",
-        3584,
+        4608,
         NULL,
         4,
         &s_serial_task);
