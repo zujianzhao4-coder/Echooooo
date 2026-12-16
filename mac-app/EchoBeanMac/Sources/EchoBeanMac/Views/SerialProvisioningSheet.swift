@@ -10,9 +10,14 @@ struct SerialProvisioningSheet: View {
     @State private var selectedPortPath: String = ""
     @State private var wifiSSID: String = ""
     @State private var wifiPassword: String = ""
+    @State private var backupSSID: String = ""
+    @State private var backupPassword: String = ""
     @State private var deviceName: String = "Echooooo 随身豆"
     @State private var useAutoDiscovery: Bool = true
     @State private var manualHost: String = ""
+    @State private var showBackupWifi: Bool = false
+    @State private var showPairedESP32List: Bool = false
+    @State private var showSupportedBoards: Bool = false
     @State private var showWirelessFallback: Bool = false
 
     private var activePort: Int {
@@ -32,23 +37,41 @@ struct SerialProvisioningSheet: View {
         return discovery.detectedSerialDevices.first?.devicePath
     }
 
+    /// Already-paired wireless ESP32 / FoloToy devices registered on this Mac
+    private var pairedESP32Devices: [HardwareDeviceItem] {
+        appState.externalDevices.filter { dev in
+            let v = dev.vendor.lowercased()
+            let d = dev.deviceId.lowercased()
+            let n = dev.displayDeviceName.lowercased()
+            return v.contains("folotoy") || v.contains("esp") || d.contains("esp") || d.contains("passport") || n.contains("esp") || n.contains("passport")
+        }
+    }
+
+    private let supportedBoardSpecs: [(name: String, chip: String, note: String)] = [
+        ("FoloToy AI Passport", "ESP32-C3 · 8MB", "官方工牌 · 蓝牙直传 iPhone + 5MB 离线仓"),
+        ("ESP32-C3 SuperMini + INMP441", "ESP32-C3 · ¥18", "极客超低成本 DIY 随身豆 · Auto-VAD"),
+        ("Seeed XIAO ESP32S3 Sense", "ESP32-S3 · 板载麦", "免焊接小体积穿戴节点"),
+        ("ESP32-S3 DevKitC-1 + INMP441", "ESP32-S3 · PSRAM", "桌面高保真连续录音节点"),
+        ("M5Stack Atom Echo", "ESP32 · 一体方块", "开箱即用迷你麦+扬声器方块")
+    ]
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             // Header
             HStack(alignment: .center, spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(EchoTheme.indigoAccent.opacity(0.12))
+                        .fill(DesignTokens.Colors.accent.opacity(0.12))
                         .frame(width: 38, height: 38)
                     Image(systemName: "cable.connector.horizontal")
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(EchoTheme.indigoAccent)
+                        .foregroundStyle(DesignTokens.Colors.accent)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("随身硬件一键无线配对")
+                    Text("ESP32 / AI Passport 多设备无感配对")
                         .font(.headline)
-                    Text("插线写入一次 Wi-Fi，拔掉数据线后回家自动连这台 Mac")
+                    Text("支持同时接入多台工牌与 DIY ESP32 · 插线写入一次 Wi-Fi 即可拔线无线回传")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -69,11 +92,19 @@ struct SerialProvisioningSheet: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    // Step 1: USB Hardware Detection
+                    // Step 1: Multi-ESP32 USB + Paired Wireless Devices
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("1. USB 连接状态")
-                                .font(.subheadline.weight(.semibold))
+                            HStack(spacing: 6) {
+                                Text("1. USB 已连接硬件")
+                                    .font(.subheadline.weight(.semibold))
+                                if !discovery.detectedSerialDevices.isEmpty {
+                                    StatusPill(
+                                        text: "\(discovery.detectedSerialDevices.count) 台已插线",
+                                        color: DesignTokens.Colors.accent
+                                    )
+                                }
+                            }
                             Spacer()
                             Button {
                                 discovery.scanSerialPorts()
@@ -93,7 +124,7 @@ struct SerialProvisioningSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("等待 USB 数据线接入 FoloToy / ESP32 硬件...")
                                         .font(.callout.weight(.medium))
-                                    Text("请使用支持数据传输的 Type-C 线将设备连接到 Mac，接入后会自动识别。")
+                                    Text("支持同时插入多台 ESP32 / AI Passport，接入后可在此分别选中并命名配对。")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -112,16 +143,24 @@ struct SerialProvisioningSheet: View {
                                     let isSelected = effectiveSelectedPort == device.devicePath
                                     Button {
                                         selectedPortPath = device.devicePath
+                                        if device.displayName.contains("FoloToy") {
+                                            deviceName = "FoloToy AI Passport"
+                                        } else {
+                                            deviceName = device.displayName
+                                        }
                                     } label: {
                                         HStack(spacing: 12) {
                                             Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                                .foregroundStyle(isSelected ? EchoTheme.indigoAccent : .secondary)
+                                                .foregroundStyle(isSelected ? DesignTokens.Colors.accent : .secondary)
                                             VStack(alignment: .leading, spacing: 2) {
                                                 HStack(spacing: 6) {
                                                     Text(device.displayName)
                                                         .font(.subheadline.weight(.semibold))
                                                         .foregroundStyle(.primary)
-                                                    StatusPill(text: device.chipHint, color: EchoTheme.tealAccent)
+                                                    StatusPill(text: device.chipHint, color: DesignTokens.Colors.accent)
+                                                    if device.probedInfo?.hasWifi == true {
+                                                        StatusPill(text: "已配 Wi-Fi", color: .green)
+                                                    }
                                                 }
                                                 Text(device.devicePath)
                                                     .font(.caption.monospaced())
@@ -135,20 +174,95 @@ struct SerialProvisioningSheet: View {
                                             }
                                         }
                                         .padding(10)
-                                        .background(isSelected ? EchoTheme.indigoAccent.opacity(0.07) : DesignTokens.Colors.cardBackground)
+                                        .background(isSelected ? DesignTokens.Colors.accent.opacity(0.08) : DesignTokens.Colors.cardBackground)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .strokeBorder(isSelected ? EchoTheme.indigoAccent.opacity(0.45) : DesignTokens.Colors.hairlineBorder, lineWidth: 1)
+                                                .strokeBorder(isSelected ? DesignTokens.Colors.accent.opacity(0.45) : DesignTokens.Colors.hairlineBorder, lineWidth: 1)
                                         )
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
                         }
+
+                        // Expandable: Already-paired Wireless ESP32 / Passport Fleet
+                        if !pairedESP32Devices.isEmpty {
+                            ExpandableSectionCard(
+                                "已配对的无线 ESP32 / 工牌设备（\(pairedESP32Devices.count) 台）",
+                                icon: "dot.radiowaves.left.and.right",
+                                isExpanded: $showPairedESP32List,
+                                isNested: true
+                            ) {
+                                VStack(spacing: 6) {
+                                    ForEach(pairedESP32Devices) { dev in
+                                        HStack(spacing: 10) {
+                                            Circle()
+                                                .fill(dev.online ? Color.green : Color.secondary.opacity(0.5))
+                                                .frame(width: 7, height: 7)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(dev.displayDeviceName)
+                                                    .font(.caption.weight(.semibold))
+                                                Text("\(dev.vendorDisplayName) · 已同步 \(dev.chunksIngested) 段")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            if let pct = dev.batteryPct {
+                                                Text("\(pct)%")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            StatusPill(
+                                                text: dev.online ? "在线" : "离线",
+                                                color: dev.online ? .green : .secondary
+                                            )
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 6)
+                                        .background(DesignTokens.Colors.cardBackground)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    }
+                                }
+                            }
+                        }
+
+                        // Expandable: Supported Multi-ESP32 Maker Hardware Presets
+                        ExpandableSectionCard(
+                            "支持哪些 ESP32 / 开源硬件型号？（\(supportedBoardSpecs.count) 款开箱预设）",
+                            icon: "cpu",
+                            isExpanded: $showSupportedBoards,
+                            isNested: true
+                        ) {
+                            VStack(spacing: 6) {
+                                ForEach(supportedBoardSpecs, id: \.name) { spec in
+                                    HStack(spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(spec.name)
+                                                .font(.caption.weight(.semibold))
+                                            Text(spec.note)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text(spec.chip)
+                                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(DesignTokens.Colors.accent)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(DesignTokens.Colors.accent.opacity(0.10))
+                                            .clipShape(Capsule())
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(DesignTokens.Colors.cardBackground)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                            }
+                        }
                     }
 
-                    // Step 2: Wi-Fi & Auto-Discovery Setup
+                    // Step 2: Wi-Fi & Auto-Discovery Setup (+ Backup Hotspot Slot)
                     VStack(alignment: .leading, spacing: 10) {
                         Text("2. 家庭 / 办公 Wi-Fi 与自动发现")
                             .font(.subheadline.weight(.semibold))
@@ -186,7 +300,7 @@ struct SerialProvisioningSheet: View {
                                         }
                                     }
                                     if HardwareDiscoveryService.looksLike5GHzSSID(wifiSSID) {
-                                        Text("提示：该名称含 5G，FoloToy（ESP32-C3）仅支持 2.4GHz Wi-Fi，请确认路由器开启了 2.4GHz。")
+                                        Text("提示：该名称含 5G，ESP32-C3 仅支持 2.4GHz Wi-Fi，请确认路由器开启了 2.4GHz。")
                                             .font(.caption2)
                                             .foregroundStyle(.orange)
                                     }
@@ -203,7 +317,7 @@ struct SerialProvisioningSheet: View {
                                 Text("设备昵称")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("例如：书桌随身豆 / FoloToy 录音卡", text: $deviceName)
+                                TextField("例如：书桌 AI Passport / 客厅 ESP32 随身豆", text: $deviceName)
                                     .textFieldStyle(.roundedBorder)
                             }
                             GridRow {
@@ -218,11 +332,11 @@ struct SerialProvisioningSheet: View {
                                     .toggleStyle(.checkbox)
 
                                     if useAutoDiscovery {
-                                        Text("设备回家连上 Wi-Fi 后会通过 Bonjour（_echobean._tcp）自动找到这台 Mac，无需手填固定 IP。")
+                                        Text("设备连上 Wi-Fi 后会通过 Bonjour（_echobean._tcp）自动找到这台 Mac，无需手填固定 IP。")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     } else {
-                                        TextField("手动指定局域网 IP（例如 \(activeLANIP)）", text: $manualHost)
+                                        TextField("手动 IP 或远程隧道（如 \(activeLANIP) / https://mac.example.com）", text: $manualHost)
                                             .textFieldStyle(.roundedBorder)
                                     }
                                 }
@@ -231,6 +345,32 @@ struct SerialProvisioningSheet: View {
                         .padding(12)
                         .background(DesignTokens.Colors.subtleSurface)
                         .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.banner, style: .continuous))
+
+                        // Optional Backup Wi-Fi (Phone Hotspot / Office) for v1.4+ / v1.5+ multi-WiFi failover
+                        ExpandableSectionCard(
+                            "备用 Wi-Fi（可选 · 如手机个人热点，外出自动切换）",
+                            icon: "personalhotspot",
+                            isExpanded: $showBackupWifi,
+                            isNested: true
+                        ) {
+                            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                                GridRow {
+                                    Text("备用 SSID")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 72, alignment: .leading)
+                                    TextField("例如：我的 iPhone 热点（需开启最大兼容性 2.4GHz）", text: $backupSSID)
+                                        .textFieldStyle(.roundedBorder)
+                                }
+                                GridRow {
+                                    Text("备用密码")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    SecureField("备用热点密码", text: $backupPassword)
+                                        .textFieldStyle(.roundedBorder)
+                                }
+                            }
+                        }
                     }
 
                     if let result = discovery.lastProvisionResult {
@@ -301,6 +441,8 @@ struct SerialProvisioningSheet: View {
                             portPath: port,
                             ssid: wifiSSID,
                             password: wifiPassword,
+                            backupSSID: backupSSID,
+                            backupPassword: backupPassword,
                             host: targetHost,
                             port: activePort,
                             token: appState.localPairingToken,
@@ -332,7 +474,7 @@ struct SerialProvisioningSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 540, height: 540)
+        .frame(width: 560, height: 600)
         .onAppear {
             discovery.lastProvisionResult = nil
             discovery.refreshCurrentWiFiSSID()

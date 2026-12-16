@@ -3,6 +3,7 @@ import SwiftUI
 
 private enum QuickConnectModal: String, Identifiable {
     case iphone
+    case appleWatch
     case usbRecorder
     case folderOrPlaud
 
@@ -18,6 +19,12 @@ struct HardwareEcosystemView: View {
     @State private var showSerialProvisionSheet = false
     @State private var selectedSerialPortForSheet: String? = nil
     @State private var activeQuickModal: QuickConnectModal? = nil
+    @State private var plaudClientIdInput: String = ""
+    @State private var plaudAPIKeyInput: String = ""
+    @State private var plaudAPIBaseInput: String = "https://platform.plaud.cn/api"
+    @State private var showPlaudSDKConfig: Bool = false
+    @State private var showPlaudCLIBridge: Bool = false
+    @State private var expandConnectedDevices: Bool = true
 
     init(appState: AppState) {
         self.appState = appState
@@ -100,6 +107,8 @@ struct HardwareEcosystemView: View {
             switch modal {
             case .iphone:
                 iphonePairingSheet
+            case .appleWatch:
+                appleWatchCompanionSheet
             case .usbRecorder:
                 usbRecorderQuickSheet
             case .folderOrPlaud:
@@ -518,17 +527,34 @@ struct HardwareEcosystemView: View {
     // MARK: - Section 3: Connected Devices & Synced Folders
 
     private var connectedDevicesListSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("已配对设备与自动同步目录")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-
-            VStack(spacing: 10) {
-                ForEach(externalDevices) { device in
-                    deviceRowCard(device)
+        let totalCount = externalDevices.count + watchStatus.folders.count
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                    expandConnectedDevices.toggle()
                 }
-                ForEach(watchStatus.folders, id: \.self) { folder in
-                    watchFolderRowCard(folder)
+            } label: {
+                HStack(spacing: 8) {
+                    Text("已配对设备与自动同步目录（\(totalCount)）")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Label(expandConnectedDevices ? "收起" : "展开全部", systemImage: expandConnectedDevices ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expandConnectedDevices {
+                VStack(spacing: 10) {
+                    ForEach(externalDevices) { device in
+                        deviceRowCard(device)
+                    }
+                    ForEach(watchStatus.folders, id: \.self) { folder in
+                        watchFolderRowCard(folder)
+                    }
                 }
             }
         }
@@ -679,16 +705,50 @@ struct HardwareEcosystemView: View {
                 QuickConnectDeviceCard(
                     icon: "iphone.gen3",
                     tint: DesignTokens.Colors.accent,
-                    badge: bonjour.isBroadcasting ? "同 Wi-Fi 自动发现" : "iPhone + 手表",
-                    title: "iPhone & Apple Watch",
-                    subtitle: "抬腕一键录音、蓝牙直收 AI Passport 长时音频，回家连上同 Wi-Fi 自动归档进 Obsidian。"
+                    badge: bonjour.isBroadcasting ? "同 Wi-Fi 自动发现" : "扫码即配对",
+                    title: "iPhone 随身录 & 蓝牙中继",
+                    subtitle: "扫码配对 1 次，出门独立录音或通过蓝牙直收 AI Passport 长时音频，回家自动写入 Obsidian。"
                 ) {
                     activeQuickModal = .iphone
                 }
 
                 QuickConnectDeviceCard(
-                    icon: "cable.connector",
+                    icon: "applewatch.radiowaves.left.and.right",
                     tint: DesignTokens.Colors.indigo,
+                    badge: "watchOS 10+ 原生端",
+                    title: "Apple Watch 抬腕录",
+                    subtitle: "不掏手机抬腕按大圆钮即录、震动标重点（★），自动经 iPhone 同步回 Mac 本地转写。"
+                ) {
+                    activeQuickModal = .appleWatch
+                }
+
+                QuickConnectDeviceCard(
+                    icon: "waveform.and.mic",
+                    tint: Color(red: 0.48, green: 0.34, blue: 0.78),
+                    badge: discovery.detectedSerialDevices.isEmpty ? "支持多台 ESP32" : "USB 已连 \(discovery.detectedSerialDevices.count) 台",
+                    title: "AI Passport / 多台 ESP32",
+                    subtitle: "支持同时接入多台工牌与 ¥18 DIY ESP32；支持主/备双 Wi-Fi、5MB 离线仓与外出蓝牙直传 iPhone。"
+                ) {
+                    selectedSerialPortForSheet = discovery.detectedSerialDevices.first?.devicePath
+                    showSerialProvisionSheet = true
+                }
+
+                QuickConnectDeviceCard(
+                    icon: "creditcard.fill",
+                    tint: DesignTokens.Colors.amber,
+                    badge: watchStatus.folders.isEmpty ? "SDK + 目录 + 桥接" : "已监听 \(watchStatus.folders.count) 个目录",
+                    title: "Plaud 录音卡 / 官方 SDK",
+                    subtitle: "内置 Plaud 目录监听、Partner SDK Token 测试与 OpenPlod/Omi 开源桥接，免月费本地转写。"
+                ) {
+                    discovery.scanSuggestedExportFolders()
+                    plaudClientIdInput = appState.config.plaudClientId ?? ""
+                    plaudAPIBaseInput = (appState.config.plaudApiBase ?? "").isEmpty ? "https://platform.plaud.cn/api" : (appState.config.plaudApiBase ?? "https://platform.plaud.cn/api")
+                    activeQuickModal = .folderOrPlaud
+                }
+
+                QuickConnectDeviceCard(
+                    icon: "cable.connector",
+                    tint: EchoTheme.tealAccent,
                     badge: discovery.detectedUSBVolumes.isEmpty ? "插线自动识别" : "已发现 \(discovery.detectedUSBVolumes.count) 台",
                     title: "USB 录音笔 / SD 卡",
                     subtitle: "直插索尼、讯飞、飞利浦等录音笔或存储卡，自动识别新音频、去重导入并支持安全弹出。"
@@ -698,25 +758,13 @@ struct HardwareEcosystemView: View {
                 }
 
                 QuickConnectDeviceCard(
-                    icon: "waveform.and.mic",
-                    tint: Color(red: 0.48, green: 0.34, blue: 0.78),
-                    badge: discovery.detectedSerialDevices.isEmpty ? "蓝牙直传 · 5MB 离线仓" : "USB 硬件已接入",
-                    title: "AI Passport / DIY ESP32",
-                    subtitle: "插线 1 次或微信蓝牙配网；在家走 Wi-Fi，外出无网自动切蓝牙直传 iPhone 或离线盲录。"
+                    icon: "bolt.shield.fill",
+                    tint: .secondary,
+                    badge: "Chrome 一键刷机",
+                    title: "固件刷机 & 开发者 SDK",
+                    subtitle: "打开 ESP Web Tools 网页刷机、查看 Bonjour/WebSocket 协议、导出固件配置与实时硬件日志。"
                 ) {
-                    selectedSerialPortForSheet = discovery.detectedSerialDevices.first?.devicePath
-                    showSerialProvisionSheet = true
-                }
-
-                QuickConnectDeviceCard(
-                    icon: "creditcard.fill",
-                    tint: DesignTokens.Colors.amber,
-                    badge: watchStatus.folders.isEmpty ? "零月费接入" : "已监听 \(watchStatus.folders.count) 个目录",
-                    title: "Plaud / 开源桥接 / 目录",
-                    subtitle: "兼容 Plaud 导出、OpenPlod 蓝牙拉取、Omi 与语音备忘录，本地 SenseVoice ¥0 转写。"
-                ) {
-                    discovery.scanSuggestedExportFolders()
-                    activeQuickModal = .folderOrPlaud
+                    showDeveloperDrawer = true
                 }
             }
         }
@@ -809,6 +857,101 @@ struct HardwareEcosystemView: View {
         .frame(width: 540)
     }
 
+    // MARK: - Quick Modal 1B: Apple Watch Companion Setup Sheet
+
+    private var appleWatchCompanionSheet: some View {
+        let watchDevices = externalDevices.filter {
+            $0.vendor.lowercased().contains("watch")
+                || $0.deviceId.lowercased().contains("watch")
+                || $0.displayDeviceName.lowercased().contains("watch")
+        }
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(DesignTokens.Colors.indigo.opacity(0.12))
+                            .frame(width: 36, height: 36)
+                        Image(systemName: "applewatch.radiowaves.left.and.right")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(DesignTokens.Colors.indigo)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Apple Watch 抬腕随身录")
+                            .font(.headline)
+                        Text("原生 watchOS 10+ 伴侣端 · 内嵌于 Echooooo iOS 安装包中")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button("完成") {
+                    activeQuickModal = nil
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.Colors.accent)
+                .controlSize(.small)
+            }
+
+            Divider()
+
+            if !watchDevices.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("已检测到 \(watchDevices.count) 台 Apple Watch 同步记录，抬腕录音后将经 iPhone 自动回传。")
+                        .font(.caption.weight(.medium))
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                quickStepRow(
+                    number: "1",
+                    title: "安装含手表端的 Echooooo iPhone App",
+                    detail: "用 Xcode 打开项目 ios/EchoBean.xcodeproj（选择个人 Apple ID 点 Run），或下载 GitHub Release v1.5.0 中的 Echooooo-iOS-unsigned.ipa，手表端 EchoBeanWatch 会自动同步装入已配对的 Apple Watch。"
+                )
+                quickStepRow(
+                    number: "2",
+                    title: "将 iPhone 与这台 Mac 配对一次",
+                    detail: "点击下方「打开 iPhone 配对码」，扫码或同 Wi-Fi 自动发现这台 Mac（只需配对一次）。"
+                )
+                quickStepRow(
+                    number: "3",
+                    title: "脱离手机抬腕开录 & 震动标重点",
+                    detail: "在手表上轻点中央大圆钮开始/停止录音，点击 ★ 标重点带震动反馈；靠近 iPhone 时经 WatchConnectivity 自动回传，回家后零操作转写进 Obsidian。"
+                )
+            }
+            .padding(14)
+            .background(DesignTokens.Colors.subtleSurface)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            HStack(spacing: 10) {
+                Button {
+                    activeQuickModal = .iphone
+                } label: {
+                    Label("打开 iPhone 配对码", systemImage: "qrcode")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.Colors.accent)
+
+                Button {
+                    appState.openURL("https://github.com/zujianzhao4-coder/Echooooo/releases/latest")
+                } label: {
+                    Label("下载最新版 IPA（含 Watch）", systemImage: "arrow.down.circle")
+                }
+                .buttonStyle(.bordered)
+
+                Spacer()
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+    }
+
     // MARK: - Quick Modal 2: USB Recorder Plug-and-Play Sheet
 
     private var usbRecorderQuickSheet: some View {
@@ -882,12 +1025,13 @@ struct HardwareEcosystemView: View {
         .frame(width: 560)
     }
 
-    // MARK: - Quick Modal 3: Plaud & Audio Folder Quick-Bind Sheet
+    // MARK: - Quick Modal 3: Plaud SDK, Bridge & Audio Folder Quick-Bind Sheet
 
     private var folderAndPlaudSheet: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let bridgeCmd = "python3 scripts/plaud_bridge.py --mode watch --dir ~/Documents/Plaud --server http://127.0.0.1:\(appState.health?.port ?? appState.processManager.port)"
+        return VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("Plaud 录音卡 / 自动同步文件夹", systemImage: "folder.badge.plus")
+                Label("Plaud 录音卡 / 官方 SDK / 开源桥接", systemImage: "creditcard.fill")
                     .font(.headline)
                 Spacer()
                 Button("关闭") {
@@ -899,66 +1043,191 @@ struct HardwareEcosystemView: View {
 
             Divider()
 
-            Text("绑定一个导出文件夹（如 Plaud 导出目录、iCloud/Google Drive 云盘文件夹或语音备忘录），以后只要有新录音落入该目录，就会自动转写、总结并同步到 Obsidian。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            if !discovery.suggestedExportFolders.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("自动发现的常见录音目录（一键绑定）")
-                        .font(.caption.weight(.semibold))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("3 种零月费接入路径：日常个人推荐「目录自动监听」，开发者/极客可直连「Plaud 官方 SDK Token」或运行开源 CLI 桥接（兼容 OpenPlod / Omi / 索尼）。")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    ForEach(discovery.suggestedExportFolders) { item in
-                        let alreadyAdded = watchStatus.folders.contains(item.path)
-                        HStack(spacing: 10) {
-                            Image(systemName: "folder.fill")
-                                .foregroundStyle(.orange)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.label)
-                                    .font(.subheadline.weight(.medium))
-                                Text(EchoTheme.friendlyPathDisplay(item.path))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+                    // Path 1: Zero-code Watch Folder
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("方式 1 · 零门槛目录自动监听（推荐个人）")
+                                .font(.subheadline.weight(.semibold))
                             Spacer()
-                            if alreadyAdded {
-                                StatusPill(text: "已绑定", color: .green)
-                            } else {
-                                Button("一键绑定") {
+                            Button {
+                                Task {
+                                    if await appState.enableAndPickWatchFolder() != nil {
+                                        activeQuickModal = nil
+                                    }
+                                }
+                            } label: {
+                                Label("选择自定义目录...", systemImage: "folder.badge.plus")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(DesignTokens.Colors.accent)
+                            .controlSize(.small)
+                        }
+
+                        if !discovery.suggestedExportFolders.isEmpty {
+                            ForEach(discovery.suggestedExportFolders) { item in
+                                let alreadyAdded = watchStatus.folders.contains(item.path)
+                                HStack(spacing: 10) {
+                                    Image(systemName: "folder.fill")
+                                        .foregroundStyle(DesignTokens.Colors.amber)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.label)
+                                            .font(.subheadline.weight(.medium))
+                                        Text(EchoTheme.friendlyPathDisplay(item.path))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if alreadyAdded {
+                                        StatusPill(text: "已绑定", color: .green)
+                                    } else {
+                                        Button("一键绑定") {
+                                            Task {
+                                                await appState.addWatchFolder(item.path, forceEnable: true)
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
+                                .padding(10)
+                                .background(DesignTokens.Colors.subtleSurface)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                        } else {
+                            Text("将 Plaud Web/App 或 OpenPlod 本地蓝牙导出的音频放进任意目录并点击右上角「选择自定义目录」，落盘即自动转写并同步 Obsidian。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(DesignTokens.Colors.subtleSurface)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+
+                    // Path 2: Official Plaud SDK / Partner API Token
+                    ExpandableSectionCard(
+                        "方式 2 · Plaud 官方 SDK / Partner API 接入与校验",
+                        icon: "key.horizontal.fill",
+                        isExpanded: $showPlaudSDKConfig,
+                        isNested: true
+                    ) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("已内置后端 `/api/integrations/plaud/token` OAuth 交换与 iOS 端 `Plaud-AI/plaud-sdk-public`（`PlaudBleSDK`）桥接协议。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                                GridRow {
+                                    Text("Client ID")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 72, alignment: .leading)
+                                    TextField("Plaud Partner Client ID", text: $plaudClientIdInput)
+                                        .textFieldStyle(.roundedBorder)
+                                }
+                                GridRow {
+                                    Text("API Key")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    SecureField("Plaud Partner API Key / Secret", text: $plaudAPIKeyInput)
+                                        .textFieldStyle(.roundedBorder)
+                                }
+                                GridRow {
+                                    Text("API Base")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    TextField("https://platform.plaud.cn/api", text: $plaudAPIBaseInput)
+                                        .textFieldStyle(.roundedBorder)
+                                }
+                            }
+
+                            HStack(spacing: 8) {
+                                Button("保存凭证") {
                                     Task {
-                                        await appState.addWatchFolder(item.path, forceEnable: true)
+                                        await appState.savePlaudConfig(
+                                            clientId: plaudClientIdInput,
+                                            apiKey: plaudAPIKeyInput,
+                                            apiBase: plaudAPIBaseInput
+                                        )
                                     }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
+
+                                Button {
+                                    Task {
+                                        await appState.testPlaudConnection(
+                                            clientId: plaudClientIdInput,
+                                            apiKey: plaudAPIKeyInput
+                                        )
+                                    }
+                                } label: {
+                                    if appState.isTestingPlaud {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Label("测试 SDK 连通", systemImage: "checkmark.shield")
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(DesignTokens.Colors.accent)
+                                .controlSize(.small)
+                                .disabled(appState.isTestingPlaud)
+
+                                Spacer()
+                            }
+
+                            if let res = appState.lastPlaudTestResult {
+                                Text(res.ok ? "✓ Plaud SDK Token 校验通过" : (res.error ?? res.hint ?? "尚未配置凭证"))
+                                    .font(.caption2)
+                                    .foregroundStyle(res.ok ? .green : .orange)
                             }
                         }
-                        .padding(10)
-                        .background(DesignTokens.Colors.subtleSurface)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                }
-            }
 
-            HStack {
-                Spacer()
-                Button {
-                    Task {
-                        if await appState.enableAndPickWatchFolder() != nil {
-                            activeQuickModal = nil
+                    // Path 3: Open-source Bridge CLI (Plaud Cloud / OpenPlod / Omi Webhook)
+                    ExpandableSectionCard(
+                        "方式 3 · 开源 CLI 桥接（Plaud Cloud / OpenPlod / Omi 硬件）",
+                        icon: "terminal.fill",
+                        isExpanded: $showPlaudCLIBridge,
+                        isNested: true
+                    ) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("仓库内置 scripts/plaud_bridge.py，支持目录监听、Plaud Token 拉取（--mode plaud-api）以及 Omi/OpenGlass Webhook 中继（--mode webhook-relay）。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Text(bridgeCmd)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .lineLimit(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button {
+                                    appState.copyToClipboard(bridgeCmd, label: "Plaud 桥接命令")
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("复制命令")
+                            }
+                            .padding(8)
+                            .background(DesignTokens.Colors.cardBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                     }
-                } label: {
-                    Label("选择自定义文件夹...", systemImage: "folder.badge.plus")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(DesignTokens.Colors.accent)
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 580, height: 540)
     }
 
     // MARK: - Helpers

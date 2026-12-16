@@ -160,9 +160,9 @@ struct MainWindowView: View {
                     Text("Echooooo")
                         .font(.system(size: 16.5, weight: .bold, design: .rounded))
                         .foregroundStyle(.primary)
-                    Text("LOCAL MEMORY STUDIO")
+                    Text("MEMORY STUDIO · v1.5.0")
                         .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                        .tracking(0.6)
+                        .tracking(0.5)
                         .foregroundStyle(.secondary)
                 }
 
