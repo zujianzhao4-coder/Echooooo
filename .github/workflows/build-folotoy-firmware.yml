@@ -49,33 +49,35 @@ jobs:
             echo "No firmware/folotoy-ai-passport/tests/test_host_logic.c found; skipping pure-C host test."
           fi
 
-      - name: Build ESP32-C3 firmware and merge 0x0 flashable binary
-        uses: espressif/esp-idf-ci-action@v1
-        with:
-          esp_idf_version: v5.5.3
-          target: esp32c3
-          path: firmware/folotoy-ai-passport
-          command: |
-            set -euo pipefail
-            idf.py set-target esp32c3
-            idf.py build
-            idf.py merge-bin -o "$(pwd)/build/Echooooo-AI-Passport-full.bin" -f raw
-
-      - name: Audit CJK glyphs against LVGL Source Han Sans SC 16 font
+      - name: Generate OFL Noto Sans CJK SC 16px font (100% UI glyph coverage)
         run: |
-          python3 - <<'PY'
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/NotoSansCJKsc-Medium.otf" \
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Medium.otf"
+          SYMBOLS="$(python3 - <<'PY'
           import pathlib, re
-          font_files = list(pathlib.Path("firmware/folotoy-ai-passport/managed_components").rglob("*source_han_sans_sc_16_cjk*.c"))
-          if not font_files:
-              print("Warning: LVGL CJK font source not found for audit.")
-              raise SystemExit(0)
-          font_src = font_files[0].read_text(encoding="utf-8", errors="ignore")
-          # Collect unicode codepoints from LVGL cmap ranges and unicode_list arrays
-          supported = set()
-          for m in re.finditer(r"unicode_list_\d+\[\]\s*=\s*\{([^}]+)\}", font_src):
-              base_nums = [int(x.strip(), 0) for x in m.group(1).split(",") if x.strip()]
-              supported.update(base_nums)
-          # Also grab range_start + offsets from lv_font_fmt_txt_cmap_t entries
+          chars = set()
+          for src in ("firmware/folotoy-ai-passport/main/passport_ui.c", "firmware/folotoy-ai-passport/main/main_example.c"):
+              text = pathlib.Path(src).read_text(encoding="utf-8")
+              for s in re.findall(r'"((?:[^"\\]|\\.)*)"', text):
+                  for ch in s:
+                      if ord(ch) > 127:
+                          chars.add(ch)
+          print("".join(sorted(chars)))
+          PY
+          )"
+          echo "Generating echooooo_font_16.c for ${#SYMBOLS} unique CJK/symbol glyphs..."
+          npx --yes lv_font_conv \
+            --font "${RUNNER_TEMP}/NotoSansCJKsc-Medium.otf" \
+            --range 0x20-0x7E \
+            --symbols "${SYMBOLS}" \
+            --size 16 --bpp 4 --format lvgl --no-compress \
+            --lv-font-name echooooo_font_16 \
+            --lv-include lvgl.h \
+            --output firmware/folotoy-ai-passport/main/echooooo_font_16.c
+          python3 - <<'PY'
+          import pathlib, re, sys
+          font_src = pathlib.Path("firmware/folotoy-ai-passport/main/echooooo_font_16.c").read_text(encoding="utf-8")
           cmaps = re.findall(r"\.range_start\s*=\s*(\d+)\s*,\s*\.range_length\s*=\s*(\d+)[^}]+?\.unicode_list\s*=\s*(NULL|unicode_list_\d+)", font_src, re.S)
           real_cps = set()
           for rs, rl, ulist in cmaps:
@@ -97,12 +99,24 @@ jobs:
                       if ord(ch) > 127:
                           ui_chars.add(ch)
           missing = sorted(c for c in ui_chars if ord(c) not in real_cps)
-          print(f"UI CJK/non-ASCII chars checked: {len(ui_chars)}, supported in font: {len(ui_chars) - len(missing)}")
+          print(f"echooooo_font_16.c audit: {len(ui_chars) - len(missing)}/{len(ui_chars)} glyphs covered")
           if missing:
-              print("MISSING GLYPHS:", " ".join(f"{c}(U+{ord(c):04X})" for c in missing))
-          else:
-              print("ALL UI GLYPHS COVERED 100%!")
+              print("MISSING GLYPHS:", " ".join(f"{c}(U+{ord(c):04X})" for c in missing), file=sys.stderr)
+              sys.exit(1)
+          print("ALL UI GLYPHS COVERED 100%!")
           PY
+
+      - name: Build ESP32-C3 firmware and merge 0x0 flashable binary
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.3
+          target: esp32c3
+          path: firmware/folotoy-ai-passport
+          command: |
+            set -euo pipefail
+            idf.py set-target esp32c3
+            idf.py build
+            idf.py merge-bin -o "$(pwd)/build/Echooooo-AI-Passport-full.bin" -f raw
 
       - name: Verify firmware size and generate SHA-256 checksum
         run: |
@@ -136,6 +150,7 @@ jobs:
           path: |
             dist/Echooooo-AI-Passport-full.bin
             dist/Echooooo-AI-Passport-full.bin.sha256
+            firmware/folotoy-ai-passport/main/echooooo_font_16.c
           if-no-files-found: error
 
       - name: Attach firmware to GitHub Release

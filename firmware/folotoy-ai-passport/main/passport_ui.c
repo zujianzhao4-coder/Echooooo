@@ -191,6 +191,8 @@ typedef struct {
 
 static passport_ui_ctx_t s_ui;
 
+LV_FONT_DECLARE(echooooo_font_16);
+
 static const lv_font_t *ui_cn_font(void)
 {
     if (s_ui.cn_font_ready) {
@@ -201,14 +203,9 @@ static const lv_font_t *ui_cn_font(void)
 
 static void init_ui_fonts(void)
 {
-#if defined(LV_FONT_SOURCE_HAN_SANS_SC_16_CJK) && LV_FONT_SOURCE_HAN_SANS_SC_16_CJK
-    s_ui.cn_font_16 = lv_font_source_han_sans_sc_16_cjk;
+    s_ui.cn_font_16 = echooooo_font_16;
     s_ui.cn_font_16.fallback = &lv_font_montserrat_14;
     s_ui.cn_font_ready = true;
-#else
-    s_ui.cn_font_16 = lv_font_montserrat_14;
-    s_ui.cn_font_ready = true;
-#endif
 }
 
 static void init_backlight_pwm(void)

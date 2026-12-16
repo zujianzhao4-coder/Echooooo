@@ -4,6 +4,7 @@ idf_component_register(
         "echobean_streamer.c"
         "echobean_provisioning.c"
         "passport_ui.c"
+        "echooooo_font_16.c"
     INCLUDE_DIRS
         "."
     REQUIRES
