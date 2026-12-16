@@ -28,7 +28,7 @@
 #include "echobean_streamer.h"
 #include "passport_ui.h"
 
-#define ECHOBEAN_FW_VERSION   "1.3.0"
+#define ECHOBEAN_FW_VERSION   "1.3.1"
 #define SETUP_BOOT_MAGIC      0xE5B00701UL
 
 #ifndef CONFIG_ECHOBEAN_DEVICE_ID
@@ -135,6 +135,16 @@ static void on_blufi_state(echobean_blufi_state_t state, const char *detail, voi
 {
     (void)user_ctx;
     passport_ui_set_blufi_state(state, detail);
+}
+
+static void on_serial_prov_event(echobean_serial_event_t evt, void *user_ctx)
+{
+    (void)user_ctx;
+    if (evt == ECHOBEAN_SERIAL_EVT_PROBED) {
+        passport_ui_set_setup_usb_status(false, "Mac Echooooo 已连接", "请在电脑点击一键配对");
+    } else if (evt == ECHOBEAN_SERIAL_EVT_SAVED) {
+        passport_ui_set_setup_usb_status(true, "Wi-Fi 配置已写入", "正在重启连接网络...");
+    }
 }
 
 static void init_gpio0_adc_buttons(void)
@@ -247,12 +257,14 @@ static void __attribute__((noreturn)) enter_setup_mode(const echobean_prov_confi
         in_softap_fallback = true;
     }
 
-    /* Wait until user releases DOWN if they entered by holding DOWN */
-    while (sample_raw_key() == FOLOTOY_KEY_DOWN) {
-        vTaskDelay(pdMS_TO_TICKS(50));
+    /* Wait until user releases any held key on entry */
+    while (sample_raw_key() != FOLOTOY_KEY_NONE) {
+        vTaskDelay(pdMS_TO_TICKS(40));
     }
 
-    int64_t dn_hold_start_ms = -1;
+    passport_setup_option_t selected = PASSPORT_SETUP_OPT_USB;
+    folotoy_key_t prev_key = FOLOTOY_KEY_NONE;
+    int64_t last_key_ms = 0;
     int64_t last_bat_ms = esp_timer_get_time() / 1000LL;
 
     while (true) {
@@ -262,28 +274,45 @@ static void __attribute__((noreturn)) enter_setup_mode(const echobean_prov_confi
             (void)refresh_battery_ui();
         }
 
-        if (read_stable_key() == FOLOTOY_KEY_DOWN) {
-            if (dn_hold_start_ms < 0) {
-                dn_hold_start_ms = now_ms;
-            } else if (!in_softap_fallback && (now_ms - dn_hold_start_ms) >= HOLD_DOWN_SETUP_MS) {
-                ESP_LOGI(TAG, "Long DOWN in Easy Setup -> switching to SoftAP fallback");
-                echobean_blufi_stop();
-                echobean_blufi_release_bt_mem();
-                passport_ui_show_setup_ap(ECHOBEAN_PROV_AP_SSID, "http://" ECHOBEAN_PROV_AP_IP);
-                echobean_prov_start_softap_portal(cfg);
-                in_softap_fallback = true;
-                dn_hold_start_ms = -1;
-                while (sample_raw_key() == FOLOTOY_KEY_DOWN) {
-                    vTaskDelay(pdMS_TO_TICKS(50));
+        folotoy_key_t key = read_stable_key();
+        if (key != FOLOTOY_KEY_NONE && prev_key == FOLOTOY_KEY_NONE && (now_ms - last_key_ms) >= 220) {
+            last_key_ms = now_ms;
+            if (!in_softap_fallback) {
+                if (key == FOLOTOY_KEY_UP) {
+                    selected = (passport_setup_option_t)(((int)selected + 2) % 3);
+                    passport_ui_set_setup_selection(selected);
+                } else if (key == FOLOTOY_KEY_DOWN) {
+                    selected = (passport_setup_option_t)(((int)selected + 1) % 3);
+                    passport_ui_set_setup_selection(selected);
+                } else if (key == FOLOTOY_KEY_OK) {
+                    if (selected == PASSPORT_SETUP_OPT_USB) {
+                        passport_ui_set_setup_usb_status(
+                            false,
+                            "USB 串口已就绪",
+                            "打开 Mac Echooooo 自动弹窗");
+                    } else if (selected == PASSPORT_SETUP_OPT_BLUFI) {
+                        passport_ui_set_setup_usb_status(
+                            false,
+                            "蓝牙广播: BLUFI_FoloPassport",
+                            "微信搜: 蓝牙配网-FoloToy");
+                    } else {
+                        ESP_LOGI(TAG, "OK on SoftAP option -> switching to SoftAP portal");
+                        echobean_blufi_stop();
+                        echobean_blufi_release_bt_mem();
+                        passport_ui_show_setup_ap(ECHOBEAN_PROV_AP_SSID, "http://" ECHOBEAN_PROV_AP_IP);
+                        echobean_prov_start_softap_portal(cfg);
+                        in_softap_fallback = true;
+                    }
                 }
-            } else if (in_softap_fallback && (now_ms - dn_hold_start_ms) >= 1500) {
-                ESP_LOGI(TAG, "Long DOWN in SoftAP fallback -> rebooting");
-                esp_restart();
+            } else {
+                if (key == FOLOTOY_KEY_OK || key == FOLOTOY_KEY_DOWN) {
+                    ESP_LOGI(TAG, "Key in SoftAP fallback -> rebooting back to setup");
+                    reboot_into_setup_mode();
+                }
             }
-        } else {
-            dn_hold_start_ms = -1;
         }
-        vTaskDelay(pdMS_TO_TICKS(40));
+        prev_key = key;
+        vTaskDelay(pdMS_TO_TICKS(30));
     }
 }
 
@@ -309,6 +338,7 @@ void app_main(void)
     echobean_prov_load_config(&prov_cfg);
 
     /* Start USB-Serial/JTAG provisioning listener early so 1-click Mac setup always works */
+    echobean_prov_set_serial_event_cb(on_serial_prov_event, NULL);
     echobean_prov_start_serial_listener(CONFIG_ECHOBEAN_DEVICE_ID, ECHOBEAN_FW_VERSION, &prov_cfg);
 
     if (requested_setup || !echobean_prov_has_wifi_creds(&prov_cfg) || sample_raw_key() == FOLOTOY_KEY_DOWN) {

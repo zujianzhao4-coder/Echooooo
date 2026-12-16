@@ -152,6 +152,11 @@ typedef struct {
     lv_obj_t *lbl_timer;
     lv_obj_t *lbl_hero_prompt;
 
+    /* Setup menu inside hero card (3 selectable options) */
+    lv_obj_t *setup_menu_box;
+    lv_obj_t *setup_opt_card[3];
+    lv_obj_t *lbl_setup_opt[3];
+
     /* Setup AP guide inside hero card */
     lv_obj_t *setup_box;
     lv_obj_t *lbl_ap_step1;
@@ -178,6 +183,8 @@ typedef struct {
     /* Runtime UI state */
     bool in_setup_ap;
     bool in_setup_easy;
+    passport_setup_option_t setup_opt;
+    char blufi_name[36];
     bool mac_connected;
     echobean_stream_state_t last_state;
     uint32_t last_chunks;
@@ -311,9 +318,9 @@ static void apply_waveform_bars_locked(bool is_recording, uint8_t level_pct, boo
     }
 }
 
-static void apply_dock_mode_locked(bool in_setup, bool is_recording)
+static void apply_dock_mode_locked(bool in_setup_ap_only, bool in_setup_menu, bool is_recording)
 {
-    if (in_setup) {
+    if (in_setup_ap_only) {
         lv_obj_add_flag(s_ui.key_up_pill, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_ui.key_ok_pill, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_ui.key_dn_pill, LV_OBJ_FLAG_HIDDEN);
@@ -325,6 +332,24 @@ static void apply_dock_mode_locked(bool in_setup, bool is_recording)
     lv_obj_remove_flag(s_ui.key_ok_pill, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(s_ui.key_dn_pill, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_ui.setup_exit_pill, LV_OBJ_FLAG_HIDDEN);
+
+    if (in_setup_menu) {
+        lv_label_set_text(s_ui.lbl_key_up, "UP 上项");
+        lv_obj_set_style_bg_color(s_ui.key_up_pill, lv_color_hex(COLOR_KEY_BG), 0);
+        lv_obj_set_style_border_color(s_ui.key_up_pill, lv_color_hex(COLOR_KEY_BORDER), 0);
+        lv_obj_set_style_text_color(s_ui.lbl_key_up, lv_color_hex(COLOR_TEXT_SOFT), 0);
+
+        lv_label_set_text(s_ui.lbl_key_ok, "OK 确认");
+        lv_obj_set_style_bg_color(s_ui.key_ok_pill, lv_color_hex(COLOR_TEAL_DARK), 0);
+        lv_obj_set_style_border_color(s_ui.key_ok_pill, lv_color_hex(COLOR_MINT), 0);
+        lv_obj_set_style_text_color(s_ui.lbl_key_ok, lv_color_hex(COLOR_BG_DEEP), 0);
+
+        lv_label_set_text(s_ui.lbl_key_dn, "DN 下项");
+        lv_obj_set_style_bg_color(s_ui.key_dn_pill, lv_color_hex(COLOR_KEY_BG), 0);
+        lv_obj_set_style_border_color(s_ui.key_dn_pill, lv_color_hex(COLOR_KEY_BORDER), 0);
+        lv_obj_set_style_text_color(s_ui.lbl_key_dn, lv_color_hex(COLOR_TEXT_SOFT), 0);
+        return;
+    }
 
     if (is_recording) {
         lv_label_set_text(s_ui.lbl_key_up, "UP 重点");
@@ -387,6 +412,68 @@ static void apply_battery_locked(int battery_pct)
     }
     lv_obj_set_style_bg_color(s_ui.bat_fill, lv_color_hex(col), 0);
     lv_obj_set_style_text_color(s_ui.lbl_battery, lv_color_hex(col), 0);
+}
+
+static void make_single_line(lv_obj_t *lbl, int32_t width, int32_t height)
+{
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(lbl, width, height);
+}
+
+static void apply_setup_selection_locked(passport_setup_option_t opt)
+{
+    static const char *k_opt_labels[3] = {
+        "USB 直连 Mac 配网",
+        "微信蓝牙配网",
+        "手机热点配网",
+    };
+
+    if ((int)opt < 0 || (int)opt > 2) {
+        opt = PASSPORT_SETUP_OPT_USB;
+    }
+    s_ui.setup_opt = opt;
+
+    for (int i = 0; i < 3; ++i) {
+        bool selected = (i == (int)opt);
+        char line[48];
+        if (selected) {
+            snprintf(line, sizeof(line), LV_SYMBOL_RIGHT " %s", k_opt_labels[i]);
+            lv_obj_set_style_bg_color(s_ui.setup_opt_card[i], lv_color_hex(COLOR_TEAL_BG), 0);
+            lv_obj_set_style_border_color(s_ui.setup_opt_card[i], lv_color_hex(COLOR_MINT), 0);
+            lv_obj_set_style_border_width(s_ui.setup_opt_card[i], 2, 0);
+            lv_obj_set_style_text_color(s_ui.lbl_setup_opt[i], lv_color_hex(COLOR_TEXT_PRIMARY), 0);
+        } else {
+            snprintf(line, sizeof(line), "%d. %s", i + 1, k_opt_labels[i]);
+            lv_obj_set_style_bg_color(s_ui.setup_opt_card[i], lv_color_hex(COLOR_WELL_BG), 0);
+            lv_obj_set_style_border_color(s_ui.setup_opt_card[i], lv_color_hex(COLOR_BORDER), 0);
+            lv_obj_set_style_border_width(s_ui.setup_opt_card[i], 1, 0);
+            lv_obj_set_style_text_color(s_ui.lbl_setup_opt[i], lv_color_hex(COLOR_TEXT_MUTED), 0);
+        }
+        lv_label_set_text(s_ui.lbl_setup_opt[i], line);
+    }
+
+    if (opt == PASSPORT_SETUP_OPT_USB) {
+        lv_label_set_text(s_ui.lbl_net_line, LV_SYMBOL_USB " 插线直连 Mac");
+        lv_obj_set_style_text_color(s_ui.lbl_net_line, lv_color_hex(COLOR_MINT), 0);
+        lv_label_set_text(s_ui.lbl_seg_line, "打开 Echooooo 一键配对");
+        lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_SOFT), 0);
+    } else if (opt == PASSPORT_SETUP_OPT_BLUFI) {
+        char bt_line[48];
+        snprintf(
+            bt_line,
+            sizeof(bt_line),
+            LV_SYMBOL_BLUETOOTH " %s",
+            s_ui.blufi_name[0] ? s_ui.blufi_name : ECHOBEAN_BLUFI_DEVICE_NAME);
+        lv_label_set_text(s_ui.lbl_net_line, bt_line);
+        lv_obj_set_style_text_color(s_ui.lbl_net_line, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
+        lv_label_set_text(s_ui.lbl_seg_line, "微信搜: 蓝牙配网-FoloToy");
+        lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_SOFT), 0);
+    } else {
+        lv_label_set_text(s_ui.lbl_net_line, LV_SYMBOL_WIFI " 热点 Echooooo-Passport");
+        lv_obj_set_style_text_color(s_ui.lbl_net_line, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
+        lv_label_set_text(s_ui.lbl_seg_line, "按 OK 开启热点 192.168.4.1");
+        lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_AMBER), 0);
+    }
 }
 
 static lv_obj_t *make_dock_pill(lv_obj_t *parent, int32_t x, int32_t w, lv_obj_t **out_label)
@@ -476,16 +563,16 @@ static void build_lvgl_widgets(void)
     lv_obj_set_style_bg_opa(s_ui.bat_nub, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_ui.bat_nub, 0, 0);
 
-    /* ---- Row 2: Hero Stage Card (y=30..182, h=152) ---- */
+    /* ---- Row 2: Hero Stage Card (y=28..178, h=150) ---- */
     s_ui.hero_card = lv_obj_create(s_ui.root);
-    lv_obj_set_size(s_ui.hero_card, 208, 152);
-    lv_obj_set_pos(s_ui.hero_card, 0, 30);
+    lv_obj_set_size(s_ui.hero_card, 208, 150);
+    lv_obj_set_pos(s_ui.hero_card, 0, 28);
     lv_obj_set_style_radius(s_ui.hero_card, 18, 0);
     lv_obj_set_style_bg_color(s_ui.hero_card, lv_color_hex(COLOR_CARD_BG), 0);
     lv_obj_set_style_bg_opa(s_ui.hero_card, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(s_ui.hero_card, lv_color_hex(COLOR_BORDER), 0);
     lv_obj_set_style_border_width(s_ui.hero_card, 2, 0);
-    lv_obj_set_style_pad_all(s_ui.hero_card, 12, 0);
+    lv_obj_set_style_pad_all(s_ui.hero_card, 10, 0);
     lv_obj_remove_flag(s_ui.hero_card, LV_OBJ_FLAG_SCROLLABLE);
 
     s_ui.badge_pill = lv_obj_create(s_ui.hero_card);
@@ -549,10 +636,43 @@ static void build_lvgl_widgets(void)
     lv_obj_set_style_text_color(s_ui.lbl_hero_prompt, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
     lv_obj_align(s_ui.lbl_hero_prompt, LV_ALIGN_BOTTOM_MID, 0, -8);
 
-    /* Setup Guide Box (shared by Easy USB+BLUFI Setup and SoftAP Fallback) */
+    /* Setup Interactive Menu Box (3 selectable options, zero overlap) */
+    s_ui.setup_menu_box = lv_obj_create(s_ui.hero_card);
+    lv_obj_set_size(s_ui.setup_menu_box, 184, 96);
+    lv_obj_set_pos(s_ui.setup_menu_box, 0, 29);
+    lv_obj_set_style_bg_opa(s_ui.setup_menu_box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_ui.setup_menu_box, 0, 0);
+    lv_obj_set_style_pad_all(s_ui.setup_menu_box, 0, 0);
+    lv_obj_remove_flag(s_ui.setup_menu_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_ui.setup_menu_box, LV_OBJ_FLAG_HIDDEN);
+
+    for (int i = 0; i < 3; ++i) {
+        lv_obj_t *card = lv_obj_create(s_ui.setup_menu_box);
+        lv_obj_set_size(card, 184, 30);
+        lv_obj_set_pos(card, 0, i * 33);
+        lv_obj_set_style_radius(card, 9, 0);
+        lv_obj_set_style_bg_color(card, lv_color_hex(COLOR_WELL_BG), 0);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(card, lv_color_hex(COLOR_BORDER), 0);
+        lv_obj_set_style_border_width(card, 1, 0);
+        lv_obj_set_style_pad_hor(card, 8, 0);
+        lv_obj_set_style_pad_ver(card, 0, 0);
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *lbl = lv_label_create(card);
+        lv_obj_set_style_text_font(lbl, cn_font, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(COLOR_TEXT_SOFT), 0);
+        make_single_line(lbl, 162, 20);
+        lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+
+        s_ui.setup_opt_card[i] = card;
+        s_ui.lbl_setup_opt[i] = lbl;
+    }
+
+    /* Setup AP Detail Box (SoftAP fallback mode) */
     s_ui.setup_box = lv_obj_create(s_ui.hero_card);
     lv_obj_set_size(s_ui.setup_box, 184, 96);
-    lv_obj_set_pos(s_ui.setup_box, 0, 30);
+    lv_obj_set_pos(s_ui.setup_box, 0, 29);
     lv_obj_set_style_bg_opa(s_ui.setup_box, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_ui.setup_box, 0, 0);
     lv_obj_set_style_pad_all(s_ui.setup_box, 0, 0);
@@ -560,54 +680,49 @@ static void build_lvgl_widgets(void)
     lv_obj_add_flag(s_ui.setup_box, LV_OBJ_FLAG_HIDDEN);
 
     s_ui.lbl_ap_step1 = lv_label_create(s_ui.setup_box);
-    lv_label_set_text(s_ui.lbl_ap_step1, "1. 插线直连 Mac");
-    lv_label_set_long_mode(s_ui.lbl_ap_step1, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_ui.lbl_ap_step1, 184);
+    lv_label_set_text(s_ui.lbl_ap_step1, "1. 手机连热点");
+    make_single_line(s_ui.lbl_ap_step1, 184, 20);
     lv_obj_set_style_text_font(s_ui.lbl_ap_step1, cn_font, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ap_step1, lv_color_hex(COLOR_TEXT_MUTED), 0);
     lv_obj_set_pos(s_ui.lbl_ap_step1, 0, 1);
 
     s_ui.lbl_ap_ssid = lv_label_create(s_ui.setup_box);
-    lv_label_set_text(s_ui.lbl_ap_ssid, "打开 Echooooo 一键配网");
-    lv_label_set_long_mode(s_ui.lbl_ap_ssid, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_ui.lbl_ap_ssid, 184);
-    lv_obj_set_style_text_font(s_ui.lbl_ap_ssid, cn_font, 0);
+    lv_label_set_text(s_ui.lbl_ap_ssid, "Echooooo-Passport");
+    make_single_line(s_ui.lbl_ap_ssid, 184, 20);
+    lv_obj_set_style_text_font(s_ui.lbl_ap_ssid, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ap_ssid, lv_color_hex(COLOR_MINT), 0);
-    lv_obj_set_pos(s_ui.lbl_ap_ssid, 0, 22);
+    lv_obj_set_pos(s_ui.lbl_ap_ssid, 0, 23);
 
     s_ui.lbl_ap_step2 = lv_label_create(s_ui.setup_box);
-    lv_label_set_text(s_ui.lbl_ap_step2, "2. 微信蓝牙配网");
-    lv_label_set_long_mode(s_ui.lbl_ap_step2, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_ui.lbl_ap_step2, 184);
+    lv_label_set_text(s_ui.lbl_ap_step2, "2. 浏览器打开");
+    make_single_line(s_ui.lbl_ap_step2, 184, 20);
     lv_obj_set_style_text_font(s_ui.lbl_ap_step2, cn_font, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ap_step2, lv_color_hex(COLOR_TEXT_MUTED), 0);
     lv_obj_set_pos(s_ui.lbl_ap_step2, 0, 49);
 
     s_ui.lbl_ap_url = lv_label_create(s_ui.setup_box);
-    lv_label_set_text(s_ui.lbl_ap_url, ECHOBEAN_BLUFI_DEVICE_NAME);
-    lv_label_set_long_mode(s_ui.lbl_ap_url, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_ui.lbl_ap_url, 184);
+    lv_label_set_text(s_ui.lbl_ap_url, "http://192.168.4.1");
+    make_single_line(s_ui.lbl_ap_url, 184, 20);
     lv_obj_set_style_text_font(s_ui.lbl_ap_url, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ap_url, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
     lv_obj_set_pos(s_ui.lbl_ap_url, 0, 71);
 
-    /* ---- Row 3: Context & Segment Info Strip (y=188..234, h=46) ---- */
+    /* ---- Row 3: Context & Segment Info Strip (y=184..234, h=50, 2x20px single-line rows) ---- */
     s_ui.info_card = lv_obj_create(s_ui.root);
-    lv_obj_set_size(s_ui.info_card, 208, 46);
-    lv_obj_set_pos(s_ui.info_card, 0, 188);
+    lv_obj_set_size(s_ui.info_card, 208, 50);
+    lv_obj_set_pos(s_ui.info_card, 0, 184);
     lv_obj_set_style_radius(s_ui.info_card, 13, 0);
     lv_obj_set_style_bg_color(s_ui.info_card, lv_color_hex(COLOR_SUBCARD_BG), 0);
     lv_obj_set_style_bg_opa(s_ui.info_card, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(s_ui.info_card, lv_color_hex(COLOR_BORDER), 0);
     lv_obj_set_style_border_width(s_ui.info_card, 1, 0);
     lv_obj_set_style_pad_hor(s_ui.info_card, 10, 0);
-    lv_obj_set_style_pad_ver(s_ui.info_card, 5, 0);
+    lv_obj_set_style_pad_ver(s_ui.info_card, 4, 0);
     lv_obj_remove_flag(s_ui.info_card, LV_OBJ_FLAG_SCROLLABLE);
 
     s_ui.lbl_net_line = lv_label_create(s_ui.info_card);
     lv_label_set_text(s_ui.lbl_net_line, LV_SYMBOL_WIFI " 正在连接网络...");
-    lv_label_set_long_mode(s_ui.lbl_net_line, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_ui.lbl_net_line, 186);
+    make_single_line(s_ui.lbl_net_line, 186, 20);
     lv_obj_set_style_text_font(s_ui.lbl_net_line, cn_font, 0);
     lv_obj_set_style_text_color(s_ui.lbl_net_line, lv_color_hex(COLOR_TEXT_SOFT), 0);
     lv_obj_set_pos(s_ui.lbl_net_line, 0, 0);
@@ -615,11 +730,10 @@ static void build_lvgl_widgets(void)
     snprintf(s_ui.saved_seg_line, sizeof(s_ui.saved_seg_line), "长按 DN 进入 Wi-Fi 配网");
     s_ui.lbl_seg_line = lv_label_create(s_ui.info_card);
     lv_label_set_text(s_ui.lbl_seg_line, s_ui.saved_seg_line);
-    lv_label_set_long_mode(s_ui.lbl_seg_line, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_ui.lbl_seg_line, 186);
+    make_single_line(s_ui.lbl_seg_line, 186, 20);
     lv_obj_set_style_text_font(s_ui.lbl_seg_line, cn_font, 0);
     lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_MUTED), 0);
-    lv_obj_set_pos(s_ui.lbl_seg_line, 0, 18);
+    lv_obj_set_pos(s_ui.lbl_seg_line, 0, 20);
 
     /* ---- Row 4: Ergonomic 3-Key Tactile Dock (y=240..280, h=40) ---- */
     s_ui.dock_box = lv_obj_create(s_ui.root);
@@ -641,7 +755,7 @@ static void build_lvgl_widgets(void)
     lv_label_set_text(s_ui.lbl_setup_exit, "长按 DN 热点配网");
     lv_obj_add_flag(s_ui.setup_exit_pill, LV_OBJ_FLAG_HIDDEN);
 
-    apply_dock_mode_locked(false, false);
+    apply_dock_mode_locked(false, false, false);
 }
 
 int passport_ui_init(void)
@@ -790,6 +904,7 @@ static void apply_status_visuals_locked(
     }
 
     lv_obj_remove_flag(s_ui.wave_box, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_ui.setup_menu_box, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_ui.setup_box, LV_OBJ_FLAG_HIDDEN);
 
     lv_label_set_text(s_ui.lbl_badge, badge);
@@ -811,7 +926,7 @@ static void apply_status_visuals_locked(
         apply_waveform_bars_locked(false, 0, false);
     }
 
-    apply_dock_mode_locked(false, is_rec);
+    apply_dock_mode_locked(false, false, is_rec);
 
     if (battery_pct >= 0) {
         apply_battery_locked(battery_pct);
@@ -1045,13 +1160,16 @@ void passport_ui_show_setup_easy(const char *blufi_name)
     s_ui.in_setup_easy = true;
     s_ui.highlight_until_ms = 0;
     s_ui.toast_until_ms = 0;
+    snprintf(
+        s_ui.blufi_name,
+        sizeof(s_ui.blufi_name),
+        "%s",
+        (blufi_name && blufi_name[0] != '\0') ? blufi_name : ECHOBEAN_BLUFI_DEVICE_NAME);
 
     if (lvgl_port_lock(0)) {
-        const lv_font_t *cn_font = ui_cn_font();
-
         lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_BLUE), 0);
 
-        lv_label_set_text(s_ui.lbl_badge, "快速配网");
+        lv_label_set_text(s_ui.lbl_badge, "选择配网");
         lv_obj_set_style_bg_color(s_ui.badge_pill, lv_color_hex(COLOR_INDIGO), 0);
         lv_obj_set_style_text_color(s_ui.lbl_badge, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
         lv_obj_set_style_border_color(s_ui.hero_card, lv_color_hex(COLOR_INDIGO), 0);
@@ -1060,26 +1178,52 @@ void passport_ui_show_setup_easy(const char *blufi_name)
         lv_obj_add_flag(s_ui.wave_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_ui.lbl_timer, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_ui.lbl_hero_prompt, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(s_ui.setup_box, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_ui.setup_box, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_ui.setup_menu_box, LV_OBJ_FLAG_HIDDEN);
 
-        lv_label_set_text(s_ui.lbl_ap_step1, "1. 插线直连 Mac");
-        lv_obj_set_style_text_font(s_ui.lbl_ap_ssid, cn_font, 0);
-        lv_obj_set_style_text_color(s_ui.lbl_ap_ssid, lv_color_hex(COLOR_MINT), 0);
-        lv_label_set_text(s_ui.lbl_ap_ssid, "打开 Echooooo 一键配网");
+        apply_setup_selection_locked(PASSPORT_SETUP_OPT_USB);
+        apply_dock_mode_locked(false, true, false);
+        lvgl_port_unlock();
+    }
+}
 
-        lv_label_set_text(s_ui.lbl_ap_step2, "2. 微信蓝牙配网");
-        lv_obj_set_style_text_font(s_ui.lbl_ap_url, &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_color(s_ui.lbl_ap_url, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
-        lv_label_set_text(
-            s_ui.lbl_ap_url,
-            (blufi_name && blufi_name[0] != '\0') ? blufi_name : ECHOBEAN_BLUFI_DEVICE_NAME);
+void passport_ui_set_setup_selection(passport_setup_option_t opt)
+{
+    if (!s_ui.initialized || !s_ui.in_setup_easy) {
+        return;
+    }
+    if (lvgl_port_lock(0)) {
+        apply_setup_selection_locked(opt);
+        lvgl_port_unlock();
+    }
+}
 
-        lv_label_set_text(s_ui.lbl_net_line, LV_SYMBOL_BLUETOOTH " 微信: 蓝牙配网-FoloToy");
-        lv_label_set_text(s_ui.lbl_seg_line, "等待 USB 或蓝牙连接...");
-        lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_MUTED), 0);
-
-        lv_label_set_text(s_ui.lbl_setup_exit, "长按 DN 热点配网");
-        apply_dock_mode_locked(true, false);
+void passport_ui_set_setup_usb_status(bool saved, const char *line1, const char *line2)
+{
+    if (!s_ui.initialized) {
+        return;
+    }
+    if (lvgl_port_lock(0)) {
+        if (saved) {
+            lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_TEAL), 0);
+            lv_label_set_text(s_ui.lbl_badge, "配网成功");
+            lv_obj_set_style_bg_color(s_ui.badge_pill, lv_color_hex(COLOR_TEAL), 0);
+            lv_obj_set_style_text_color(s_ui.lbl_badge, lv_color_hex(COLOR_BG_DEEP), 0);
+            lv_obj_set_style_border_color(s_ui.hero_card, lv_color_hex(COLOR_TEAL), 0);
+        } else {
+            lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_MINT), 0);
+        }
+        if (line1) {
+            lv_label_set_text(s_ui.lbl_net_line, line1);
+            lv_obj_set_style_text_color(
+                s_ui.lbl_net_line,
+                lv_color_hex(saved ? COLOR_MINT : COLOR_TEAL),
+                0);
+        }
+        if (line2) {
+            lv_label_set_text(s_ui.lbl_seg_line, line2);
+            lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_PRIMARY), 0);
+        }
         lvgl_port_unlock();
     }
 }
@@ -1095,8 +1239,10 @@ void passport_ui_set_blufi_state(echobean_blufi_state_t state, const char *detai
         switch (state) {
         case ECHOBEAN_BLUFI_STATE_ADVERTISING:
             lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_BLUE), 0);
-            lv_label_set_text(s_ui.lbl_seg_line, "等待 USB 或蓝牙连接...");
-            lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_MUTED), 0);
+            if (s_ui.setup_opt == PASSPORT_SETUP_OPT_BLUFI) {
+                lv_label_set_text(s_ui.lbl_seg_line, "蓝牙广播中 · 微信搜蓝牙配网");
+                lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_SOFT), 0);
+            }
             break;
         case ECHOBEAN_BLUFI_STATE_BLE_CONNECTED:
             lv_obj_set_style_bg_color(s_ui.conn_dot, lv_color_hex(COLOR_MINT), 0);
@@ -1156,6 +1302,7 @@ void passport_ui_show_setup_ap(const char *ap_ssid, const char *portal_url)
         lv_obj_add_flag(s_ui.wave_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_ui.lbl_timer, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_ui.lbl_hero_prompt, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_ui.setup_menu_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_ui.setup_box, LV_OBJ_FLAG_HIDDEN);
 
         lv_label_set_text(s_ui.lbl_ap_step1, "1. 手机连热点");
@@ -1169,11 +1316,12 @@ void passport_ui_show_setup_ap(const char *ap_ssid, const char *portal_url)
         lv_label_set_text(s_ui.lbl_ap_url, portal_url ? portal_url : "http://192.168.4.1");
 
         lv_label_set_text(s_ui.lbl_net_line, LV_SYMBOL_WIFI " 仅支持 2.4GHz Wi-Fi");
+        lv_obj_set_style_text_color(s_ui.lbl_net_line, lv_color_hex(COLOR_TEXT_SOFT), 0);
         lv_label_set_text(s_ui.lbl_seg_line, "配好后自动发现局域网 Mac");
         lv_obj_set_style_text_color(s_ui.lbl_seg_line, lv_color_hex(COLOR_TEXT_MUTED), 0);
 
-        lv_label_set_text(s_ui.lbl_setup_exit, "长按 DN 退出重启");
-        apply_dock_mode_locked(true, false);
+        lv_label_set_text(s_ui.lbl_setup_exit, "按 OK 或 DN 返回");
+        apply_dock_mode_locked(true, false, false);
         lvgl_port_unlock();
     }
 }
@@ -1225,6 +1373,16 @@ void passport_ui_set_last_segment(uint32_t seg_num, bool is_highlight, const cha
 void passport_ui_show_setup_easy(const char *blufi_name)
 {
     (void)blufi_name;
+}
+void passport_ui_set_setup_selection(passport_setup_option_t opt)
+{
+    (void)opt;
+}
+void passport_ui_set_setup_usb_status(bool saved, const char *line1, const char *line2)
+{
+    (void)saved;
+    (void)line1;
+    (void)line2;
 }
 void passport_ui_set_blufi_state(echobean_blufi_state_t state, const char *detail)
 {

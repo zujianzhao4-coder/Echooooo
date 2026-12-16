@@ -51,7 +51,15 @@ void passport_ui_set_last_segment(
     bool is_highlight,
     const char *transcript);
 
+typedef enum {
+    PASSPORT_SETUP_OPT_USB = 0,
+    PASSPORT_SETUP_OPT_BLUFI = 1,
+    PASSPORT_SETUP_OPT_SOFTAP = 2,
+} passport_setup_option_t;
+
 void passport_ui_show_setup_easy(const char *blufi_name);
+void passport_ui_set_setup_selection(passport_setup_option_t opt);
+void passport_ui_set_setup_usb_status(bool saved, const char *line1, const char *line2);
 void passport_ui_set_blufi_state(echobean_blufi_state_t state, const char *detail);
 void passport_ui_show_setup_ap(const char *ap_ssid, const char *portal_url);
 
