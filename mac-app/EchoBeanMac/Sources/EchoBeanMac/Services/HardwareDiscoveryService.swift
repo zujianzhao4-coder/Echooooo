@@ -530,6 +530,8 @@ final class HardwareDiscoveryService: ObservableObject {
         portPath: String,
         ssid: String,
         password: String,
+        backupSSID: String = "",
+        backupPassword: String = "",
         host: String = "auto",
         port: Int = 8765,
         token: String = "",
@@ -546,7 +548,7 @@ final class HardwareDiscoveryService: ObservableObject {
         defer { isProvisioningSerial = false }
 
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "auto" : host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "ssid": cleanSSID,
             "pass": password,
             "host": cleanHost,
@@ -554,6 +556,13 @@ final class HardwareDiscoveryService: ObservableObject {
             "token": token.trimmingCharacters(in: .whitespacesAndNewlines),
             "name": deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
         ]
+        let cleanBackupSSID = backupSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanBackupSSID.isEmpty {
+            payload["ssid1"] = cleanBackupSSID
+            payload["pass1"] = backupPassword
+            payload["ssid2"] = cleanBackupSSID
+            payload["pass2"] = backupPassword
+        }
 
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []),
               let jsonStr = String(data: jsonData, encoding: .utf8) else {
