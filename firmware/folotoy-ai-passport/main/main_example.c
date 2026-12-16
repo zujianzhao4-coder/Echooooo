@@ -168,9 +168,11 @@ static void init_wifi_sta(const echobean_prov_config_t *prov)
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
 
     wifi_config_t wifi_cfg = {0};
-    snprintf((char *)wifi_cfg.sta.ssid, sizeof(wifi_cfg.sta.ssid), "%s", prov->wifi_ssid);
-    snprintf((char *)wifi_cfg.sta.password, sizeof(wifi_cfg.sta.password), "%s", prov->wifi_pass);
-    wifi_cfg.sta.threshold.authmode = (prov->wifi_pass[0] != '\0') ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    size_t ssid_len = strnlen(prov->wifi_ssid, sizeof(wifi_cfg.sta.ssid));
+    size_t pass_len = strnlen(prov->wifi_pass, sizeof(wifi_cfg.sta.password));
+    memcpy(wifi_cfg.sta.ssid, prov->wifi_ssid, ssid_len);
+    memcpy(wifi_cfg.sta.password, prov->wifi_pass, pass_len);
+    wifi_cfg.sta.threshold.authmode = (pass_len > 0) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
