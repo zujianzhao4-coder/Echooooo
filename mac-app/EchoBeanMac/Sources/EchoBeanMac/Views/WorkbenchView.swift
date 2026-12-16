@@ -272,11 +272,17 @@ struct WorkbenchView: View {
                         .lineLimit(1)
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 10)
+
+            // Centered Spotlight-style Global Memory Ask Bar
+            askEchoesTriggerButton
+                .frame(minWidth: 200, maxWidth: 290)
+
+            Spacer(minLength: 10)
 
             HStack(spacing: 8) {
-                askEchoesTriggerButton
                 primaryRecordButton
                 addImportMenuButton
             }
@@ -288,23 +294,25 @@ struct WorkbenchView: View {
         Button {
             showAskEchoesSheet = true
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(DesignTokens.Colors.accent)
-                Text("问问过去")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.primary)
+                Text("问问过去的自己...")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
+                Spacer(minLength: 6)
                 Text("⌘J")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
                     .background(DesignTokens.Colors.subtleSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 13)
+            .frame(maxWidth: .infinity)
             .frame(height: DesignTokens.Layout.controlHeight)
             .background(
                 Capsule(style: .continuous)
@@ -313,7 +321,7 @@ struct WorkbenchView: View {
             )
             .overlay(
                 Capsule(style: .continuous)
-                    .strokeBorder(DesignTokens.Colors.accent.opacity(0.24), lineWidth: 1)
+                    .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -961,49 +969,68 @@ struct WorkbenchView: View {
                 Spacer()
                 ZStack {
                     Circle()
-                        .fill(EchoTheme.indigoAccent.opacity(0.10))
-                        .frame(width: 56, height: 56)
-                    Image(systemName: "mic.fill")
+                        .fill(DesignTokens.Colors.accent.opacity(0.10))
+                        .frame(width: 58, height: 58)
+                    Image(systemName: activeFilter == .all ? "waveform" : "line.3.horizontal.decrease.circle")
                         .font(.system(size: 24, weight: .medium))
-                        .foregroundStyle(EchoTheme.indigoAccent)
+                        .foregroundStyle(DesignTokens.Colors.accent)
                 }
 
-                Text(activeFilter == .all ? "还没有记录" : "当前筛选下没有记录")
-                    .font(.headline)
+                Text(activeFilter == .all ? "这一天还没有记录" : "当前筛选下没有记录")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
 
-                Text("点击右上角「开始录音」，将音频文件拖入窗口，或按 ⌘V 粘贴链接即可开始。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 280)
+                Text(
+                    activeFilter == .all
+                        ? "点右上角「开始录音」、拖入音频文件、按 ⌘V 剪藏链接，或按下 AI Passport 随身开录。"
+                        : "切换筛选条件或查看当天全部记录。"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(3)
+                .frame(maxWidth: 270)
 
-                FlowLayout(spacing: 8) {
+                HStack(spacing: 10) {
                     if activeFilter != .all && !allTasks.isEmpty {
                         Button("查看全部记录") {
                             activeFilter = .all
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(EchoTheme.indigoAccent)
+                        .tint(DesignTokens.Colors.accent)
+                        .buttonBorderShape(.capsule)
                         .controlSize(.small)
                     } else {
-                        Button {
-                            Task { await appState.toggleRecording() }
-                        } label: {
-                            Label("开始录音", systemImage: "mic.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(EchoTheme.indigoAccent)
-                        .controlSize(.small)
-
                         Button {
                             Task { await appState.pickAndUploadAudioFiles() }
                         } label: {
                             Label("导入音频", systemImage: "waveform.badge.plus")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            clipSheetInput = ""
+                            clipSheetNote = ""
+                            showClipSheet = true
+                        } label: {
+                            Label("剪藏链接", systemImage: "link")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            appState.selectedTab = .devices
+                        } label: {
+                            Label("连接硬件", systemImage: "antenna.radiowaves.left.and.right")
+                                .font(.caption.weight(.medium))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
                 }
+                .padding(.top, 2)
                 Spacer()
             }
             .padding(24)
