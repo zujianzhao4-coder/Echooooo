@@ -5,6 +5,8 @@ import SwiftUI
 struct OnboardingCardView: View {
     var onDismiss: (() -> Void)? = nil
     var onStartRecordingCTA: (() -> Void)? = nil
+    var onPairMacCTA: (() -> Void)? = nil
+    var needsTokenAuth: Bool = false
 
     private let steps: [(number: String, text: String, icon: String, accent: Color)] = [
         ("1", "点红钮随时录，停下就出文字与要点", "mic.fill", EchoBeanTheme.recordRed),
@@ -71,6 +73,27 @@ struct OnboardingCardView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 4)
+            }
+
+            if let onPairMacCTA {
+                Button {
+                    onPairMacCTA()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: needsTokenAuth ? "lock.shield.fill" : "qrcode.viewfinder")
+                        Text(needsTokenAuth ? "发现需口令验证的电脑 · 扫码配对" : "扫码配对电脑（支持局域网 / Tailscale）")
+                            .fontWeight(.semibold)
+                    }
+                    .font(.caption)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        (needsTokenAuth ? EchoBeanTheme.amber : EchoBeanTheme.teal).opacity(0.14),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(needsTokenAuth ? EchoBeanTheme.amber : EchoBeanTheme.teal)
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(16)

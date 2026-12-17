@@ -44,6 +44,16 @@ struct EchoBeanMacApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 760)
+        .commands {
+            CommandGroup(after: .pasteboard) {
+                Button("粘贴链接并 AI 提炼") {
+                    Task { @MainActor in
+                        _ = await appState.submitClipFromClipboard()
+                    }
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+            }
+        }
 
         MenuBarExtra("Echooooo", systemImage: "waveform.circle.fill") {
             MenuBarPopoverView(appState: appState)

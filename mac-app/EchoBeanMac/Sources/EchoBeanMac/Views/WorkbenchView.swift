@@ -30,19 +30,20 @@ struct WorkbenchView: View {
     @State private var searchText: String = ""
     @State private var activeFilter: WorkbenchFilter = .all
     @State private var selectedSessionFilter: String? = nil
-    @State private var todoToggleOverrides: [String: Bool] = [:]
     @State private var canvasMode: WorkbenchCanvasMode = .dailyReview
     @State private var hasUserToggledMode: Bool = false
 
     @State private var showClipSheet: Bool = false
     @State private var showAskEchoesSheet: Bool = false
+    @State private var askSheetInitialQuestion: String? = nil
+    @State private var showDateCalendarPopover: Bool = false
     @State private var pendingJumpTaskId: String? = nil
     @State private var clipSheetInput: String = ""
     @State private var clipSheetNote: String = ""
     @State private var recordingPulse: Bool = false
     @State private var keyMonitor: Any?
 
-    @FocusState private var focusedField: WorkbenchFocusField?
+    @FocusState private var isOmniboxFocused: Bool
 
     init(appState: AppState) {
         self.appState = appState
@@ -78,7 +79,8 @@ struct WorkbenchView: View {
     }
 
     private var filteredTasks: [TaskItem] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isURLInOmnibox = ShareTextExtractor.extract(from: searchText) != nil
+        let query = isURLInOmnibox ? "" : searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return allTasks.filter { task in
             let matchesFilter: Bool = {
                 switch activeFilter {
@@ -161,11 +163,36 @@ struct WorkbenchView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            topHeaderBar
-                .padding(.horizontal, 22)
-                .padding(.top, 16)
-                .padding(.bottom, 13)
-                .background(DesignTokens.Colors.windowBackground)
+            VStack(spacing: 10) {
+                topHeaderBar
+                AIOmniboxBar(
+                    appState: appState,
+                    clipboardMonitor: appState.clipboardMonitor,
+                    queryText: $searchText,
+                    isFocused: $isOmniboxFocused,
+                    onOpenClipSheet: {
+                        clipSheetInput = ""
+                        clipSheetNote = ""
+                        showClipSheet = true
+                    },
+                    onSubmitURL: { rawURL in
+                        Task {
+                            let ok = await appState.submitClip(url: rawURL, note: "")
+                            if ok {
+                                searchText = ""
+                            }
+                        }
+                    },
+                    onAskAI: { q in
+                        askSheetInitialQuestion = q.isEmpty ? nil : q
+                        showAskEchoesSheet = true
+                    }
+                )
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+            .background(DesignTokens.Colors.windowBackground)
 
             if shouldShowModelInitBanner, let modelStatus = appState.modelStatus {
                 firstRunModelInitBanner(modelStatus)
@@ -190,7 +217,7 @@ struct WorkbenchView: View {
         .background(
             ZStack {
                 Button("") {
-                    focusedField = .search
+                    isOmniboxFocused = true
                 }
                 .keyboardShortcut("k", modifiers: .command)
                 .labelsHidden()
@@ -199,6 +226,7 @@ struct WorkbenchView: View {
                 .accessibilityHidden(true)
 
                 Button("") {
+                    askSheetInitialQuestion = nil
                     showAskEchoesSheet = true
                 }
                 .keyboardShortcut("j", modifiers: .command)
@@ -211,9 +239,29 @@ struct WorkbenchView: View {
         .sheet(isPresented: $showClipSheet) {
             clipLinkSheet
         }
-        .sheet(isPresented: $showAskEchoesSheet) {
-            AskEchoesSheet(appState: appState) { citation in
+        .sheet(isPresented: $showAskEchoesSheet, onDismiss: {
+            askSheetInitialQuestion = nil
+            appState.showAskSheetFromOmnibox = false
+            appState.pendingAskQuestion = nil
+        }) {
+            AskEchoesSheet(
+                appState: appState,
+                initialQuestion: askSheetInitialQuestion
+            ) { citation in
                 jumpToCitation(citation)
+            }
+        }
+        .onChange(of: appState.requestedSingleReadTaskId) { _, newTaskId in
+            guard let newTaskId, !newTaskId.isEmpty else { return }
+            appState.selectedTaskId = newTaskId
+            hasUserToggledMode = true
+            canvasMode = .singleRead
+            appState.requestedSingleReadTaskId = nil
+        }
+        .onChange(of: appState.showAskSheetFromOmnibox) { _, shouldShow in
+            if shouldShow {
+                askSheetInitialQuestion = appState.pendingAskQuestion
+                showAskEchoesSheet = true
             }
         }
         .onAppear {
@@ -276,18 +324,49 @@ struct WorkbenchView: View {
 
             Spacer(minLength: 10)
 
-            // Centered Spotlight-style Global Memory Ask Bar
-            askEchoesTriggerButton
-                .frame(minWidth: 200, maxWidth: 290)
-
-            Spacer(minLength: 10)
-
             HStack(spacing: 8) {
+                primaryPasteLinkButton
                 primaryRecordButton
                 addImportMenuButton
             }
             .fixedSize(horizontal: true, vertical: false)
         }
+    }
+
+    private var primaryPasteLinkButton: some View {
+        Button {
+            if let detected = appState.clipboardMonitor.inspectCurrentClipboardAnyURL() {
+                clipSheetInput = detected.rawText
+                clipSheetNote = detected.suggestedNote
+            } else {
+                clipSheetInput = ""
+                clipSheetNote = ""
+            }
+            showClipSheet = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "link.badge.plus")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text("粘贴链接")
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(DesignTokens.Colors.indigo)
+            .padding(.horizontal, 13)
+            .frame(height: DesignTokens.Layout.controlHeight)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(DesignTokens.Colors.cardBackground)
+                    .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 5, y: 1.5)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.indigo.opacity(0.28), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("粘贴视频、播客或网页链接并 AI 提炼 (⌘⇧V)")
     }
 
     private var askEchoesTriggerButton: some View {
@@ -345,19 +424,28 @@ struct WorkbenchView: View {
             .accessibilityLabel("前一天")
 
             Button {
-                if !appState.isSelectedDateToday {
-                    appState.goToToday()
-                }
+                showDateCalendarPopover.toggle()
             } label: {
-                Text(EchoTheme.friendlyStepperDateTitle(appState.selectedDate))
-                    .font(.system(size: 15, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 6)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(EchoTheme.friendlyStepperDateTitle(appState.selectedDate))
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(showDateCalendarPopover ? 180 : 0))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(appState.isSelectedDateToday ? "当前日期" : "点击回到今天")
+            .help("点击展开日历选择日期")
+            .popover(isPresented: $showDateCalendarPopover, arrowEdge: .bottom) {
+                CalendarMonthPopoverView(appState: appState, isPresented: $showDateCalendarPopover)
+            }
 
             Button {
                 appState.nextDay()
@@ -671,42 +759,6 @@ struct WorkbenchView: View {
     private var timelinePane: some View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
-                // Search Bar
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    TextField("搜索录音文字、视频标题... (⌘K)", text: $searchText)
-                        .textFieldStyle(.plain)
-                        .font(.callout)
-                        .focused($focusedField, equals: .search)
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(DesignTokens.Colors.cardBackground)
-                        .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 4, y: 1)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(
-                            focusedField == .search
-                                ? DesignTokens.Colors.accent.opacity(0.42)
-                                : DesignTokens.Colors.hairlineBorder,
-                            lineWidth: 1
-                        )
-                )
-
                 // Filter Pills
                 HStack(spacing: 6) {
                     FlowLayout(spacing: 6) {
@@ -776,9 +828,13 @@ struct WorkbenchView: View {
                                 onSelect: {
                                     if reduceMotion {
                                         appState.selectedTaskId = task.id
+                                        hasUserToggledMode = true
+                                        canvasMode = .singleRead
                                     } else {
                                         withAnimation(.easeInOut(duration: 0.16)) {
                                             appState.selectedTaskId = task.id
+                                            hasUserToggledMode = true
+                                            canvasMode = .singleRead
                                         }
                                     }
                                 },
@@ -1115,6 +1171,31 @@ struct WorkbenchView: View {
                 Spacer(minLength: 4)
 
                 if canvasMode == .singleRead, let selected = effectiveSelectedTask {
+                    Button {
+                        hasUserToggledMode = true
+                        if reduceMotion {
+                            canvasMode = .dailyReview
+                        } else {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                canvasMode = .dailyReview
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("返回今日复盘")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(DesignTokens.Colors.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(DesignTokens.Colors.accent.opacity(0.10))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+
                     Text(selected.displayLocalTime)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -1390,7 +1471,7 @@ struct WorkbenchView: View {
                     .font(.headline)
                 Spacer()
                 let doneCount = resolvedSummary.todos.enumerated().filter { idx, item in
-                    isTodoChecked(index: idx, defaultDone: item.done)
+                    isTodoChecked(index: idx, text: item.text, defaultDone: item.done)
                 }.count
                 Text("\(doneCount)/\(resolvedSummary.todos.count)")
                     .font(.caption.monospacedDigit())
@@ -1399,11 +1480,11 @@ struct WorkbenchView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(resolvedSummary.todos.enumerated()), id: \.offset) { idx, item in
-                    let checked = isTodoChecked(index: idx, defaultDone: item.done)
+                    let checked = isTodoChecked(index: idx, text: item.text, defaultDone: item.done)
                     Button {
-                        let key = todoOverrideKey(index: idx)
+                        let key = todoOverrideKey(index: idx, text: item.text)
                         withAnimation(.easeInOut(duration: 0.14)) {
-                            todoToggleOverrides[key] = !checked
+                            appState.toggleTodo(key: key, defaultDone: item.done)
                         }
                     } label: {
                         HStack(alignment: .top, spacing: 10) {
@@ -1926,6 +2007,13 @@ struct WorkbenchView: View {
                         )
                     }
 
+                    MemoryAIWorkspaceCard(
+                        task: task,
+                        appState: appState
+                    ) { related in
+                        appState.selectDate(related.date, taskId: related.taskId, openSingleRead: true)
+                    }
+
                     if let note = task.highlightNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: "star.fill")
@@ -2257,11 +2345,12 @@ struct WorkbenchView: View {
         }
     }
 
-    private func todoOverrideKey(index: Int) -> String {
-        "\(appState.selectedDate)#\(index)"
+    private func todoOverrideKey(index: Int, text: String) -> String {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? "\(appState.selectedDate)#\(index)" : clean
     }
 
-    private func isTodoChecked(index: Int, defaultDone: Bool) -> Bool {
-        todoToggleOverrides[todoOverrideKey(index: index)] ?? defaultDone
+    private func isTodoChecked(index: Int, text: String, defaultDone: Bool) -> Bool {
+        appState.isTodoCompleted(key: todoOverrideKey(index: index, text: text), defaultDone: defaultDone)
     }
 }

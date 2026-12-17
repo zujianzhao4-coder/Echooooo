@@ -3459,7 +3459,112 @@ def test_ask_memories_obsidian_joint_search(
         assert any(c["task_id"] == t_voice["id"] for c in body_no_obs["citations"])
 
 
+def test_passport_offline_crc_scoped_chunk_id_prevents_silent_drop(
+    isolated_env: dict[str, Path],
+) -> None:
+    """Offline flash/USB slots with CRC32-scoped chunk_id stay idempotent on retry without dropping new recordings."""
+    import zlib
+
+    adpcm_a = bytes([0x12, 0x34] * 400)
+    adpcm_b = bytes([0x56, 0x78] * 400)
+    crc_a = f"{zlib.crc32(adpcm_a) & 0xFFFFFFFF:08x}"
+    crc_b = f"{zlib.crc32(adpcm_b) & 0xFFFFFFFF:08x}"
+    assert crc_a != crc_b
+
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+
+        def post_slot(payload: bytes, chunk_id: str, transport: str) -> dict[str, Any]:
+            resp = client.post(
+                "/api/ingest/audio?sync=0",
+                files={"file": ("offline_1.adpcm", payload, "application/octet-stream")},
+                data={
+                    "device_type": "esp32",
+                    "device_id": "folotoy-passport-01",
+                    "device_name": "FoloToy AI Passport",
+                    "firmware_version": "1.5.0",
+                    "transport": transport,
+                    "codec": "adpcm",
+                    "sample_rate": "16000",
+                    "channels": "1",
+                    "session_id": "offline_folotoy-passport-01",
+                    "seq": "1",
+                    "chunk_id": chunk_id,
+                    "duration_sec": "0.10",
+                    "is_highlight": "false",
+                    "highlight_note": "",
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        first = post_slot(adpcm_a, f"offline_folotoy-passport-01_s1_{crc_a}", "offline_flash")
+        assert first["ok"] is True
+        assert first["duplicate"] is False
+
+        retry = post_slot(adpcm_a, f"offline_folotoy-passport-01_s1_{crc_a}", "usb_serial")
+        assert retry["ok"] is True
+        assert retry["duplicate"] is True
+        assert retry["task_id"] == first["task_id"]
+
+        distinct = post_slot(adpcm_b, f"offline_folotoy-passport-01_s1_{crc_b}", "usb_serial")
+        assert distinct["ok"] is True
+        assert distinct["duplicate"] is False
+        assert distinct["task_id"] != first["task_id"]
+
+        ev_resp = client.get("/api/hardware/events?limit=10")
+        assert ev_resp.status_code == 200, ev_resp.text
+        assert len(ev_resp.json()["events"]) >= 2
 
 
+def test_ios_ble_relay_upload_preserves_passport_device_attribution(
+    isolated_env: dict[str, Path],
+) -> None:
+    """iPhone BLE relay uploads via /api/audio/upload preserve folotoy-ble device attribution and ble_relay transport."""
+    import io
+    import wave
 
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 1600)
 
+    with TestClient(server.app) as client:
+        _configure_paths(client, isolated_env)
+        resp = client.post(
+            "/api/audio/upload?sync=0",
+            files={"file": ("passport_ble_seg1.wav", wav_buf.getvalue(), "audio/wav")},
+            data={
+                "chunk_id": "ble_passport_test_seg1",
+                "recorded_at": "2026-12-16T20:10:00+08:00",
+                "duration_sec": "0.10",
+                "saved_silence_sec": "0.0",
+                "is_highlight": "false",
+                "highlight_note": "",
+                "device_type": "folotoy-ble",
+                "device_name": "Echooooo-Passport (BLE)",
+                "firmware_version": "1.6.0",
+                "battery_pct": "84",
+                "seq": "7",
+                "session_id": "offline_s7",
+                "session_label": "AI工牌离线同步",
+                "force_transcribe": "false",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["device_type"] == "folotoy-ble"
+        assert body["device_id"] == "folotoy-passport-01"
+        assert body["seq"] == 7
+
+        devs = client.get("/api/devices")
+        assert devs.status_code == 200, devs.text
+        items = devs.json()["devices"]
+        passport = next(d for d in items if d["device_id"] == "folotoy-passport-01")
+        assert passport["vendor"] == "folotoy"
+        assert passport["transport"] == "ble_relay"
+        assert passport["firmware_version"] == "1.6.0"
+        assert passport["battery_pct"] == 84

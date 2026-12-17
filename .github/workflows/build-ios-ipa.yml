@@ -1,16 +1,18 @@
-name: Build iOS Companion Unsigned IPA
+name: Build iOS & watchOS IPA
 
 on:
   push:
     branches:
       - main
     paths:
+      - "VERSION"
       - "ios/**"
       - ".github/workflows/build-ios-ipa.yml"
     tags:
       - "v*"
   pull_request:
     paths:
+      - "VERSION"
       - "ios/**"
   workflow_dispatch:
     inputs:
@@ -18,6 +20,14 @@ on:
         description: "Optional tag label for manual build artifact"
         required: false
         type: string
+      release_channel:
+        description: "Release channel (unsigned for $0 SideStore/TrollStore, testflight for $99 App Store Connect)"
+        required: false
+        default: "unsigned"
+        type: choice
+        options:
+          - unsigned
+          - testflight
 
 permissions:
   contents: write
@@ -28,11 +38,20 @@ concurrency:
 
 jobs:
   build-ios-ipa:
-    name: Build Echooooo-iOS-unsigned.ipa
+    name: Build Unsigned IPAs (SideStore iPhone-only + Full Watch)
     runs-on: macos-15
+    outputs:
+      app_version: ${{ steps.version.outputs.app_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Read version from VERSION
+        id: version
+        run: |
+          APP_VERSION="$(tr -d '[:space:]' < VERSION)"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Building Echooooo iOS/watchOS v${APP_VERSION}"
 
       - name: Run iOS Core SwiftPM unit tests
         run: swift test --package-path ios/EchoBeanCore
@@ -45,12 +64,14 @@ jobs:
           cd ios
           xcodegen generate
 
-      - name: Archive unsigned iOS app and package IPA
+      - name: Archive unsigned iOS + watchOS app and package dual IPAs
         run: |
           set -euo pipefail
           ARCHIVE_PATH="${RUNNER_TEMP}/EchoBean.xcarchive"
-          rm -rf "$ARCHIVE_PATH" dist/Payload dist/Echooooo-iOS-unsigned.ipa dist/Echooooo-iOS-unsigned.ipa.sha256
-          mkdir -p dist/Payload
+          rm -rf "$ARCHIVE_PATH" dist/Payload-SideStore dist/Payload-Watch \
+            dist/Echooooo-iOS-SideStore-unsigned.ipa dist/Echooooo-iOS-SideStore-unsigned.ipa.sha256 \
+            dist/Echooooo-iOS-Watch-unsigned.ipa dist/Echooooo-iOS-Watch-unsigned.ipa.sha256
+          mkdir -p dist/Payload-SideStore/Payload dist/Payload-Watch/Payload
 
           xcodebuild \
             -project ios/EchoBean.xcodeproj \
@@ -63,39 +84,202 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             archive
 
-          cp -R "${ARCHIVE_PATH}/Products/Applications/EchoBean.app" dist/Payload/EchoBean.app
-
-          cd dist
-          zip -qry Echooooo-iOS-unsigned.ipa Payload
-          rm -rf Payload
-
-          IPA_BYTES="$(wc -c < Echooooo-iOS-unsigned.ipa | tr -d '[:space:]')"
-          echo "Unsigned IPA size: ${IPA_BYTES} bytes"
-          if [ "$IPA_BYTES" -le 102400 ]; then
-            echo "Error: unsigned IPA is unexpectedly small (<= 100 KB): ${IPA_BYTES} bytes" >&2
+          APP_SRC="${ARCHIVE_PATH}/Products/Applications/EchoBean.app"
+          if [[ ! -d "$APP_SRC" ]]; then
+            echo "Error: archived EchoBean.app not found at $APP_SRC" >&2
             exit 1
           fi
-          unzip -l Echooooo-iOS-unsigned.ipa | grep -q "Payload/EchoBean.app/EchoBean"
 
-          shasum -a 256 Echooooo-iOS-unsigned.ipa > Echooooo-iOS-unsigned.ipa.sha256
-          shasum -a 256 -c Echooooo-iOS-unsigned.ipa.sha256
-          cat Echooooo-iOS-unsigned.ipa.sha256
-          ls -lh Echooooo-iOS-unsigned.ipa Echooooo-iOS-unsigned.ipa.sha256
+          # 1. $0 SideStore / AltStore / Sideloadly IPA (Watch stripped -> consumes only 1 free App ID)
+          cp -R "$APP_SRC" dist/Payload-SideStore/Payload/EchoBean.app
+          rm -rf dist/Payload-SideStore/Payload/EchoBean.app/Watch
+          (cd dist/Payload-SideStore && zip -qry ../Echooooo-iOS-SideStore-unsigned.ipa Payload)
 
-      - name: Upload unsigned IPA and checksum workflow artifact
+          # 2. Full iPhone + Apple Watch IPA (for TrollStore or paid-cert re-signing)
+          cp -R "$APP_SRC" dist/Payload-Watch/Payload/EchoBean.app
+          (cd dist/Payload-Watch && zip -qry ../Echooooo-iOS-Watch-unsigned.ipa Payload)
+
+          rm -rf dist/Payload-SideStore dist/Payload-Watch
+
+          cd dist
+          for ipa in Echooooo-iOS-SideStore-unsigned.ipa Echooooo-iOS-Watch-unsigned.ipa; do
+            IPA_BYTES="$(wc -c < "$ipa" | tr -d '[:space:]')"
+            echo "${ipa} size: ${IPA_BYTES} bytes"
+            if [[ "$IPA_BYTES" -le 102400 ]]; then
+              echo "Error: ${ipa} is unexpectedly small (<= 100 KB): ${IPA_BYTES} bytes" >&2
+              exit 1
+            fi
+            unzip -l "$ipa" | grep -q "Payload/EchoBean.app/EchoBean"
+            shasum -a 256 "$ipa" > "${ipa}.sha256"
+            shasum -a 256 -c "${ipa}.sha256"
+          done
+
+          if unzip -l Echooooo-iOS-SideStore-unsigned.ipa | grep -q "Payload/EchoBean.app/Watch/"; then
+            echo "Error: SideStore IPA must not contain embedded Watch bundle!" >&2
+            exit 1
+          fi
+          unzip -l Echooooo-iOS-Watch-unsigned.ipa | grep -q "Payload/EchoBean.app/Watch/EchoBeanWatch.app"
+
+          ls -lh Echooooo-iOS-*.ipa Echooooo-iOS-*.sha256
+
+      - name: Upload unsigned IPAs and checksums workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: Echooooo-iOS-unsigned-${{ inputs.release_tag || github.ref_name }}
           path: |
-            dist/Echooooo-iOS-unsigned.ipa
-            dist/Echooooo-iOS-unsigned.ipa.sha256
+            dist/Echooooo-iOS-SideStore-unsigned.ipa
+            dist/Echooooo-iOS-SideStore-unsigned.ipa.sha256
+            dist/Echooooo-iOS-Watch-unsigned.ipa
+            dist/Echooooo-iOS-Watch-unsigned.ipa.sha256
           if-no-files-found: error
 
-      - name: Attach unsigned IPA to GitHub Release
+      - name: Attach unsigned IPAs safely to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/Echooooo-iOS-unsigned.ipa
-            dist/Echooooo-iOS-unsigned.ipa.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --generate-notes || true
+          fi
+          gh release upload "$RELEASE_TAG" \
+            dist/Echooooo-iOS-SideStore-unsigned.ipa \
+            dist/Echooooo-iOS-SideStore-unsigned.ipa.sha256 \
+            dist/Echooooo-iOS-Watch-unsigned.ipa \
+            dist/Echooooo-iOS-Watch-unsigned.ipa.sha256 \
+            --clobber
+
+  release-appstore-testflight:
+    name: Signed Archive & Upload to TestFlight ($99 Track)
+    runs-on: macos-15
+    needs: build-ios-ipa
+    if: ${{ vars.ENABLE_APPSTORE_UPLOAD == 'true' || (github.event_name == 'workflow_dispatch' && inputs.release_channel == 'testflight') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate commercial Apple Developer secrets
+        env:
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          WATCH_PROVISION_PROFILE_BASE64: ${{ secrets.WATCH_PROVISION_PROFILE_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          for var in IOS_DIST_CERT_P12_BASE64 IOS_DIST_CERT_PASSWORD IOS_PROVISION_PROFILE_BASE64 WATCH_PROVISION_PROFILE_BASE64 ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_BASE64; do
+            if [[ -z "${!var:-}" ]]; then
+              echo "Error: required App Store secret '${var}' is not configured." >&2
+              exit 1
+            fi
+          done
+
+      - name: Install Apple Distribution certificate and provisioning profiles
+        env:
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          WATCH_PROVISION_PROFILE_BASE64: ${{ secrets.WATCH_PROVISION_PROFILE_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/ios-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          echo "KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          CERT_FILE="${RUNNER_TEMP}/ios_dist.p12"
+          echo "$IOS_DIST_CERT_P12_BASE64" | base64 --decode > "$CERT_FILE"
+          security import "$CERT_FILE" -P "$IOS_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_FILE"
+
+          PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILES_DIR"
+          echo "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode > "${RUNNER_TEMP}/ios.mobileprovision"
+          echo "$WATCH_PROVISION_PROFILE_BASE64" | base64 --decode > "${RUNNER_TEMP}/watch.mobileprovision"
+
+          IOS_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "${RUNNER_TEMP}/ios.mobileprovision")")"
+          WATCH_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "${RUNNER_TEMP}/watch.mobileprovision")")"
+          cp "${RUNNER_TEMP}/ios.mobileprovision" "${PROFILES_DIR}/${IOS_UUID}.mobileprovision"
+          cp "${RUNNER_TEMP}/watch.mobileprovision" "${PROFILES_DIR}/${WATCH_UUID}.mobileprovision"
+          echo "IOS_PROFILE_UUID=${IOS_UUID}" >> "$GITHUB_ENV"
+          echo "WATCH_PROFILE_UUID=${WATCH_UUID}" >> "$GITHUB_ENV"
+
+      - name: Archive signed iOS + watchOS app and upload to TestFlight
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          (cd ios && xcodegen generate)
+
+          ARCHIVE_PATH="${RUNNER_TEMP}/EchoBean-AppStore.xcarchive"
+          EXPORT_PATH="${RUNNER_TEMP}/export"
+          rm -rf "$ARCHIVE_PATH" "$EXPORT_PATH"
+
+          XCODE_SIGN_ARGS=()
+          if [[ -n "${APPLE_TEAM_ID:-}" ]]; then
+            XCODE_SIGN_ARGS+=(DEVELOPMENT_TEAM="$APPLE_TEAM_ID")
+          fi
+
+          xcodebuild \
+            -project ios/EchoBean.xcodeproj \
+            -scheme EchoBean \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            "${XCODE_SIGN_ARGS[@]}" \
+            archive
+
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportPath "$EXPORT_PATH" \
+            -exportOptionsPlist ios/ExportOptions-AppStore.plist
+
+          IPA_FILE="$(find "$EXPORT_PATH" -maxdepth 1 -name '*.ipa' | head -n 1)"
+          if [[ -z "$IPA_FILE" || ! -f "$IPA_FILE" ]]; then
+            echo "Error: exported App Store IPA not found under $EXPORT_PATH" >&2
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.private_keys"
+          KEY_PATH="$HOME/.private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          echo "$ASC_KEY_P8_BASE64" | base64 --decode > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$IPA_FILE" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Clean up temporary signing credentials
+        if: always()
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          fi
+          if [[ -n "${ASC_KEY_ID:-}" ]]; then
+            rm -f "$HOME/.private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          fi
+          if [[ -n "${IOS_PROFILE_UUID:-}" ]]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${IOS_PROFILE_UUID}.mobileprovision"
+          fi
+          if [[ -n "${WATCH_PROFILE_UUID:-}" ]]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${WATCH_PROFILE_UUID}.mobileprovision"
+          fi

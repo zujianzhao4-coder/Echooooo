@@ -28,6 +28,12 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
     public var sessionId: String?
     public var sessionLabel: String?
     public var forceTranscribe: Bool?
+    public var deviceId: String?
+    public var transport: String?
+    public var externalChunkId: String?
+    public var seq: Int?
+    public var batteryPct: Int?
+    public var firmwareVersion: String?
 
     public init(
         chunkId: UUID = UUID(),
@@ -45,7 +51,13 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
         createdAt: Date = Date(),
         sessionId: String? = nil,
         sessionLabel: String? = nil,
-        forceTranscribe: Bool? = nil
+        forceTranscribe: Bool? = nil,
+        deviceId: String? = nil,
+        transport: String? = nil,
+        externalChunkId: String? = nil,
+        seq: Int? = nil,
+        batteryPct: Int? = nil,
+        firmwareVersion: String? = nil
     ) {
         self.chunkId = chunkId
         self.fileName = fileName
@@ -63,6 +75,12 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
         self.sessionId = sessionId
         self.sessionLabel = sessionLabel
         self.forceTranscribe = forceTranscribe
+        self.deviceId = deviceId
+        self.transport = transport
+        self.externalChunkId = externalChunkId
+        self.seq = seq
+        self.batteryPct = batteryPct
+        self.firmwareVersion = firmwareVersion
     }
 
     public func fileURL(in audioDirectory: URL) -> URL {

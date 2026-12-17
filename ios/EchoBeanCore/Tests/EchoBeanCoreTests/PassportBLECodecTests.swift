@@ -213,6 +213,20 @@ struct PassportBLECodecTests {
         #expect(fwEndMeta.isHighlight == true)
         #expect(fwEndMeta.bytesSent == 16_000)
         #expect(fwEndMeta.durationMs == 2000)
+        #expect(fwEndMeta.isAborted == false)
+
+        let abortedRaw = PassportBLEPacketParser.buildStreamPacket(
+            type: .sessionEnd,
+            seq: 100,
+            flags: [.imaADPCM16kMono],
+            payload: Data("{\"hl\":0,\"bytes\":0,\"dur_ms\":0,\"reason\":\"aborted\"}".utf8)
+        )
+        let abortedEnd = try PassportBLEPacketParser.parseStreamPacket(abortedRaw)
+        guard case .sessionEnd(_, _, let abortedMeta) = abortedEnd else {
+            Issue.record("Expected aborted sessionEnd")
+            return
+        }
+        #expect(abortedMeta.isAborted == true)
     }
 
     @Test("Parse Telemetry JSON and clamp out-of-range battery")
@@ -286,5 +300,47 @@ struct PassportBLECodecTests {
 
         let loud = [Int16](repeating: 12_000, count: 160)
         #expect(IMAADPCMDecoder.normalizedRMSLevel(samples: loud) > 0.8)
+    }
+
+    @Test("Parse offline slot sessionStart metadata and encode extended wireless BLE commands")
+    func offlineMetadataAndWirelessCommands() throws {
+        let offlineRaw = PassportBLEPacketParser.buildStreamPacket(
+            type: .sessionStart,
+            seq: 0,
+            flags: [.imaADPCM16kMono, .highlightActive],
+            payload: Data(
+                "{\"sr\":16000,\"codec\":\"adpcm\",\"fw\":\"1.6.0\",\"session_id\":\"offline_s42\",\"seq\":42,\"crc32\":\"0a1b2c3d\"}".utf8
+            )
+        )
+        let parsed = try PassportBLEPacketParser.parseStreamPacket(offlineRaw)
+        guard case .sessionStart(_, _, let meta) = parsed else {
+            Issue.record("Expected offline sessionStart")
+            return
+        }
+        #expect(meta.sessionId == "offline_s42")
+        #expect(meta.seq == 42)
+        #expect(meta.crc32 == "0a1b2c3d")
+        #expect(meta.isOfflineTransfer == true)
+        #expect(meta.firmwareVersion == "1.6.0")
+
+        #expect(String(data: PassportBLEConstants.ControlCommand.wifiMode.jsonData, encoding: .utf8) == "{\"cmd\":\"wifi_mode\"}")
+        #expect(String(data: PassportBLEConstants.ControlCommand.drain.jsonData, encoding: .utf8) == "{\"cmd\":\"drain\"}")
+
+        let cfgData = try #require(
+            PassportBLEConstants.setConfigJSONData(
+                ssid: "LabWiFi",
+                password: "pass",
+                host: "10.128.100.27",
+                port: 8766,
+                rebootWiFi: true
+            )
+        )
+        let obj = try #require(JSONSerialization.jsonObject(with: cfgData) as? [String: Any])
+        #expect(obj["cmd"] as? String == "set_config")
+        #expect(obj["ssid"] as? String == "LabWiFi")
+        #expect(obj["pass"] as? String == "pass")
+        #expect(obj["host"] as? String == "10.128.100.27")
+        #expect(obj["port"] as? Int == 8766)
+        #expect(obj["reboot_wifi"] as? Bool == true)
     }
 }

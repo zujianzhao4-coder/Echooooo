@@ -400,6 +400,36 @@ struct DeveloperHardwareDrawerSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             EchoCard {
                 VStack(alignment: .leading, spacing: 12) {
+                    Label("ESP Web Tools 一键网页刷机", systemImage: "bolt.shield.fill")
+                        .font(.subheadline.weight(.semibold))
+
+                    Text("插上 FoloToy AI Passport 或 ESP32 开发板，在 Chrome / Edge 浏览器中即可免命令行一键烧录 Echooooo 固件。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 8) {
+                        Button {
+                            appState.openURL("https://zujianzhao4-coder.github.io/Echooooo/flasher/")
+                        } label: {
+                            Label("打开 ESP Web Tools 网页刷机", systemImage: "globe")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(DesignTokens.Colors.accent)
+                        .controlSize(.small)
+
+                        Button {
+                            openDoc(relativePaths: ["docs/flasher/index.html"])
+                        } label: {
+                            Label("打开本地刷机页", systemImage: "doc.richtext")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            EchoCard {
+                VStack(alignment: .leading, spacing: 12) {
                     Label("硬件固件与协议文档", systemImage: "book.closed.fill")
                         .font(.subheadline.weight(.semibold))
 

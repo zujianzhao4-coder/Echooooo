@@ -8,6 +8,7 @@
     {
       "id": "echobean_share_clip",
       "display_name": "存入 Echooooo",
+      "shortcut_file": "shortcuts/Echooooo_Clip.shortcut",
       "description": "从 iOS 分享表单接收视频链接或分享口令文本，URL 编码后通过 echobean://clip 传入 Echooooo 并同步至 Mac。",
       "show_in_share_sheet": true,
       "accepted_input_types": [
@@ -44,11 +45,22 @@
     {
       "id": "echobean_quick_highlight",
       "display_name": "Echooooo 高光打标",
+      "shortcut_file": "shortcuts/Echooooo_Highlight.shortcut",
       "description": "快速触发高光打标，可通过行动按钮、锁屏小组件或背面轻点调用。",
       "show_in_share_sheet": false,
       "actions": [
         {
           "step": 1,
+          "action": "is.workflow.actions.ask",
+          "name": "Ask for Input"
+        },
+        {
+          "step": 2,
+          "action": "is.workflow.actions.urlencode",
+          "name": "URL Encode"
+        },
+        {
+          "step": 3,
           "action": "is.workflow.actions.openurl",
           "name": "Open URLs",
           "url_template": "echobean://highlight?note={{optional_encoded_note}}"

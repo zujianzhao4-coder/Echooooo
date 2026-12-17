@@ -1,5 +1,21 @@
 import SwiftUI
 
+private enum SerialHostRouteMode: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case lan = "lan"
+    case remote = "remote"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Bonjour 自动发现"
+        case .lan: return "局域网 IP"
+        case .remote: return "自定义 / Tailscale"
+        }
+    }
+}
+
 struct SerialProvisioningSheet: View {
     @ObservedObject var appState: AppState
     @ObservedObject var discovery: HardwareDiscoveryService
@@ -13,7 +29,8 @@ struct SerialProvisioningSheet: View {
     @State private var backupSSID: String = ""
     @State private var backupPassword: String = ""
     @State private var deviceName: String = "Echooooo 随身豆"
-    @State private var useAutoDiscovery: Bool = true
+    @State private var customDeviceId: String = ""
+    @State private var hostMode: SerialHostRouteMode = .auto
     @State private var manualHost: String = ""
     @State private var showBackupWifi: Bool = false
     @State private var showPairedESP32List: Bool = false
@@ -35,6 +52,11 @@ struct SerialProvisioningSheet: View {
             return selectedPortPath
         }
         return discovery.detectedSerialDevices.first?.devicePath
+    }
+
+    private var selectedSerialDevice: DetectedSerialHardware? {
+        guard let port = effectiveSelectedPort else { return nil }
+        return discovery.detectedSerialDevices.first(where: { $0.devicePath == port })
     }
 
     /// Already-paired wireless ESP32 / FoloToy devices registered on this Mac
@@ -158,6 +180,11 @@ struct SerialProvisioningSheet: View {
                                                         .font(.subheadline.weight(.semibold))
                                                         .foregroundStyle(.primary)
                                                     StatusPill(text: device.chipHint, color: DesignTokens.Colors.accent)
+                                                    if let hwId = device.probedInfo?.deviceId, !hwId.isEmpty {
+                                                        StatusPill(text: "ID: \(hwId)", color: .blue)
+                                                    } else {
+                                                        StatusPill(text: "待探测 ID", color: .gray)
+                                                    }
                                                     if device.probedInfo?.hasWifi == true {
                                                         StatusPill(text: "已配 Wi-Fi", color: .green)
                                                     }
@@ -299,10 +326,28 @@ struct SerialProvisioningSheet: View {
                                             .fixedSize()
                                         }
                                     }
-                                    if HardwareDiscoveryService.looksLike5GHzSSID(wifiSSID) {
-                                        Text("提示：该名称含 5G，ESP32-C3 仅支持 2.4GHz Wi-Fi，请确认路由器开启了 2.4GHz。")
+                                    if HardwareDiscoveryService.looksLike5GHzSSID(wifiSSID)
+                                        || (discovery.isCurrentWiFi5GHz && wifiSSID == discovery.currentWiFiSSID) {
+                                        Text("提示：当前识别网络为 5GHz，ESP32-C3 仅支持 2.4GHz Wi-Fi，请切换或输入 2.4GHz 名称。")
                                             .font(.caption2)
                                             .foregroundStyle(.orange)
+                                    } else {
+                                        switch discovery.wifiSSIDSource {
+                                        case .live:
+                                            if !discovery.currentWiFiSSID.isEmpty {
+                                                Text("已自动获取当前 Mac 连接的 Wi-Fi：\(discovery.currentWiFiSSID)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.green)
+                                            }
+                                        case .saved:
+                                            Text("已预填上次成功配网的 2.4GHz Wi-Fi；如已更换网络请在右侧下拉选择或手动输入。")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        case .unavailable:
+                                            Text("macOS 未返回当前实时 Wi-Fi（未开启定位权限或正用有线网络），请从右侧选择常用 2.4GHz Wi-Fi 或手动输入。")
+                                                .font(.caption2)
+                                                .foregroundStyle(.orange)
+                                        }
                                     }
                                 }
                             }
@@ -321,23 +366,65 @@ struct SerialProvisioningSheet: View {
                                     .textFieldStyle(.roundedBorder)
                             }
                             GridRow {
+                                Text("设备 ID")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                TextField(
+                                    "默认保留硬件唯一 ID（\(selectedSerialDevice?.resolvedDeviceId ?? "esp32-auto")）",
+                                    text: $customDeviceId
+                                )
+                                .textFieldStyle(.roundedBorder)
+                            }
+                            GridRow {
                                 Text("回传方式")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
                                 VStack(alignment: .leading, spacing: 6) {
-                                    Toggle(isOn: $useAutoDiscovery) {
-                                        Text("局域网自动发现（推荐 · 换 IP 不掉线）")
-                                            .font(.callout)
+                                    Picker("回传方式", selection: $hostMode) {
+                                        ForEach(SerialHostRouteMode.allCases) { mode in
+                                            Text(mode.title).tag(mode)
+                                        }
                                     }
-                                    .toggleStyle(.checkbox)
+                                    .pickerStyle(.segmented)
+                                    .labelsHidden()
 
-                                    if useAutoDiscovery {
-                                        Text("设备连上 Wi-Fi 后会通过 Bonjour（_echobean._tcp）自动找到这台 Mac，无需手填固定 IP。")
+                                    switch hostMode {
+                                    case .auto:
+                                        Text("设备连上 Wi-Fi 后会通过 Bonjour（_echobean._tcp）自动找到这台 Mac，换 IP 不掉线。")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
-                                    } else {
-                                        TextField("手动 IP 或远程隧道（如 \(activeLANIP) / https://mac.example.com）", text: $manualHost)
-                                            .textFieldStyle(.roundedBorder)
+                                    case .lan:
+                                        HStack(spacing: 6) {
+                                            TextField("局域网 IP（如 \(activeLANIP)）", text: $manualHost)
+                                                .textFieldStyle(.roundedBorder)
+                                            Button("用 \(activeLANIP)") {
+                                                manualHost = activeLANIP
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                        }
+                                    case .remote:
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
+                                                TextField("Tailscale IP 或远程域名（如 100.x.y.z / https://...）", text: $manualHost)
+                                                    .textFieldStyle(.roundedBorder)
+                                                if let tsIP = appState.health?.tailscaleIP, !tsIP.isEmpty {
+                                                    Button("用 Tailscale \(tsIP)") {
+                                                        manualHost = tsIP
+                                                    }
+                                                    .buttonStyle(.bordered)
+                                                    .controlSize(.small)
+                                                }
+                                            }
+                                            Text("注意：硬件板卡需直连路由器或通过网关访问该地址（端口 \(activePort)）。")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    if !appState.localPairingToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        Text("写入时将自动附带当前 Mac 配对令牌。")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
                                     }
                                 }
                             }
@@ -436,7 +523,23 @@ struct SerialProvisioningSheet: View {
                 Button {
                     guard let port = effectiveSelectedPort else { return }
                     Task {
-                        let targetHost = useAutoDiscovery ? "auto" : (manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? activeLANIP : manualHost)
+                        let targetHost: String
+                        switch hostMode {
+                        case .auto:
+                            targetHost = "auto"
+                        case .lan:
+                            let clean = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                            targetHost = clean.isEmpty ? activeLANIP : clean
+                        case .remote:
+                            let clean = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty {
+                                targetHost = clean
+                            } else if let tsIP = appState.health?.tailscaleIP, !tsIP.isEmpty {
+                                targetHost = tsIP
+                            } else {
+                                targetHost = activeLANIP
+                            }
+                        }
                         let res = await discovery.provisionSerialDevice(
                             portPath: port,
                             ssid: wifiSSID,
@@ -446,7 +549,8 @@ struct SerialProvisioningSheet: View {
                             host: targetHost,
                             port: activePort,
                             token: appState.localPairingToken,
-                            deviceName: deviceName
+                            deviceName: deviceName,
+                            deviceId: customDeviceId
                         )
                         appState.showBanner(res.message, isError: !res.ok)
                         if res.ok {

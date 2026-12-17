@@ -4,15 +4,21 @@ import SwiftUI
 struct MenuBarPopoverView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var audioRecorder: MacAudioRecorder
+    @ObservedObject var clipboardMonitor: ClipboardLinkMonitor
     @Environment(\.openWindow) private var openWindow
 
     init(appState: AppState) {
         self.appState = appState
         self.audioRecorder = appState.audioRecorder
+        self.clipboardMonitor = appState.clipboardMonitor
     }
 
     private var stats: DailyStats {
         appState.daily?.stats ?? .empty
+    }
+
+    private var liveClipboardClip: DetectedClipboardLink? {
+        clipboardMonitor.detectedClip ?? clipboardMonitor.inspectCurrentClipboardAnyURL()
     }
 
     var body: some View {
@@ -69,6 +75,41 @@ struct MenuBarPopoverView: View {
                 ) {
                     Task { await appState.toggleRecording() }
                 }
+
+                Button {
+                    Task {
+                        let ok = await appState.submitClipFromClipboard()
+                        if ok {
+                            openMainWindow()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "link.badge.plus")
+                            .foregroundStyle(DesignTokens.Colors.indigo)
+                            .frame(width: 16)
+                        Text(appState.isSubmittingClip ? "正在提交链接..." : "粘贴视频/音频链接并提炼")
+                            .lineLimit(1)
+                        Spacer()
+                        if let clip = liveClipboardClip {
+                            Text(clip.platformLabel)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(DesignTokens.Colors.indigo)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(DesignTokens.Colors.indigo.opacity(0.12))
+                                .clipShape(Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(appState.isSubmittingClip)
+                .background(DesignTokens.Colors.indigo.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+
                 menuButton("打开主面板", icon: "macwindow") {
                     openMainWindow()
                 }

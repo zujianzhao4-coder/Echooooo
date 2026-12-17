@@ -38,39 +38,39 @@ echo "==> [1/5] Creating isolated build venv via $PYTHON_BIN..."
 export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-300}"
 export PIP_DEFAULT_TIMEOUT="${PIP_DEFAULT_TIMEOUT:-300}"
 
+REQ_FILE="$REPO_ROOT/backend/requirements.txt"
+FALLBACK_DEPS=(
+  fastapi
+  uvicorn
+  httpx
+  numpy
+  sherpa_onnx
+  onnxruntime
+  pydantic
+  python-multipart
+  websockets
+  yt-dlp
+)
+
 if command -v uv >/dev/null 2>&1; then
   uv venv --python "$PYTHON_BIN" "$VENV_DIR"
   echo "==> [2/5] Installing PyInstaller, imageio-ffmpeg, and backend deps into isolated venv..."
-  uv pip install --python "$VENV_DIR/bin/python" \
-    pyinstaller \
-    imageio-ffmpeg \
-    fastapi \
-    uvicorn \
-    httpx \
-    numpy \
-    sherpa_onnx \
-    onnxruntime \
-    pydantic \
-    python-multipart \
-    websockets \
-    yt-dlp
+  if [[ -f "$REQ_FILE" ]]; then
+    echo "    Using dependency manifest: $REQ_FILE"
+    uv pip install --python "$VENV_DIR/bin/python" pyinstaller imageio-ffmpeg -r "$REQ_FILE"
+  else
+    uv pip install --python "$VENV_DIR/bin/python" pyinstaller imageio-ffmpeg "${FALLBACK_DEPS[@]}"
+  fi
 else
   "$PYTHON_BIN" -m venv "$VENV_DIR"
   echo "==> [2/5] Installing PyInstaller, imageio-ffmpeg, and backend deps into isolated venv..."
   "$VENV_DIR/bin/python" -m pip install --upgrade pip
-  "$VENV_DIR/bin/python" -m pip install \
-    pyinstaller \
-    imageio-ffmpeg \
-    fastapi \
-    uvicorn \
-    httpx \
-    numpy \
-    sherpa_onnx \
-    onnxruntime \
-    pydantic \
-    python-multipart \
-    websockets \
-    yt-dlp
+  if [[ -f "$REQ_FILE" ]]; then
+    echo "    Using dependency manifest: $REQ_FILE"
+    "$VENV_DIR/bin/python" -m pip install pyinstaller imageio-ffmpeg -r "$REQ_FILE"
+  else
+    "$VENV_DIR/bin/python" -m pip install pyinstaller imageio-ffmpeg "${FALLBACK_DEPS[@]}"
+  fi
 fi
 
 echo "==> [3/5] Bundling echobean-backend with PyInstaller (--onedir)..."
@@ -88,6 +88,9 @@ echo "==> [3/5] Bundling echobean-backend with PyInstaller (--onedir)..."
   --collect-submodules yt_dlp \
   --hidden-import adapters.watch_folder.watcher \
   --hidden-import backend.server \
+  --hidden-import backend.event_bus \
+  --hidden-import backend.diagnostics \
+  --hidden-import backend.memory_ai \
   --hidden-import uvicorn.logging \
   --hidden-import uvicorn.loops.auto \
   --hidden-import uvicorn.loops.asyncio \
@@ -144,10 +147,12 @@ env -i \
   PATH="$OUTPUT_DIR/bin:/usr/bin:/bin" \
   LANG="en_US.UTF-8" \
   LC_ALL="en_US.UTF-8" \
+  PYTHONUNBUFFERED="1" \
   ECHOBEAN_HOST="127.0.0.1" \
   ECHOBEAN_PORT="$SMOKE_PORT" \
   ECHOBEAN_DATA_DIR="$SMOKE_DATA" \
   ECHOBEAN_DISABLE_BONJOUR="1" \
+  ECHOBEAN_DISABLE_LOCAL_LLM_PROBE="1" \
   ECHOBEAN_RUNTIME_MODE="bundled" \
   ECHOBEAN_BUNDLED_BIN_DIR="$OUTPUT_DIR/bin" \
   "$OUTPUT_DIR/echobean-backend" >"$TMP_DIR/smoke.log" 2>&1 &
@@ -162,13 +167,13 @@ cleanup_smoke() {
 trap 'cleanup_smoke; rm -rf "$TMP_DIR"' EXIT
 
 READY=0
-for _ in $(seq 1 30); do
+for _ in $(seq 1 60); do
   if ! kill -0 "$SMOKE_PID" 2>/dev/null; then
     echo "Error: echobean-backend exited prematurely during smoke check:" >&2
     cat "$TMP_DIR/smoke.log" >&2 || true
     exit 1
   fi
-  if curl -fsS --noproxy '*' "http://127.0.0.1:$SMOKE_PORT/api/health" >"$TMP_DIR/health.json" 2>/dev/null; then
+  if curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:$SMOKE_PORT/api/health" >"$TMP_DIR/health.json" 2>/dev/null; then
     READY=1
     break
   fi
@@ -176,7 +181,7 @@ for _ in $(seq 1 30); do
 done
 
 if [[ "$READY" -ne 1 ]]; then
-  echo "Error: echobean-backend failed to answer /api/health within 15s:" >&2
+  echo "Error: echobean-backend failed to answer /api/health within 30s:" >&2
   cat "$TMP_DIR/smoke.log" >&2 || true
   exit 1
 fi
@@ -186,10 +191,13 @@ import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 assert data.get("service") == "echobean-backend", f"Unexpected service: {data}"
 assert data.get("ffmpeg_ready") is True, f"Bundled ffmpeg not detected: {data}"
+assert data.get("yt_dlp_ready") is True, f"Bundled yt_dlp not detected: {data}"
 print("Smoke health OK:", json.dumps({
     "service": data.get("service"),
     "version": data.get("version"),
     "ffmpeg_ready": data.get("ffmpeg_ready"),
+    "yt_dlp_ready": data.get("yt_dlp_ready"),
+    "yt_dlp_mode": data.get("yt_dlp_mode"),
     "asr_engine": data.get("asr_engine"),
 }, ensure_ascii=False))
 PY

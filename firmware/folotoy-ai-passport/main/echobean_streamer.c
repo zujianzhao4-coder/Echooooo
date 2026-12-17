@@ -616,6 +616,7 @@ typedef struct {
     bool use_tls;
     volatile bool stop_requested;
     volatile bool flush_requested;
+    volatile bool ble_drain_abort;
     uint16_t ble_seq;
     uint32_t ble_bytes_sent;
     int64_t ble_start_ms;
@@ -818,12 +819,29 @@ static esp_err_t init_standalone_audio_hw(void)
     };
     const audio_codec_data_if_t *data_if = audio_codec_new_i2s_data(&i2s_data_cfg);
 
+    /* esp_codec_dev expects an 8-bit shifted I2C address (e.g. ES8311_CODEC_DEFAULT_ADDR = 0x30) */
+    uint8_t es8311_7bit_addr = FOLOTOY_ES8311_I2C_ADDR;
+    if (i2c_master_probe(s_ctx.i2c_bus, FOLOTOY_ES8311_I2C_ADDR, 50) != ESP_OK) {
+        if (i2c_master_probe(s_ctx.i2c_bus, (uint16_t)(FOLOTOY_ES8311_I2C_ADDR + 1U), 50) == ESP_OK) {
+            es8311_7bit_addr = (uint8_t)(FOLOTOY_ES8311_I2C_ADDR + 1U);
+        } else {
+            ESP_LOGW(TAG, "ES8311 I2C probe missed 0x%02X/0x%02X, falling back to default 0x%02X",
+                     FOLOTOY_ES8311_I2C_ADDR, FOLOTOY_ES8311_I2C_ADDR + 1U, ES8311_CODEC_DEFAULT_ADDR);
+        }
+    }
+    uint8_t es8311_ctrl_addr = (uint8_t)(es8311_7bit_addr << 1);
+
     audio_codec_i2c_cfg_t ctrl_i2c_cfg = {
         .port = FOLOTOY_I2C_PORT,
-        .addr = FOLOTOY_ES8311_I2C_ADDR,
+        .addr = es8311_ctrl_addr,
         .bus_handle = s_ctx.i2c_bus,
     };
     const audio_codec_ctrl_if_t *ctrl_if = audio_codec_new_i2c_ctrl(&ctrl_i2c_cfg);
+    if (!ctrl_if) {
+        ESP_LOGE(TAG, "Failed to create ES8311 I2C ctrl interface (7-bit=0x%02X ctrl=0x%02X)",
+                 es8311_7bit_addr, es8311_ctrl_addr);
+        return ESP_FAIL;
+    }
 
     es8311_codec_cfg_t es8311_cfg = {
         .codec_mode = ESP_CODEC_DEV_WORK_MODE_ADC,
@@ -833,6 +851,10 @@ static esp_err_t init_standalone_audio_hw(void)
         .use_mclk = true,
     };
     const audio_codec_if_t *codec_if = es8311_codec_new(&es8311_cfg);
+    if (!codec_if) {
+        ESP_LOGE(TAG, "Failed to create ES8311 codec interface (ctrl=0x%02X)", es8311_ctrl_addr);
+        return ESP_FAIL;
+    }
     esp_codec_dev_cfg_t dev_cfg = {
         .codec_if = codec_if,
         .data_if = data_if,
@@ -848,9 +870,17 @@ static esp_err_t init_standalone_audio_hw(void)
         .channel = 1,
         .sample_rate = ECHOBEAN_STREAMER_SAMPLE_RATE,
     };
-    ESP_ERROR_CHECK(esp_codec_dev_open(s_ctx.codec_dev, &fs));
+    esp_err_t open_err = esp_codec_dev_open(s_ctx.codec_dev, &fs);
+    if (open_err != ESP_OK) {
+        ESP_LOGE(TAG, "ES8311 open failed (%s, 7-bit=0x%02X ctrl=0x%02X)",
+                 esp_err_to_name(open_err), es8311_7bit_addr, es8311_ctrl_addr);
+        esp_codec_dev_delete(s_ctx.codec_dev);
+        s_ctx.codec_dev = NULL;
+        return open_err;
+    }
     esp_codec_dev_set_in_gain(s_ctx.codec_dev, 24.0f);
-    ESP_LOGI(TAG, "ES8311 codec initialized (I2C0=0x%02X, I2S0 16kHz mono)", FOLOTOY_ES8311_I2C_ADDR);
+    ESP_LOGI(TAG, "ES8311 codec initialized (I2C0 7-bit=0x%02X ctrl=0x%02X, I2S0 16kHz mono)",
+             es8311_7bit_addr, es8311_ctrl_addr);
     return ESP_OK;
 }
 
@@ -1322,9 +1352,14 @@ static int post_json_endpoint(const char *path, const char *json_body)
     int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
     if (err != ESP_OK) {
+        ESP_LOGW(TAG, "HTTP POST %s failed: %s", path, esp_err_to_name(err));
         return -1;
     }
-    return (status >= 200 && status < 300) ? 0 : -status;
+    if (status < 200 || status >= 300) {
+        ESP_LOGW(TAG, "HTTP POST %s returned HTTP %d", path, status);
+        return -status;
+    }
+    return 0;
 }
 
 static bool http_write_all(esp_http_client_handle_t client, const uint8_t *data, size_t len)
@@ -1909,7 +1944,7 @@ int echobean_streamer_upload_offline_slot(int battery_pct)
         "--%s\r\nContent-Disposition: form-data; name=\"channels\"\r\n\r\n1\r\n"
         "--%s\r\nContent-Disposition: form-data; name=\"session_id\"\r\n\r\noffline_%s\r\n"
         "--%s\r\nContent-Disposition: form-data; name=\"seq\"\r\n\r\n%lu\r\n"
-        "--%s\r\nContent-Disposition: form-data; name=\"chunk_id\"\r\n\r\noffline_%s_s%lu\r\n"
+        "--%s\r\nContent-Disposition: form-data; name=\"chunk_id\"\r\n\r\noffline_%s_s%lu_%08lx\r\n"
         "--%s\r\nContent-Disposition: form-data; name=\"duration_sec\"\r\n\r\n%lu.%02lu\r\n"
         "--%s\r\nContent-Disposition: form-data; name=\"is_highlight\"\r\n\r\n%s\r\n"
         "--%s\r\nContent-Disposition: form-data; name=\"highlight_note\"\r\n\r\n%s\r\n"
@@ -1926,7 +1961,7 @@ int echobean_streamer_upload_offline_slot(int battery_pct)
         k_boundary,
         k_boundary, s_ctx.device_id_buf,
         k_boundary, (unsigned long)slot.seq,
-        k_boundary, s_ctx.device_id_buf, (unsigned long)slot.seq,
+        k_boundary, s_ctx.device_id_buf, (unsigned long)slot.seq, (unsigned long)slot.crc32,
         k_boundary, (unsigned long)(dur_cs / 100U), (unsigned long)(dur_cs % 100U),
         k_boundary, slot.is_highlight ? "true" : "false",
         k_boundary, slot.is_highlight ? "offline_up_key" : "",
@@ -1965,7 +2000,10 @@ int echobean_streamer_upload_offline_slot(int battery_pct)
     }
 
     int ret = -1;
-    if (esp_http_client_open(client, (int)total_len) == ESP_OK) {
+    esp_err_t open_err = esp_http_client_open(client, (int)total_len);
+    if (open_err != ESP_OK) {
+        ESP_LOGW(TAG, "Offline upload open failed (%s) -> %s", esp_err_to_name(open_err), url);
+    } else {
         bool write_ok = http_write_all(client, (const uint8_t *)prefix, (size_t)plen);
         size_t offset = 0;
         while (write_ok && offset < slot.data_len) {
@@ -1984,7 +2022,9 @@ int echobean_streamer_upload_offline_slot(int battery_pct)
         if (write_ok) {
             write_ok = http_write_all(client, (const uint8_t *)suffix, (size_t)slen);
         }
-        if (write_ok) {
+        if (!write_ok) {
+            ESP_LOGW(TAG, "Offline upload write aborted for seq=%lu -> %s", (unsigned long)slot.seq, url);
+        } else {
             (void)esp_http_client_fetch_headers(client);
             int status = esp_http_client_get_status_code(client);
             char drain[128];
@@ -2003,7 +2043,7 @@ int echobean_streamer_upload_offline_slot(int battery_pct)
     esp_http_client_cleanup(client);
 
     if (ret == 0) {
-        (void)echobean_offline_pop_oldest();
+        (void)echobean_offline_pop_if_seq(slot.seq);
         s_ctx.committed_chunks += 1;
         ESP_LOGI(
             TAG,
@@ -2016,9 +2056,27 @@ int echobean_streamer_upload_offline_slot(int battery_pct)
     return ret;
 }
 
+void echobean_streamer_request_ble_drain_abort(void)
+{
+    s_ctx.ble_drain_abort = true;
+}
+
 int echobean_streamer_drain_offline_slot_ble(void)
 {
     if (!s_ctx.initialized || s_ctx.recording || !echobean_ble_audio_is_subscribed()) {
+        return -1;
+    }
+
+    s_ctx.ble_drain_abort = false;
+
+    /* Give NimBLE client up to 600ms to finish MTU=247 negotiation before slicing packets */
+    for (int wait_i = 0; wait_i < 60 && echobean_ble_audio_is_subscribed() && !s_ctx.ble_drain_abort; ++wait_i) {
+        if (echobean_ble_audio_get_mtu() > 23) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (!echobean_ble_audio_is_subscribed() || s_ctx.ble_drain_abort) {
         return -1;
     }
 
@@ -2036,8 +2094,13 @@ int echobean_streamer_drain_offline_slot_ble(void)
                          (slot.is_highlight ? ECHOBEAN_BLE_FLAG_HIGHLIGHT : 0U);
     uint8_t pkt[ECHOBEAN_BLE_MAX_PKT_BYTES];
 
-    char start_json[96];
-    int slen = echobean_ble_build_session_start_json(start_json, sizeof(start_json), s_ctx.fw_ver_buf);
+    char start_json[160];
+    int slen = echobean_ble_build_offline_start_json(
+        start_json,
+        sizeof(start_json),
+        s_ctx.fw_ver_buf,
+        slot.seq,
+        slot.crc32);
     if (slen <= 0) {
         return -1;
     }
@@ -2049,7 +2112,7 @@ int echobean_streamer_drain_offline_slot_ble(void)
         (size_t)slen,
         pkt,
         sizeof(pkt));
-    if (plen == 0 || echobean_ble_audio_send_packet(pkt, plen, 4) != 0) {
+    if (plen == 0 || echobean_ble_audio_send_packet(pkt, plen, 10) != 0) {
         return -1;
     }
 
@@ -2065,10 +2128,13 @@ int echobean_streamer_drain_offline_slot_ble(void)
     echobean_ima_adpcm_state_t adpcm_st;
     echobean_ima_adpcm_reset(&adpcm_st);
 
+    TickType_t tx_delay = pdMS_TO_TICKS((max_notify >= 180U) ? 6U : 10U);
     size_t offset = 0;
+    bool aborted = false;
     while (offset < slot.data_len) {
-        if (!echobean_ble_audio_is_subscribed()) {
-            return -1;
+        if (!echobean_ble_audio_is_subscribed() || s_ctx.ble_drain_abort) {
+            aborted = true;
+            break;
         }
         size_t to_read = slot.data_len - offset;
         if (to_read > slice_bytes) {
@@ -2076,7 +2142,8 @@ int echobean_streamer_drain_offline_slot_ble(void)
         }
         int got = echobean_offline_read_chunk(slot.slot_index, offset, adpcm_chunk, to_read);
         if (got <= 0) {
-            return -1;
+            aborted = true;
+            break;
         }
         int16_t pred_before = (int16_t)adpcm_st.predictor;
         uint8_t idx_before = (uint8_t)adpcm_st.step_index;
@@ -2089,14 +2156,37 @@ int echobean_streamer_drain_offline_slot_ble(void)
             (size_t)got,
             pkt,
             sizeof(pkt));
-        if (flen == 0 || echobean_ble_audio_send_packet(pkt, flen, 6) != 0) {
-            return -1;
+        if (flen == 0 || echobean_ble_audio_send_packet(pkt, flen, 15) != 0) {
+            aborted = true;
+            break;
         }
         /* Advance ADPCM state so the next packet carries its exact self-decoding header */
         (void)echobean_ima_adpcm_decode(&adpcm_st, adpcm_chunk, (size_t)got, NULL, 0);
         offset += (size_t)got;
-        /* Gentle 8ms pacing (~20 KB/s) keeps NimBLE TX buffers healthy on 0-PSRAM ESP32-C3 */
-        vTaskDelay(pdMS_TO_TICKS(8));
+        vTaskDelay(tx_delay);
+    }
+
+    if (aborted) {
+        if (echobean_ble_audio_is_subscribed()) {
+            char abort_json[96];
+            int alen = echobean_ble_build_session_end_aborted_json(abort_json, sizeof(abort_json));
+            if (alen > 0) {
+                plen = echobean_ble_pack_control_pkt(
+                    ECHOBEAN_BLE_PKT_SESSION_END,
+                    seq++,
+                    base_flags,
+                    (const uint8_t *)abort_json,
+                    (size_t)alen,
+                    pkt,
+                    sizeof(pkt));
+                if (plen > 0) {
+                    (void)echobean_ble_audio_send_packet(pkt, plen, 6);
+                }
+            }
+        }
+        ESP_LOGW(TAG, "Aborted BLE offline drain for seq=%lu at offset %lu/%lu",
+                 (unsigned long)slot.seq, (unsigned long)offset, (unsigned long)slot.data_len);
+        return -1;
     }
 
     uint32_t dur_ms = (slot.sample_rate > 0)
@@ -2120,11 +2210,11 @@ int echobean_streamer_drain_offline_slot_ble(void)
         (size_t)elen,
         pkt,
         sizeof(pkt));
-    if (plen == 0 || echobean_ble_audio_send_packet(pkt, plen, 4) != 0) {
+    if (plen == 0 || echobean_ble_audio_send_packet(pkt, plen, 10) != 0) {
         return -1;
     }
 
-    (void)echobean_offline_pop_oldest();
+    (void)echobean_offline_pop_if_seq(slot.seq);
     s_ctx.committed_chunks += 1;
     ESP_LOGI(
         TAG,
@@ -2223,6 +2313,7 @@ bool echobean_streamer_is_ble_recording(void) { return false; }
 uint32_t echobean_streamer_get_committed_count(void) { return 0; }
 int echobean_streamer_upload_offline_slot(int battery_pct) { (void)battery_pct; return -1; }
 int echobean_streamer_drain_offline_slot_ble(void) { return -1; }
+void echobean_streamer_request_ble_drain_abort(void) {}
 int echobean_streamer_push_pcm16(const int16_t *samples, size_t sample_count) { (void)samples; (void)sample_count; return -1; }
 int echobean_streamer_register_device(int battery_pct) { (void)battery_pct; return -1; }
 int echobean_streamer_send_heartbeat(int battery_pct) { (void)battery_pct; return -1; }

@@ -182,34 +182,57 @@ echobean_ble_ctrl_cmd_t echobean_ble_parse_control_cmd(const char *data, size_t 
     if (!data || len == 0) {
         return ECHOBEAN_BLE_CMD_UNKNOWN;
     }
-    char buf[160];
+    char buf[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
     size_t copy_len = (len < sizeof(buf) - 1U) ? len : (sizeof(buf) - 1U);
     memcpy(buf, data, copy_len);
     buf[copy_len] = '\0';
 
     /* Find "cmd" key at top level */
+    int depth = 0;
     const char *p = buf;
     while (*p != '\0') {
-        if (*p == '"') {
+        if (*p == '{' || *p == '[') {
+            depth++;
             p++;
-            if (strncmp(p, "cmd", 3) == 0 && p[3] == '"') {
-                p += 4;
-                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        } else if (*p == '}' || *p == ']') {
+            if (depth > 0) {
+                depth--;
+            }
+            p++;
+        } else if (*p == '"') {
+            p++;
+            const char *key_start = p;
+            bool has_escape = false;
+            while (*p != '\0' && *p != '"') {
+                if (*p == '\\' && p[1] != '\0') {
+                    has_escape = true;
+                    p += 2;
+                } else {
                     p++;
                 }
-                if (*p == ':') {
-                    p++;
-                    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
-                        p++;
+            }
+            size_t klen = (size_t)(p - key_start);
+            if (*p == '"') {
+                p++;
+            }
+            if (depth == 1 && !has_escape && klen == 3U && strncmp(key_start, "cmd", 3) == 0) {
+                const char *q = p;
+                while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') {
+                    q++;
+                }
+                if (*q == ':') {
+                    q++;
+                    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') {
+                        q++;
                     }
-                    if (*p == '"') {
-                        p++;
-                        const char *val_start = p;
-                        while (*p != '\0' && *p != '"') {
-                            p++;
+                    if (*q == '"') {
+                        q++;
+                        const char *val_start = q;
+                        while (*q != '\0' && *q != '"') {
+                            q++;
                         }
-                        if (*p == '"') {
-                            size_t vlen = (size_t)(p - val_start);
+                        if (*q == '"') {
+                            size_t vlen = (size_t)(q - val_start);
                             if (vlen == 5 && strncmp(val_start, "start", 5) == 0) {
                                 return ECHOBEAN_BLE_CMD_START;
                             }
@@ -222,20 +245,19 @@ echobean_ble_ctrl_cmd_t echobean_ble_parse_control_cmd(const char *data, size_t 
                             if (vlen == 6 && strncmp(val_start, "status", 6) == 0) {
                                 return ECHOBEAN_BLE_CMD_STATUS;
                             }
+                            if (vlen == 9 && strncmp(val_start, "wifi_mode", 9) == 0) {
+                                return ECHOBEAN_BLE_CMD_WIFI_MODE;
+                            }
+                            if (vlen == 5 && strncmp(val_start, "drain", 5) == 0) {
+                                return ECHOBEAN_BLE_CMD_DRAIN;
+                            }
+                            if (vlen == 10 && strncmp(val_start, "set_config", 10) == 0) {
+                                return ECHOBEAN_BLE_CMD_SET_CONFIG;
+                            }
                         }
                     }
                     return ECHOBEAN_BLE_CMD_UNKNOWN;
                 }
-            }
-            while (*p != '\0' && *p != '"') {
-                if (*p == '\\' && p[1] != '\0') {
-                    p += 2;
-                } else {
-                    p++;
-                }
-            }
-            if (*p == '"') {
-                p++;
             }
         } else {
             p++;
@@ -244,13 +266,132 @@ echobean_ble_ctrl_cmd_t echobean_ble_parse_control_cmd(const char *data, size_t 
     return ECHOBEAN_BLE_CMD_UNKNOWN;
 }
 
+void echobean_ble_ctrl_reasm_reset(echobean_ble_ctrl_reasm_t *r)
+{
+    if (!r) {
+        return;
+    }
+    memset(r, 0, sizeof(*r));
+}
+
+int echobean_ble_ctrl_reasm_feed(
+    echobean_ble_ctrl_reasm_t *r,
+    const char *chunk,
+    size_t chunk_len,
+    int64_t now_ms,
+    char *out_json,
+    size_t out_cap,
+    size_t *out_len)
+{
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (out_json && out_cap > 0) {
+        out_json[0] = '\0';
+    }
+    if (!r || (!chunk && chunk_len > 0) || !out_json || out_cap == 0) {
+        return -1;
+    }
+    if (chunk_len == 0) {
+        return 0;
+    }
+
+    if (r->len > 0 && r->last_chunk_ms > 0 && now_ms >= r->last_chunk_ms &&
+        (uint64_t)(now_ms - r->last_chunk_ms) > (uint64_t)ECHOBEAN_BLE_CTRL_REASM_TIMEOUT_MS) {
+        echobean_ble_ctrl_reasm_reset(r);
+    }
+    if (chunk_len > ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES) {
+        echobean_ble_ctrl_reasm_reset(r);
+        return -1;
+    }
+
+    r->last_chunk_ms = now_ms;
+    for (size_t i = 0; i < chunk_len; ++i) {
+        char c = chunk[i];
+        if (!r->started_object) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                continue;
+            }
+            if (c != '{') {
+                continue;
+            }
+            r->started_object = true;
+            r->brace_depth = 0;
+            r->in_string = false;
+            r->escape_next = false;
+        }
+
+        if (r->len >= ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES) {
+            echobean_ble_ctrl_reasm_reset(r);
+            return -1;
+        }
+        r->buf[r->len++] = c;
+
+        if (r->in_string) {
+            if (r->escape_next) {
+                r->escape_next = false;
+            } else if (c == '\\') {
+                r->escape_next = true;
+            } else if (c == '"') {
+                r->in_string = false;
+            }
+        } else {
+            if (c == '"') {
+                r->in_string = true;
+            } else if (c == '{') {
+                r->brace_depth++;
+            } else if (c == '}') {
+                if (r->brace_depth > 0) {
+                    r->brace_depth--;
+                }
+                if (r->brace_depth == 0) {
+                    if (r->len >= out_cap) {
+                        echobean_ble_ctrl_reasm_reset(r);
+                        return -1;
+                    }
+                    memcpy(out_json, r->buf, r->len);
+                    out_json[r->len] = '\0';
+                    if (out_len) {
+                        *out_len = r->len;
+                    }
+                    echobean_ble_ctrl_reasm_reset(r);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int echobean_ble_build_session_start_json(char *buf, size_t buf_size, const char *fw_ver)
 {
     if (!buf || buf_size == 0) {
         return -1;
     }
-    const char *fw = (fw_ver && fw_ver[0] != '\0') ? fw_ver : "1.5.0";
+    const char *fw = (fw_ver && fw_ver[0] != '\0') ? fw_ver : "1.6.0";
     int n = snprintf(buf, buf_size, "{\"sr\":16000,\"codec\":\"adpcm\",\"fw\":\"%s\"}", fw);
+    return (n > 0 && (size_t)n < buf_size) ? n : -1;
+}
+
+int echobean_ble_build_offline_start_json(
+    char *buf,
+    size_t buf_size,
+    const char *fw_ver,
+    uint32_t seq,
+    uint32_t crc32)
+{
+    if (!buf || buf_size == 0) {
+        return -1;
+    }
+    const char *fw = (fw_ver && fw_ver[0] != '\0') ? fw_ver : "1.6.0";
+    int n = snprintf(
+        buf,
+        buf_size,
+        "{\"sr\":16000,\"codec\":\"adpcm\",\"fw\":\"%s\",\"session_id\":\"offline_s%lu\",\"seq\":%lu,\"crc32\":\"%08lx\"}",
+        fw,
+        (unsigned long)seq,
+        (unsigned long)seq,
+        (unsigned long)crc32);
     return (n > 0 && (size_t)n < buf_size) ? n : -1;
 }
 
@@ -271,6 +412,15 @@ int echobean_ble_build_session_end_json(
         is_highlight ? 1 : 0,
         (unsigned long)bytes_sent,
         (unsigned long)dur_ms);
+    return (n > 0 && (size_t)n < buf_size) ? n : -1;
+}
+
+int echobean_ble_build_session_end_aborted_json(char *buf, size_t buf_size)
+{
+    if (!buf || buf_size == 0) {
+        return -1;
+    }
+    int n = snprintf(buf, buf_size, "{\"hl\":0,\"bytes\":0,\"dur_ms\":0,\"reason\":\"aborted\"}");
     return (n > 0 && (size_t)n < buf_size) ? n : -1;
 }
 
@@ -315,6 +465,7 @@ int echobean_ble_build_telemetry_json(
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "host/ble_att.h"
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
@@ -369,6 +520,9 @@ typedef struct {
 
     char fw_ver[24];
     char telem_json[128];
+    char pending_cfg_json[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
+    echobean_ble_ctrl_reasm_t ctrl_reasm;
+    volatile bool pending_cfg_ready;
 
     echobean_ble_state_cb_t state_cb;
     echobean_ble_ctrl_cb_t ctrl_cb;
@@ -434,15 +588,59 @@ static int gatt_chr_access_cb(
 
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
         if (attr_handle == s_ble.ctrl_val_handle) {
-            char cmd_buf[160];
-            uint16_t copied = 0;
-            int rc = ble_hs_mbuf_to_flat(ctxt->om, cmd_buf, sizeof(cmd_buf) - 1U, &copied);
-            if (rc != 0) {
+            uint16_t pkt_len = OS_MBUF_PKTLEN(ctxt->om);
+            if (pkt_len == 0) {
+                return 0;
+            }
+            if (pkt_len > ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES) {
+                ESP_LOGW(TAG, "BLE Control write overflow (%u B > %u B)",
+                         (unsigned)pkt_len, (unsigned)ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES);
+                echobean_ble_ctrl_reasm_reset(&s_ble.ctrl_reasm);
                 return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             }
-            cmd_buf[copied] = '\0';
-            echobean_ble_ctrl_cmd_t cmd = echobean_ble_parse_control_cmd(cmd_buf, copied);
-            ESP_LOGI(TAG, "BLE Control write (%u B): cmd=%d", (unsigned)copied, (int)cmd);
+
+            char chunk_buf[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
+            uint16_t copied = 0;
+            int rc = ble_hs_mbuf_to_flat(ctxt->om, chunk_buf, sizeof(chunk_buf) - 1U, &copied);
+            if (rc != 0) {
+                echobean_ble_ctrl_reasm_reset(&s_ble.ctrl_reasm);
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
+            chunk_buf[copied] = '\0';
+
+            char full_json[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
+            size_t full_len = 0;
+            int64_t now_ms = esp_timer_get_time() / 1000LL;
+            int rrc = echobean_ble_ctrl_reasm_feed(
+                &s_ble.ctrl_reasm,
+                chunk_buf,
+                copied,
+                now_ms,
+                full_json,
+                sizeof(full_json),
+                &full_len);
+            if (rrc < 0) {
+                ESP_LOGW(TAG, "BLE Control JSON reassembly overflow/error (%u B chunk)", (unsigned)copied);
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
+            if (rrc == 0) {
+                ESP_LOGD(TAG, "BLE Control buffered partial chunk (%u B, total=%u B)",
+                         (unsigned)copied, (unsigned)s_ble.ctrl_reasm.len);
+                return 0;
+            }
+
+            echobean_ble_ctrl_cmd_t cmd = echobean_ble_parse_control_cmd(full_json, full_len);
+            ESP_LOGI(TAG, "BLE Control write (%u B reassembled): cmd=%d", (unsigned)full_len, (int)cmd);
+            if (cmd == ECHOBEAN_BLE_CMD_SET_CONFIG) {
+                if (s_ble.telem_lock && xSemaphoreTake(s_ble.telem_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+                    snprintf(s_ble.pending_cfg_json, sizeof(s_ble.pending_cfg_json), "%s", full_json);
+                    s_ble.pending_cfg_ready = true;
+                    xSemaphoreGive(s_ble.telem_lock);
+                } else {
+                    snprintf(s_ble.pending_cfg_json, sizeof(s_ble.pending_cfg_json), "%s", full_json);
+                    s_ble.pending_cfg_ready = true;
+                }
+            }
             if (cmd != ECHOBEAN_BLE_CMD_UNKNOWN && s_ble.ctrl_cb) {
                 s_ble.ctrl_cb(cmd, s_ble.user_ctx);
             }
@@ -557,6 +755,7 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
             s_ble.audio_subscribed = false;
             s_ble.telem_subscribed = false;
             s_ble.mtu = 23;
+            echobean_ble_ctrl_reasm_reset(&s_ble.ctrl_reasm);
             ESP_LOGI(TAG, "iPhone connected (handle=%u)", (unsigned)s_ble.conn_handle);
 
             /* Request low-latency connection interval (15-30ms) compatible with Apple BLE guidelines */
@@ -583,6 +782,7 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         s_ble.telem_subscribed = false;
         s_ble.conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_ble.mtu = 23;
+        echobean_ble_ctrl_reasm_reset(&s_ble.ctrl_reasm);
         if (s_ble.active) {
             ble_start_advertising();
         }
@@ -672,7 +872,7 @@ int echobean_ble_audio_start(
     s_ble.ctrl_cb = ctrl_cb;
     s_ble.user_ctx = user_ctx;
     snprintf(s_ble.fw_ver, sizeof(s_ble.fw_ver), "%s",
-             (fw_version && fw_version[0] != '\0') ? fw_version : "1.5.0");
+             (fw_version && fw_version[0] != '\0') ? fw_version : "1.6.0");
     echobean_ble_build_telemetry_json(s_ble.telem_json, sizeof(s_ble.telem_json), 100, false, 0, s_ble.fw_ver);
 
     s_ble.host_stopped = xSemaphoreCreateBinary();
@@ -792,7 +992,7 @@ int echobean_ble_audio_send_packet(const uint8_t *pkt, size_t len, int max_retri
         }
         struct os_mbuf *om = ble_hs_mbuf_from_flat(pkt, (uint16_t)len);
         if (!om) {
-            vTaskDelay(pdMS_TO_TICKS(6));
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
         /* NimBLE ble_gatts_notify_custom ALWAYS takes ownership of om (even on error) */
@@ -801,7 +1001,7 @@ int echobean_ble_audio_send_packet(const uint8_t *pkt, size_t len, int max_retri
             return 0;
         }
         if (rc == BLE_HS_ENOMEM || rc == BLE_HS_EBUSY) {
-            vTaskDelay(pdMS_TO_TICKS(6));
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
         return -1;
@@ -830,6 +1030,29 @@ int echobean_ble_audio_update_telemetry(int battery_pct, bool is_recording, size
     }
     snprintf(s_ble.telem_json, sizeof(s_ble.telem_json), "%s", next_json);
     return 0;
+}
+
+bool echobean_ble_audio_consume_pending_config_json(char *out_buf, size_t out_size)
+{
+    if (!out_buf || out_size == 0 || !s_ble.pending_cfg_ready) {
+        return false;
+    }
+    bool got = false;
+    if (s_ble.telem_lock && xSemaphoreTake(s_ble.telem_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (s_ble.pending_cfg_ready && s_ble.pending_cfg_json[0] != '\0') {
+            snprintf(out_buf, out_size, "%s", s_ble.pending_cfg_json);
+            s_ble.pending_cfg_json[0] = '\0';
+            s_ble.pending_cfg_ready = false;
+            got = true;
+        }
+        xSemaphoreGive(s_ble.telem_lock);
+    } else if (s_ble.pending_cfg_ready && s_ble.pending_cfg_json[0] != '\0') {
+        snprintf(out_buf, out_size, "%s", s_ble.pending_cfg_json);
+        s_ble.pending_cfg_json[0] = '\0';
+        s_ble.pending_cfg_ready = false;
+        got = true;
+    }
+    return got;
 }
 
 #else /* Host unit-test stubs */
@@ -865,6 +1088,13 @@ int echobean_ble_audio_update_telemetry(int battery_pct, bool is_recording, size
     (void)is_recording;
     (void)offline_pending;
     return -1;
+}
+
+bool echobean_ble_audio_consume_pending_config_json(char *out_buf, size_t out_size)
+{
+    (void)out_buf;
+    (void)out_size;
+    return false;
 }
 
 #endif /* ESP_PLATFORM */

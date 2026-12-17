@@ -1,6 +1,7 @@
 name: EchoBean
 options:
   bundleIdPrefix: com.echobean
+  developmentLanguage: zh-Hans
   deploymentTarget:
     iOS: "17.0"
     watchOS: "10.0"
@@ -19,12 +20,13 @@ targets:
       - path: EchoBean/Sources
         # Includes PassportBLERelayManager.swift & AskEchoesMobileView.swift
       - path: EchoBean/Assets.xcassets
+      - path: EchoBean/PrivacyInfo.xcprivacy
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.echobean.ios
         PRODUCT_NAME: EchoBean
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.6.0"
+        CURRENT_PROJECT_VERSION: "160"
         SWIFT_VERSION: "5.0"
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_ENTITLEMENTS: EchoBean/EchoBean.entitlements
@@ -34,6 +36,7 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         ENABLE_PREVIEWS: YES
         GENERATE_INFOPLIST_FILE: NO
+        SUPPORTS_MACCATALYST: NO
     dependencies:
       - package: EchoBeanCore
         product: EchoBeanCore
@@ -50,12 +53,14 @@ targets:
     sources:
       - path: EchoBeanWatch/Sources
       - path: EchoBeanWatch/Assets.xcassets
+      - path: EchoBeanWatch/PrivacyInfo.xcprivacy
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.echobean.ios.watchkitapp
+        ECHO_COMPANION_BUNDLE_ID: com.echobean.ios
         PRODUCT_NAME: EchoBeanWatch
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.6.0"
+        CURRENT_PROJECT_VERSION: "160"
         SWIFT_VERSION: "5.0"
         CODE_SIGN_STYLE: Automatic
         INFOPLIST_FILE: EchoBeanWatch/Info.plist
@@ -66,3 +71,22 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
         SUPPORTS_MACCATALYST: NO
+
+schemes:
+  EchoBean:
+    build:
+      targets:
+        EchoBean: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+
+  EchoBeanWatch:
+    build:
+      targets:
+        EchoBeanWatch: all
+    run:
+      config: Debug
+    archive:
+      config: Release

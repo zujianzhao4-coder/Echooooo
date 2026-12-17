@@ -59,6 +59,8 @@ struct SegmentCardView: View {
         case "Bilibili", "B站": return Color(red: 0.95, green: 0.36, blue: 0.55)
         case "小红书": return Color(red: 0.95, green: 0.22, blue: 0.30)
         case "抖音": return .purple
+        case "小宇宙播客", "播客": return DesignTokens.Colors.indigo
+        case "音视频直链": return DesignTokens.Colors.accent
         case "快捷推送": return .purple
         case "X": return .primary
         default: return task.kind == "clip" ? .purple : EchoTheme.tealAccent
@@ -442,11 +444,28 @@ struct SegmentCardView: View {
                     }
 
                     if !isDone || showDoneStatusPill {
-                        StatusPill(text: statusLabel, color: statusColor)
-                            .fixedSize(horizontal: true, vertical: false)
+                        StatusPill(
+                            text: task.isProcessingActive ? task.displayStageLabel : statusLabel,
+                            color: statusColor,
+                            isSpinning: task.isProcessingActive
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+
+                        if task.isProcessingActive, let pct = task.progressPct, pct > 0 {
+                            Text("\(min(100, pct))%")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(DesignTokens.Colors.accent)
+                        }
                     }
 
                     Spacer(minLength: 0)
+                }
+
+                if task.isProcessingActive, let pct = task.progressPct {
+                    ProgressView(value: Double(min(100, max(5, pct))), total: 100.0)
+                        .progressViewStyle(.linear)
+                        .tint(DesignTokens.Colors.accent)
                 }
             }
         }
@@ -454,32 +473,50 @@ struct SegmentCardView: View {
 
     @ViewBuilder
     private var clipHeaderBlock: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(SummaryMarkdownParser.stripInlineMarkdown(task.title))
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-
-            HStack(spacing: 8) {
-                if let author = task.author?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !author.isEmpty,
-                   author != "未知作者" {
-                    Label(author, systemImage: "person")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+        HStack(alignment: .top, spacing: 10) {
+            if let coverStr = task.coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !coverStr.isEmpty,
+               let coverURL = URL(string: coverStr),
+               coverURL.scheme?.hasPrefix("http") == true {
+                AsyncImage(url: coverURL) { phase in
+                    if case .success(let img) = phase {
+                        img
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 68, height: 46)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
                 }
+            }
 
-                if let urlStr = cleanClipURL {
-                    Button {
-                        onOpenURL(urlStr)
-                    } label: {
-                        Image(systemName: "arrow.up.right.square")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(SummaryMarkdownParser.stripInlineMarkdown(task.title))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                HStack(spacing: 8) {
+                    if let author = task.author?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !author.isEmpty,
+                       author != "未知作者" {
+                        Label(author, systemImage: "person")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
-                    .help("打开原链接")
+
+                    if let urlStr = cleanClipURL {
+                        Button {
+                            onOpenURL(urlStr)
+                        } label: {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("打开原链接")
+                    }
                 }
             }
         }

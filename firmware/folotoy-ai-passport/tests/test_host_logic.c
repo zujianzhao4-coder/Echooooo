@@ -532,8 +532,100 @@ static void test_offline_flash_store(void)
     assert(expected_seq == 7);
     assert(echobean_offline_peek_oldest(&info) == ECHOBEAN_OFFLINE_ERR_EMPTY);
 
-    /* Reboot after draining confirms all slots remain cleared */
+    /* Reboot after draining confirms all slots remain cleared, AND seq remains monotonic (>= 7) */
     assert(echobean_offline_init() == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_pending_count() == 0);
+
+    /* 7. Monotonic seq survives full drain + reboot, plus USB serial offline sync protocol */
+    char ser_reply[1536];
+    bool ser_reboot = false;
+    echobean_prov_config_t dummy_cfg = {0};
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_OFFLINE_PEEK",
+        "folotoy-passport-01",
+        "1.5.0",
+        &dummy_cfg,
+        &ser_reboot,
+        ser_reply,
+        sizeof(ser_reply)) == 1);
+    assert(strstr(ser_reply, "\"ok\":true") != NULL && strstr(ser_reply, "\"empty\":true") != NULL);
+
+    const uint8_t usb_sample[9] = {0x01, 0x02, 0x03, 0x10, 0x20, 0x30, 0xAA, 0x55, 0xFF};
+    assert(echobean_offline_begin_slot(true) == ECHOBEAN_OFFLINE_OK);
+    /* Active recording blocks USB PEEK/READ/POP cleanly */
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_OFFLINE_PEEK",
+        "folotoy-passport-01",
+        "1.5.0",
+        &dummy_cfg,
+        &ser_reboot,
+        ser_reply,
+        sizeof(ser_reply)) == 1);
+    assert(strstr(ser_reply, "\"recording_active\"") != NULL);
+
+    assert(echobean_offline_append_adpcm(usb_sample, sizeof(usb_sample)) == (int)sizeof(usb_sample));
+    assert(echobean_offline_commit_slot() == ECHOBEAN_OFFLINE_OK);
+
+    assert(echobean_offline_begin_slot(false) == ECHOBEAN_OFFLINE_OK);
+    assert(echobean_offline_append_adpcm(small, 16) == 16);
+    assert(echobean_offline_commit_slot() == ECHOBEAN_OFFLINE_OK);
+
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_INFO",
+        "folotoy-passport-01",
+        "1.5.0",
+        &dummy_cfg,
+        &ser_reboot,
+        ser_reply,
+        sizeof(ser_reply)) == 1);
+    assert(strstr(ser_reply, "\"offline_pending\":2") != NULL);
+
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_OFFLINE_PEEK",
+        "folotoy-passport-01",
+        "1.5.0",
+        &dummy_cfg,
+        &ser_reboot,
+        ser_reply,
+        sizeof(ser_reply)) == 1);
+    assert(strstr(ser_reply, "\"seq\":7") != NULL);
+    assert(strstr(ser_reply, "\"data_len\":9") != NULL);
+    assert(strstr(ser_reply, "\"hl\":true") != NULL);
+
+    /* Base64 of {0x01,0x02,0x03,0x10,0x20,0x30,0xAA,0x55,0xFF} = "AQIDECAwrFX/" */
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_OFFLINE_READ 7 0 64",
+        "folotoy-passport-01",
+        "1.5.0",
+        &dummy_cfg,
+        &ser_reboot,
+        ser_reply,
+        sizeof(ser_reply)) == 1);
+    assert(strstr(ser_reply, "\"len\":9") != NULL);
+    assert(strstr(ser_reply, "\"data\":\"AQIDECAwqlX/\"") != NULL);
+
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_OFFLINE_POP 8",
+        "folotoy-passport-01",
+        "1.5.0",
+        &dummy_cfg,
+        &ser_reboot,
+        ser_reply,
+        sizeof(ser_reply)) == 1);
+    assert(strstr(ser_reply, "\"seq_mismatch\"") != NULL);
+    assert(echobean_offline_pending_count() == 2);
+
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_OFFLINE_POP 7",
+        "folotoy-passport-01",
+        "1.5.0",
+        &dummy_cfg,
+        &ser_reboot,
+        ser_reply,
+        sizeof(ser_reply)) == 1);
+    assert(strstr(ser_reply, "\"popped_seq\":7") != NULL);
+    assert(strstr(ser_reply, "\"pending\":1") != NULL);
+    assert(echobean_offline_pop_if_seq(8) == ECHOBEAN_OFFLINE_OK);
     assert(echobean_offline_pending_count() == 0);
 }
 
@@ -676,11 +768,177 @@ static void test_ble_audio_relay_protocol(void)
     const char non_nul[15] = {'{','"','c','m','d','"',':','"','s','t','o','p','"','}','X'};
     assert(echobean_ble_parse_control_cmd(non_nul, 14) == ECHOBEAN_BLE_CMD_STOP);
 
+    /* Aborted BLE session end + offline slot start JSON */
+    char abort_end[96];
+    assert(echobean_ble_build_session_end_aborted_json(abort_end, sizeof(abort_end)) > 0);
+    assert(strcmp(abort_end, "{\"hl\":0,\"bytes\":0,\"dur_ms\":0,\"reason\":\"aborted\"}") == 0);
+
+    char offline_start[160];
+    assert(echobean_ble_build_offline_start_json(offline_start, sizeof(offline_start), "1.6.0", 42U, 0x0A1B2C3DU) > 0);
+    assert(strcmp(
+        offline_start,
+        "{\"sr\":16000,\"codec\":\"adpcm\",\"fw\":\"1.6.0\",\"session_id\":\"offline_s42\",\"seq\":42,\"crc32\":\"0a1b2c3d\"}") == 0);
+
+    /* Extended wireless sync & BLE provisioning commands */
+    assert(echobean_ble_parse_control_cmd("{\"cmd\":\"wifi_mode\"}", 19) == ECHOBEAN_BLE_CMD_WIFI_MODE);
+    assert(echobean_ble_parse_control_cmd("{\"cmd\":\"drain\"}", 15) == ECHOBEAN_BLE_CMD_DRAIN);
+    const char *set_cfg = "{\"cmd\":\"set_config\",\"ssid\":\"Office5G\",\"pass\":\"secret\",\"host\":\"10.128.100.27\",\"port\":8766}";
+    assert(echobean_ble_parse_control_cmd(set_cfg, strlen(set_cfg)) == ECHOBEAN_BLE_CMD_SET_CONFIG);
+    const char *set_cfg_reversed = "{\"ssid\":\"Lab\",\"cmd\":\"set_config\",\"port\":8766}";
+    assert(echobean_ble_parse_control_cmd(set_cfg_reversed, strlen(set_cfg_reversed)) == ECHOBEAN_BLE_CMD_SET_CONFIG);
+
     /* Unknown / malformed commands */
     assert(echobean_ble_parse_control_cmd("{\"cmd\":\"reboot\"}", 16) == ECHOBEAN_BLE_CMD_UNKNOWN);
     assert(echobean_ble_parse_control_cmd("{\"foo\":\"start\"}", 15) == ECHOBEAN_BLE_CMD_UNKNOWN);
     assert(echobean_ble_parse_control_cmd("", 0) == ECHOBEAN_BLE_CMD_UNKNOWN);
     assert(echobean_ble_parse_control_cmd(NULL, 10) == ECHOBEAN_BLE_CMD_UNKNOWN);
+}
+
+static void test_mac_device_id_and_ble_reassembly(void)
+{
+    /* 1. MAC-derived device_id formatting and legacy placeholder detection */
+    const uint8_t mac1[6] = {0x7C, 0xDF, 0xA1, 0x0A, 0xB2, 0x3F};
+    char mac_id[48] = {0};
+    echobean_prov_format_mac_device_id(mac1, mac_id, sizeof(mac_id));
+    assert(strcmp(mac_id, "passport-0ab23f") == 0);
+
+    assert(echobean_prov_device_id_is_placeholder(NULL));
+    assert(echobean_prov_device_id_is_placeholder(""));
+    assert(echobean_prov_device_id_is_placeholder("   "));
+    assert(echobean_prov_device_id_is_placeholder("folotoy-passport-01"));
+    assert(!echobean_prov_device_id_is_placeholder("passport-0ab23f"));
+    assert(!echobean_prov_device_id_is_placeholder("passport-desk-2"));
+
+    /* 2. ECHOBEAN_PROV custom device_id, preservation when omitted, and ECHOBEAN_INFO */
+    echobean_prov_config_t cfg = {0};
+    snprintf(cfg.device_id, sizeof(cfg.device_id), "passport-0ab23f");
+    char reply[512];
+    bool should_save = false;
+
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_INFO",
+        "folotoy-passport-01",
+        "1.6.0",
+        &cfg,
+        &should_save,
+        reply,
+        sizeof(reply)) == 1);
+    assert(strstr(reply, "\"device_id\":\"passport-0ab23f\"") != NULL);
+
+    /* Omitting device_id preserves existing cfg.device_id */
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_PROV {\"ssid\":\"HomeNet\",\"pass\":\"pass1234\",\"host\":\"auto\"}",
+        "passport-0ab23f",
+        "1.6.0",
+        &cfg,
+        &should_save,
+        reply,
+        sizeof(reply)) == 1);
+    assert(should_save);
+    assert(strcmp(cfg.device_id, "passport-0ab23f") == 0);
+
+    /* Specifying custom device_id updates cfg.device_id and ECHOBEAN_INFO */
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_PROV {\"ssid\":\"HomeNet\",\"pass\":\"pass1234\",\"device_id\":\"  studio-bean-2  \"}",
+        "passport-0ab23f",
+        "1.6.0",
+        &cfg,
+        &should_save,
+        reply,
+        sizeof(reply)) == 1);
+    assert(should_save);
+    assert(strcmp(cfg.device_id, "studio-bean-2") == 0);
+    assert(echobean_prov_handle_serial_line(
+        "ECHOBEAN_INFO",
+        "passport-0ab23f",
+        "1.6.0",
+        &cfg,
+        &should_save,
+        reply,
+        sizeof(reply)) == 1);
+    assert(strstr(reply, "\"device_id\":\"studio-bean-2\"") != NULL);
+
+    /* SoftAP form device_id parsing */
+    char form_id[48] = {0};
+    assert(echobean_prov_parse_form_field("ssid=Home&device_id=passport-c0ffee&port=8765", "device_id", form_id, sizeof(form_id)));
+    assert(strcmp(form_id, "passport-c0ffee") == 0);
+
+    /* 3. BLE multi-chunk long JSON reassembly (>244B / >384B, up to 768B) */
+    const char *long_cfg =
+        "{\"ssid\":\"VeryLongEnterpriseCampusWiFi_Building4_24GHz\","
+        "\"pass\":\"SuperSecret}WithBrace\\\"AndSlash_LongPassword99\","
+        "\"ssid1\":\"BackupHotspotNetworkName_iPhone16ProMax\",\"pass1\":\"BackupPass99887766\","
+        "\"ssid2\":\"HomeStudioMeshNetwork_24GHz\",\"pass2\":\"HomeMeshPass123456\","
+        "\"host\":\"https://echooooo-macbook-pro.tail123456.ts.net\","
+        "\"port\":443,"
+        "\"token\":\"echobean_tok_0123456789abcdef0123456789abcdef0123456789\","
+        "\"device_id\":\"passport-0ab23f\","
+        "\"name\":\"FoloToy Studio Passport\","
+        "\"reboot_wifi\":true,"
+        "\"cmd\":\"set_config\"}";
+    size_t long_len = strlen(long_cfg);
+    assert(long_len > 384U && long_len < ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES);
+
+    echobean_ble_ctrl_reasm_t r;
+    echobean_ble_ctrl_reasm_reset(&r);
+    char out_json[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
+    size_t out_len = 0;
+
+    /* Feed in 20-byte chunks (worst-case BLE default MTU 23 -> 20B ATT payload) */
+    size_t off = 0;
+    int64_t t_ms = 1000;
+    int rc = 0;
+    while (off < long_len) {
+        size_t take = (long_len - off > 20U) ? 20U : (long_len - off);
+        rc = echobean_ble_ctrl_reasm_feed(
+            &r,
+            long_cfg + off,
+            take,
+            t_ms,
+            out_json,
+            sizeof(out_json),
+            &out_len);
+        off += take;
+        t_ms += 15;
+        if (off < long_len) {
+            assert(rc == 0);
+        } else {
+            assert(rc == 1);
+        }
+    }
+    assert(out_len == long_len);
+    assert(strcmp(out_json, long_cfg) == 0);
+    assert(echobean_ble_parse_control_cmd(out_json, out_len) == ECHOBEAN_BLE_CMD_SET_CONFIG);
+
+    char parsed_host[96] = {0};
+    char parsed_pass[65] = {0};
+    char parsed_dev[48] = {0};
+    assert(echobean_prov_parse_json_string(out_json, "host", parsed_host, sizeof(parsed_host)));
+    assert(strcmp(parsed_host, "https://echooooo-macbook-pro.tail123456.ts.net") == 0);
+    assert(echobean_prov_parse_json_string(out_json, "pass", parsed_pass, sizeof(parsed_pass)));
+    assert(strcmp(parsed_pass, "SuperSecret}WithBrace\"AndSlash_LongPassword99") == 0);
+    assert(echobean_prov_parse_json_string(out_json, "device_id", parsed_dev, sizeof(parsed_dev)));
+    assert(strcmp(parsed_dev, "passport-0ab23f") == 0);
+
+    /* Single-packet newline-terminated command cleanly ignores trailing newline */
+    rc = echobean_ble_ctrl_reasm_feed(&r, "{\"cmd\":\"start\"}\n", 16U, 2000, out_json, sizeof(out_json), &out_len);
+    assert(rc == 1 && strcmp(out_json, "{\"cmd\":\"start\"}") == 0);
+    assert(echobean_ble_parse_control_cmd(out_json, out_len) == ECHOBEAN_BLE_CMD_START);
+
+    /* Timeout reset (>5000ms discards abandoned partial chunk before next command) */
+    assert(echobean_ble_ctrl_reasm_feed(&r, "{\"cmd\":\"set_config\",\"ssid\":\"abc", 30U, 3000, out_json, sizeof(out_json), &out_len) == 0);
+    rc = echobean_ble_ctrl_reasm_feed(&r, "{\"cmd\":\"stop\"}", 14U, 9000, out_json, sizeof(out_json), &out_len);
+    assert(rc == 1 && strcmp(out_json, "{\"cmd\":\"stop\"}") == 0);
+
+    /* Overflow reset (>768 bytes rejects and resets cleanly for next command) */
+    char huge[800];
+    huge[0] = '{';
+    memset(huge + 1, 'a', sizeof(huge) - 2);
+    huge[sizeof(huge) - 1] = '}';
+    assert(echobean_ble_ctrl_reasm_feed(&r, huge, 400U, 10000, out_json, sizeof(out_json), &out_len) == 0);
+    assert(echobean_ble_ctrl_reasm_feed(&r, huge + 400, 400U, 10020, out_json, sizeof(out_json), &out_len) == -1);
+    rc = echobean_ble_ctrl_reasm_feed(&r, "{\"cmd\":\"status\"}", 16U, 10040, out_json, sizeof(out_json), &out_len);
+    assert(rc == 1 && strcmp(out_json, "{\"cmd\":\"status\"}") == 0);
 }
 
 int main(void)
@@ -694,6 +952,7 @@ int main(void)
     test_multi_wifi_and_endpoint_url_parsing();
     test_offline_flash_store();
     test_ble_audio_relay_protocol();
+    test_mac_device_id_and_ble_reassembly();
     printf("ALL FOLOTOY PASSPORT HOST TESTS PASSED\n");
     return 0;
 }

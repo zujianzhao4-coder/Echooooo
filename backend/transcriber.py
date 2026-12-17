@@ -77,7 +77,9 @@ _ENGINE_ALIASES: dict[str, str] = {
 }
 
 _SENSEVOICE_LOCK = threading.Lock()
-_SENSEVOICE_CACHE: dict[tuple[str, str], Any] = {}
+_SENSEVOICE_CACHE: dict[tuple[str, str, str], Any] = {}
+_FASTER_WHISPER_LOCK = threading.Lock()
+_FASTER_WHISPER_CACHE: dict[str, Any] = {}
 _MLX_LOCK = threading.Lock()
 
 _SENSEVOICE_TAG_RE = re.compile(r"<\|[^|]*\|>")
@@ -295,8 +297,11 @@ class ASRProvider(ABC):
 
 
 def _resolve_asr_language(cfg: EchoBeanConfig) -> str:
+    rec_lang = (getattr(cfg, "recognition_language", "auto") or "auto").strip().lower()
+    if rec_lang in ("zh", "en", "ja", "ko"):
+        return rec_lang
     lang = (getattr(cfg, "asr_language", "zh-en") or "zh-en").strip().lower()
-    return lang if lang in ("zh", "en", "zh-en") else "zh-en"
+    return lang if lang in ("zh", "en", "ja", "ko", "zh-en") else "zh-en"
 
 
 def _get_sensevoice_recognizer(model_path: Path, tokens_path: Path, language: str = "auto") -> Any:
@@ -415,7 +420,7 @@ class MLXWhisperLocalProvider(ASRProvider):
             "compression_ratio_threshold": 2.2,
             "logprob_threshold": -0.8,
         }
-        if lang in ("zh", "en"):
+        if lang in ("zh", "en", "ja", "ko"):
             mlx_kwargs["language"] = lang
         if lang == "zh":
             mlx_kwargs["initial_prompt"] = CHINESE_PROMPT
@@ -482,6 +487,18 @@ class WhisperCppLocalProvider(ASRProvider):
         return text, model_path.name
 
 
+def _get_faster_whisper_model(model_name: str) -> Any:
+    with _FASTER_WHISPER_LOCK:
+        cached = _FASTER_WHISPER_CACHE.get(model_name)
+        if cached is not None:
+            return cached
+        from faster_whisper import WhisperModel  # type: ignore
+
+        model = WhisperModel(model_name, device="cpu", compute_type="int8")
+        _FASTER_WHISPER_CACHE[model_name] = model
+        return model
+
+
 class FasterWhisperLocalProvider(ASRProvider):
     """CPU CTranslate2 faster-whisper fallback provider."""
 
@@ -494,18 +511,17 @@ class FasterWhisperLocalProvider(ASRProvider):
         return (cfg.asr_model or "small") if self.is_available(cfg) else ""
 
     def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
-        from faster_whisper import WhisperModel  # type: ignore
-
         model_name = cfg.asr_model or "small"
-        model = WhisperModel(model_name, device="cpu", compute_type="int8")
+        model = _get_faster_whisper_model(model_name)
         lang = _resolve_asr_language(cfg)
         fw_kwargs: dict[str, Any] = {}
-        if lang in ("zh", "en"):
+        if lang in ("zh", "en", "ja", "ko"):
             fw_kwargs["language"] = lang
         if lang == "zh":
             fw_kwargs["initial_prompt"] = CHINESE_PROMPT
-        segments, _ = model.transcribe(str(wav_path), **fw_kwargs)
-        text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        with _FASTER_WHISPER_LOCK:
+            segments, _ = model.transcribe(str(wav_path), **fw_kwargs)
+            text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         return text, model_name
 
 
@@ -538,7 +554,7 @@ class OpenAICompatCloudASRProvider(ASRProvider):
             "model": model,
             "response_format": "json",
         }
-        if lang in ("zh", "en"):
+        if lang in ("zh", "en", "ja", "ko"):
             data["language"] = lang
         with wav_path.open("rb") as fh:
             files = {"file": (wav_path.name, fh, "audio/wav")}
@@ -763,22 +779,27 @@ def convert_adpcm_to_wav16k(
         convert_to_wav16k(adpcm_path, output_wav)
         return
 
-    # 2. Try ffmpeg directly first in case another container holds ADPCM, else decode raw IMA nibbles -> pcm16 -> ffmpeg
-    try:
-        convert_to_wav16k(adpcm_path, output_wav)
-        return
-    except RuntimeError:
-        pass
-
+    # 2. Headerless raw 4-bit IMA-ADPCM: decode directly without wasting an ffmpeg probe subprocess
     pcm_bytes = _decode_raw_ima_adpcm_to_pcm16(raw, low_nibble_first=True)
+    sr = max(8000, min(48000, int(sample_rate or 16000)))
+    ch = max(1, min(2, int(channels or 1)))
+    if sr == 16000 and ch == 1:
+        output_wav.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(output_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(pcm_bytes)
+        return
+
     with tempfile.TemporaryDirectory(prefix="echobean_adpcm_") as tmpdir:
         pcm_tmp = Path(tmpdir) / "decoded.pcm"
         pcm_tmp.write_bytes(pcm_bytes)
         convert_pcm16_to_wav16k(
             pcm_tmp,
             output_wav,
-            sample_rate=sample_rate,
-            channels=channels,
+            sample_rate=sr,
+            channels=ch,
         )
 
 

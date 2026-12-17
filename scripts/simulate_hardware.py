@@ -280,8 +280,13 @@ def _require(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def run_esp32_simulation(base_url: str, token: str, fixture: dict[str, Any]) -> dict[str, Any]:
-    device_id = "sim-esp32-s3-01"
+def run_esp32_simulation(
+    base_url: str,
+    token: str,
+    fixture: dict[str, Any],
+    *,
+    device_id: str = "sim-esp32-s3-01",
+) -> dict[str, Any]:
     session_id = f"sim_esp32_{uuid.uuid4().hex[:8]}"
 
     code, reg = api_json(
@@ -787,14 +792,24 @@ class _StdlibWebSocket:
 
 
 def _http_to_ws_url(base_url: str, path: str) -> str:
-    parsed = urlparse(base_url.rstrip("/"))
-    scheme = "wss" if parsed.scheme == "https" else "ws"
-    return f"{scheme}://{parsed.netloc}{path}"
+    raw = base_url.strip().rstrip("/")
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlparse(raw)
+    scheme = "wss" if parsed.scheme.lower() == "https" else "ws"
+    base_path = parsed.path.rstrip("/")
+    norm_path = path if path.startswith("/") else f"/{path}"
+    return f"{scheme}://{parsed.netloc}{base_path}{norm_path}"
 
 
-def run_folotoy_sim(base_url: str, token: str, fixture: dict[str, Any]) -> dict[str, Any]:
+def run_folotoy_sim(
+    base_url: str,
+    token: str,
+    fixture: dict[str, Any],
+    *,
+    device_id: str = "sim-folotoy-passport-01",
+) -> dict[str, Any]:
     """Simulate FoloToy AI Passport (ESP32-C3, 0 PSRAM, ES8311, CW2017, GPIO0 3-key)."""
-    device_id = "sim-folotoy-passport-01"
     session_id = f"sim_folotoy_{uuid.uuid4().hex[:8]}"
 
     code, reg = api_json(
@@ -964,6 +979,11 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Optional EchoBean pairing/device token sent via X-Device-Token",
     )
+    parser.add_argument(
+        "--device-id",
+        default="",
+        help="Optional explicit device_id override for multi-device esp32/folotoy simulations",
+    )
     args = parser.parse_args(argv)
 
     modes = ["esp32", "plaud", "watch_folder", "folotoy"] if args.mode == "all" else [args.mode]
@@ -1002,7 +1022,11 @@ def main(argv: list[str] | None = None) -> int:
         for mode in modes:
             t0 = time.monotonic()
             try:
-                res = runners[mode](args.base_url, args.token, fixture)
+                custom_dev = args.device_id.strip()
+                if custom_dev and mode in ("esp32", "folotoy"):
+                    res = runners[mode](args.base_url, args.token, fixture, device_id=custom_dev)
+                else:
+                    res = runners[mode](args.base_url, args.token, fixture)
                 res["elapsed_ms"] = round((time.monotonic() - t0) * 1000, 1)
                 results.append(res)
             except Exception as exc:

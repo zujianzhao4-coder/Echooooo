@@ -4,6 +4,19 @@ struct ConnectPairView: View {
     @ObservedObject var appState: AppState
     var embedded: Bool = false
     @State private var showConnectionDetails = false
+    @AppStorage("echobean.pairingRouteMode") private var pairingRouteModeRaw: String = PairingQRRouteMode.lan.rawValue
+    @AppStorage("echobean.customRemoteHost") private var customRemoteHost: String = ""
+
+    private var routeModeBinding: Binding<PairingQRRouteMode> {
+        Binding(
+            get: { PairingQRRouteMode(rawValue: pairingRouteModeRaw) ?? .lan },
+            set: { pairingRouteModeRaw = $0.rawValue }
+        )
+    }
+
+    private var activeRouteMode: PairingQRRouteMode {
+        PairingQRRouteMode(rawValue: pairingRouteModeRaw) ?? .lan
+    }
 
     private var localURL: String {
         "http://127.0.0.1:\(appState.processManager.port)"
@@ -239,15 +252,68 @@ struct ConnectPairView: View {
     }
 
     private var pairingQRCard: some View {
-        EchoCard {
+        let qrPayload = PairingQRHelper.resolve(
+            mode: activeRouteMode,
+            health: appState.health,
+            fallbackPort: appState.processManager.port,
+            token: appState.localPairingToken,
+            customRemoteHost: customRemoteHost
+        )
+        let pairingURL = qrPayload.pairingURL
+
+        return EchoCard {
             VStack(spacing: 12) {
                 HStack {
                     Label("iPhone 扫码配对", systemImage: "qrcode.viewfinder")
                         .font(.headline)
                     Spacer()
+                    if activeRouteMode == .remote, qrPayload.isDetectedTailscale {
+                        Text(qrPayload.isHTTPS ? "HTTPS 已就绪" : "Tailscale 已就绪")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background((qrPayload.isHTTPS ? Color.green : Color.blue).opacity(0.14))
+                            .foregroundStyle(qrPayload.isHTTPS ? .green : .blue)
+                            .clipShape(Capsule())
+                    }
                 }
 
-                let pairingURL = appState.health?.pairingURL ?? ""
+                Picker("连接网络模式", selection: routeModeBinding) {
+                    ForEach(PairingQRRouteMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                if activeRouteMode == .remote {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            TextField("可选：自定义远程域名/IP（如 https://mac.example.com）", text: $customRemoteHost)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                            if !customRemoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Button("恢复默认") {
+                                    customRemoteHost = ""
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        if appState.health?.hasTailscale == true, customRemoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let labelPrefix = (appState.health?.tailscaleHTTPSURL != nil) ? "Tailscale HTTPS：" : "Tailscale IP："
+                            Text("\(labelPrefix)\(qrPayload.displayEndpoint)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        } else if customRemoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("在 Mac 开启 Tailscale（或运行 tailscale serve --bg \(appState.health?.port ?? appState.processManager.port)），或在上方输入隧道地址（https://...）即可生成异地配对码。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 if !pairingURL.isEmpty, let qrImage = QRCodeRenderer.render(string: pairingURL, size: 200) {
                     Image(nsImage: qrImage)
                         .resizable()
@@ -259,15 +325,19 @@ struct ConnectPairView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
 
-                    Text("打开 iPhone「Echooooo」App 扫一扫，即可自动连上这台电脑，无需手动输入。")
+                    Text(
+                        activeRouteMode == .remote
+                            ? "出门在外或异地网络下，打开 iPhone「Echooooo」扫一扫，即可直连这台 Mac。"
+                            : "打开 iPhone「Echooooo」App 扫一扫，即可自动连上这台电脑，无需手动输入。"
+                    )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
 
                     Button {
-                        appState.copyToClipboard(pairingURL, label: "配对链接")
+                        appState.copyToClipboard(pairingURL, label: activeRouteMode == .remote ? "异地配对链接" : "配对链接")
                     } label: {
-                        Label("复制配对链接", systemImage: "link")
+                        Label(activeRouteMode == .remote ? "复制异地配对链接" : "复制配对链接", systemImage: "link")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -292,6 +362,25 @@ struct ConnectPairView: View {
                                         .font(.caption2)
                                 }
                                 .buttonStyle(.borderless)
+                            }
+
+                            if let tsDisplay = appState.health?.tailscaleHTTPSURL ?? appState.health?.tailscaleIP.map({ "http://\($0):\(appState.health?.port ?? appState.processManager.port)" }) {
+                                HStack {
+                                    Text("Tailscale 地址")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(tsDisplay)
+                                        .font(.caption2.monospaced())
+                                        .textSelection(.enabled)
+                                    Button {
+                                        appState.copyToClipboard(tsDisplay, label: "Tailscale 地址")
+                                    } label: {
+                                        Image(systemName: "doc.on.doc")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
                             }
 
                             HStack {
@@ -325,19 +414,23 @@ struct ConnectPairView: View {
                     }
                 } else {
                     VStack(spacing: 10) {
-                        Image(systemName: "qrcode")
+                        Image(systemName: activeRouteMode == .remote ? "globe.badge.chevron.backward" : "qrcode")
                             .font(.system(size: 56))
                             .foregroundStyle(.tertiary)
                             .frame(width: 192, height: 192)
                             .background(Color.primary.opacity(0.04))
                             .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                        Text(appState.processManager.runState.isRunning ? "正在生成配对二维码..." : "启动服务后将自动生成配对二维码")
+                        Text(
+                            activeRouteMode == .remote
+                                ? "暂未检测到 Tailscale，请在上方填入 HTTPS 隧道 / Tailscale 地址，或先在 Mac 登录 Tailscale。"
+                                : (appState.processManager.runState.isRunning ? "正在生成配对二维码..." : "启动服务后将自动生成配对二维码")
+                        )
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
 
-                        if !appState.processManager.runState.isRunning {
+                        if activeRouteMode == .lan, !appState.processManager.runState.isRunning {
                             Button("启动服务") {
                                 Task { await appState.processManager.startBackend() }
                             }

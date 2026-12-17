@@ -1,0 +1,14 @@
+// Copy this file to ios/Config/Signing.xcconfig (gitignored) and fill in your Team ID.
+// Works with both:
+//   - $99/yr Apple Developer Program (TestFlight / App Store Connect)
+//   - $0 Free Personal Team (USB direct install to iPhone + Apple Watch via Xcode)
+
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+CODE_SIGN_STYLE = Automatic
+
+// Optional: override bundle identifiers when signing with a Personal Team
+// or under your own organization namespace. Keep EchoBeanWatch prefixed by
+// the iOS bundle identifier and set ECHO_COMPANION_BUNDLE_ID to match.
+// PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*] = com.yourorg.echobean.ios
+// PRODUCT_BUNDLE_IDENTIFIER[sdk=watchos*] = com.yourorg.echobean.ios.watchkitapp
+// ECHO_COMPANION_BUNDLE_ID = com.yourorg.echobean.ios

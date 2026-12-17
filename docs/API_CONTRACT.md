@@ -35,7 +35,7 @@ Returns server & engine readiness:
 {
   "ok": true,
   "service": "echobean-backend",
-  "version": "1.0.0",
+  "version": "1.6.0",
   "port": 8765,
   "lan_ip": "192.168.x.x",
   "hostname": "MacBookPro.local",
@@ -46,13 +46,44 @@ Returns server & engine readiness:
   "asr_model": "sensevoice-small",
   "asr_cloud_preset": "siliconflow",
   "yt_dlp_ready": true,
+  "yt_dlp_mode": "cli",
   "ffmpeg_ready": true,
+  "stuck_tasks_count": 0,
+  "local_llm_detected": false,
   "obsidian_dir": "~/Documents/Obsidian Vault/Echooooo",
   "notebooklm_dir": "~/Documents/Echooooo/NotebookLM",
   "cloud_dirs_detected": [],
-  "sync_dirs": []
+  "sync_dirs": [],
+  "bonjour_service": "_echobean._tcp.local.",
+  "mdns_hostname": "MacBookPro.local",
+  "auto_summarize_enabled": true,
+  "auto_summarize_debounce_sec": 45,
+  "auto_summarize_status": {
+    "enabled": true,
+    "debounce_sec": 45,
+    "pending_dates": [],
+    "running": false,
+    "last_triggered_at": null,
+    "last_date": null,
+    "last_error": ""
+  }
 }
 ```
+
+### `GET /api/events` (Server-Sent Events)
+Real-time SSE stream (`text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`) emitting 15s `event: ping` heartbeats and live workspace events:
+- `connected`: initial connection confirmation
+- `task.created`: new audio, clip, highlight, or webhook task enqueued
+- `task.stage`: live processing pipeline stage updates (`resolving_url` 10% -> `fetching_metadata` 25% -> `extracting_audio` 45% -> `transcribing` 70% -> `generating_insights` 88% -> `exporting` 95%)
+- `task.done`: completed task payload (`task`)
+- `task.error`: sanitized failure payload (`task_id`, `error`, `task`)
+- `summary.ready`: daily summary generated & exported (`date`, `used_llm`, `llm_backend`)
+- `device.heartbeat`: hardware registration, heartbeat, or audio sync event
+
+### `GET /api/diagnostics` & `POST /api/diagnostics/repair`
+Zero-friction self-diagnostics and one-click maintenance:
+- `GET /api/diagnostics`: returns `status` (`"ok"` | `"degraded"` | `"action_needed"`), `version`, `yt_dlp_mode` (`"cli"` | `"python"` | `"none"`), `stuck_tasks_count`, `local_llm_candidates` (Ollama `11434` / LM Studio `1234`), `local_llm_detected`, and structured `checks: [{code, severity, title, detail, repair_action}]` covering `yt_dlp_mode`, `ffmpeg`, `asr_model`, `llm`, `local_llm`, `stuck_tasks`, and `disk`.
+- `POST /api/diagnostics/repair`: body `{"action": "all|recover_stuck_tasks|vacuum_db|clean_temp|detect_local_llm|download_asr_model"}` executes repair action(s) and returns updated `diagnostics`.
 
 ### `GET /api/config` & `POST /api/config`
 Config file path: `~/.config/echooooo/config.json` (runtime data `~/.local/share/echooooo/`, model cache `~/.cache/echooooo/models/`; legacy `~/.config/echobean`, `~/.local/share/echobean`, `~/.cache/echobean/models` paths remain backward-compatible).
@@ -70,6 +101,7 @@ Fields:
 - `asr_engine` (`auto` | `sensevoice` | `mlx-whisper` | `whisper-cli` | `faster-whisper`)
 - `asr_model` (path or model name)
 - `asr_language` (`zh-en` | `zh` | `en`, default `"zh-en"`)
+- `recognition_language` (`auto` | `zh` | `en` | `ja` | `ko`, default `"auto"`)
 - `asr_mode` (`local` | `cloud`)
 - `asr_cloud_preset` (`siliconflow` | `groq` | `openai` | `custom`)
 - `asr_cloud_base_url`, `asr_cloud_model`, `asr_cloud_api_key` (masked as `"***"` on GET if set)
@@ -83,6 +115,8 @@ Fields:
 - `plaud_client_id` (string, default `""`)
 - `plaud_api_key` (string, default `""`, masked as `"***"` on GET if set)
 - `plaud_api_base` (string, default `"https://platform.plaud.cn/api"`)
+- `auto_summarize_enabled` (bool, default `true`)
+- `auto_summarize_debounce_sec` (int, default `45`, valid range `1..1800`)
 
 ### `GET /api/models/status`
 Returns local SenseVoice model readiness, on-disk size, download progress, and runtime packaging metadata (used by bundled `.app`/`.dmg` first-launch model setup):
@@ -220,6 +254,12 @@ Response (`200`):
   ]
 }
 ```
+
+### `GET /api/hardware/events?limit=30`
+Returns recent hardware ingestion, heartbeat, simulation, and auto-summary events (newest first) along with `auto_summarize` status.
+
+### `POST /api/devices/simulate` (`application/json`, optional)
+Injects a simulated hardware recording & device check into SQLite and Obsidian to verify the end-to-end pipeline without physical hardware.
 
 ---
 
@@ -443,6 +483,23 @@ Response (`200`):
 
 ## 8. Video Clip, Highlight, Tasks, Daily Summary & Sync Endpoints
 
+### `POST /api/clip/preview` (`application/json`)
+Lightweight URL classification & safety validation without downloading media (supports YouTube, Bilibili, Douyin, Xiaohongshu, Podcast RSS/Xiaoyuzhou/Apple Podcasts, Direct Media `.mp3`/`.m4a`/`.wav`/`.mp4`/`.aac`/`.opus`/`.ogg`/`.webm`, and Web Articles; rejects `file://` and private/loopback SSRF targets):
+Request: `{"text": "分享文案或链接", "source_app": ""}` (or `{"url": "..."}`)
+Response (`200`):
+```json
+{
+  "ok": true,
+  "url": "https://www.xiaoyuzhoufm.com/episode/...",
+  "platform": "podcast",
+  "platform_label": "播客",
+  "supported": true,
+  "suggested_title": "...",
+  "suggested_author": "",
+  "error": ""
+}
+```
+
 ### `POST /api/clip` (`application/json`)
 Request:
 ```json
@@ -488,6 +545,7 @@ Response (`200`):
       "duration_sec": 18.5,
       "saved_silence_sec": 42.0,
       "is_highlight": false,
+      "highlighted": false,
       "highlight_note": "",
       "has_audio": true,
       "audio_url": "/api/segments/audio_abc123/audio",
@@ -495,6 +553,24 @@ Response (`200`):
       "session_id": "",
       "session_label": "",
       "device_type": "ios",
+      "stage": "done",
+      "stage_label": "已完成",
+      "progress_pct": 100,
+      "cover_url": "",
+      "publish_date": "",
+      "description": "",
+      "tags": [],
+      "insights": {
+        "one_liner": "...",
+        "key_points": ["..."],
+        "golden_quotes": ["..."],
+        "action_items": ["..."],
+        "tags": ["..."],
+        "flashcards": [{"front": "...", "back": "..."}],
+        "generated_at": "2026-12-14T00:13:02+08:00",
+        "mode": "local",
+        "model": "local-extractive"
+      },
       "created_at": "2026-12-14T00:13:00+08:00",
       "error": null
     }
@@ -514,8 +590,40 @@ Retries an existing `clip` task (alias for clip retry via `/retranscribe`).
 Response (`200`): `{"ok": true, "task_id": "...", "status": "done|error", "task": { ... }, "error": null}`
 
 ### `DELETE /api/segments/{segment_id}`
-Deletes segment record and local audio file, refreshes Obsidian export.
+Deletes segment record, local audio file, and any orphan exported clip Markdown note, then refreshes Obsidian export.
 Response (`200`): `{"ok": true, "deleted_id": "..."}`
+
+### `POST /api/segments/{segment_id}/insights` (`application/json`, optional)
+Generates (or returns cached) structured AI insights & active-recall flashcards for a recording or video/podcast clip (uses configured/local LLM JSON mode or deterministic offline fallback):
+Request (optional): `{"force": false}`
+Response (`200`): `{"ok": true, "task_id": "...", "insights": { ... }, "task": { ... }}`
+
+### `POST /api/segments/{segment_id}/chat` (`application/json`)
+Multi-turn follow-up Q&A anchored to a specific segment and its related historical memories:
+Request: `{"question": "...", "history": [{"role": "user|assistant", "content": "..."}]}`
+Response (`200`): `{"ok": true, "task_id": "...", "question": "...", "answer": "...", "mode": "llm|local", "model": "...", "suggested_followups": ["..."], "related_ids": ["..."]}`
+
+### `GET /api/segments/{segment_id}/related?limit=5`
+Finds topically related past recordings and clips (excluding self) using lexical/tag/platform overlap:
+Response (`200`): `{"ok": true, "task_id": "...", "related": [{"task_id": "...", "date": "...", "title": "...", "kind": "...", "platform": "...", "snippet": "...", "score": 3.5, "shared_terms": ["..."]}]}`
+
+### `POST /api/segments/{segment_id}/highlight` (`application/json`)
+Persists highlight / star toggle (and optional note) for a segment:
+Request: `{"highlighted": true, "note": "可选备注"}`
+Response (`200`): `{"ok": true, "task_id": "...", "highlighted": true, "is_highlight": true, "task": { ... }}`
+
+### `PATCH /api/daily/{date}/todos` (`application/json`)
+Persists checkbox completion states for daily summary action items:
+Request: `{"todo_key": "整理产品评审纪要", "completed": true}` or `{"states": {"待办A": true, "待办B": false}}`
+Response (`200`): `{"ok": true, "date": "2026-12-14", "todo_states": {"整理产品评审纪要": true}}`
+
+### `GET /api/activity?days=84`
+Returns daily recording/clip/highlight counts, speech duration, intensity `level` (`0..4`), and consecutive `streak_days` for the activity heatmap.
+
+### `POST /api/ask` (`application/json`)
+Cross-source memory Q&A over SQLite FTS5 voice/clip memories, daily summaries, and mtime-cached Obsidian Vault Markdown notes:
+Request: `{"question": "...", "days": 90, "limit": 8, "include_obsidian": true, "history": [], "task_id": null}`
+Response (`200`): `{"ok": true, "question": "...", "answer": "...", "mode": "llm|local", "citations": [...], "suggested_followups": ["..."], "obsidian_matched": 1, "obsidian_scanned": 12}`
 
 ### `GET /api/daily?date=YYYY-MM-DD`
 Response (`200`):
@@ -540,6 +648,7 @@ Response (`200`):
     "highlights": [{"time": "00:13", "note": "...", "transcript": "..."}],
     "tags": ["#echobean"]
   },
+  "todo_states": {"...": true},
   "obsidian_daily_path": "...",
   "notebooklm_daily_path": "..."
 }

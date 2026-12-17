@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var showAddClipSheet = false
     @State private var showWearableHubSheet = false
     @State private var showAskEchoesSheet = false
+    @State private var showQRScannerFromHome = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -43,6 +44,9 @@ struct ContentView: View {
                     onOpenAskEchoes: {
                         showAskEchoesSheet = true
                     },
+                    onScanPairingQR: {
+                        showQRScannerFromHome = true
+                    },
                     onShowToast: { message in
                         showToast(message)
                     }
@@ -57,6 +61,9 @@ struct ContentView: View {
                     playbackController: playbackController,
                     onGoToRecordTab: {
                         selectedTab = .record
+                    },
+                    onOpenManualClipSheet: {
+                        showAddClipSheet = true
                     },
                     onOpenAskEchoes: {
                         showAskEchoesSheet = true
@@ -119,10 +126,16 @@ struct ContentView: View {
         .sheet(isPresented: $showAskEchoesSheet) {
             AskEchoesMobileView(
                 syncManager: syncManager,
+                playbackController: playbackController,
                 onShowToast: { message in
                     showToast(message)
                 }
             )
+        }
+        .sheet(isPresented: $showQRScannerFromHome) {
+            QRScannerView { code in
+                handleScannedPairingCode(code)
+            }
         }
         .onChange(of: syncManager.connectionState) { _, newState in
             watchRelay.pushCompanionStatusToWatch(

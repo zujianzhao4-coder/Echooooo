@@ -19,12 +19,275 @@ public struct PairURLPayload: Equatable, Sendable {
     public let port: Int
     public let token: String
     public let name: String
+    public let hasExplicitPort: Bool
 
-    public init(host: String, port: Int = 8765, token: String = "", name: String = "") {
+    public init(
+        host: String,
+        port: Int = 8765,
+        token: String = "",
+        name: String = "",
+        hasExplicitPort: Bool = false
+    ) {
         self.host = host
         self.port = port
         self.token = token
         self.name = name.isEmpty ? host : name
+        self.hasExplicitPort = hasExplicitPort
+    }
+
+    public static func == (lhs: PairURLPayload, rhs: PairURLPayload) -> Bool {
+        lhs.host == rhs.host
+            && lhs.port == rhs.port
+            && lhs.token == rhs.token
+            && lhs.name == rhs.name
+    }
+}
+
+/// Normalized HTTP / WebSocket endpoint resolved from user input or pairing payload.
+public struct ResolvedEndpoint: Equatable, Sendable {
+    public let scheme: String
+    public let host: String
+    public let port: Int?
+    public let basePath: String
+    public let hasExplicitPort: Bool
+
+    public var webSocketScheme: String {
+        scheme == "https" ? "wss" : "ws"
+    }
+
+    public var authority: String {
+        if let port {
+            return "\(host):\(port)"
+        }
+        return host
+    }
+
+    public var baseURLString: String {
+        "\(scheme)://\(authority)\(basePath)"
+    }
+
+    public var webSocketBaseURLString: String {
+        "\(webSocketScheme)://\(authority)\(basePath)"
+    }
+
+    public var displayLabel: String {
+        if scheme == "https" {
+            return baseURLString
+        }
+        if basePath.isEmpty {
+            return authority
+        }
+        return baseURLString
+    }
+}
+
+/// Pure-Swift URL resolver supporting LAN IPv4/IPv6, `host:port`, `http://`, `https://`, `ws://`, `wss://`, and `*.ts.net`.
+public enum EndpointURLResolver {
+    public static func isTailscaleDomain(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "ts.net" || lower.hasSuffix(".ts.net")
+    }
+
+    public static func resolve(
+        host rawHost: String,
+        port: Int? = nil,
+        explicitPort: Bool = false
+    ) -> ResolvedEndpoint? {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+        let detectedScheme: String?
+        let normalizedForParsing: String
+
+        if lower.hasPrefix("https://") {
+            detectedScheme = "https"
+            normalizedForParsing = trimmed
+        } else if lower.hasPrefix("wss://") {
+            detectedScheme = "https"
+            normalizedForParsing = "https://" + String(trimmed.dropFirst(6))
+        } else if lower.hasPrefix("http://") {
+            detectedScheme = "http"
+            normalizedForParsing = trimmed
+        } else if lower.hasPrefix("ws://") {
+            detectedScheme = "http"
+            normalizedForParsing = "http://" + String(trimmed.dropFirst(5))
+        } else if trimmed.contains("://") {
+            return nil
+        } else {
+            detectedScheme = nil
+            // Bracket bare IPv6 literals such as "::1" or "fd7a:115c:a1e0::1"
+            let colonCount = trimmed.filter { $0 == ":" }.count
+            if colonCount >= 2 && !trimmed.hasPrefix("[") && !trimmed.contains("/") {
+                normalizedForParsing = "http://[\(trimmed)]"
+            } else {
+                normalizedForParsing = "http://\(trimmed)"
+            }
+        }
+
+        guard let comps = URLComponents(string: normalizedForParsing),
+              let parsedHostRaw = comps.host,
+              !parsedHostRaw.isEmpty,
+              !parsedHostRaw.contains(where: { $0.isWhitespace }) else {
+            return nil
+        }
+
+        let formattedHost = parsedHostRaw.contains(":") && !parsedHostRaw.hasPrefix("[")
+            ? "[\(parsedHostRaw)]"
+            : parsedHostRaw
+
+        var cleanBasePath = comps.percentEncodedPath
+        while cleanBasePath.hasSuffix("/") {
+            cleanBasePath.removeLast()
+        }
+
+        let embeddedPort = comps.port
+        let validProvidedPort = port.flatMap { (1...65_535).contains($0) ? $0 : nil }
+
+        if let explicitScheme = detectedScheme {
+            let finalPort: Int?
+            let resolvedExplicitPort: Bool
+            if let embedded = embeddedPort, (1...65_535).contains(embedded) {
+                resolvedExplicitPort = true
+                let isStandard = (explicitScheme == "https" && embedded == 443)
+                    || (explicitScheme == "http" && embedded == 80)
+                finalPort = isStandard ? nil : embedded
+            } else if explicitScheme == "https" {
+                if explicitPort, let p = validProvidedPort {
+                    resolvedExplicitPort = true
+                    finalPort = (p == 443) ? nil : p
+                } else if let p = validProvidedPort, p != URLSchemeParser.defaultPort, p != 443 {
+                    resolvedExplicitPort = true
+                    finalPort = p
+                } else {
+                    resolvedExplicitPort = false
+                    finalPort = nil
+                }
+            } else {
+                // http:// or ws:// without embedded port
+                if explicitPort, let p = validProvidedPort {
+                    resolvedExplicitPort = true
+                    finalPort = (p == 80) ? nil : p
+                } else if let p = validProvidedPort {
+                    resolvedExplicitPort = false
+                    finalPort = (p == 80) ? nil : p
+                } else {
+                    resolvedExplicitPort = false
+                    finalPort = nil
+                }
+            }
+
+            return ResolvedEndpoint(
+                scheme: explicitScheme,
+                host: formattedHost,
+                port: finalPort,
+                basePath: cleanBasePath,
+                hasExplicitPort: resolvedExplicitPort
+            )
+        }
+
+        // Bare host / IP / host:port / *.ts.net
+        let isTailscale = isTailscaleDomain(parsedHostRaw)
+        let resolvedScheme: String
+        let finalPort: Int?
+        let resolvedExplicitPort: Bool
+
+        if let embedded = embeddedPort, (1...65_535).contains(embedded) {
+            resolvedExplicitPort = true
+            if embedded == 443 || (isTailscale && embedded == 8443) {
+                resolvedScheme = "https"
+                finalPort = (embedded == 443) ? nil : embedded
+            } else {
+                resolvedScheme = "http"
+                finalPort = (embedded == 80) ? nil : embedded
+            }
+        } else if isTailscale {
+            if let p = validProvidedPort {
+                if p == 443 {
+                    resolvedScheme = "https"
+                    finalPort = nil
+                    resolvedExplicitPort = explicitPort
+                } else if explicitPort {
+                    resolvedScheme = (p == 8443) ? "https" : "http"
+                    finalPort = (p == 80) ? nil : p
+                    resolvedExplicitPort = true
+                } else if p != URLSchemeParser.defaultPort {
+                    resolvedScheme = (p == 8443) ? "https" : "http"
+                    finalPort = (p == 80) ? nil : p
+                    resolvedExplicitPort = true
+                } else {
+                    resolvedScheme = "http"
+                    finalPort = p
+                    resolvedExplicitPort = false
+                }
+            } else {
+                resolvedScheme = "https"
+                finalPort = nil
+                resolvedExplicitPort = false
+            }
+        } else if let p = validProvidedPort {
+            if p == 443 {
+                resolvedScheme = "https"
+                finalPort = nil
+            } else {
+                resolvedScheme = "http"
+                finalPort = (p == 80) ? nil : p
+            }
+            resolvedExplicitPort = explicitPort
+        } else {
+            resolvedScheme = "http"
+            finalPort = nil
+            resolvedExplicitPort = false
+        }
+
+        return ResolvedEndpoint(
+            scheme: resolvedScheme,
+            host: formattedHost,
+            port: finalPort,
+            basePath: cleanBasePath,
+            hasExplicitPort: resolvedExplicitPort
+        )
+    }
+
+    public static func buildHTTPURL(
+        host: String,
+        port: Int? = nil,
+        explicitPort: Bool = false,
+        path: String
+    ) -> URL? {
+        guard let resolved = resolve(host: host, port: port, explicitPort: explicitPort) else {
+            return nil
+        }
+        return buildURL(base: resolved.baseURLString, path: path)
+    }
+
+    public static func buildWebSocketURL(
+        host: String,
+        port: Int? = nil,
+        explicitPort: Bool = false,
+        path: String
+    ) -> URL? {
+        guard let resolved = resolve(host: host, port: port, explicitPort: explicitPort) else {
+            return nil
+        }
+        return buildURL(base: resolved.webSocketBaseURLString, path: path)
+    }
+
+    public static func displayLabel(
+        host: String,
+        port: Int? = nil,
+        explicitPort: Bool = false
+    ) -> String {
+        resolve(host: host, port: port, explicitPort: explicitPort)?.displayLabel ?? host
+    }
+
+    private static func buildURL(base: String, path: String) -> URL? {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedPath.isEmpty {
+            return URL(string: base)
+        }
+        let normalizedPath = trimmedPath.hasPrefix("/") ? trimmedPath : "/\(trimmedPath)"
+        return URL(string: base + normalizedPath)
     }
 }
 
@@ -53,6 +316,10 @@ public struct ExtractedClipLink: Equatable, Sendable {
         self.url = url
         self.sourceApp = sourceApp
     }
+
+    public var platformLabel: String {
+        URLSchemeParser.platformDisplayName(for: sourceApp)
+    }
 }
 
 /// Structured share-copy payload extracted from Douyin / Xiaohongshu / Bilibili / YouTube copy-paste text.
@@ -74,6 +341,14 @@ public struct ShareTextPayload: Equatable, Sendable {
             return "\(author)：\(captionTitle)"
         }
         return captionTitle.isEmpty ? author : captionTitle
+    }
+
+    public var platformLabel: String {
+        URLSchemeParser.platformDisplayName(for: sourceApp)
+    }
+
+    public var isRecognizedMediaSource: Bool {
+        URLSchemeParser.isSupportedMediaPlatform(sourceApp)
     }
 }
 
@@ -152,23 +427,57 @@ public enum URLSchemeParser {
             return .clip(ClipURLPayload(url: resolvedURL, note: note, sourceApp: sourceApp))
 
         case "pair":
-            let host = (queryMap["host"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !host.isEmpty else {
+            let rawHost = (queryMap["host"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawHost.isEmpty else {
                 throw URLParseError.missingParameter("host")
             }
-            let port: Int
+            let explicitQueryPort: Int?
+            let hasQueryPort: Bool
             if let portStr = queryMap["port"], !portStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 guard let parsedPort = Int(portStr.trimmingCharacters(in: .whitespacesAndNewlines)),
                       (1...65_535).contains(parsedPort) else {
                     throw URLParseError.invalidParameter("port", portStr)
                 }
-                port = parsedPort
+                explicitQueryPort = parsedPort
+                hasQueryPort = true
             } else {
-                port = defaultPort
+                explicitQueryPort = nil
+                hasQueryPort = false
             }
+
+            let lowerRaw = rawHost.lowercased()
+            let hasExplicitScheme = lowerRaw.hasPrefix("https://")
+                || lowerRaw.hasPrefix("wss://")
+                || lowerRaw.hasPrefix("http://")
+                || lowerRaw.hasPrefix("ws://")
+            let fallbackPort: Int? = hasQueryPort
+                ? explicitQueryPort
+                : (hasExplicitScheme ? nil : defaultPort)
+
+            guard let resolved = EndpointURLResolver.resolve(
+                host: rawHost,
+                port: fallbackPort,
+                explicitPort: hasQueryPort
+            ) else {
+                throw URLParseError.invalidParameter("host", rawHost)
+            }
+
+            let storedHost: String = hasExplicitScheme
+                ? "\(resolved.scheme)://\(resolved.host)\(resolved.basePath)"
+                : (resolved.basePath.isEmpty ? resolved.host : "\(resolved.host)\(resolved.basePath)")
+            let storedPort: Int = resolved.port ?? (resolved.scheme == "https" ? 443 : 80)
+
             let token = (queryMap["token"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let name = (queryMap["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return .pair(PairURLPayload(host: host, port: port, token: token, name: name.isEmpty ? host : name))
+            return .pair(
+                PairURLPayload(
+                    host: storedHost,
+                    port: storedPort,
+                    token: token,
+                    name: name.isEmpty ? resolved.host : name,
+                    hasExplicitPort: resolved.hasExplicitPort
+                )
+            )
 
         case "highlight":
             let note = (queryMap["note"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -202,8 +511,14 @@ public enum URLSchemeParser {
         }
 
         var candidate = String(trimmed[matchRange])
-        while let last = candidate.last, ",.;!?。，；！？".contains(last) {
-            candidate.removeLast()
+        while let last = candidate.last {
+            if ",.;!?。，；！？\"'”’】》」".contains(last) {
+                candidate.removeLast()
+            } else if last == ")" && candidate.filter({ $0 == "(" }).count < candidate.filter({ $0 == ")" }).count {
+                candidate.removeLast()
+            } else {
+                break
+            }
         }
         guard isValidWebURL(candidate) else { return nil }
 
@@ -313,9 +628,10 @@ public enum URLSchemeParser {
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
     }
 
-    /// Infers `source_app` identifier matching backend expectations from URL host.
+    /// Infers `source_app` identifier matching backend expectations from URL host and path.
     public static func inferSourceApp(for urlString: String) -> String {
-        guard let host = URL(string: urlString)?.host?.lowercased() else {
+        guard let parsed = URL(string: urlString),
+              let host = parsed.host?.lowercased() else {
             return "web"
         }
         if host.contains("douyin.com") || host.contains("iesdouyin.com") {
@@ -330,7 +646,63 @@ public enum URLSchemeParser {
         if host.contains("xiaohongshu.com") || host.contains("xhslink.com") {
             return "xiaohongshu"
         }
+        if host == "x.com" || host.hasSuffix(".x.com") || host.contains("twitter.com") {
+            return "x"
+        }
+        if host.contains("xiaoyuzhoufm.com") {
+            return "xiaoyuzhou"
+        }
+        if host.contains("podcasts.apple.com") || host.contains("overcast.fm") || host.contains("pocketcasts.com") || host.contains("pca.st") {
+            return "podcast"
+        }
+
+        let pathLower = parsed.path.lowercased()
+        let pathExt = parsed.pathExtension.lowercased()
+        let directMediaExtensions: Set<String> = ["mp3", "m4a", "wav", "mp4", "aac", "opus", "webm", "ogg", "flac", "mov"]
+        if directMediaExtensions.contains(pathExt) {
+            return "direct_media"
+        }
+
+        let queryLower = (parsed.query ?? "").lowercased()
+        if pathExt == "rss" || pathExt == "xml" ||
+            pathLower.hasSuffix("/feed") || pathLower.hasSuffix("/feed/") ||
+            pathLower.hasSuffix("/rss") || pathLower.hasSuffix("/rss/") ||
+            pathLower.contains("/podcast") || pathLower.contains("/feed.xml") ||
+            queryLower.contains("format=rss") || queryLower.contains("feed=rss") {
+            return "podcast"
+        }
+
         return "web"
+    }
+
+    /// Returns a concise Chinese display label for a platform identifier.
+    public static func platformDisplayName(for sourceApp: String) -> String {
+        let lower = sourceApp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "youtube": return "YouTube"
+        case "bilibili", "b站": return "B站"
+        case "xiaohongshu", "xhs": return "小红书"
+        case "douyin": return "抖音"
+        case "x", "twitter": return "X"
+        case "xiaoyuzhou", "xiaoyuzhoufm": return "小宇宙播客"
+        case "podcast", "apple_podcasts", "rss": return "播客"
+        case "direct_media", "media", "audio_url": return "音视频直链"
+        case "webhook": return "快捷推送"
+        case "web", "": return "网页"
+        default: return sourceApp
+        }
+    }
+
+    /// Returns true if the platform identifier is a recognized video, podcast, or direct media source
+    /// suitable for proactive clipboard suggestions.
+    public static func isSupportedMediaPlatform(_ sourceApp: String) -> Bool {
+        let lower = sourceApp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "douyin", "youtube", "bilibili", "xiaohongshu", "x", "twitter", "xiaoyuzhou", "podcast", "direct_media":
+            return true
+        default:
+            return false
+        }
     }
 
     private static func isValidWebURL(_ value: String) -> Bool {

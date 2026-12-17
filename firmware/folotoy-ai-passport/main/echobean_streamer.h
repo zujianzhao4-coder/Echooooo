@@ -104,6 +104,7 @@ uint32_t echobean_streamer_get_committed_count(void);
 int echobean_streamer_upload_offline_slot(int battery_pct);
 /* Drain oldest offline flash slot over BLE Audio Stream: 0=sent, 1=empty, <0=error */
 int echobean_streamer_drain_offline_slot_ble(void);
+void echobean_streamer_request_ble_drain_abort(void);
 void echobean_streamer_deinit(void);
 
 /* Feed 16kHz mono PCM16 directly when sharing FoloToy/ai-passport or xiaozhi audio pipeline */

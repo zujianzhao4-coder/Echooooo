@@ -9,7 +9,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Planned
+- Sparkle 2 EdDSA-signed `appcast.xml` auto-updates for notarized macOS direct releases
 - Additional open-source hardware presets and expanded multi-language ASR tuning
+
+---
+
+## [1.6.0] - 2026-12-16
+
+### Added
+- **Multi-Platform Release, Signing & App Store Compliance Infrastructure**:
+  - Established single version truth (`VERSION` = `1.6.0`), `scripts/sync_version.py`, and `scripts/verify_release_readiness.py` enforcing cross-platform version parity, opaque 1024×1024 icons, privacy manifests, export compliance, ATS hygiene, shared Xcode schemes, and zero local-path leaks.
+  - Upgraded `mac-app/generate_icon.py` with `--ios-icon` to generate full-bleed opaque RGB 1024×1024 icons (`AppIcon-1024.png`) for both iOS (`EchoBean`) and watchOS (`EchoBeanWatch`), compliant with App Store ITMS-90022/90704.
+  - Added Apple Privacy Manifests (`PrivacyInfo.xcprivacy`) across iOS, watchOS, and macOS declaring `NSPrivacyTracking = false` and required reason APIs (`CA92.1`, `35F9.1`, `C617.1`), registered cleanly in `ios/EchoBean.xcodeproj/project.pbxproj`, `ios/project.yml`, and `mac-app/build_app.sh`.
+  - Added shared Xcode schemes (`EchoBean.xcscheme`, `EchoBeanWatch.xcscheme`), `ios/Config/Signing.xcconfig.example`, and `ios/ExportOptions-AppStore.plist`.
+  - Added macOS Hardened Runtime entitlements (`mac-app/entitlements/EchoBeanMac.entitlements`, `BackendRuntime.entitlements`), inside-out Developer ID signing in `mac-app/build_app.sh` (without deprecated `--deep`), DMG signing + `xcrun notarytool` + `stapler` support in `mac-app/build_dmg.sh`, and `yt_dlp_ready == True` runtime smoke verification in `mac-app/build_runtime.sh`.
+  - Added Homebrew Cask formula (`packaging/homebrew/echooooo.rb`), bilingual App Store-ready Privacy Policy (`docs/PRIVACY.md`), SideStore v2 source manifest (`docs/sidestore-source.json`), and upgraded `shortcuts/EchoBean_Share_Guide.md`.
+- **Dual-Track CI/CD ($0 SideStore/Ad-Hoc + $99 Commercial Release)**:
+  - Upgraded `.github/workflows/build-ios-ipa.yml` to output both `Echooooo-iOS-SideStore-unsigned.ipa` (Watch stripped, 1 free App ID) and `Echooooo-iOS-Watch-unsigned.ipa` (full bundle), plus a conditional `$99` signed archive & TestFlight upload job and race-safe GitHub Release attachment.
+  - Pinned `.github/workflows/release-macos.yml` to `macos-15` with optional Developer ID signing & Apple notarization (graceful ad-hoc fallback when secrets are absent).
+  - Added `scripts/verify_release_readiness.py` and full portable `pytest -q tests/` execution to `.github/workflows/ci.yml`.
+
+### Changed
+- Replaced hardcoded `1.0.0`/`1` version strings in iOS and watchOS `Info.plist` with `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)`, added `ITSAppUsesNonExemptEncryption = false` across all three Apple platforms, added `WKRunsIndependentlyOfCompanionApp = true` for Apple Watch, removed redundant `NSAllowsArbitraryLoads` from iOS ATS while keeping `NSAllowsLocalNetworking = true`, and added macOS Sequoia `NSBonjourServices` (`_echobean._tcp`).
+
+---
+
+## [1.5.0] - 2026-12-15
+
+### Added
+- **Apple Watch Companion & Multi-Device Hardware Hub**:
+  - Added standalone `EchoBeanWatch` watchOS target (`WatchRecorderManager`, `WatchHomeView`) with wrist-raise recording and automatic relay to iPhone and Mac via `WatchRelayManager`.
+  - Upgraded macOS sidebar into an expandable multi-device hub (`SidebarDeviceHubCard`, `HardwareEcosystemView`) supporting multiple ESP32 recorders, FoloToy AI Passport, Plaud, iPhone, and Apple Watch simultaneously.
+  - Added FoloToy AI Passport BLE 5.0 phone relay (`PassportBLERelayManager`, `PassportBLECodec`), 5 MB offline flash storage with CRC-scoped chunk IDs, interactive 3-way setup menu, BLUFI/SoftAP/USB-Serial provisioning, and browser-based Web Flasher (`docs/flasher/`).
+- **Ask My Echoes & Obsidian Joint Search**:
+  - Added Spotlight-style **Ask My Echoes** cross-memory search across local recordings, clipped videos, and Obsidian Vault markdown notes (`AskEchoesSheet`, `AskEchoesMobileView`), plus acoustic activity heatmap (`AcousticHeatmapView`) and calendar month navigation.
+  - Updated bilingual READMEs (`README.md`, `README_en.md`) with v1.5.0 Studio screenshots and visual brand identity.
 
 ---
 

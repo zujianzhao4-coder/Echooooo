@@ -26,6 +26,7 @@ data/
 *.sqlite3
 *.sqlite-*
 *.bin
+!docs/flasher/Echooooo-AI-Passport-full.bin
 *.onnx
 *.npz
 *.safetensors
@@ -78,3 +79,6 @@ mac-app/.build-runtime/
 .env.*
 config.local.json
 config.json
+
+# Local career/story log
+PROJECT_STORY.md

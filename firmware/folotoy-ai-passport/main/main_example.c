@@ -30,12 +30,17 @@
 #include "echobean_streamer.h"
 #include "passport_ui.h"
 
-#define ECHOBEAN_FW_VERSION   "1.5.0"
-#define SETUP_BOOT_MAGIC      0xE5B00701UL
-#define BLE_RELAY_BOOT_MAGIC  0xE5B1E002UL
+#define ECHOBEAN_FW_VERSION     "1.6.0"
+#define SETUP_BOOT_MAGIC        0xE5B00701UL
+#define BLE_RELAY_BOOT_MAGIC    0xE5B1E002UL
+#define BLE_AUTO_FAILOVER_MAGIC 0xE5B1E003UL
+#define BLE_AUTO_WIFI_OFFLINE_MS 90000
+#define BLE_AUTO_WIFI_IDLE_MS    180000
+#define WIFI_NO_MAC_FAILOVER_OFFLINE_MS 20000
+#define WIFI_NO_MAC_FAILOVER_IDLE_MS    60000
 
 #ifndef CONFIG_ECHOBEAN_DEVICE_ID
-#define CONFIG_ECHOBEAN_DEVICE_ID "folotoy-passport-01"
+#define CONFIG_ECHOBEAN_DEVICE_ID ""
 #endif
 #ifndef CONFIG_ECHOBEAN_CHUNK_SEC
 #define CONFIG_ECHOBEAN_CHUNK_SEC 15
@@ -273,6 +278,9 @@ static void on_ble_audio_state(echobean_ble_state_t state, uint16_t mtu, void *u
 static void on_ble_audio_ctrl(echobean_ble_ctrl_cmd_t cmd, void *user_ctx)
 {
     (void)user_ctx;
+    if (cmd == ECHOBEAN_BLE_CMD_START || cmd == ECHOBEAN_BLE_CMD_WIFI_MODE) {
+        echobean_streamer_request_ble_drain_abort();
+    }
     s_pending_ble_cmd = cmd;
 }
 
@@ -283,11 +291,18 @@ static void __attribute__((noreturn)) reboot_into_setup_mode(void)
     esp_restart();
 }
 
+static void __attribute__((noreturn)) reboot_into_ble_mode(uint32_t magic, const char *reason)
+{
+    ESP_LOGI(TAG, "%s", reason);
+    s_boot_mode_magic = magic;
+    esp_restart();
+}
+
 static void __attribute__((noreturn)) reboot_into_ble_relay_mode(void)
 {
-    ESP_LOGI(TAG, "Rebooting into Outdoor BLE 5.0 Phone Relay Mode (0-PSRAM Wi-Fi-free)...");
-    s_boot_mode_magic = BLE_RELAY_BOOT_MAGIC;
-    esp_restart();
+    reboot_into_ble_mode(
+        BLE_RELAY_BOOT_MAGIC,
+        "Rebooting into Outdoor BLE 5.0 Phone Relay Mode (0-PSRAM Wi-Fi-free)...");
 }
 
 static void __attribute__((noreturn)) reboot_into_wifi_mode(void)
@@ -380,19 +395,83 @@ static void __attribute__((noreturn)) enter_setup_mode(const echobean_prov_confi
     }
 }
 
-static void __attribute__((noreturn)) enter_ble_relay_mode(
-    const echobean_prov_config_t *prov_cfg,
-    bool offline_store_ok,
-    int boot_battery_pct)
+static bool apply_json_field_if_present(
+    const char *json,
+    const char *key,
+    char *dst,
+    size_t dst_size)
 {
-    ESP_LOGI(TAG, "Entering Outdoor BLE 5.0 Phone Relay Mode (v%s, Wi-Fi disabled, 0 PSRAM)",
-             ECHOBEAN_FW_VERSION);
+    if (!json || !key || !dst || dst_size == 0) {
+        return false;
+    }
+    char buf[96];
+    size_t cap = (dst_size <= sizeof(buf)) ? dst_size : sizeof(buf);
+    if (!echobean_prov_parse_json_string(json, key, buf, cap)) {
+        return false;
+    }
+    memcpy(dst, buf, cap);
+    dst[dst_size - 1U] = '\0';
+    return true;
+}
+
+static void apply_ble_remote_config(echobean_prov_config_t *prov_cfg, const char *cfg_json)
+{
+    if (!prov_cfg || !cfg_json || cfg_json[0] == '\0') {
+        return;
+    }
+    echobean_prov_config_t next_cfg = *prov_cfg;
+    if (apply_json_field_if_present(cfg_json, "ssid", next_cfg.wifi_ssid, sizeof(next_cfg.wifi_ssid))) {
+        if (!apply_json_field_if_present(cfg_json, "pass", next_cfg.wifi_pass, sizeof(next_cfg.wifi_pass)) &&
+            (strstr(cfg_json, "\"pass\":\"\"") != NULL || strstr(cfg_json, "\"pass\": \"\"") != NULL)) {
+            next_cfg.wifi_pass[0] = '\0';
+        }
+    }
+    (void)apply_json_field_if_present(cfg_json, "ssid1", next_cfg.wifi_backup_ssid[0], sizeof(next_cfg.wifi_backup_ssid[0]));
+    (void)apply_json_field_if_present(cfg_json, "pass1", next_cfg.wifi_backup_pass[0], sizeof(next_cfg.wifi_backup_pass[0]));
+    (void)apply_json_field_if_present(cfg_json, "ssid2", next_cfg.wifi_backup_ssid[1], sizeof(next_cfg.wifi_backup_ssid[1]));
+    (void)apply_json_field_if_present(cfg_json, "pass2", next_cfg.wifi_backup_pass[1], sizeof(next_cfg.wifi_backup_pass[1]));
+    (void)apply_json_field_if_present(cfg_json, "host", next_cfg.server_host, sizeof(next_cfg.server_host));
+    uint16_t port = 0;
+    if (echobean_prov_parse_json_uint16(cfg_json, "port", &port) && port > 0) {
+        next_cfg.server_port = port;
+    }
+    (void)apply_json_field_if_present(cfg_json, "token", next_cfg.pairing_token, sizeof(next_cfg.pairing_token));
+    (void)apply_json_field_if_present(cfg_json, "name", next_cfg.device_name, sizeof(next_cfg.device_name));
+    char parsed_dev_id[48] = {0};
+    if (echobean_prov_parse_json_string(cfg_json, "device_id", parsed_dev_id, sizeof(parsed_dev_id))) {
+        if (!echobean_prov_device_id_is_placeholder(parsed_dev_id)) {
+            snprintf(next_cfg.device_id, sizeof(next_cfg.device_id), "%s", parsed_dev_id);
+        } else {
+            echobean_prov_default_device_id(next_cfg.device_id, sizeof(next_cfg.device_id));
+        }
+    } else if (echobean_prov_device_id_is_placeholder(next_cfg.device_id)) {
+        echobean_prov_default_device_id(next_cfg.device_id, sizeof(next_cfg.device_id));
+    }
+    if (echobean_prov_save_config(&next_cfg) == 0) {
+        *prov_cfg = next_cfg;
+        echobean_prov_update_serial_identity(prov_cfg->device_id, prov_cfg);
+        ESP_LOGI(TAG, "Saved BLE wireless config: id=%s ssid=%s host=%s:%u",
+                 prov_cfg->device_id, prov_cfg->wifi_ssid, prov_cfg->server_host, (unsigned)prov_cfg->server_port);
+        passport_ui_show_toast("Wi-Fi 已保存", 0x2DD4BF, 2000);
+    } else {
+        passport_ui_show_toast("保存失败", 0xEF4444, 1800);
+    }
+}
+
+static void __attribute__((noreturn)) enter_ble_relay_mode(
+    echobean_prov_config_t *prov_cfg,
+    bool offline_store_ok,
+    int boot_battery_pct,
+    bool auto_failover)
+{
+    ESP_LOGI(TAG, "Entering Outdoor BLE 5.0 Phone Relay Mode (v%s, Wi-Fi disabled, auto_failover=%d, 0 PSRAM)",
+             ECHOBEAN_FW_VERSION, auto_failover ? 1 : 0);
 
     echobean_streamer_config_t streamer_cfg = {
         .host = "ble",
         .port = 0,
         .use_tls = false,
-        .device_id = CONFIG_ECHOBEAN_DEVICE_ID,
+        .device_id = (prov_cfg && prov_cfg->device_id[0] != '\0') ? prov_cfg->device_id : "folotoy-passport-01",
         .device_name = prov_cfg ? prov_cfg->device_name : "FoloToy AI Passport",
         .firmware_version = ECHOBEAN_FW_VERSION,
         .auth_token = NULL,
@@ -448,6 +527,8 @@ static void __attribute__((noreturn)) enter_ble_relay_mode(
     int64_t last_bat_ms = last_activity_ms;
     int64_t last_drain_ms = last_activity_ms;
     int64_t drain_backoff_ms = 1200;
+    int64_t sub_start_ms = 0;
+    int64_t unconnected_since_ms = last_activity_ms;
     int64_t rec_start_ms = 0;
     int64_t last_rec_tick_ms = 0;
     uint8_t brightness_idx = 0;
@@ -465,21 +546,46 @@ static void __attribute__((noreturn)) enter_ble_relay_mode(
             bool conn = echobean_ble_audio_is_connected();
             bool sub = echobean_ble_audio_is_subscribed();
             passport_ui_set_ble_mode(true, conn, sub);
+            if (conn) {
+                unconnected_since_ms = now_ms;
+            }
             if (sub && !was_subscribed) {
-                passport_ui_show_toast("手机已连 · 实时传 iPhone", 0x3B82F6, 1800);
-                drain_backoff_ms = 800;
+                passport_ui_show_toast("蓝牙已连 · 实时同步", 0x3B82F6, 1800);
+                drain_backoff_ms = 1200;
                 last_drain_ms = now_ms;
+                sub_start_ms = now_ms;
                 (void)echobean_ble_audio_update_telemetry(
                     battery_pct,
                     echobean_streamer_is_recording(),
                     offline_pending);
             } else if (!conn && was_subscribed) {
-                passport_ui_show_toast("等待 iPhone 连接", 0xF59E0B, 1800);
+                passport_ui_show_toast("等待蓝牙连接", 0xF59E0B, 1800);
+                sub_start_ms = 0;
             }
             was_subscribed = sub;
         }
 
-        /* 2. Execute remote control command written by iPhone */
+        /* 1b. Apply any wireless Wi-Fi / Mac endpoint configuration written over BLE */
+        char ble_cfg_json[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
+        if (echobean_ble_audio_consume_pending_config_json(ble_cfg_json, sizeof(ble_cfg_json))) {
+            last_activity_ms = now_ms;
+            if (is_dimmed) {
+                is_dimmed = false;
+                passport_ui_set_brightness(k_brightness_steps[brightness_idx]);
+            }
+            apply_ble_remote_config(prov_cfg, ble_cfg_json);
+            if ((strstr(ble_cfg_json, "\"reboot_wifi\":true") != NULL ||
+                 strstr(ble_cfg_json, "\"reboot_wifi\": true") != NULL) &&
+                !echobean_streamer_is_recording() &&
+                echobean_prov_has_wifi_creds(prov_cfg)) {
+                vTaskDelay(pdMS_TO_TICKS(350));
+                echobean_streamer_deinit();
+                echobean_ble_audio_stop();
+                reboot_into_wifi_mode();
+            }
+        }
+
+        /* 2. Execute remote control command written by iPhone or Mac */
         echobean_ble_ctrl_cmd_t cmd = s_pending_ble_cmd;
         if (cmd != ECHOBEAN_BLE_CMD_UNKNOWN) {
             s_pending_ble_cmd = ECHOBEAN_BLE_CMD_UNKNOWN;
@@ -495,7 +601,7 @@ static void __attribute__((noreturn)) enter_ble_relay_mode(
                     last_rec_tick_ms = now_ms;
                     passport_ui_set_recording_elapsed(0);
                     if (echobean_streamer_start_ble_relay() == 0) {
-                        passport_ui_show_toast("手机已连 · 实时传 iPhone", 0x3B82F6, 1800);
+                        passport_ui_show_toast("蓝牙已连 · 实时同步", 0x3B82F6, 1800);
                         (void)echobean_ble_audio_update_telemetry(battery_pct, true, offline_pending);
                     }
                 }
@@ -531,6 +637,19 @@ static void __attribute__((noreturn)) enter_ble_relay_mode(
                     offline_pending);
                 break;
             }
+            case ECHOBEAN_BLE_CMD_WIFI_MODE:
+                if (!echobean_streamer_is_recording()) {
+                    passport_ui_show_toast("切换 Wi-Fi 模式...", 0x2DD4BF, 800);
+                    vTaskDelay(pdMS_TO_TICKS(250));
+                    echobean_streamer_deinit();
+                    echobean_ble_audio_stop();
+                    reboot_into_wifi_mode();
+                }
+                break;
+            case ECHOBEAN_BLE_CMD_DRAIN:
+                drain_backoff_ms = 0;
+                last_drain_ms = 0;
+                break;
             default:
                 break;
             }
@@ -611,13 +730,13 @@ static void __attribute__((noreturn)) enter_ble_relay_mode(
                     passport_ui_set_recording_elapsed(0);
 
                     if (echobean_ble_audio_is_subscribed() && echobean_streamer_start_ble_relay() == 0) {
-                        passport_ui_show_toast("手机已连 · 实时传 iPhone", 0x3B82F6, 1800);
+                        passport_ui_show_toast("蓝牙已连 · 实时同步", 0x3B82F6, 1800);
                         (void)echobean_ble_audio_update_telemetry(battery_pct, true, offline_pending);
                     } else if (offline_store_ok && echobean_streamer_start_offline() == 0) {
                         passport_ui_show_toast("离线录音中 · 存入闪存", 0xF59E0B, 1800);
                         (void)echobean_ble_audio_update_telemetry(battery_pct, true, offline_pending);
                     } else {
-                        passport_ui_show_toast("等待 iPhone 连接", 0xEF4444, 1800);
+                        passport_ui_show_toast("等待蓝牙连接", 0xEF4444, 1800);
                     }
                 }
                 break;
@@ -636,7 +755,7 @@ static void __attribute__((noreturn)) enter_ble_relay_mode(
                     if (is_off && offline_store_ok) {
                         passport_ui_show_toast("已分段存入闪存", 0xF59E0B, 1500);
                     } else {
-                        passport_ui_show_toast("已提交本段至 iPhone", 0x3B82F6, 1500);
+                        passport_ui_show_toast("已提交本段", 0x3B82F6, 1500);
                     }
                 } else {
                     passport_ui_show_toast("长按 UP 切 Wi-Fi · DN 配网", 0x94A3B8, 1400);
@@ -669,10 +788,26 @@ static void __attribute__((noreturn)) enter_ble_relay_mode(
 
         passport_ui_tick(now_ms);
 
-        /* 5. Drain pending 5MB Flash offline slots to iPhone over BLE when idle */
+        /* Sync UI counter if USB serial drained an offline slot in background */
+        if (offline_store_ok && !echobean_streamer_is_recording()) {
+            size_t cur_pending = echobean_offline_pending_count();
+            if (cur_pending != offline_pending) {
+                offline_pending = cur_pending;
+                passport_ui_set_offline_pending(offline_pending);
+                (void)echobean_ble_audio_update_telemetry(battery_pct, false, offline_pending);
+            }
+        }
+
+        if (echobean_ble_audio_is_connected() || echobean_streamer_is_recording()) {
+            unconnected_since_ms = now_ms;
+        }
+
+        /* 5. Drain pending 5MB Flash offline slots to iPhone over BLE when idle & MTU ready */
         if (offline_store_ok && echobean_ble_audio_is_subscribed() &&
             !echobean_streamer_is_recording() &&
+            !echobean_offline_is_usb_sync_busy(4000) &&
             echobean_offline_pending_count() > 0 &&
+            (echobean_ble_audio_get_mtu() > 23 || (sub_start_ms > 0 && (now_ms - sub_start_ms) >= 1500)) &&
             (now_ms - last_drain_ms) >= drain_backoff_ms) {
             last_drain_ms = now_ms;
             passport_ui_set_status(
@@ -680,7 +815,7 @@ static void __attribute__((noreturn)) enter_ble_relay_mode(
                 echobean_streamer_get_committed_count(),
                 battery_pct,
                 "BLE Sync");
-            passport_ui_show_toast("正在传回 iPhone...", 0x6366F1, 4000);
+            passport_ui_show_toast("正在蓝牙同步...", 0x6366F1, 4000);
 
             int drc = echobean_streamer_drain_offline_slot_ble();
             offline_pending = echobean_offline_pending_count();
@@ -695,18 +830,36 @@ static void __attribute__((noreturn)) enter_ble_relay_mode(
             if (drc == 0) {
                 drain_backoff_ms = 500;
                 if (offline_pending == 0) {
-                    passport_ui_show_toast("离线录音已传至 iPhone", 0x2DD4BF, 2400);
+                    passport_ui_show_toast("离线录音已全部同步", 0x2DD4BF, 2400);
                 } else {
                     char dmsg[64];
                     snprintf(dmsg, sizeof(dmsg), "已传 1 段 · 离线待传 %u 段", (unsigned)offline_pending);
                     passport_ui_show_toast(dmsg, 0x3B82F6, 2000);
                 }
             } else if (drc < 0) {
-                drain_backoff_ms = 10000;
+                drain_backoff_ms = 5000;
             }
         }
 
-        /* 6. Periodic 30s CW2017 battery refresh + BLE Telemetry notification */
+        /* 6. Auto-Failover Recovery: retry Wi-Fi periodically when idle without iPhone BLE */
+        if (auto_failover &&
+            echobean_prov_has_wifi_creds(prov_cfg) &&
+            !echobean_ble_audio_is_connected() &&
+            !echobean_streamer_is_recording() &&
+            !echobean_offline_is_usb_sync_busy(4000)) {
+            int64_t recovery_ms = (offline_pending > 0) ? BLE_AUTO_WIFI_OFFLINE_MS : BLE_AUTO_WIFI_IDLE_MS;
+            if ((now_ms - unconnected_since_ms) >= recovery_ms) {
+                ESP_LOGI(TAG, "Auto-failover BLE idle timeout (%lld ms, pending=%u) -> retrying Wi-Fi Mode",
+                         (long long)(now_ms - unconnected_since_ms), (unsigned)offline_pending);
+                passport_ui_show_toast("重连 Wi-Fi 同步...", 0x3B82F6, 800);
+                echobean_streamer_deinit();
+                echobean_ble_audio_stop();
+                vTaskDelay(pdMS_TO_TICKS(200));
+                reboot_into_wifi_mode();
+            }
+        }
+
+        /* 7. Periodic 30s CW2017 battery refresh + BLE Telemetry notification */
         if ((now_ms - last_bat_ms) >= 30000) {
             last_bat_ms = now_ms;
             int fresh = refresh_battery_ui();
@@ -733,7 +886,9 @@ void app_main(void)
 
     esp_reset_reason_t rst_reason = esp_reset_reason();
     bool requested_setup = (rst_reason == ESP_RST_SW && s_boot_mode_magic == SETUP_BOOT_MAGIC);
-    bool requested_ble_relay = (rst_reason == ESP_RST_SW && s_boot_mode_magic == BLE_RELAY_BOOT_MAGIC);
+    bool requested_ble_manual = (rst_reason == ESP_RST_SW && s_boot_mode_magic == BLE_RELAY_BOOT_MAGIC);
+    bool requested_ble_auto = (rst_reason == ESP_RST_SW && s_boot_mode_magic == BLE_AUTO_FAILOVER_MAGIC);
+    bool requested_ble_relay = requested_ble_manual || requested_ble_auto;
     s_boot_mode_magic = 0;
 
     init_gpio0_adc_buttons();
@@ -750,10 +905,11 @@ void app_main(void)
 
     echobean_prov_config_t prov_cfg;
     echobean_prov_load_config(&prov_cfg);
+    ESP_LOGI(TAG, "FoloToy AI Passport v%s (device_id=%s)", ECHOBEAN_FW_VERSION, prov_cfg.device_id);
 
     /* Start USB-Serial/JTAG provisioning listener early so 1-click Mac setup always works */
     echobean_prov_set_serial_event_cb(on_serial_prov_event, NULL);
-    echobean_prov_start_serial_listener(CONFIG_ECHOBEAN_DEVICE_ID, ECHOBEAN_FW_VERSION, &prov_cfg);
+    echobean_prov_start_serial_listener(prov_cfg.device_id, ECHOBEAN_FW_VERSION, &prov_cfg);
 
     if (requested_setup || sample_raw_key() == FOLOTOY_KEY_DOWN) {
         enter_setup_mode(&prov_cfg);
@@ -761,7 +917,7 @@ void app_main(void)
 
     if (requested_ble_relay) {
         /* Mode 2: Outdoor BLE 5.0 Phone Relay Mode (Wi-Fi never initialized, 100% 0-PSRAM safe) */
-        enter_ble_relay_mode(&prov_cfg, offline_store_ok, boot_battery_pct);
+        enter_ble_relay_mode(&prov_cfg, offline_store_ok, boot_battery_pct, requested_ble_auto);
     }
 
     if (!echobean_prov_has_wifi_creds(&prov_cfg)) {
@@ -832,7 +988,9 @@ void app_main(void)
         (void)esp_wifi_stop();
         (void)esp_wifi_deinit();
         vTaskDelay(pdMS_TO_TICKS(350));
-        reboot_into_ble_relay_mode();
+        reboot_into_ble_mode(
+            BLE_AUTO_FAILOVER_MAGIC,
+            "Auto-failover to Outdoor BLE 5.0 Phone Relay Mode (will re-check Wi-Fi when idle)...");
     }
 
     char resolved_host[96] = {0};
@@ -865,7 +1023,7 @@ void app_main(void)
         .host = endpoint_resolved ? resolved_host : "auto",
         .port = resolved_port,
         .use_tls = resolved_tls,
-        .device_id = CONFIG_ECHOBEAN_DEVICE_ID,
+        .device_id = prov_cfg.device_id,
         .device_name = prov_cfg.device_name,
         .firmware_version = ECHOBEAN_FW_VERSION,
         .auth_token = prov_cfg.pairing_token,
@@ -893,9 +1051,29 @@ void app_main(void)
     }
 
     bool registered = false;
+    uint8_t consecutive_server_failures = 0;
     if (wifi_connected && endpoint_resolved) {
         passport_ui_set_network(slot_ssids[active_slot_idx], resolved_host, resolved_port, false);
-        registered = (echobean_streamer_register_device(battery_pct) == 0);
+        if (echobean_streamer_register_device(battery_pct) == 0) {
+            registered = true;
+            consecutive_server_failures = 0;
+        } else {
+            consecutive_server_failures = 1;
+            if (!auto_mdns) {
+                ESP_LOGW(TAG, "Configured server unreachable at boot -> probing mDNS fallback");
+                if (echobean_prov_discover_server(resolved_host, sizeof(resolved_host), &resolved_port, 1500) == 0) {
+                    auto_mdns = true;
+                    resolved_tls = false;
+                    endpoint_resolved = true;
+                    echobean_streamer_update_endpoint_ex(resolved_host, resolved_port, false, NULL);
+                    passport_ui_set_network(slot_ssids[active_slot_idx], resolved_host, resolved_port, false);
+                    if (echobean_streamer_register_device(battery_pct) == 0) {
+                        registered = true;
+                        consecutive_server_failures = 0;
+                    }
+                }
+            }
+        }
     } else if (wifi_connected) {
         passport_ui_set_network(slot_ssids[active_slot_idx], NULL, resolved_port, true);
     } else {
@@ -914,6 +1092,7 @@ void app_main(void)
     int64_t last_mdns_retry_ms = last_activity_ms;
     int64_t last_wifi_retry_ms = last_activity_ms;
     int64_t last_drain_ms = last_activity_ms;
+    int64_t mac_unreachable_since_ms = last_activity_ms;
     int64_t drain_backoff_ms = 1200;
     int64_t rec_start_ms = 0;
     int64_t last_rec_tick_ms = 0;
@@ -952,7 +1131,14 @@ void app_main(void)
             }
             if (endpoint_resolved) {
                 passport_ui_set_network(slot_ssids[active_slot_idx], resolved_host, resolved_port, false);
-                registered = (echobean_streamer_register_device(battery_pct) == 0);
+                if (echobean_streamer_register_device(battery_pct) == 0) {
+                    registered = true;
+                    consecutive_server_failures = 0;
+                    mac_unreachable_since_ms = now_ms;
+                } else {
+                    registered = false;
+                    consecutive_server_failures++;
+                }
                 drain_backoff_ms = 800;
                 last_drain_ms = now_ms;
             }
@@ -1052,6 +1238,15 @@ void app_main(void)
                     if (wifi_connected && endpoint_resolved) {
                         ESP_LOGI(TAG, "Key OK -> starting online recording");
                         if (echobean_streamer_start() != 0 && offline_store_ok) {
+                            if (consecutive_server_failures < 10) {
+                                consecutive_server_failures++;
+                            }
+                            if (consecutive_server_failures >= 2) {
+                                auto_mdns = true;
+                                endpoint_resolved = false;
+                                registered = false;
+                                passport_ui_set_network(slot_ssids[active_slot_idx], NULL, resolved_port, true);
+                            }
                             ESP_LOGW(TAG, "Online WS start failed -> falling back to offline flash");
                             if (echobean_streamer_start_offline() == 0) {
                                 passport_ui_show_toast("连接超时 · 已转离线录音", 0xF59E0B, 2000);
@@ -1117,6 +1312,15 @@ void app_main(void)
         /* Auto-restore highlight border & temporary toasts */
         passport_ui_tick(now_ms);
 
+        /* Sync UI counter if USB serial drained an offline slot in background */
+        if (offline_store_ok && !echobean_streamer_is_recording()) {
+            size_t cur_pending = echobean_offline_pending_count();
+            if (cur_pending != offline_pending) {
+                offline_pending = cur_pending;
+                passport_ui_set_offline_pending(offline_pending);
+            }
+        }
+
         /* Background 3-slot Wi-Fi failover retry when disconnected and idle */
         if (!wifi_connected && !echobean_streamer_is_recording() && wifi_slot_count > 0 &&
             (now_ms - last_wifi_retry_ms) >= WIFI_FAILOVER_RETRY_MS) {
@@ -1136,7 +1340,14 @@ void app_main(void)
                 resolved_tls = false;
                 echobean_streamer_update_endpoint_ex(resolved_host, resolved_port, false, NULL);
                 passport_ui_set_network(slot_ssids[active_slot_idx], resolved_host, resolved_port, false);
-                registered = (echobean_streamer_register_device(battery_pct) == 0);
+                if (echobean_streamer_register_device(battery_pct) == 0) {
+                    registered = true;
+                    consecutive_server_failures = 0;
+                    mac_unreachable_since_ms = now_ms;
+                } else {
+                    registered = false;
+                    consecutive_server_failures++;
+                }
                 drain_backoff_ms = 800;
                 last_drain_ms = now_ms;
             }
@@ -1145,6 +1356,7 @@ void app_main(void)
         /* Seamless auto-drain of pending 5MB Flash offline recordings when Mac is reachable */
         if (offline_store_ok && wifi_connected && endpoint_resolved &&
             !echobean_streamer_is_recording() &&
+            !echobean_offline_is_usb_sync_busy(4000) &&
             echobean_offline_pending_count() > 0 &&
             (now_ms - last_drain_ms) >= drain_backoff_ms) {
             last_drain_ms = now_ms;
@@ -1165,6 +1377,8 @@ void app_main(void)
                 "Idle");
 
             if (urc == 0) {
+                consecutive_server_failures = 0;
+                mac_unreachable_since_ms = now_ms;
                 drain_backoff_ms = 500;
                 if (offline_pending == 0) {
                     passport_ui_show_toast("离线录音已全部同步", 0x2DD4BF, 2400);
@@ -1175,7 +1389,11 @@ void app_main(void)
                 }
             } else if (urc < 0) {
                 drain_backoff_ms = 15000;
-                if (auto_mdns) {
+                if (consecutive_server_failures < 10) {
+                    consecutive_server_failures++;
+                }
+                if (auto_mdns || consecutive_server_failures >= 2) {
+                    auto_mdns = true;
                     endpoint_resolved = false;
                     registered = false;
                     passport_ui_set_network(slot_ssids[active_slot_idx], NULL, resolved_port, true);
@@ -1192,12 +1410,55 @@ void app_main(void)
             }
             if (wifi_connected && endpoint_resolved) {
                 if (!registered) {
-                    registered = (echobean_streamer_register_device(battery_pct) == 0);
-                } else if (echobean_streamer_send_heartbeat(battery_pct) != 0 && auto_mdns) {
-                    endpoint_resolved = false;
-                    registered = false;
-                    passport_ui_set_network(slot_ssids[active_slot_idx], NULL, resolved_port, true);
+                    if (echobean_streamer_register_device(battery_pct) == 0) {
+                        registered = true;
+                        consecutive_server_failures = 0;
+                        mac_unreachable_since_ms = now_ms;
+                    } else if (consecutive_server_failures < 10) {
+                        consecutive_server_failures++;
+                    }
+                } else if (echobean_streamer_send_heartbeat(battery_pct) == 0) {
+                    consecutive_server_failures = 0;
+                    mac_unreachable_since_ms = now_ms;
+                } else {
+                    if (consecutive_server_failures < 10) {
+                        consecutive_server_failures++;
+                    }
+                    if (auto_mdns || consecutive_server_failures >= 2) {
+                        auto_mdns = true;
+                        endpoint_resolved = false;
+                        registered = false;
+                        passport_ui_set_network(slot_ssids[active_slot_idx], NULL, resolved_port, true);
+                    }
                 }
+            }
+        }
+
+        /* Automatic failover from Wi-Fi Mode -> BLE Sync Mode when Mac stays unreachable
+         * (e.g. campus/isolated Wi-Fi or outside LAN), so Mac CoreBluetooth or iPhone BLE
+         * can immediately sync live audio & offline Flash slots. */
+        bool mac_ready = wifi_connected && endpoint_resolved && (registered || consecutive_server_failures == 0);
+        if (mac_ready) {
+            mac_unreachable_since_ms = now_ms;
+        } else if (!echobean_streamer_is_recording() &&
+                   !echobean_offline_is_usb_sync_busy(4000)) {
+            int64_t failover_ms = (offline_pending > 0)
+                ? WIFI_NO_MAC_FAILOVER_OFFLINE_MS
+                : WIFI_NO_MAC_FAILOVER_IDLE_MS;
+            if ((now_ms - mac_unreachable_since_ms) >= failover_ms) {
+                ESP_LOGW(TAG, "Mac unreachable on Wi-Fi (%lld ms, wifi=%d, pending=%u) -> switching to BLE Sync Mode",
+                         (long long)(now_ms - mac_unreachable_since_ms),
+                         wifi_connected ? 1 : 0,
+                         (unsigned)offline_pending);
+                passport_ui_show_toast(wifi_connected ? "未连 Mac · 切换蓝牙" : "未连 Wi-Fi · 切换蓝牙", 0x3B82F6, 1200);
+                echobean_streamer_deinit();
+                (void)esp_wifi_disconnect();
+                (void)esp_wifi_stop();
+                (void)esp_wifi_deinit();
+                vTaskDelay(pdMS_TO_TICKS(250));
+                reboot_into_ble_mode(
+                    BLE_AUTO_FAILOVER_MAGIC,
+                    "Auto-failover to BLE 5.0 Sync Mode (Mac unreachable on Wi-Fi)...");
             }
         }
 

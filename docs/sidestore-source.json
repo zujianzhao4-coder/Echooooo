@@ -1,0 +1,54 @@
+{
+  "name": "Echooooo Official SideStore Source",
+  "identifier": "com.echobean.sidestore-source",
+  "subtitle": "Local-first AI voice memory companion for iPhone ($0 SideStore track)",
+  "description": "Official zero-cost SideStore / AltStore repository for Echooooo iOS. Distributes the streamlined iPhone-only unsigned IPA (Watch target stripped so it consumes only 1 free Apple ID).",
+  "iconURL": "https://raw.githubusercontent.com/zujianzhao4-coder/Echooooo/main/ios/EchoBean/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
+  "website": "https://github.com/zujianzhao4-coder/Echooooo",
+  "sourceURL": "https://raw.githubusercontent.com/zujianzhao4-coder/Echooooo/main/docs/sidestore-source.json",
+  "tintColor": "#0D7A72",
+  "apps": [
+    {
+      "name": "Echooooo",
+      "bundleIdentifier": "com.echobean.ios",
+      "developerName": "Echooooo Contributors",
+      "subtitle": "Local-first voice memory, video clipper & ESP32 wearable companion",
+      "localizedDescription": "Echooooo turns your iPhone into a standalone, local-first voice memory recorder and video/article clipper. Record offline with automatic silence removal (VAD), bookmark highlights, relay FoloToy AI Passport BLE recordings, and sync privately over local Wi-Fi (_echobean._tcp) to Echooooo on your Mac for ¥0 local SenseVoice transcription and Obsidian export.\n\nNote: This SideStore build strips the embedded Apple Watch target so it uses only 1 of your 3 free Apple IDs. For Apple Watch support on a $0 account, build via Xcode USB directly from ios/EchoBean.xcodeproj.",
+      "iconURL": "https://raw.githubusercontent.com/zujianzhao4-coder/Echooooo/main/ios/EchoBean/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
+      "tintColor": "#0D7A72",
+      "category": "productivity",
+      "versions": [
+        {
+          "version": "1.6.0",
+          "buildVersion": "160",
+          "date": "2026-12-16",
+          "localizedDescription": "v1.6.0: Full-bleed 1024px AppIcon, Apple PrivacyInfo.xcprivacy compliance, stricter ATS local networking, streamlined 1-App-ID SideStore IPA, AI memory insights & per-memory chat, and zero-prompt PasteButton link capture.",
+          "downloadURL": "https://github.com/zujianzhao4-coder/Echooooo/releases/download/v1.6.0/Echooooo-iOS-SideStore-unsigned.ipa",
+          "size": 8500000,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSMicrophoneUsageDescription": "Record standalone on-device voice memos with automatic silence removal (VAD).",
+          "NSLocalNetworkUsageDescription": "Optionally discover Echooooo on your Mac (_echobean._tcp) for private LAN transcription.",
+          "NSBluetoothAlwaysUsageDescription": "Optionally discover and sync recordings from compatible open-source wearable recorders.",
+          "NSCameraUsageDescription": "Scan your Mac pairing QR code for quick optional local network pairing."
+        }
+      }
+    }
+  ],
+  "news": [
+    {
+      "identifier": "echooooo-v1-6-0-release",
+      "title": "Echooooo v1.6.0 — 1-App-ID SideStore Build",
+      "caption": "Streamlined iPhone IPA ready for SideStore & AltStore alongside macOS notarization and App Store compliance.",
+      "date": "2026-12-16",
+      "tintColor": "#0D7A72",
+      "notify": false,
+      "url": "https://github.com/zujianzhao4-coder/Echooooo/releases/latest",
+      "appID": "com.echobean.ios"
+    }
+  ]
+}

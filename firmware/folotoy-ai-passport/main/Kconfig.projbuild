@@ -28,10 +28,11 @@ menu "Echooooo Configuration"
             Echooooo backend HTTP/WebSocket port (default 8765).
 
     config ECHOBEAN_DEVICE_ID
-        string "Device ID"
-        default "folotoy-passport-01"
+        string "Device ID (leave blank for MAC-derived passport-<last6hex>)"
+        default ""
         help
-            Unique device identifier sent to /api/devices/register and /ws/ingest/stream.
+            Optional custom device identifier sent to /api/devices/register and /ws/ingest/stream.
+            Leave empty (recommended) to derive a unique passport-<last6hex> ID from the chip Wi-Fi STA MAC.
 
     config ECHOBEAN_DEVICE_NAME
         string "Device Display Name"

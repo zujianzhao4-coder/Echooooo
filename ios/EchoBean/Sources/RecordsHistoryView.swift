@@ -24,12 +24,36 @@ struct RecordsHistoryView: View {
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
     let onGoToRecordTab: () -> Void
+    let onOpenManualClipSheet: () -> Void
     let onOpenAskEchoes: () -> Void
     let onShowToast: (String) -> Void
 
     @State private var searchText = ""
     @State private var selectedFilter: FilterKind = .all
     @State private var showSummaryExpanded = false
+    @State private var selectedCalendarDate: Date? = nil
+    @State private var draftCalendarDate: Date = Date()
+    @State private var showCalendarSheet = false
+    @State private var selectedDateDailyResponse: RemoteDailyResponse? = nil
+    @State private var hasProbableURLInPasteboard = false
+
+    private static let isoDayFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = .current
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt
+    }()
+
+    private static let chineseDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "zh_Hans_CN")
+        fmt.timeZone = .current
+        fmt.dateFormat = "M月d日 · EEEE"
+        return fmt
+    }()
 
     private var allEntries: [RecordEntry] {
         let localAudio = syncManager.recentAudioChunks
@@ -52,6 +76,12 @@ struct RecordsHistoryView: View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         return allEntries.filter { entry in
+            if let selectedCalendarDate {
+                if !Calendar.current.isDate(entry.date, inSameDayAs: selectedCalendarDate) {
+                    return false
+                }
+            }
+
             switch selectedFilter {
             case .all:
                 break
@@ -97,10 +127,14 @@ struct RecordsHistoryView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    tierOneClipEntryCard
                     searchBar
                     filterPillsRow
+                    if let selectedCalendarDate {
+                        selectedCalendarDateBanner(selectedCalendarDate)
+                    }
 
-                    if allEntries.isEmpty {
+                    if allEntries.isEmpty && selectedCalendarDate == nil {
                         OnboardingCardView(onStartRecordingCTA: onGoToRecordTab)
                             .padding(.top, 6)
                     } else {
@@ -110,9 +144,14 @@ struct RecordsHistoryView: View {
 
                         if groupedEntries.isEmpty {
                             noMatchCard
+                        } else if selectedCalendarDate != nil {
+                            dateSectionView(
+                                title: Self.chineseDateFormatter.string(from: selectedCalendarDate!),
+                                items: filteredEntries
+                            )
                         } else {
                             ForEach(groupedEntries, id: \.bucket.id) { section in
-                                dateSectionView(bucket: section.bucket, items: section.items)
+                                dateSectionView(title: section.bucket.rawValue, items: section.items)
                             }
                         }
                     }
@@ -127,6 +166,15 @@ struct RecordsHistoryView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {
+                        draftCalendarDate = selectedCalendarDate ?? Date()
+                        showCalendarSheet = true
+                    } label: {
+                        Image(systemName: selectedCalendarDate == nil ? "calendar" : "calendar.badge.checkmark")
+                            .foregroundStyle(selectedCalendarDate == nil ? .primary : EchoBeanTheme.teal)
+                    }
+                    .accessibilityLabel("展开日历")
+
+                    Button {
                         onOpenAskEchoes()
                     } label: {
                         Image(systemName: "sparkles")
@@ -137,7 +185,12 @@ struct RecordsHistoryView: View {
                     if syncManager.connectionState.isConnected {
                         Button {
                             Task {
-                                await syncManager.fetchRemoteDailyAndTasks(includePastDays: true)
+                                if let selectedCalendarDate {
+                                    let key = Self.isoDayFormatter.string(from: selectedCalendarDate)
+                                    selectedDateDailyResponse = await syncManager.fetchRemoteDaily(for: key)
+                                } else {
+                                    await syncManager.fetchRemoteDailyAndTasks(includePastDays: true)
+                                }
                             }
                         } label: {
                             if syncManager.isFetchingDaily {
@@ -151,9 +204,107 @@ struct RecordsHistoryView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showCalendarSheet) {
+                calendarPickerSheet
+            }
             .refreshable {
                 await syncManager.checkHealthAndSyncIfReady()
                 await syncManager.fetchRemoteDailyAndTasks(includePastDays: true)
+            }
+            .onAppear {
+                detectClipboardURLPattern()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                detectClipboardURLPattern()
+            }
+        }
+    }
+
+    // MARK: - Tier-1 Link Entry Card
+
+    private var tierOneClipEntryCard: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(EchoBeanTheme.indigo.opacity(0.13))
+                    .frame(width: 34, height: 34)
+                Image(systemName: "link.badge.plus")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(EchoBeanTheme.indigo)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text("粘贴链接收录")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    if hasProbableURLInPasteboard {
+                        Text("检测到链接")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(EchoBeanTheme.indigo.opacity(0.14), in: Capsule())
+                            .foregroundStyle(EchoBeanTheme.indigo)
+                    }
+                }
+                Text("支持 B站、抖音、YouTube、小红书、播客与直链")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            PasteButton(payloadType: String.self) { items in
+                guard let text = items.first?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+                    onShowToast("剪贴板暂无内容，可点右侧手输")
+                    return
+                }
+                if let payload = syncManager.enqueueShareText(text) {
+                    let name = EchoBeanTheme.sourceDisplayName(payload.sourceApp)
+                    hasProbableURLInPasteboard = false
+                    onShowToast("已收录\(name)内容，正在整理提炼")
+                } else {
+                    onShowToast("未识别到有效链接，请点右侧手输")
+                }
+            }
+            .labelStyle(.titleOnly)
+            .buttonBorderShape(.capsule)
+            .tint(EchoBeanTheme.indigo)
+            .controlSize(.small)
+
+            Button {
+                onOpenManualClipSheet()
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(EchoBeanTheme.teal)
+                    .frame(width: 30, height: 30)
+                    .background(EchoBeanTheme.teal.opacity(0.12), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("手动输入链接")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    hasProbableURLInPasteboard ? EchoBeanTheme.indigo.opacity(0.32) : EchoBeanTheme.cardBorder,
+                    lineWidth: 1
+                )
+        )
+    }
+
+    private func detectClipboardURLPattern() {
+        UIPasteboard.general.detectPatterns(for: [.probableWebURL]) { result in
+            DispatchQueue.main.async {
+                if case .success(let patterns) = result, patterns.contains(.probableWebURL) {
+                    hasProbableURLInPasteboard = true
+                } else {
+                    hasProbableURLInPasteboard = false
+                }
             }
         }
     }
@@ -242,10 +393,13 @@ struct RecordsHistoryView: View {
 
     @ViewBuilder
     private var dailySummarySection: some View {
-        let structured = syncManager.remoteSummaryStructured
-        let hasSummary = hasStructuredSummary(structured) || !syncManager.remoteSummaryMarkdown.isEmpty
+        let structured = selectedDateDailyResponse?.summaryStructured ?? syncManager.remoteSummaryStructured
+        let summaryMarkdown = selectedDateDailyResponse?.summaryMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines) ?? syncManager.remoteSummaryMarkdown
+        let sectionTitle = selectedCalendarDate.map { "\(Self.isoDayFormatter.string(from: $0)) 要点与待办" } ?? "今日要点与待办"
+        let hasSummary = hasStructuredSummary(structured) || !summaryMarkdown.isEmpty
 
-        if hasSummary || (syncManager.connectionState.isConnected && !syncManager.remoteTasks.isEmpty) {
+        return Group {
+            if hasSummary || (syncManager.connectionState.isConnected && !filteredEntries.isEmpty) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Button {
@@ -257,7 +411,7 @@ struct RecordsHistoryView: View {
                             Image(systemName: "sparkles")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(EchoBeanTheme.teal)
-                            Text("今日要点与待办")
+                            Text(sectionTitle)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
 
@@ -285,7 +439,11 @@ struct RecordsHistoryView: View {
                     if syncManager.connectionState.isConnected {
                         Button {
                             Task {
-                                await syncManager.requestRemoteSummarize()
+                                let targetDateKey = selectedCalendarDate.map { Self.isoDayFormatter.string(from: $0) }
+                                await syncManager.requestRemoteSummarize(date: targetDateKey)
+                                if let targetDateKey {
+                                    selectedDateDailyResponse = await syncManager.fetchRemoteDaily(for: targetDateKey)
+                                }
                                 showSummaryExpanded = true
                             }
                         } label: {
@@ -351,8 +509,8 @@ struct RecordsHistoryView: View {
                                 }
                             }
                         }
-                    } else if !syncManager.remoteSummaryMarkdown.isEmpty {
-                        Text(syncManager.remoteSummaryMarkdown)
+                    } else if !summaryMarkdown.isEmpty {
+                        Text(summaryMarkdown)
                             .font(.subheadline)
                             .lineSpacing(4)
                     }
@@ -365,13 +523,108 @@ struct RecordsHistoryView: View {
                     .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
             )
         }
+        }
     }
 
     // MARK: - Date Sections & Cards
 
-    private func dateSectionView(bucket: DateBucket, items: [RecordEntry]) -> some View {
+    private func selectedCalendarDateBanner(_ date: Date) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                draftCalendarDate = date
+                showCalendarSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar")
+                        .font(.caption.weight(.semibold))
+                    Text(Self.chineseDateFormatter.string(from: date))
+                        .font(.caption.weight(.bold))
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
+                }
+                .foregroundStyle(EchoBeanTheme.teal)
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Button("查看全部日期") {
+                selectedCalendarDate = nil
+                selectedDateDailyResponse = nil
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(EchoBeanTheme.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var calendarPickerSheet: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                DatePicker(
+                    "选择日期",
+                    selection: $draftCalendarDate,
+                    in: ...Date(),
+                    displayedComponents: .date
+                )
+                .datePickerStyle(.graphical)
+                .tint(EchoBeanTheme.teal)
+                .padding(.horizontal, 8)
+
+                HStack(spacing: 12) {
+                    Button {
+                        selectedCalendarDate = nil
+                        selectedDateDailyResponse = nil
+                        showCalendarSheet = false
+                    } label: {
+                        Text("显示全部记录")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(EchoBeanTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        let picked = draftCalendarDate
+                        selectedCalendarDate = picked
+                        showCalendarSheet = false
+                        let key = Self.isoDayFormatter.string(from: picked)
+                        Task {
+                            selectedDateDailyResponse = await syncManager.fetchRemoteDaily(for: key)
+                        }
+                    } label: {
+                        Text("查看这一天")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(EchoBeanTheme.teal, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+
+                Spacer()
+            }
+            .padding(.top, 8)
+            .navigationTitle("日历选择日期")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { showCalendarSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func dateSectionView(title: String, items: [RecordEntry]) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(bucket.rawValue)
+            Text(title)
                 .font(.footnote.weight(.bold))
                 .foregroundStyle(.secondary)
                 .padding(.leading, 4)
@@ -525,6 +778,30 @@ private struct RecordRowCard: View {
                     .lineSpacing(3)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
+
+                if case .remote(let item) = entry, item.isProcessingActive {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(EchoBeanTheme.teal)
+                            Text(item.displayStageLabel)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(EchoBeanTheme.teal)
+                            Spacer()
+                            if let pct = item.progressPct, pct > 0 {
+                                Text("\(min(100, pct))%")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(EchoBeanTheme.teal)
+                            }
+                        }
+                        if let pct = item.progressPct {
+                            ProgressView(value: Double(min(100, max(5, pct))), total: 100.0)
+                                .tint(EchoBeanTheme.teal)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
         }
         .padding(14)
@@ -598,6 +875,9 @@ private struct RecordRowCard: View {
     private var statusInfo: (label: String, color: Color) {
         switch entry {
         case .remote(let item):
+            if item.isProcessingActive, !item.displayStageLabel.isEmpty {
+                return (item.displayStageLabel, EchoBeanTheme.teal)
+            }
             return EchoBeanTheme.plainRemoteStatus(item.status)
         case .localAudio(let chunk):
             return EchoBeanTheme.plainLocalStatus(chunk.status)

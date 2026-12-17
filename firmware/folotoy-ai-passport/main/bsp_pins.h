@@ -24,7 +24,7 @@
 #define FOLOTOY_I2C_SCL_GPIO          7
 #define FOLOTOY_I2C_SDA_GPIO          10
 #define FOLOTOY_I2C_FREQ_HZ           400000
-#define FOLOTOY_ES8311_I2C_ADDR       0x18
+#define FOLOTOY_ES8311_I2C_ADDR       0x18  /* 7-bit addr; esp_codec_dev takes 8-bit (0x30) */
 #define FOLOTOY_CW2017_I2C_ADDR       0x63
 
 /* CW2017 Fuel Gauge I2C registers */

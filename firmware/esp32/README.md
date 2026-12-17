@@ -85,14 +85,16 @@ pio device monitor -b 115200
 
 ---
 
-## 4. 零改代码直连 Mac `Echooooo.app`（USB 一键配网）
+## 4. 零改代码无线/USB 配网（无 USB 热点门户 & Mac 串口一键配网）
 
-本固件内置与 FoloToy AI Passport 完全一致的 **USB 串口一键配网协议（`ECHOBEAN_INFO` / `ECHOBEAN_PROV`）** 与 **Bonjour/mDNS `_echobean._tcp` 自动发现**，烧录完成后**无需修改 `config.h` 即可配网**：
+本固件内置与 FoloToy AI Passport 完全一致的 **SoftAP 网页配网门户**、**USB 串口一键配网协议（`ECHOBEAN_INFO` / `ECHOBEAN_PROV`）**、**HTTPS/Tailscale 穿透地址解析** 与 **Bonjour/mDNS `_echobean._tcp` 自动发现**，烧录完成后**无需修改 `config.h` 即可配网**：
 
-1. 在 Mac 上打开 `Echooooo.app`（确保后端运行中）。
-2. 用 USB-C 数据线将刷好固件的 DIY ESP32 插到 Mac 上。
-3. Mac 端会自动探测串口设备并弹出 **「一键配网」** 面板：输入家庭/办公室 2.4GHz Wi-Fi 名称与密码，点击「写入并配对」。
-4. 固件自动将配置写入芯片 NVS（`echobean_cfg`）并重启；重启后通过 mDNS 自动发现你的 Mac 局域网地址，拔掉数据线接移动电源即可开始随身录音！
+- **方式 1（零 USB 手机/Mac 无线配网）**：新刷固件无 Wi-Fi 配置（或连续 25 秒连不上网）时，自动开启热点 `Echooooo-ESP32-<MAC后4位>`，手机或电脑连接后浏览器打开 `http://192.168.4.1`（自动弹出 Captive Portal），即可填写主/备 Wi-Fi、`host`（`auto`、局域网 IP 或 `https://...` Tailscale Funnel 地址）、`port`、`token` 与可选 `device_id`（默认按硬件 MAC 自动生成唯一 `esp32-<MAC后6位>`）。
+- **方式 2（Mac USB 串口一键配网）**：
+  1. 在 Mac 上打开 `Echooooo.app`（确保后端运行中）。
+  2. 用 USB-C 数据线将刷好固件的 DIY ESP32 插到 Mac 上。
+  3. Mac 端会自动探测串口设备并弹出 **「一键配网」** 面板：输入家庭/办公室 2.4GHz Wi-Fi 名称与密码，点击「写入并配对」。
+  4. 固件自动将配置写入芯片 NVS（`echobean_cfg`）并重启；重启后通过 mDNS 自动发现你的 Mac 局域网地址，拔掉数据线接移动电源即可开始随身录音！
 
 ### 高级用法：配置双 Wi-Fi（自动回退手机热点）
 

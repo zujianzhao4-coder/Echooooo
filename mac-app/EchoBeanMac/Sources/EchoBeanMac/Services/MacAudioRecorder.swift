@@ -38,6 +38,47 @@ enum MacRecorderError: LocalizedError {
 final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegate, AVCaptureFileOutputRecordingDelegate {
     static let systemDefaultID = "system_default"
 
+    /// Persistent local folder for Mac mic recordings awaiting upload (`~/Library/Application Support/Echooooo/PendingUploads`).
+    static var pendingUploadsDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let dir = base
+            .appendingPathComponent("Echooooo", isDirectory: true)
+            .appendingPathComponent("PendingUploads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func listPendingUploadFiles(excluding activeURL: URL? = nil) -> [URL] {
+        let dir = pendingUploadsDirectory
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.creationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        let allowed = Set(["m4a", "wav", "mp3", "aac", "ogg", "opus"])
+        return urls
+            .filter { url in
+                if let activeURL, url.standardizedFileURL == activeURL.standardizedFileURL {
+                    return false
+                }
+                guard allowed.contains(url.pathExtension.lowercased()) else { return false }
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                return size > 256
+            }
+            .sorted { lhs, rhs in
+                let lDate = (try? lhs.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                let rDate = (try? rhs.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                return lDate < rDate
+            }
+    }
+
+    var currentActiveRecordingURL: URL? {
+        activeRecordingURL
+    }
+
     @Published private(set) var availableDevices: [AudioInputDevice] = []
     @Published private(set) var isRecording: Bool = false
     @Published private(set) var elapsedSeconds: TimeInterval = 0
@@ -51,6 +92,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
     private var recordingStartDate: Date?
     private var timerTask: Task<Void, Never>?
     private var finishContinuation: CheckedContinuation<URL, Error>?
+    private var finishTimeoutTask: Task<Void, Never>?
     private var deviceObservers: [NSObjectProtocol] = []
 
     override init() {
@@ -139,17 +181,20 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
             || cleanPreferred == Self.systemDefaultID
             || cleanPreferred == defaultDevice?.uniqueID
 
-        let outputURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("echobean_mic_\(UUID().uuidString.prefix(8)).m4a")
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let outputURL = Self.pendingUploadsDirectory
+            .appendingPathComponent("echobean_mic_\(timestamp)_\(UUID().uuidString.prefix(8)).m4a")
         try? FileManager.default.removeItem(at: outputURL)
 
+        let actualOutputURL: URL
         if !useSystemDefault, let targetDevice = findCaptureDevice(uniqueID: cleanPreferred) {
-            try startCaptureSessionRecording(device: targetDevice, to: outputURL)
+            actualOutputURL = try startCaptureSessionRecording(device: targetDevice, to: outputURL)
         } else {
             try startAVAudioRecorder(to: outputURL)
+            actualOutputURL = outputURL
         }
 
-        activeRecordingURL = outputURL
+        activeRecordingURL = actualOutputURL
         recordingStartDate = Date()
         elapsedSeconds = 0
         currentLevel = 0
@@ -180,10 +225,39 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         }
 
         if let output = captureAudioOutput {
-            let finalURL: URL = try await withCheckedThrowingContinuation { continuation in
-                self.finishContinuation = continuation
-                output.stopRecording()
+            let expectedURL = activeRecordingURL
+            let finalURL: URL
+            if output.isRecording {
+                finalURL = try await withCheckedThrowingContinuation { continuation in
+                    self.finishContinuation = continuation
+                    self.finishTimeoutTask?.cancel()
+                    self.finishTimeoutTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 4_000_000_000)
+                        guard let self, let cont = self.finishContinuation else { return }
+                        self.finishContinuation = nil
+                        if let expectedURL,
+                           let size = (try? FileManager.default.attributesOfItem(atPath: expectedURL.path)[.size] as? NSNumber)?.int64Value,
+                           size > 256 {
+                            cont.resume(returning: expectedURL)
+                        } else {
+                            cont.resume(throwing: MacRecorderError.emptyRecording)
+                        }
+                    }
+                    output.stopRecording()
+                }
+            } else if let expectedURL {
+                finalURL = expectedURL
+            } else {
+                teardownCaptureSession()
+                isRecording = false
+                elapsedSeconds = 0
+                currentLevel = 0
+                recordingStartDate = nil
+                activeRecordingURL = nil
+                throw MacRecorderError.emptyRecording
             }
+            finishTimeoutTask?.cancel()
+            finishTimeoutTask = nil
             teardownCaptureSession()
             isRecording = false
             elapsedSeconds = 0
@@ -204,6 +278,8 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
 
     func cancelRecording() {
         stopElapsedTimer()
+        finishTimeoutTask?.cancel()
+        finishTimeoutTask = nil
         if let recorder = audioRecorder {
             recorder.stop()
             audioRecorder = nil
@@ -245,7 +321,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         audioRecorder = recorder
     }
 
-    private func startCaptureSessionRecording(device: AVCaptureDevice, to url: URL) throws {
+    private func startCaptureSessionRecording(device: AVCaptureDevice, to url: URL) throws -> URL {
         let session = AVCaptureSession()
         session.beginConfiguration()
         let input = try AVCaptureDeviceInput(device: device)
@@ -279,6 +355,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
 
         captureSession = session
         captureAudioOutput = output
+        return targetURL
     }
 
     private func teardownCaptureSession() {
@@ -378,7 +455,21 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
     nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.cancelRecording()
+            self.stopElapsedTimer()
+            recorder.stop()
+            self.audioRecorder = nil
+            // Preserve valid captured audio in PendingUploads instead of deleting it on encode error.
+            if let url = self.activeRecordingURL {
+                let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+                if size <= 256 {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+            self.activeRecordingURL = nil
+            self.recordingStartDate = nil
+            self.elapsedSeconds = 0
+            self.currentLevel = 0
+            self.isRecording = false
         }
     }
 
@@ -390,6 +481,8 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
     ) {
         Task { @MainActor [weak self] in
             guard let self else { return }
+            self.finishTimeoutTask?.cancel()
+            self.finishTimeoutTask = nil
             guard let cont = self.finishContinuation else { return }
             self.finishContinuation = nil
             if let error {

@@ -1,0 +1,17 @@
+{
+  "name": "Echooooo DIY — Seeed XIAO ESP32S3 Sense",
+  "version": "1.6.0",
+  "new_install_prompt_erase": true,
+  "funding_url": "https://github.com/zujianzhao4-coder/Echooooo",
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-DIY-xiao_esp32s3_sense-full.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}

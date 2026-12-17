@@ -1,0 +1,17 @@
+{
+  "name": "Echooooo DIY — Generic ESP32 + INMP441",
+  "version": "1.6.0",
+  "new_install_prompt_erase": true,
+  "funding_url": "https://github.com/zujianzhao4-coder/Echooooo",
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "parts": [
+        {
+          "path": "https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-DIY-esp32_inmp441-full.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}

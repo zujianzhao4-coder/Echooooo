@@ -45,7 +45,7 @@ enum RecordEntry: Identifiable {
     var isHighlighted: Bool {
         switch self {
         case .remote(let item):
-            return item.isHighlight == true || item.kind.lowercased() == "highlight"
+            return item.effectiveHighlighted
         case .localAudio(let chunk):
             return chunk.isHighlight
         case .localClip:
@@ -86,6 +86,21 @@ struct RecordDetailView: View {
     @State private var isExportingAudio = false
     @State private var exportedShareFileURL: URL?
 
+    // v1.6.0 AI Insights, Flashcards, Follow-Up Chat & Related Memories
+    @State private var isGeneratingInsights = false
+    @State private var activeFlashcardIndex = 0
+    @State private var isFlashcardFlipped = false
+    @State private var chatMessages: [MobileChatMessage] = []
+    @State private var chatInput = ""
+    @State private var isSendingChat = false
+    @State private var chatError: String?
+    @State private var suggestedFollowups: [String] = []
+    @State private var relatedMemories: [MobileRelatedMemoryItem] = []
+    @State private var isLoadingRelated = false
+    @State private var isTogglingHighlight = false
+
+    private let quickChatPrompts = ["提炼核心观点", "列出行动项", "写复盘笔记", "延伸思考"]
+
     private var liveEntry: RecordEntry {
         switch initialEntry {
         case .remote(let item):
@@ -112,10 +127,26 @@ struct RecordDetailView: View {
             VStack(alignment: .leading, spacing: 14) {
                 headerMetaCard
 
+                if case .remote(let item) = liveEntry {
+                    if let coverStr = item.coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !coverStr.isEmpty,
+                       let coverURL = URL(string: coverStr),
+                       coverURL.scheme?.hasPrefix("http") == true {
+                        remoteCoverCard(coverURL)
+                    }
+                    if item.isProcessingActive {
+                        remoteStageProgressCard(item)
+                    }
+                }
+
                 if let playbackSource = activePlaybackSource, canPlayAudio {
                     audioPlayerCard(source: playbackSource)
                 } else if isClipEntry {
                     clipSourceCard
+                }
+
+                if case .remote(let item) = liveEntry, item.status.lowercased() == "done" {
+                    mobileAIInsightsCard(for: item)
                 }
 
                 if let keyPointText, !keyPointText.isEmpty {
@@ -124,10 +155,27 @@ struct RecordDetailView: View {
 
                 fullTranscriptCard
 
+                if case .remote(let item) = liveEntry, item.status.lowercased() == "done" {
+                    mobilePerMemoryChatCard(for: item)
+                    mobileRelatedMemoriesCard
+                }
+
                 actionButtonsSection
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
+        }
+        .task(id: liveEntry.id) {
+            if case .remote(let item) = liveEntry,
+               item.status.lowercased() == "done",
+               syncManager.connectionState.isConnected {
+                isLoadingRelated = true
+                let items = await syncManager.fetchRelatedMemories(segmentId: item.id, limit: 5)
+                if !Task.isCancelled {
+                    relatedMemories = items
+                    isLoadingRelated = false
+                }
+            }
         }
         .background(EchoBeanTheme.canvasBackground.ignoresSafeArea())
         .navigationTitle(navigationTitleText)
@@ -322,7 +370,23 @@ struct RecordDetailView: View {
                     .lineLimit(1)
             }
 
-            if isHighlighted {
+            if case .remote(let item) = liveEntry, item.kind.lowercased() != "highlight" {
+                Button {
+                    toggleRemoteHighlight(item)
+                } label: {
+                    Label(isHighlighted ? "已标重点" : "标重点", systemImage: isHighlighted ? "star.fill" : "star")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            (isHighlighted ? EchoBeanTheme.amber : Color.secondary).opacity(0.15),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isHighlighted ? EchoBeanTheme.amber : .secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(isTogglingHighlight)
+            } else if isHighlighted {
                 Label("重点", systemImage: "star.fill")
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 8)
@@ -351,20 +415,470 @@ struct RecordDetailView: View {
     }
 
     private var timeDetailLabel: String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M月d日 HH:mm"
-        return formatter.string(from: liveEntry.date)
+        EchoBeanTheme.formatMonthDayTime(liveEntry.date)
     }
 
     private var isHighlighted: Bool {
-        switch liveEntry {
-        case .remote(let item):
-            return item.isHighlight == true || item.kind.lowercased() == "highlight"
-        case .localAudio(let chunk):
-            return chunk.isHighlight
-        case .localClip:
-            return false
+        liveEntry.isHighlighted
+    }
+
+    // MARK: - v1.6.0 Cover, Live Stage, AI Insights, Per-Memory Chat & Related Memories
+
+    private func remoteCoverCard(_ url: URL) -> some View {
+        AsyncImage(url: url) { phase in
+            if case .success(let image) = phase {
+                image
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 170)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                    )
+            }
+        }
+    }
+
+    private func remoteStageProgressCard(_ item: RemoteSegmentItem) -> some View {
+        let pct = min(100, max(5, item.progressPct ?? 25))
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small).tint(EchoBeanTheme.teal)
+                Text(item.displayStageLabel.isEmpty ? "正在整理与 AI 提炼…" : item.displayStageLabel)
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(pct)%")
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(EchoBeanTheme.teal)
+            }
+            ProgressView(value: Double(pct), total: 100.0)
+                .tint(EchoBeanTheme.teal)
+        }
+        .padding(14)
+        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(EchoBeanTheme.teal.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func resolvedInsights(for item: RemoteSegmentItem) -> MobileSegmentInsights? {
+        if let cached = syncManager.segmentInsightsCache[item.id], cached.isMeaningful {
+            return cached
+        }
+        if let embedded = item.insights, embedded.isMeaningful {
+            return embedded
+        }
+        return nil
+    }
+
+    private func mobileAIInsightsCard(for item: RemoteSegmentItem) -> some View {
+        let insights = resolvedInsights(for: item)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("AI 深度洞察", systemImage: "sparkles")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(EchoBeanTheme.indigo)
+                Spacer()
+                Button {
+                    guard !isGeneratingInsights else { return }
+                    isGeneratingInsights = true
+                    Task {
+                        let result = await syncManager.fetchSegmentInsights(segmentId: item.id, force: insights != nil)
+                        isGeneratingInsights = false
+                        if result == nil {
+                            onShowToast(syncManager.connectionState.isConnected ? "生成洞察失败，请稍后重试" : "请先连接电脑生成 AI 洞察")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isGeneratingInsights {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: insights == nil ? "sparkles" : "arrow.clockwise")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        Text(isGeneratingInsights ? "提炼中…" : (insights == nil ? "生成洞察" : "刷新"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(EchoBeanTheme.indigo.opacity(0.12), in: Capsule())
+                    .foregroundStyle(EchoBeanTheme.indigo)
+                }
+                .buttonStyle(.plain)
+                .disabled(isGeneratingInsights || !syncManager.connectionState.isConnected)
+            }
+
+            if let ins = insights, ins.isMeaningful {
+                let oneLiner = ins.oneLiner.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !oneLiner.isEmpty {
+                    Text(oneLiner)
+                        .font(.subheadline.weight(.semibold))
+                        .lineSpacing(4)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(EchoBeanTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                if !ins.keyPoints.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("核心要点")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        ForEach(Array(ins.keyPoints.enumerated()), id: \.offset) { idx, pt in
+                            HStack(alignment: .top, spacing: 7) {
+                                Text("\(idx + 1).")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(EchoBeanTheme.teal)
+                                Text(pt)
+                                    .font(.subheadline)
+                                    .lineSpacing(3)
+                            }
+                        }
+                    }
+                }
+
+                if !ins.goldenQuotes.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("金句摘录")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        ForEach(Array(ins.goldenQuotes.enumerated()), id: \.offset) { _, quote in
+                            HStack(alignment: .top, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(EchoBeanTheme.amber)
+                                    .frame(width: 3)
+                                Text("“\(quote)”")
+                                    .font(.subheadline)
+                                    .italic()
+                                    .lineSpacing(3)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(EchoBeanTheme.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                }
+
+                if !ins.flashcards.isEmpty {
+                    mobileFlashcardWidget(ins.flashcards)
+                }
+            } else {
+                Text(syncManager.connectionState.isConnected
+                     ? "点击右上角「生成洞察」，自动提炼一句话核心、要点、金句与互动记忆闪卡。"
+                     : "连上同一 Wi-Fi 下的 Mac 后，可一键生成 AI 深度洞察与闪卡。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private func mobileFlashcardWidget(_ cards: [MobileMemoryFlashcard]) -> some View {
+        let idx = min(max(0, activeFlashcardIndex), max(0, cards.count - 1))
+        let card = cards[idx]
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("记忆闪卡（点卡片翻面）", systemImage: "rectangle.portrait.on.rectangle.portrait.angled.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(EchoBeanTheme.indigo)
+                Spacer()
+                if cards.count > 1 {
+                    HStack(spacing: 8) {
+                        Button {
+                            activeFlashcardIndex = (idx - 1 + cards.count) % cards.count
+                            isFlashcardFlipped = false
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.caption2.weight(.bold))
+                        }
+                        Text("\(idx + 1)/\(cards.count)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Button {
+                            activeFlashcardIndex = (idx + 1) % cards.count
+                            isFlashcardFlipped = false
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.bold))
+                        }
+                    }
+                }
+            }
+
+            Button {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    isFlashcardFlipped.toggle()
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(isFlashcardFlipped ? "背面 · 解答" : "正面 · 提问")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(isFlashcardFlipped ? EchoBeanTheme.teal : EchoBeanTheme.indigo)
+                    Text(isFlashcardFlipped ? card.back : card.front)
+                        .font(.subheadline.weight(isFlashcardFlipped ? .regular : .semibold))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+                .background(
+                    (isFlashcardFlipped ? EchoBeanTheme.teal.opacity(0.08) : EchoBeanTheme.subtleSurface),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func mobilePerMemoryChatCard(for item: RemoteSegmentItem) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("追问这条记忆", systemImage: "bubble.left.and.text.bubble.right.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(EchoBeanTheme.teal)
+                Spacer()
+                if !chatMessages.isEmpty {
+                    Button("清空") {
+                        chatMessages = []
+                        suggestedFollowups = []
+                        chatError = nil
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(quickChatPrompts, id: \.self) { prompt in
+                        Button(prompt) {
+                            sendSegmentChat(segmentId: item.id, question: prompt)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(EchoBeanTheme.teal.opacity(0.11), in: Capsule())
+                        .foregroundStyle(EchoBeanTheme.teal)
+                        .disabled(isSendingChat || !syncManager.connectionState.isConnected)
+                    }
+                }
+            }
+
+            if !chatMessages.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(chatMessages) { msg in
+                        let isUser = msg.role == "user"
+                        HStack {
+                            if isUser { Spacer(minLength: 28) }
+                            Text(msg.content)
+                                .font(.subheadline)
+                                .lineSpacing(4)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(
+                                    isUser ? EchoBeanTheme.teal.opacity(0.14) : EchoBeanTheme.subtleSurface,
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                            if !isUser { Spacer(minLength: 20) }
+                        }
+                    }
+                }
+            }
+
+            if isSendingChat {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("AI 正在思考…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let chatError {
+                Text(chatError)
+                    .font(.caption)
+                    .foregroundStyle(EchoBeanTheme.coral)
+            }
+
+            if !suggestedFollowups.isEmpty && !isSendingChat {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(suggestedFollowups, id: \.self) { follow in
+                            Button(follow) {
+                                sendSegmentChat(segmentId: item.id, question: follow)
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(EchoBeanTheme.indigo.opacity(0.11), in: Capsule())
+                            .foregroundStyle(EchoBeanTheme.indigo)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("针对本条内容继续追问…", text: $chatInput)
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(EchoBeanTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .onSubmit {
+                        let q = chatInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !q.isEmpty { sendSegmentChat(segmentId: item.id, question: q) }
+                    }
+
+                Button {
+                    let q = chatInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !q.isEmpty { sendSegmentChat(segmentId: item.id, question: q) }
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(
+                            chatInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSendingChat || !syncManager.connectionState.isConnected
+                                ? Color.secondary.opacity(0.35)
+                                : EchoBeanTheme.teal
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(chatInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSendingChat || !syncManager.connectionState.isConnected)
+            }
+        }
+        .padding(16)
+        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var mobileRelatedMemoriesCard: some View {
+        if isLoadingRelated || !relatedMemories.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("相关历史记忆", systemImage: "point.3.connected.trianglepath.dotted")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(EchoBeanTheme.indigo)
+                    Spacer()
+                    if isLoadingRelated {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
+
+                ForEach(relatedMemories) { rel in
+                    NavigationLink {
+                        RecordDetailView(
+                            initialEntry: resolveEntry(for: rel),
+                            syncManager: syncManager,
+                            playbackController: playbackController,
+                            onShowToast: onShowToast
+                        )
+                    } label: {
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(rel.date)
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(EchoBeanTheme.indigo)
+                                    Text(rel.title)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                }
+                                if !rel.snippet.isEmpty {
+                                    Text(rel.snippet)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                }
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(11)
+                        .background(EchoBeanTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(16)
+            .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+            )
+        }
+    }
+
+    private func resolveEntry(for related: MobileRelatedMemoryItem) -> RecordEntry {
+        if let matched = syncManager.remoteHistoryTasks.first(where: { $0.id == related.taskId })
+            ?? syncManager.remoteTasks.first(where: { $0.id == related.taskId }) {
+            return .remote(matched)
+        }
+        return .remote(
+            RemoteSegmentItem(
+                id: related.taskId,
+                kind: related.kind,
+                status: "done",
+                title: related.title,
+                localHHMM: nil,
+                sourceURL: nil,
+                author: nil,
+                platform: related.platform,
+                transcript: related.snippet,
+                createdAt: "\(related.date)T12:00:00Z"
+            )
+        )
+    }
+
+    private func sendSegmentChat(segmentId: String, question rawQ: String) {
+        let q = rawQ.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !isSendingChat else { return }
+        let historySnapshot = chatMessages
+        chatMessages.append(MobileChatMessage(role: "user", content: q))
+        chatInput = ""
+        chatError = nil
+        isSendingChat = true
+
+        Task {
+            defer { isSendingChat = false }
+            do {
+                let res = try await syncManager.chatWithSegment(segmentId: segmentId, question: q, history: historySnapshot)
+                chatMessages.append(MobileChatMessage(role: "assistant", content: res.answer))
+                suggestedFollowups = res.suggestedFollowups
+            } catch {
+                chatError = error.localizedDescription
+            }
+        }
+    }
+
+    private func toggleRemoteHighlight(_ item: RemoteSegmentItem) {
+        guard !isTogglingHighlight else { return }
+        isTogglingHighlight = true
+        let next = !item.effectiveHighlighted
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred()
+        Task {
+            let ok = await syncManager.setSegmentHighlight(segmentId: item.id, highlighted: next)
+            isTogglingHighlight = false
+            onShowToast(next ? (ok ? "已标为重点并同步电脑" : "已标为重点") : "已取消重点标记")
         }
     }
 

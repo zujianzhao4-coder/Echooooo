@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Echooooo Web Flasher · 浏览器一键刷机台</title>
-  <meta name="description" content="使用 Chrome / Edge 浏览器一键将 Echooooo 固件刷入 FoloToy AI Passport (ESP32-C3)，或查阅 ¥18 DIY ESP32 极客随身豆接线与编译指南。" />
+  <meta name="description" content="使用 Chrome / Edge 浏览器一键将 Echooooo 固件刷入 FoloToy AI Passport (ESP32-C3) 或 5 款 DIY ESP32 随身录音豆，支持无 USB 手机热点配网与 Tailscale HTTPS。" />
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
   <style>
     :root {
@@ -56,7 +56,7 @@
     }
 
     .studio-shell {
-      max-width: 980px;
+      max-width: 1000px;
       margin: 0 auto;
     }
 
@@ -194,7 +194,7 @@
     .hero p {
       color: var(--text-secondary);
       font-size: 0.98rem;
-      max-width: 700px;
+      max-width: 740px;
     }
 
     /* Board selector tabs */
@@ -281,12 +281,12 @@
       display: block;
     }
 
-    /* Passport flash panel */
+    /* Flash layout */
     .flash-grid {
       display: grid;
-      grid-template-columns: 1.25fr 0.95fr;
+      grid-template-columns: 1.2fr 0.95fr;
       gap: 24px;
-      align-items: center;
+      align-items: start;
     }
 
     .spec-badges {
@@ -307,30 +307,75 @@
     }
 
     .flash-action-box {
-      background: linear-gradient(180deg, rgba(15, 23, 42, 0.9), rgba(7, 9, 14, 0.95));
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.92), rgba(7, 9, 14, 0.96));
       border: 1px solid rgba(245, 158, 11, 0.28);
       border-radius: var(--radius-md);
-      padding: 22px;
+      padding: 20px;
       display: flex;
       flex-direction: column;
       align-items: stretch;
-      gap: 14px;
+      gap: 12px;
+    }
+
+    .flash-action-box.teal {
+      border-color: rgba(45, 212, 191, 0.3);
     }
 
     .firmware-meta {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
       font-family: var(--font-mono);
-      font-size: 0.76rem;
+      font-size: 0.75rem;
       color: var(--text-secondary);
       border-bottom: 1px solid var(--border-subtle);
       padding-bottom: 10px;
     }
 
+    .firmware-meta span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
     .firmware-meta strong {
       color: var(--accent-teal);
       font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .release-status {
+      font-size: 0.8rem;
+      border-radius: 10px;
+      padding: 10px 12px;
+      border: 1px solid var(--border-subtle);
+      background: rgba(15, 23, 42, 0.8);
+      color: var(--text-secondary);
+      line-height: 1.5;
+    }
+
+    .release-status.ready {
+      background: rgba(45, 212, 191, 0.09);
+      border-color: rgba(45, 212, 191, 0.32);
+      color: #ccfbf1;
+    }
+
+    .release-status.prerelease {
+      background: rgba(245, 158, 11, 0.09);
+      border-color: rgba(245, 158, 11, 0.34);
+      color: #fde68a;
+    }
+
+    .release-status.warn {
+      background: rgba(248, 113, 113, 0.09);
+      border-color: rgba(248, 113, 113, 0.32);
+      color: #fecaca;
+    }
+
+    .release-status a {
+      color: var(--accent-teal);
+      text-decoration: underline;
     }
 
     .btn-flash-primary {
@@ -338,8 +383,8 @@
       cursor: pointer;
       border: none;
       border-radius: 11px;
-      padding: 15px 20px;
-      font-size: 1rem;
+      padding: 14px 18px;
+      font-size: 0.96rem;
       font-weight: 700;
       letter-spacing: 0.01em;
       color: #0b0f17;
@@ -349,17 +394,57 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 10px;
+      gap: 9px;
     }
 
-    .btn-flash-primary:hover {
+    .btn-flash-primary.teal {
+      background: linear-gradient(135deg, #5eead4, var(--accent-teal));
+      box-shadow: 0 8px 24px rgba(45, 212, 191, 0.26);
+    }
+
+    .btn-flash-primary:hover:not(:disabled) {
       transform: translateY(-1px);
-      box-shadow: 0 12px 32px rgba(245, 158, 11, 0.42);
       filter: brightness(1.04);
     }
 
-    .btn-flash-primary:active {
-      transform: translateY(0);
+    .btn-flash-primary:disabled {
+      cursor: not-allowed;
+      opacity: 0.52;
+      box-shadow: none;
+      transform: none;
+    }
+
+    .local-bin-box {
+      border-top: 1px dashed var(--border-subtle);
+      padding-top: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .local-bin-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .btn-secondary {
+      cursor: pointer;
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--text-primary);
+      background: var(--bg-panel-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 7px 12px;
+      transition: border-color 0.2s, color 0.2s;
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--accent-teal);
+      color: var(--accent-teal);
     }
 
     .unsupported-alert {
@@ -372,11 +457,11 @@
     }
 
     .flash-footnotes {
-      font-size: 0.79rem;
+      font-size: 0.78rem;
       color: var(--text-secondary);
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
     }
 
     .flash-footnotes a {
@@ -385,6 +470,10 @@
     }
     .flash-footnotes a:hover {
       text-decoration: underline;
+    }
+
+    .hidden {
+      display: none !important;
     }
 
     /* 3-Step Visual Flow */
@@ -400,7 +489,7 @@
       text-transform: uppercase;
       letter-spacing: 0.08em;
       color: var(--text-muted);
-      margin-bottom: 14px;
+      margin-bottom: 12px;
     }
 
     .steps-grid {
@@ -475,8 +564,11 @@
 
     .diy-detail-grid {
       display: grid;
-      grid-template-columns: 1.1fr 0.9fr;
+      grid-template-columns: 1.05fr 0.95fr;
       gap: 20px;
+      margin-top: 22px;
+      padding-top: 22px;
+      border-top: 1px solid var(--border-subtle);
     }
 
     .code-box {
@@ -551,7 +643,7 @@
     }
 
     .callout-teal {
-      margin-top: 16px;
+      margin-top: 14px;
       padding: 14px 16px;
       border-radius: var(--radius-md);
       background: rgba(45, 212, 191, 0.08);
@@ -604,16 +696,18 @@
       </div>
       <nav class="nav-links">
         <a class="pill-link" href="https://github.com/zujianzhao4-coder/Echooooo" target="_blank" rel="noopener">GitHub 仓库</a>
-        <a class="pill-link" href="https://github.com/zujianzhao4-coder/Echooooo/releases/latest" target="_blank" rel="noopener">Latest Releases</a>
+        <a class="pill-link" href="https://github.com/zujianzhao4-coder/Echooooo/releases" target="_blank" rel="noopener">Releases 固件库</a>
+        <a class="pill-link" href="https://github.com/zujianzhao4-coder/Echooooo/actions/workflows/release-firmware.yml" target="_blank" rel="noopener">CI 自动构建</a>
       </nav>
     </header>
 
     <section class="hero">
-      <div class="hero-eyebrow"><span class="hero-dot"></span>WebSerial · ESP Web Tools v10</div>
+      <div class="hero-eyebrow"><span class="hero-dot"></span>WebSerial · ESP Web Tools v10 · 6-Board Unified Flasher</div>
       <h1>插上 USB-C，<em>浏览器 1 键刷机</em></h1>
       <p>
-        无需安装 Python、无需配置 ESP-IDF 或 <code>esptool</code>。在 Chrome / Edge 中直接将 Echooooo 固件写入硬件，
-        配合 Mac 本地 <strong>¥0 SenseVoice + Obsidian</strong> 打造你的开源随身语音记忆库。
+        无需安装 Python、无需配置 ESP-IDF 或 <code>esptool</code>。在 Chrome / Edge 中直接将 Echooooo 固件写入
+        <strong>FoloToy AI Passport</strong> 或任意 <strong>5 款 DIY ESP32 极客随身豆</strong>，
+        刷完支持 <strong>零 USB 手机热点门户</strong>、<strong>Mac 串口无感配网</strong> 与 <strong>Tailscale HTTPS</strong>。
       </p>
     </section>
 
@@ -621,17 +715,17 @@
       <button class="board-tab active" role="tab" aria-selected="true" data-tab="passport" type="button">
         <div class="tab-head">
           <span class="tab-title">FoloToy AI Passport</span>
-          <span class="tab-badge">浏览器一键刷机</span>
+          <span class="tab-badge">ESP32-C3 成品铭牌</span>
         </div>
-        <span class="tab-desc">ESP32-C3 透明铭牌成品硬件 · 内置屏幕/麦克风/电量计 · 零代码直刷</span>
+        <span class="tab-desc">内置屏幕 / ES8311 / 5MB 离线仓 / BLE 5.0 直传 iPhone · 0x0 直刷</span>
       </button>
 
       <button class="board-tab" role="tab" aria-selected="false" data-tab="diy" type="button">
         <div class="tab-head">
           <span class="tab-title">DIY ESP32 极客随身豆</span>
-          <span class="tab-badge teal">¥18 ~ ¥45 PlatformIO</span>
+          <span class="tab-badge teal">5 款开发板一键刷机</span>
         </div>
-        <span class="tab-desc">ESP32-C3 SuperMini / M5Stack Atom Echo / ESP32-S3 / XIAO Sense</span>
+        <span class="tab-desc">ESP32-C3 SuperMini / Atom Echo / ESP32-S3 / XIAO Sense / ESP32</span>
       </button>
     </div>
 
@@ -643,13 +737,13 @@
             <div class="section-label">READY-TO-FLASH PRODUCTION IMAGE</div>
             <h2 style="font-size: 1.35rem; margin-bottom: 8px;">FoloToy AI Passport (ESP32-C3)</h2>
             <p style="font-size: 0.9rem; color: var(--text-secondary);">
-              已合并 Bootloader、分区表与应用镜像的完整固件（<code>0x0</code> 起始地址），支持微信 BLUFI 配网、SoftAP 门户配网与 Mac USB 串口一键无感配网（<code>ECHOBEAN_PROV</code>），开机即用。
+              已合并 Bootloader、分区表与应用镜像的完整固件（<code>0x0</code> 起始地址），默认基于硬件 MAC 生成唯一 <code>passport-&lt;last6hex&gt;</code> 设备 ID，支持微信 BLUFI、SoftAP 门户、BLE 长包配网与 Mac USB 串口一键配网（<code>ECHOBEAN_PROV</code>）。
             </p>
             <div class="spec-badges">
               <span class="spec-chip">MCU: ESP32-C3 (0 PSRAM)</span>
               <span class="spec-chip">Audio: ES8311 + 4:1 IMA-ADPCM</span>
               <span class="spec-chip">UI: ST7789P3 LVGL 9</span>
-              <span class="spec-chip">Battery: CW2017</span>
+              <span class="spec-chip">ID: passport-&lt;MAC6&gt;</span>
               <span class="spec-chip">Offset: 0x0</span>
             </div>
           </div>
@@ -657,28 +751,52 @@
           <div class="flash-action-box">
             <div class="firmware-meta">
               <span>Echooooo-AI-Passport-full.bin</span>
-              <strong>v1.2.0 · 0x0</strong>
+              <strong>v1.6.0 · 0x0</strong>
             </div>
 
-            <esp-web-install-button manifest="./manifest-folotoy.json">
-              <button slot="activate" class="btn-flash-primary" type="button">
-                <span>⚡</span>
-                <span>一键刷入 FoloToy AI Passport</span>
-              </button>
-              <div slot="unsupported" class="unsupported-alert">
-                当前浏览器不支持 WebSerial API。请使用桌面端 <strong>Google Chrome</strong> 或 <strong>Microsoft Edge</strong> 打开本页面进行一键刷机。
+            <div id="passport-release-status" class="release-status">正在检测 GitHub Release 预编译固件状态...</div>
+
+            <div id="passport-cloud-install-wrap">
+              <esp-web-install-button id="passport-install-btn" manifest="./manifest-folotoy.json">
+                <button slot="activate" class="btn-flash-primary" type="button">
+                  <span>⚡</span>
+                  <span>一键刷入 FoloToy AI Passport</span>
+                </button>
+                <div slot="unsupported" class="unsupported-alert">
+                  当前浏览器不支持 WebSerial API。请使用桌面端 <strong>Google Chrome</strong> 或 <strong>Microsoft Edge</strong> 打开本页面进行一键刷机。
+                </div>
+                <div slot="not-allowed" class="unsupported-alert">
+                  WebSerial 仅允许在 <strong>HTTPS</strong>（如 GitHub Pages）或 <code>localhost</code> 环境下运行。
+                </div>
+              </esp-web-install-button>
+            </div>
+
+            <button id="passport-disabled-btn" class="btn-flash-primary hidden" type="button" disabled>
+              <span>⏳</span>
+              <span>等待首个 v* Release 发布（或选择本地 .bin 刷机）</span>
+            </button>
+
+            <div class="local-bin-box">
+              <div class="local-bin-row">
+                <span style="font-size: 0.78rem; color: var(--text-secondary);">已有本地或 Actions 下载的 <code>.bin</code>？</span>
+                <label class="btn-secondary" for="passport-local-file">选择本地 .bin 刷机</label>
+                <input id="passport-local-file" type="file" accept=".bin" class="hidden" />
               </div>
-              <div slot="not-allowed" class="unsupported-alert">
-                WebSerial 仅允许在 <strong>HTTPS</strong>（如 GitHub Pages）或 <code>localhost</code> 环境下运行。
-              </div>
-            </esp-web-install-button>
+              <div id="passport-local-name" style="font-size: 0.75rem; color: var(--accent-teal); font-family: var(--font-mono);" class="hidden"></div>
+              <esp-web-install-button id="passport-local-install-btn" class="hidden">
+                <button slot="activate" class="btn-flash-primary teal" type="button">
+                  <span>💾</span>
+                  <span>刷入所选本地固件 (.bin)</span>
+                </button>
+              </esp-web-install-button>
+            </div>
 
             <div class="flash-footnotes">
               <div>• 刷机时请选择 <strong>USB JTAG/serial debug unit</strong> 对应端口。</div>
               <div>• 如无法识别串口，请按住设备侧键/BOOT 键再插入 USB-C 数据线。</div>
               <div>
                 • 离线备用：
-                <a href="https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-AI-Passport-full.bin" target="_blank" rel="noopener">直接下载 full.bin</a>
+                <a id="passport-download-link" href="https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-AI-Passport-full.bin" target="_blank" rel="noopener">下载 Echooooo-AI-Passport-full.bin</a>
               </div>
             </div>
           </div>
@@ -694,8 +812,8 @@
             </div>
             <div class="step-card">
               <span class="step-num">STEP 02</span>
-              <h3>微信蓝牙或插 Mac 无感配网</h3>
-              <p>刷完自动重启后，既可用微信 BLUFI / 热点配网，也可直接插上运行 <strong>Echooooo.app</strong> 的 Mac，自动弹出 USB 一键配网窗写入 Wi-Fi。</p>
+              <h3>微信蓝牙、热点或插 Mac 无感配网</h3>
+              <p>刷完自动重启后，可用微信 BLUFI / <code>Echooooo-Passport</code> 热点门户配网，也可直接插上运行 <strong>Echooooo.app</strong> 的 Mac 自动写入 Wi-Fi 或 Tailscale URL。</p>
             </div>
             <div class="step-card">
               <span class="step-num">STEP 03</span>
@@ -706,37 +824,101 @@
         </div>
       </section>
 
-      <!-- TAB 2: DIY ESP32 Hacker Playground -->
+      <!-- TAB 2: DIY ESP32 1-Click Web Flasher & Hacker Playground -->
       <section class="tab-panel" id="panel-diy" role="tabpanel">
         <div class="section-label">OPEN-SOURCE MAKER PLAYGROUND · FIRMWARE/ESP32</div>
         <h2 style="font-size: 1.35rem; margin-bottom: 6px;">¥18 ~ ¥45 DIY ESP32 极客随身录音豆</h2>
         <p style="font-size: 0.9rem; color: var(--text-secondary);">
-          一份源码原生支持 5 款创客板，内置 <strong>Mac USB 一键配网</strong>、<strong>双 Wi-Fi 手机热点回退</strong> 与 <strong>双击按键切换 VAD 声控 / 按键启停</strong>。选择你的开发板查看接线与一行编译命令：
+          一份源码通吃 5 款创客板，现已支持 <strong>浏览器 1 键直刷</strong>、<strong>无 USB 手机热点配网（<code>Echooooo-ESP32-&lt;MAC4&gt;</code>）</strong>、<strong>Tailscale <code>https://</code> 远程穿透</strong> 与 <strong>双击按键切换 VAD 声控 / 按键启停</strong>。选择开发板：
         </p>
 
         <div class="diy-pills" id="diy-pills">
-          <button class="diy-pill active" data-board="c3" type="button">¥18 ESP32-C3 SuperMini + INMP441</button>
-          <button class="diy-pill" data-board="atom" type="button">M5Stack Atom Echo（零焊接）</button>
-          <button class="diy-pill" data-board="s3" type="button">¥28 ESP32-S3 + INMP441</button>
-          <button class="diy-pill" data-board="xiao" type="button">Seeed XIAO ESP32S3 Sense</button>
-          <button class="diy-pill" data-board="esp32" type="button">经典 ESP32 + INMP441</button>
+          <button class="diy-pill active" data-board="esp32c3_supermini_inmp441" type="button">¥18 ESP32-C3 SuperMini + INMP441</button>
+          <button class="diy-pill" data-board="m5stack_atom_echo" type="button">M5Stack Atom Echo（零焊接）</button>
+          <button class="diy-pill" data-board="esp32s3_inmp441" type="button">¥28 ESP32-S3 + INMP441</button>
+          <button class="diy-pill" data-board="xiao_esp32s3_sense" type="button">Seeed XIAO ESP32S3 Sense</button>
+          <button class="diy-pill" data-board="esp32_inmp441" type="button">经典 ESP32 + INMP441</button>
+        </div>
+
+        <div class="flash-grid">
+          <div>
+            <div class="section-label">SELECTED DIY TARGET</div>
+            <h3 id="diy-title" style="font-size: 1.2rem; margin-bottom: 8px;">ESP32-C3 SuperMini + INMP441</h3>
+            <p id="diy-summary" style="font-size: 0.89rem; color: var(--text-secondary);"></p>
+            <div id="diy-specs" class="spec-badges"></div>
+
+            <div class="callout-teal">
+              <strong>零改代码 &amp; 零 USB 配网：</strong>刷完固件后无需编辑 <code>config.h</code>！
+              <br />• <strong>无线配网：</strong>若未保存 Wi-Fi（或 25 秒连不上网），会自动开启热点 <code>Echooooo-ESP32-&lt;MAC4&gt;</code>，手机连上后浏览器访问 <code>192.168.4.1</code> 即可填写 Wi-Fi、备用热点、LAN IP 或 <code>https://</code> Tailscale URL。
+              <br />• <strong>USB 配网：</strong>插上运行 <code>Echooooo.app</code> 的 Mac 同样自动弹出串口一键配对窗。
+            </div>
+          </div>
+
+          <div class="flash-action-box teal">
+            <div class="firmware-meta">
+              <span id="diy-bin-name">Echooooo-DIY-esp32c3_supermini_inmp441-full.bin</span>
+              <strong>v1.6.0 · 0x0</strong>
+            </div>
+
+            <div id="diy-release-status" class="release-status">正在检测 GitHub Release 预编译固件状态...</div>
+
+            <div id="diy-cloud-install-wrap">
+              <esp-web-install-button id="diy-install-btn" manifest="./manifest-diy-esp32c3_supermini_inmp441.json">
+                <button slot="activate" class="btn-flash-primary teal" type="button">
+                  <span>⚡</span>
+                  <span id="diy-flash-btn-label">一键刷入 ESP32-C3 SuperMini</span>
+                </button>
+                <div slot="unsupported" class="unsupported-alert">
+                  当前浏览器不支持 WebSerial API。请使用桌面端 <strong>Google Chrome</strong> 或 <strong>Microsoft Edge</strong> 打开本页面进行一键刷机。
+                </div>
+                <div slot="not-allowed" class="unsupported-alert">
+                  WebSerial 仅允许在 <strong>HTTPS</strong>（如 GitHub Pages）或 <code>localhost</code> 环境下运行。
+                </div>
+              </esp-web-install-button>
+            </div>
+
+            <button id="diy-disabled-btn" class="btn-flash-primary teal hidden" type="button" disabled>
+              <span>⏳</span>
+              <span>等待首个 v* Release 发布（或选择本地 .bin 刷机）</span>
+            </button>
+
+            <div class="local-bin-box">
+              <div class="local-bin-row">
+                <span style="font-size: 0.78rem; color: var(--text-secondary);">已有本地构建或 Actions 下载的 <code>.bin</code>？</span>
+                <label class="btn-secondary" for="diy-local-file">选择本地 .bin 刷机</label>
+                <input id="diy-local-file" type="file" accept=".bin" class="hidden" />
+              </div>
+              <div id="diy-local-name" style="font-size: 0.75rem; color: var(--accent-teal); font-family: var(--font-mono);" class="hidden"></div>
+              <esp-web-install-button id="diy-local-install-btn" class="hidden">
+                <button slot="activate" class="btn-flash-primary" type="button">
+                  <span>💾</span>
+                  <span>刷入所选本地固件 (.bin)</span>
+                </button>
+              </esp-web-install-button>
+            </div>
+
+            <div class="flash-footnotes">
+              <div>• 芯片家族：<strong id="diy-chip-label">ESP32-C3</strong>（合并镜像起始偏移 <code>0x0</code>）。</div>
+              <div>• 若未出现串口，请按住 <strong>BOOT</strong> 键插线后松开进入下载模式。</div>
+              <div>
+                • 离线备用：
+                <a id="diy-download-link" href="https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-DIY-esp32c3_supermini_inmp441-full.bin" target="_blank" rel="noopener">下载 full.bin</a>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="diy-detail-grid">
           <div>
-            <div class="section-label">PLATFORMIO 一行编译烧录</div>
+            <div class="section-label">PLATFORMIO 本地编译烧录命令（可选）</div>
             <div class="code-box">
               <button class="copy-btn" id="copy-cmd-btn" type="button">Copy</button>
               <pre id="diy-cmd">cd firmware/esp32
 pio run -e esp32c3_supermini_inmp441 -t upload</pre>
             </div>
-
-            <div class="section-label">硬件亮点与成本</div>
-            <p id="diy-summary" style="font-size: 0.88rem; color: var(--text-secondary); margin-bottom: 12px;"></p>
-
-            <div class="callout-teal">
-              <strong>零改代码配网提示：</strong>刷完固件后无需编辑 <code>config.h</code>！直接把 USB-C 插上运行 <code>Echooooo.app</code> 的 Mac，即会自动弹出与 Passport 相同的 <strong>一键 Wi-Fi 配对面板</strong>；拔线后双击板载按键即可随时在 <strong>Hands-Free VAD 自动切片</strong> 与 <strong>Push/Toggle 按键录</strong> 之间切换。
-            </div>
+            <p style="font-size: 0.82rem; color: var(--text-secondary);">
+              执行 <code>pio run -e &lt;env&gt;</code> 后会在 <code>.pio/build/&lt;env&gt;/</code> 自动生成合并好的 <code>Echooooo-DIY-&lt;env&gt;-full.bin</code>，也可直接用上方「选择本地 .bin 刷机」写入其他设备。
+            </p>
           </div>
 
           <div>
@@ -762,10 +944,31 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
   </div>
 
   <script>
+    const REPO_SLUG = "zujianzhao4-coder/Echooooo";
+    const RELEASES_API_URL = `https://api.github.com/repos/${REPO_SLUG}/releases?per_page=10`;
+    const ACTIONS_URL = `https://github.com/${REPO_SLUG}/actions/workflows/release-firmware.yml`;
+    const RELEASES_PAGE_URL = `https://github.com/${REPO_SLUG}/releases`;
+
+    const PASSPORT_TARGET = {
+      key: "passport",
+      displayName: "FoloToy AI Passport",
+      shortLabel: "FoloToy AI Passport",
+      chipFamily: "ESP32-C3",
+      binName: "Echooooo-AI-Passport-full.bin",
+      manifestPath: "./manifest-folotoy.json"
+    };
+
     const DIY_BOARDS = {
-      c3: {
+      esp32c3_supermini_inmp441: {
+        key: "esp32c3_supermini_inmp441",
+        displayName: "ESP32-C3 SuperMini + INMP441",
+        shortLabel: "ESP32-C3 SuperMini",
+        chipFamily: "ESP32-C3",
+        binName: "Echooooo-DIY-esp32c3_supermini_inmp441-full.bin",
+        manifestPath: "./manifest-diy-esp32c3_supermini_inmp441.json",
+        specs: ["MCU: ESP32-C3 (0 PSRAM)", "Mic: INMP441 I2S", "ID: esp32-<MAC6>", "AP: Echooooo-ESP32-<MAC4>", "Offset: 0x0"],
         cmd: "cd firmware/esp32\npio run -e esp32c3_supermini_inmp441 -t upload",
-        summary: "参考总成本 ¥18（ESP32-C3 SuperMini ¥12 + INMP441 ¥6）。拇指体积、原生 USB-C 串口配网，自动适配 0 PSRAM 内存预算并启用 256ms VAD 预录缓冲。",
+        summary: "参考总成本 ¥18（ESP32-C3 SuperMini ¥12 + INMP441 ¥6）。拇指体积、原生 USB-C 串口配网 + SoftAP 门户配网，自动适配 0 PSRAM 内存预算并启用 256ms VAD 预录缓冲。",
         pins: [
           ["INMP441 VDD / GND", "3V3 / GND", "3.3V 供电"],
           ["INMP441 L/R", "GND", "必接 GND 锁定左声道"],
@@ -775,17 +978,31 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
           ["按键 / 蓝灯", "GPIO 9 / GPIO 8", "板载 BOOT 与状态灯"]
         ]
       },
-      atom: {
+      m5stack_atom_echo: {
+        key: "m5stack_atom_echo",
+        displayName: "M5Stack Atom Echo（零焊接）",
+        shortLabel: "M5Stack Atom Echo",
+        chipFamily: "ESP32",
+        binName: "Echooooo-DIY-m5stack_atom_echo-full.bin",
+        manifestPath: "./manifest-diy-m5stack_atom_echo.json",
+        specs: ["MCU: ESP32-PICO-D4", "Mic: 内置 SPM1423 PDM", "ID: esp32-<MAC6>", "零焊接方糖", "Offset: 0x0"],
         cmd: "cd firmware/esp32\npio run -e m5stack_atom_echo -t upload",
-        summary: "参考成本 ¥45~68，24×24mm 成品一体化方糖外壳，内置 SPM1423 PDM 麦克风与正面微动按键，全程零焊接直接刷机即用。",
+        summary: "参考成本 ¥45~68，24×24mm 成品一体化方糖外壳，内置 SPM1423 PDM 麦克风与正面微动按键，全程零焊接直接浏览器刷机即用。",
         pins: [
           ["内置 PDM CLK", "GPIO 33", "板载 SPM1423 固定引脚"],
           ["内置 PDM DATA", "GPIO 23", "板载 SPM1423 固定引脚"],
           ["正面按键", "GPIO 39", "低电平有效（外部上拉）"],
-          ["USB 供电/串口", "Type-C", "支持 Mac 一键串口配网"]
+          ["USB 供电/串口", "Type-C", "支持浏览器刷机与一键串口配网"]
         ]
       },
-      s3: {
+      esp32s3_inmp441: {
+        key: "esp32s3_inmp441",
+        displayName: "ESP32-S3 DevKitC-1 + INMP441",
+        shortLabel: "ESP32-S3 + INMP441",
+        chipFamily: "ESP32-S3",
+        binName: "Echooooo-DIY-esp32s3_inmp441-full.bin",
+        manifestPath: "./manifest-diy-esp32s3_inmp441.json",
+        specs: ["MCU: ESP32-S3 (8MB PSRAM)", "Mic: INMP441 I2S", "15s 连续大缓冲", "ID: esp32-<MAC6>", "Offset: 0x0"],
         cmd: "cd firmware/esp32\npio run -e esp32s3_inmp441 -t upload",
         summary: "参考总成本 ¥28（ESP32-S3 DevKitC-1 ¥22 + INMP441 ¥6）。配备 8MB PSRAM，支持完整 15 秒连续大缓冲切片，桌面主力推荐。",
         pins: [
@@ -795,7 +1012,14 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
           ["按键 / LED", "GPIO 0 / GPIO 2", "板载 BOOT / 外接 LED"]
         ]
       },
-      xiao: {
+      xiao_esp32s3_sense: {
+        key: "xiao_esp32s3_sense",
+        displayName: "Seeed XIAO ESP32S3 Sense",
+        shortLabel: "XIAO ESP32S3 Sense",
+        chipFamily: "ESP32-S3",
+        binName: "Echooooo-DIY-xiao_esp32s3_sense-full.bin",
+        manifestPath: "./manifest-diy-xiao_esp32s3_sense.json",
+        specs: ["MCU: ESP32-S3 (8MB PSRAM)", "Mic: 板载 MSM261 PDM", "支持锂电池穿戴", "ID: esp32-<MAC6>", "Offset: 0x0"],
         cmd: "cd firmware/esp32\npio run -e xiao_esp32s3_sense -t upload",
         summary: "参考成本 ¥89，Seeed Studio 超迷你穿戴板 + Sense 扩展板内置 MSM261 PDM 麦克风与 8MB PSRAM，零焊接且支持直焊锂电池。",
         pins: [
@@ -804,9 +1028,16 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
           ["按键 / 橙色 LED", "GPIO 0 / GPIO 21", "板载 BOOT 与用户灯"]
         ]
       },
-      esp32: {
+      esp32_inmp441: {
+        key: "esp32_inmp441",
+        displayName: "经典 ESP32 WROOM-32 + INMP441",
+        shortLabel: "ESP32 DevKit + INMP441",
+        chipFamily: "ESP32",
+        binName: "Echooooo-DIY-esp32_inmp441-full.bin",
+        manifestPath: "./manifest-diy-esp32_inmp441.json",
+        specs: ["MCU: ESP32 WROOM-32", "Mic: INMP441 I2S", "动态 DRAM 缓冲", "ID: esp32-<MAC6>", "Offset: 0x0"],
         cmd: "cd firmware/esp32\npio run -e esp32_inmp441 -t upload",
-        summary: "参考总成本 ¥22，盘活手头吃灰的经典 ESP32 WROOM-32 DevKit v1 开发板，自动动态约束 DRAM 缓冲大小。",
+        summary: "参考总成本 ¥22，盘活手头吃灰的经典 ESP32 WROOM-32 DevKit v1 开发板，自动动态约束 DRAM 缓冲大小并支持无 USB 热点配网。",
         pins: [
           ["INMP441 VDD / GND / L/R", "3V3 / GND / GND", "3.3V 供电 + 左声道"],
           ["INMP441 SCK (BCLK)", "GPIO 26", "I2S 位时钟"],
@@ -816,6 +1047,203 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
         ]
       }
     };
+
+    let currentDiyBoardKey = "esp32c3_supermini_inmp441";
+    let releasesCachePromise = null;
+    const localBlobUrls = new Map();
+
+    function formatBytesMb(bytes) {
+      if (!bytes || bytes <= 0) return "";
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    async function checkSameOriginBinary(binName) {
+      if (window.location.protocol !== "http:" && window.location.protocol !== "https:") {
+        return null;
+      }
+      for (const relPath of [`./${binName}`, `./bins/${binName}`]) {
+        try {
+          const resp = await fetch(relPath, { method: "HEAD", cache: "no-store" });
+          if (resp.ok) {
+            return new URL(relPath, window.location.href).toString();
+          }
+        } catch {
+          // ignore probe error
+        }
+      }
+      return null;
+    }
+
+    async function fetchGithubReleases() {
+      if (!releasesCachePromise) {
+        releasesCachePromise = (async () => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          try {
+            const resp = await fetch(RELEASES_API_URL, {
+              headers: { Accept: "application/vnd.github+json" },
+              signal: controller.signal
+            });
+            if (!resp.ok) {
+              return { ok: false, status: resp.status, releases: [] };
+            }
+            const data = await resp.json();
+            return { ok: true, status: resp.status, releases: Array.isArray(data) ? data : [] };
+          } catch (err) {
+            return { ok: false, status: 0, error: String(err), releases: [] };
+          } finally {
+            clearTimeout(timer);
+          }
+        })();
+      }
+      return releasesCachePromise;
+    }
+
+    function findAssetInReleases(releases, binName) {
+      for (const rel of releases) {
+        if (!rel || rel.draft || !Array.isArray(rel.assets)) continue;
+        const asset = rel.assets.find((a) => a && a.name === binName);
+        if (asset) {
+          return { release: rel, asset };
+        }
+      }
+      return null;
+    }
+
+    function buildDynamicManifestUrl(key, title, chipFamily, binUrl) {
+      const prev = localBlobUrls.get(key);
+      if (prev) {
+        URL.revokeObjectURL(prev);
+      }
+      const manifest = {
+        name: title,
+        version: "1.6.0",
+        new_install_prompt_erase: true,
+        funding_url: `https://github.com/${REPO_SLUG}`,
+        builds: [
+          {
+            chipFamily,
+            parts: [{ path: binUrl, offset: 0 }]
+          }
+        ]
+      };
+      const blobUrl = URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: "application/json" }));
+      localBlobUrls.set(key, blobUrl);
+      return blobUrl;
+    }
+
+    async function refreshFlashAvailability(target, prefix) {
+      const statusEl = document.getElementById(`${prefix}-release-status`);
+      const cloudWrap = document.getElementById(`${prefix}-cloud-install-wrap`);
+      const installBtn = document.getElementById(`${prefix}-install-btn`);
+      const disabledBtn = document.getElementById(`${prefix}-disabled-btn`);
+      const dlLink = document.getElementById(`${prefix}-download-link`);
+
+      if (dlLink) {
+        dlLink.href = `https://github.com/${REPO_SLUG}/releases/latest/download/${target.binName}`;
+        dlLink.textContent = `下载 ${target.binName}`;
+      }
+
+      if (window.location.protocol === "file:") {
+        statusEl.className = "release-status warn";
+        statusEl.innerHTML =
+          `当前通过 <code>file://</code> 本地打开，浏览器禁止 WebSerial 串口访问。请在仓库目录运行 <code>python3 -m http.server 8000</code> 后访问 <code>http://localhost:8000/docs/flasher/</code>，或访问 GitHub Pages 线上地址。`;
+        cloudWrap.classList.add("hidden");
+        disabledBtn.classList.remove("hidden");
+        return;
+      }
+
+      statusEl.className = "release-status";
+      statusEl.textContent = `正在检查 ${target.binName} 的发布状态...`;
+
+      // 1. Prefer same-origin binary if served alongside flasher
+      const sameOriginUrl = await checkSameOriginBinary(target.binName);
+      if (sameOriginUrl) {
+        const dynamicManifest = buildDynamicManifestUrl(
+          `same-${prefix}`,
+          target.displayName,
+          target.chipFamily,
+          sameOriginUrl
+        );
+        installBtn.setAttribute("manifest", dynamicManifest);
+        installBtn.manifest = dynamicManifest;
+        cloudWrap.classList.remove("hidden");
+        disabledBtn.classList.add("hidden");
+        statusEl.className = "release-status ready";
+        statusEl.innerHTML = `同源固件包已就绪：<code>${target.binName}</code>，可直接点击下方按钮 1 键刷机。`;
+        return;
+      }
+
+      // 2. Check GitHub Releases API before letting ESP Web Tools fetch a potentially non-existent release asset
+      const gh = await fetchGithubReleases();
+      if (gh.ok) {
+        const match = findAssetInReleases(gh.releases, target.binName);
+        if (!match) {
+          cloudWrap.classList.add("hidden");
+          disabledBtn.classList.remove("hidden");
+          statusEl.className = "release-status prerelease";
+          const hasAnyRelease = gh.releases.some((r) => r && !r.draft);
+          statusEl.innerHTML = hasAnyRelease
+            ? `<strong>Pre-Release 提示：</strong>已发布的 Release 暂未包含 <code>${target.binName}</code>（推送新 <code>v*</code> 标签后将由 <a href="${ACTIONS_URL}" target="_blank" rel="noopener">Release Firmware CI</a> 自动编译附带）。可使用下方「选择本地 .bin 刷机」或平台编译命令。`
+            : `<strong>尚未发布首个 v* Tag Release：</strong>当前 <a href="${RELEASES_PAGE_URL}" target="_blank" rel="noopener">GitHub Releases</a> 尚无预编译固件包（推送首个 <code>v*</code> 标签后自动生成全部 6 款固件）。你可先从 <a href="${ACTIONS_URL}" target="_blank" rel="noopener">Actions</a> 下载构建产物，并用下方「选择本地 .bin 刷机」直接写入。`;
+          return;
+        }
+
+        const tag = match.release.tag_name || "latest";
+        const sizeLabel = formatBytesMb(match.asset.size);
+        if (dlLink && match.asset.browser_download_url) {
+          dlLink.href = match.asset.browser_download_url;
+        }
+        installBtn.setAttribute("manifest", target.manifestPath);
+        installBtn.manifest = target.manifestPath;
+        cloudWrap.classList.remove("hidden");
+        disabledBtn.classList.add("hidden");
+        statusEl.className = "release-status ready";
+        statusEl.innerHTML = `预编译固件已就绪：<strong>${tag}</strong>${sizeLabel ? ` (${sizeLabel})` : ""}。若受网络环境影响无法直连 GitHub CDN，可点击底部链接下载后使用「选择本地 .bin 刷机」。`;
+        return;
+      }
+
+      // 3. GitHub API unreachable / rate-limited: avoid opaque crash, keep actionable guidance
+      installBtn.setAttribute("manifest", target.manifestPath);
+      installBtn.manifest = target.manifestPath;
+      cloudWrap.classList.remove("hidden");
+      disabledBtn.classList.add("hidden");
+      statusEl.className = "release-status prerelease";
+      statusEl.innerHTML = `暂时无法在线校验 Release 状态（可能网络受限或 GitHub API 限流）。若仓库尚未发布包含 <code>${target.binName}</code> 的 <code>v*</code> Tag，在线刷机可能提示未找到文件；建议前往 <a href="${RELEASES_PAGE_URL}" target="_blank" rel="noopener">Releases</a> / <a href="${ACTIONS_URL}" target="_blank" rel="noopener">Actions</a> 获取后使用「选择本地 .bin 刷机」。`;
+    }
+
+    function wireLocalBinPicker(prefix, getTarget) {
+      const fileInput = document.getElementById(`${prefix}-local-file`);
+      const nameEl = document.getElementById(`${prefix}-local-name`);
+      const localInstallBtn = document.getElementById(`${prefix}-local-install-btn`);
+
+      fileInput.addEventListener("change", () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+
+        const target = getTarget();
+        const prevBinKey = `local-bin-${prefix}`;
+        const prevBinUrl = localBlobUrls.get(prevBinKey);
+        if (prevBinUrl) {
+          URL.revokeObjectURL(prevBinUrl);
+        }
+        const binUrl = URL.createObjectURL(file);
+        localBlobUrls.set(prevBinKey, binUrl);
+
+        const manifestUrl = buildDynamicManifestUrl(
+          `local-manifest-${prefix}`,
+          `${target.displayName} (${file.name})`,
+          target.chipFamily,
+          binUrl
+        );
+        localInstallBtn.setAttribute("manifest", manifestUrl);
+        localInstallBtn.manifest = manifestUrl;
+        localInstallBtn.classList.remove("hidden");
+
+        nameEl.textContent = `已加载本地镜像: ${file.name} (${(file.size / 1024).toFixed(0)} KB) -> ${target.chipFamily} @ 0x0`;
+        nameEl.classList.remove("hidden");
+      });
+    }
 
     // Main hardware tabs
     document.querySelectorAll(".board-tab").forEach((btn) => {
@@ -829,25 +1257,44 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
         document.querySelectorAll(".tab-panel").forEach((panel) => {
           panel.classList.toggle("active", panel.id === `panel-${target}`);
         });
+        if (target === "diy") {
+          renderDiyBoard(currentDiyBoardKey);
+        } else {
+          refreshFlashAvailability(PASSPORT_TARGET, "passport");
+        }
       });
     });
 
     // DIY sub-board switcher
+    const diyTitleEl = document.getElementById("diy-title");
+    const diySummaryEl = document.getElementById("diy-summary");
+    const diySpecsEl = document.getElementById("diy-specs");
+    const diyBinNameEl = document.getElementById("diy-bin-name");
+    const diyChipLabelEl = document.getElementById("diy-chip-label");
+    const diyFlashBtnLabelEl = document.getElementById("diy-flash-btn-label");
     const cmdEl = document.getElementById("diy-cmd");
-    const summaryEl = document.getElementById("diy-summary");
     const pinsBody = document.getElementById("diy-pins-body");
     const copyBtn = document.getElementById("copy-cmd-btn");
 
     function renderDiyBoard(key) {
-      const cfg = DIY_BOARDS[key] || DIY_BOARDS.c3;
+      const cfg = DIY_BOARDS[key] || DIY_BOARDS.esp32c3_supermini_inmp441;
+      currentDiyBoardKey = cfg.key;
+
+      diyTitleEl.textContent = cfg.displayName;
+      diySummaryEl.textContent = cfg.summary;
+      diySpecsEl.innerHTML = cfg.specs.map((s) => `<span class="spec-chip">${s}</span>`).join("");
+      diyBinNameEl.textContent = cfg.binName;
+      diyChipLabelEl.textContent = cfg.chipFamily;
+      diyFlashBtnLabelEl.textContent = `一键刷入 ${cfg.shortLabel}`;
       cmdEl.textContent = cfg.cmd;
-      summaryEl.textContent = cfg.summary;
       pinsBody.innerHTML = cfg.pins
         .map(
           ([sig, gpio, note]) =>
             `<tr><td>${sig}</td><td><code>${gpio}</code></td><td style="color:var(--text-secondary)">${note}</td></tr>`
         )
         .join("");
+
+      refreshFlashAvailability(cfg, "diy");
     }
 
     document.querySelectorAll(".diy-pill").forEach((pill) => {
@@ -868,7 +1315,12 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
       }
     });
 
-    renderDiyBoard("c3");
+    wireLocalBinPicker("passport", () => PASSPORT_TARGET);
+    wireLocalBinPicker("diy", () => DIY_BOARDS[currentDiyBoardKey] || DIY_BOARDS.esp32c3_supermini_inmp441);
+
+    // Initial availability check for default active tab
+    refreshFlashAvailability(PASSPORT_TARGET, "passport");
+    renderDiyBoard(currentDiyBoardKey);
   </script>
 </body>
 </html>

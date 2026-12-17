@@ -14,7 +14,10 @@ from typing import Any
 from backend.config import get_data_dir
 
 _DB_LOCK = threading.RLock()
+_INITIALIZED_DBS: set[str] = set()
+_FTS5_AVAILABLE: dict[str, bool] = {}
 _TRAILING_Z_RE = re.compile(r"[zZ]$")
+_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_\u4e00-\u9fff]+")
 
 
 def now_iso() -> str:
@@ -71,18 +74,67 @@ def get_db_path() -> Path:
     return get_data_dir() / "echobean.db"
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(get_db_path()), check_same_thread=False)
+def _db_key(db_path: Path | None = None) -> str:
+    target = db_path or get_db_path()
+    try:
+        return str(target.resolve())
+    except OSError:
+        return str(target)
+
+
+def _connect(db_path: Path | None = None) -> sqlite3.Connection:
+    target = db_path or get_db_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     return conn
 
 
-def init_db() -> None:
-    """Initialize SQLite schema if missing."""
+def _sync_task_fts_row(conn: sqlite3.Connection, row: sqlite3.Row | dict[str, Any], db_key: str) -> None:
+    if not _FTS5_AVAILABLE.get(db_key, False):
+        return
+    try:
+        task_id = str(row["id"])
+        conn.execute("DELETE FROM tasks_fts WHERE task_id = ?", (task_id,))
+        conn.execute(
+            "INSERT INTO tasks_fts (task_id, title, transcript, platform, source_url) VALUES (?, ?, ?, ?, ?)",
+            (
+                task_id,
+                str(row["title"] or ""),
+                str(row["transcript"] or ""),
+                str(row["platform"] or ""),
+                str(row["source_url"] or ""),
+            ),
+        )
+    except sqlite3.OperationalError:
+        _FTS5_AVAILABLE[db_key] = False
+
+
+def _delete_task_fts_row(conn: sqlite3.Connection, task_id: str, db_key: str) -> None:
+    if not _FTS5_AVAILABLE.get(db_key, False):
+        return
+    try:
+        conn.execute("DELETE FROM tasks_fts WHERE task_id = ?", (task_id,))
+    except sqlite3.OperationalError:
+        _FTS5_AVAILABLE[db_key] = False
+
+
+def reset_init_cache() -> None:
     with _DB_LOCK:
-        with _connect() as conn:
+        _INITIALIZED_DBS.clear()
+        _FTS5_AVAILABLE.clear()
+
+
+def init_db(db_path: Path | None = None) -> None:
+    """Initialize SQLite schema once per DB path (including FTS5 & daily_todo_states)."""
+    target = db_path or get_db_path()
+    key = _db_key(target)
+    with _DB_LOCK:
+        if key in _INITIALIZED_DBS and target.is_file():
+            return
+        with _connect(target) as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -119,6 +171,14 @@ def init_db() -> None:
                     written_paths_json TEXT NOT NULL DEFAULT '[]',
                     summary_structured_json TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_todo_states (
+                    date_str TEXT NOT NULL,
+                    todo_key TEXT NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (date_str, todo_key)
                 );
 
                 CREATE TABLE IF NOT EXISTS devices (
@@ -158,6 +218,44 @@ def init_db() -> None:
                     "ALTER TABLE daily_summaries ADD COLUMN summary_structured_json TEXT NOT NULL DEFAULT '{}'"
                 )
 
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(
+                        task_id UNINDEXED,
+                        title,
+                        transcript,
+                        platform,
+                        source_url,
+                        tokenize='unicode61'
+                    )
+                    """
+                )
+                _FTS5_AVAILABLE[key] = True
+                missing_rows = conn.execute(
+                    """
+                    SELECT t.id, t.title, t.transcript, t.platform, t.source_url
+                    FROM tasks t
+                    LEFT JOIN tasks_fts f ON f.task_id = t.id
+                    WHERE f.task_id IS NULL
+                    """
+                ).fetchall()
+                for row in missing_rows:
+                    conn.execute(
+                        "INSERT INTO tasks_fts (task_id, title, transcript, platform, source_url) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            str(row["id"]),
+                            str(row["title"] or ""),
+                            str(row["transcript"] or ""),
+                            str(row["platform"] or ""),
+                            str(row["source_url"] or ""),
+                        ),
+                    )
+            except sqlite3.OperationalError:
+                _FTS5_AVAILABLE[key] = False
+
+        _INITIALIZED_DBS.add(key)
+
 
 def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
     meta: dict[str, Any]
@@ -195,10 +293,23 @@ def task_to_api_dict(task: dict[str, Any]) -> dict[str, Any]:
     audio_path = task.get("audio_path")
     has_audio = bool(audio_path and Path(audio_path).is_file())
     meta = task.get("metadata") or {}
+    status = str(task["status"] or "")
+    raw_pct = meta.get("progress_pct")
+    if isinstance(raw_pct, (int, float)):
+        progress_pct = max(0, min(100, int(raw_pct)))
+    elif status == "done":
+        progress_pct = 100
+    else:
+        progress_pct = 0
+    stage = str(meta.get("stage") or ("done" if status == "done" else ("error" if status == "error" else status)))
+    stage_label = str(meta.get("stage_label") or "")
+    insights = meta.get("insights") if isinstance(meta.get("insights"), dict) else None
+    tags = meta.get("tags") if isinstance(meta.get("tags"), list) else []
+    is_hl = bool(task["is_highlight"])
     return {
         "id": task["id"],
         "kind": task["kind"],
-        "status": task["status"],
+        "status": status,
         "title": task["title"],
         "local_hhmm": format_hhmm(task.get("created_at")),
         "source_url": task["source_url"],
@@ -207,7 +318,8 @@ def task_to_api_dict(task: dict[str, Any]) -> dict[str, Any]:
         "transcript": task["transcript"],
         "duration_sec": task["duration_sec"],
         "saved_silence_sec": task["saved_silence_sec"],
-        "is_highlight": task["is_highlight"],
+        "is_highlight": is_hl,
+        "highlighted": is_hl,
         "highlight_note": task["highlight_note"],
         "has_audio": has_audio,
         "audio_url": f"/api/segments/{task['id']}/audio" if has_audio else None,
@@ -218,6 +330,14 @@ def task_to_api_dict(task: dict[str, Any]) -> dict[str, Any]:
         "device_id": meta.get("device_id") or "",
         "hardware_file_id": meta.get("hardware_file_id") or "",
         "capture_mode": meta.get("capture_mode") or "",
+        "stage": stage,
+        "stage_label": stage_label,
+        "progress_pct": progress_pct,
+        "cover_url": str(meta.get("cover_url") or ""),
+        "publish_date": str(meta.get("publish_date") or ""),
+        "description": str(meta.get("description") or ""),
+        "tags": tags,
+        "insights": insights,
         "created_at": _normalize_local_iso(task.get("created_at")),
         "error": task["error"],
     }
@@ -279,6 +399,8 @@ def create_audio_task(
                 ),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is not None:
+                _sync_task_fts_row(conn, row, _db_key())
             return _row_to_task(row), False
 
 
@@ -332,6 +454,8 @@ def create_clip_task(
                 ),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is not None:
+                _sync_task_fts_row(conn, row, _db_key())
             return _row_to_task(row)
 
 
@@ -357,6 +481,8 @@ def create_highlight_task(*, timestamp: str | None, note: str) -> dict[str, Any]
                 (task_id, title, note or "", note or "", date_str, ts, now),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is not None:
+                _sync_task_fts_row(conn, row, _db_key())
             return _row_to_task(row)
 
 
@@ -418,14 +544,17 @@ def create_simulated_audio_task(
                 ),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is not None:
+                _sync_task_fts_row(conn, row, _db_key())
             return _row_to_task(row)
 
 
-def update_task(task_id: str, **fields: Any) -> dict[str, Any] | None:
+def update_task(task_id: str, *, db_path: Path | None = None, **fields: Any) -> dict[str, Any] | None:
     """Update task columns and optionally merge metadata dict."""
-    init_db()
+    init_db(db_path)
+    key = _db_key(db_path)
     with _DB_LOCK:
-        with _connect() as conn:
+        with _connect(db_path) as conn:
             existing = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if existing is None:
                 return None
@@ -467,7 +596,16 @@ def update_task(task_id: str, **fields: Any) -> dict[str, Any] | None:
                     values,
                 )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is not None:
+                _sync_task_fts_row(conn, row, key)
             return _row_to_task(row) if row is not None else None
+
+
+def update_task_metadata(task_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+    """Merge a metadata dictionary patch into a task atomically."""
+    if not isinstance(patch, dict):
+        return get_task(task_id)
+    return update_task(task_id, metadata=patch)
 
 
 def get_task(task_id: str) -> dict[str, Any] | None:
@@ -487,6 +625,7 @@ def delete_task(task_id: str) -> dict[str, Any] | None:
             if row is None:
                 return None
             conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            _delete_task_fts_row(conn, task_id, _db_key())
             return _row_to_task(row)
 
 
@@ -507,11 +646,15 @@ def list_tasks(date_str: str | None = None, limit: int = 50) -> list[dict[str, A
             return [_row_to_task(r) for r in rows]
 
 
-def get_daily_stats(date_str: str) -> dict[str, Any]:
-    tasks = list_tasks(date_str=date_str, limit=5000)
-    audio_tasks = [t for t in tasks if t["kind"] == "audio"]
-    clip_tasks = [t for t in tasks if t["kind"] == "clip"]
-    highlights_count = sum(1 for t in tasks if t["is_highlight"] or t["kind"] == "highlight")
+def get_daily_stats(
+    date_str: str,
+    *,
+    tasks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    eff_tasks = tasks if tasks is not None else list_tasks(date_str=date_str, limit=5000)
+    audio_tasks = [t for t in eff_tasks if t["kind"] == "audio"]
+    clip_tasks = [t for t in eff_tasks if t["kind"] == "clip"]
+    highlights_count = sum(1 for t in eff_tasks if t["is_highlight"] or t["kind"] == "highlight")
     speech_sec = round(sum(t["duration_sec"] for t in audio_tasks), 2)
     saved_silence_sec = round(sum(t["saved_silence_sec"] for t in audio_tasks), 2)
     return {
@@ -521,6 +664,276 @@ def get_daily_stats(date_str: str) -> dict[str, Any]:
         "clips_count": len(clip_tasks),
         "highlights_count": highlights_count,
     }
+
+
+def list_tasks_since(start_str: str, limit: int = 3000) -> list[dict[str, Any]]:
+    """Return tasks on or after start_str (YYYY-MM-DD), newest first."""
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE date_str >= ?
+                ORDER BY date_str DESC, created_at DESC
+                LIMIT ?
+                """,
+                (start_str, int(limit)),
+            ).fetchall()
+            return [_row_to_task(r) for r in rows]
+
+
+def list_tasks_by_statuses(
+    statuses: tuple[str, ...] | list[str],
+    *,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return all tasks whose status is in the provided list."""
+    clean = [s.strip() for s in statuses if s and s.strip()]
+    if not clean:
+        return []
+    init_db(db_path)
+    placeholders = ", ".join("?" for _ in clean)
+    with _DB_LOCK:
+        with _connect(db_path) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM tasks WHERE status IN ({placeholders}) ORDER BY created_at ASC",
+                clean,
+            ).fetchall()
+            return [_row_to_task(r) for r in rows]
+
+
+def list_daily_summaries_since(start_str: str, limit: int = 400) -> list[dict[str, Any]]:
+    """Return daily summary records on or after start_str (YYYY-MM-DD), newest first."""
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT date_str, summary_markdown, updated_at
+                FROM daily_summaries
+                WHERE date_str >= ?
+                ORDER BY date_str DESC
+                LIMIT ?
+                """,
+                (start_str, int(limit)),
+            ).fetchall()
+            return [
+                {
+                    "date_str": str(r["date_str"]),
+                    "summary_markdown": str(r["summary_markdown"] or ""),
+                    "updated_at": str(r["updated_at"] or ""),
+                }
+                for r in rows
+            ]
+
+
+def get_activity_aggregates(start_str: str, end_str: str) -> dict[str, dict[str, Any]]:
+    """Aggregate per-day counts, speech_sec, highlights, and clips over [start_str, end_str]."""
+    init_db()
+    by_date: dict[str, dict[str, Any]] = {}
+    with _DB_LOCK:
+        with _connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    date_str,
+                    COUNT(*) AS total_count,
+                    COALESCE(SUM(CASE WHEN kind = 'audio' THEN duration_sec ELSE 0.0 END), 0.0) AS speech_sec,
+                    COALESCE(SUM(CASE WHEN is_highlight = 1 OR kind = 'highlight' THEN 1 ELSE 0 END), 0) AS highlights,
+                    COALESCE(SUM(CASE WHEN kind = 'clip' THEN 1 ELSE 0 END), 0) AS clips
+                FROM tasks
+                WHERE date_str >= ? AND date_str <= ?
+                GROUP BY date_str
+                """,
+                (start_str, end_str),
+            ).fetchall()
+            for r in rows:
+                by_date[str(r["date_str"])] = {
+                    "count": int(r["total_count"] or 0),
+                    "speech_sec": round(float(r["speech_sec"] or 0.0), 2),
+                    "highlights": int(r["highlights"] or 0),
+                    "clips": int(r["clips"] or 0),
+                }
+    return by_date
+
+
+_MAX_SEARCH_QUERY_CHARS = 512
+_MAX_SEARCH_TOKEN_CHARS = 64
+
+
+def _sanitize_search_query(query: str) -> str:
+    """Strip NUL/control characters and clamp query length to prevent SQLite LIKE/FTS5 errors."""
+    raw = (query or "").replace("\x00", " ")
+    cleaned = "".join(ch if ord(ch) >= 32 else " " for ch in raw).strip()
+    return cleaned[:_MAX_SEARCH_QUERY_CHARS]
+
+
+def _escape_like_pattern(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _build_fts_match_expr(query: str) -> str:
+    clean = _sanitize_search_query(query)
+    tokens = _FTS_TOKEN_RE.findall(clean)
+    if not tokens:
+        return ""
+    escaped: list[str] = []
+    for tok in tokens[:12]:
+        safe_tok = tok.replace('"', "")[:_MAX_SEARCH_TOKEN_CHARS]
+        if safe_tok:
+            escaped.append(f'"{safe_tok}"')
+    if not escaped:
+        return ""
+    return " OR ".join(escaped)
+
+
+def search_tasks_fts(
+    query: str,
+    limit: int = 30,
+    *,
+    date_from: str | None = None,
+) -> list[dict[str, Any]]:
+    """Search tasks using SQLite FTS5 (BM25 ranked) with safe ESCAPE-guarded LIKE fallback."""
+    clean_q = _sanitize_search_query(query)
+    if not clean_q:
+        return []
+    init_db()
+    key = _db_key()
+    eff_limit = max(1, min(200, int(limit)))
+    results: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    with _DB_LOCK:
+        with _connect() as conn:
+            if _FTS5_AVAILABLE.get(key, False):
+                fts_expr = _build_fts_match_expr(clean_q)
+                if fts_expr:
+                    try:
+                        if date_from:
+                            rows = conn.execute(
+                                """
+                                SELECT t.*
+                                FROM tasks_fts f
+                                JOIN tasks t ON t.id = f.task_id
+                                WHERE tasks_fts MATCH ? AND t.date_str >= ?
+                                ORDER BY bm25(tasks_fts), t.created_at DESC
+                                LIMIT ?
+                                """,
+                                (fts_expr, date_from, eff_limit),
+                            ).fetchall()
+                        else:
+                            rows = conn.execute(
+                                """
+                                SELECT t.*
+                                FROM tasks_fts f
+                                JOIN tasks t ON t.id = f.task_id
+                                WHERE tasks_fts MATCH ?
+                                ORDER BY bm25(tasks_fts), t.created_at DESC
+                                LIMIT ?
+                                """,
+                                (fts_expr, eff_limit),
+                            ).fetchall()
+                        for r in rows:
+                            tid = str(r["id"])
+                            if tid not in seen_ids:
+                                seen_ids.add(tid)
+                                results.append(_row_to_task(r))
+                    except sqlite3.OperationalError:
+                        pass
+
+            if len(results) < eff_limit:
+                extracted_terms = [
+                    t[:_MAX_SEARCH_TOKEN_CHARS]
+                    for t in _FTS_TOKEN_RE.findall(clean_q)
+                    if len(t) >= 2
+                ]
+                terms = extracted_terms[:6] if extracted_terms else [clean_q[:_MAX_SEARCH_TOKEN_CHARS]]
+                clauses = []
+                params: list[Any] = []
+                for term in terms:
+                    like_pat = _escape_like_pattern(term)
+                    clauses.append(
+                        "(title LIKE ? ESCAPE '\\' OR transcript LIKE ? ESCAPE '\\' "
+                        "OR highlight_note LIKE ? ESCAPE '\\' OR COALESCE(platform, '') LIKE ? ESCAPE '\\' "
+                        "OR COALESCE(source_url, '') LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([like_pat, like_pat, like_pat, like_pat, like_pat])
+                where_sql = "(" + " OR ".join(clauses) + ")"
+                if date_from:
+                    where_sql = f"date_str >= ? AND {where_sql}"
+                    params.insert(0, date_from)
+                params.append(eff_limit)
+                try:
+                    rows = conn.execute(
+                        f"SELECT * FROM tasks WHERE {where_sql} ORDER BY created_at DESC LIMIT ?",
+                        params,
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+                for r in rows:
+                    tid = str(r["id"])
+                    if tid not in seen_ids:
+                        seen_ids.add(tid)
+                        results.append(_row_to_task(r))
+                        if len(results) >= eff_limit:
+                            break
+
+    return results[:eff_limit]
+
+
+def get_todo_states(date_str: str) -> dict[str, bool]:
+    """Return persisted {todo_key: completed} map for a given YYYY-MM-DD date."""
+    clean_date = parse_date_str(date_str)
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            rows = conn.execute(
+                "SELECT todo_key, completed FROM daily_todo_states WHERE date_str = ?",
+                (clean_date,),
+            ).fetchall()
+            return {str(r["todo_key"]): bool(r["completed"]) for r in rows}
+
+
+def set_todo_states(date_str: str, updates: dict[str, bool]) -> dict[str, bool]:
+    """Persist one or more todo checkbox states for a date and return the full map."""
+    clean_date = parse_date_str(date_str)
+    init_db()
+    now = now_iso()
+    with _DB_LOCK:
+        with _connect() as conn:
+            for key, completed in (updates or {}).items():
+                clean_key = str(key or "").strip()
+                if not clean_key:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO daily_todo_states (date_str, todo_key, completed, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(date_str, todo_key) DO UPDATE SET
+                        completed = excluded.completed,
+                        updated_at = excluded.updated_at
+                    """,
+                    (clean_date, clean_key, 1 if completed else 0, now),
+                )
+            rows = conn.execute(
+                "SELECT todo_key, completed FROM daily_todo_states WHERE date_str = ?",
+                (clean_date,),
+            ).fetchall()
+            return {str(r["todo_key"]): bool(r["completed"]) for r in rows}
+
+
+def vacuum_db(db_path: Path | None = None) -> None:
+    """Compact SQLite database and truncate WAL file safely."""
+    init_db(db_path)
+    with _DB_LOCK:
+        conn = _connect(db_path)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            conn.execute("VACUUM;")
+        finally:
+            conn.close()
 
 
 def save_daily_summary(
@@ -649,6 +1062,8 @@ def create_webhook_note_task(
                 ),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is not None:
+                _sync_task_fts_row(conn, row, _db_key())
             return _row_to_task(row)
 
 

@@ -14,20 +14,27 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-release-macos:
     name: Build Echooooo-macOS-arm64.dmg
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Apple Silicon runner architecture
+      - name: Read version & verify Apple Silicon runner architecture
+        id: version
         run: |
+          APP_VERSION="$(tr -d '[:space:]' < VERSION)"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           ARCH="$(uname -m)"
-          echo "Runner architecture: $ARCH"
+          echo "Echooooo macOS v${APP_VERSION} | Runner architecture: ${ARCH}"
           if [[ "$ARCH" != "arm64" ]]; then
-            echo "Warning: expected arm64 macos-latest runner, got $ARCH"
+            echo "Warning: expected arm64 macos-15 runner, got $ARCH"
           fi
 
       - name: Set up Python 3.12
@@ -41,14 +48,79 @@ jobs:
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install --no-cache-dir pillow
 
-      - name: Build self-contained Echooooo.app and DMG
-        run: bash mac-app/build_dmg.sh
+      - name: Configure optional Developer ID signing & Apple notarization
+        id: signing
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${MACOS_SIGN_IDENTITY:-}" && -n "${MACOS_CERT_P12_BASE64:-}" ]]; then
+            echo "Developer ID signing secrets detected; enabling Hardened Runtime signing."
+            KEYCHAIN_PATH="${RUNNER_TEMP}/macos-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            echo "KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            CERT_FILE="${RUNNER_TEMP}/macos_dev_id.p12"
+            echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_FILE"
+            security import "$CERT_FILE" -P "${MACOS_CERT_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            rm -f "$CERT_FILE"
+
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+
+            if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
+              echo "Apple notarization credentials detected; storing EchoooooNotary keychain profile."
+              xcrun notarytool store-credentials "EchoooooNotary" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                --keychain "$KEYCHAIN_PATH"
+              echo "notarized=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Notarization secrets absent; skipping Apple notarization."
+              echo "notarized=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Developer ID secrets absent; falling back to $0 ad-hoc local signing."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build self-contained Echooooo.app and canonical DMG
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_NOTARY_KEYCHAIN: ${{ env.KEYCHAIN_PATH }}
+        run: |
+          set -euo pipefail
+          DMG_ARGS=()
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            DMG_ARGS+=(--sign-identity "$MACOS_SIGN_IDENTITY")
+          fi
+          if [[ "${{ steps.signing.outputs.notarized }}" == "true" ]]; then
+            DMG_ARGS+=(--notary-profile "EchoooooNotary")
+          fi
+          bash mac-app/build_dmg.sh "${DMG_ARGS[@]}"
 
       - name: Verify app signature and generate SHA-256 checksum
         run: |
+          set -euo pipefail
           codesign --verify --deep --strict dist/Echooooo.app
+          if [[ "${{ steps.signing.outputs.notarized }}" == "true" ]]; then
+            spctl -a -vv -t open --context context:primary-signature dist/Echooooo-macOS-arm64.dmg
+          fi
           cd dist
           shasum -a 256 Echooooo-macOS-arm64.dmg > Echooooo-macOS-arm64.dmg.sha256
+          shasum -a 256 -c Echooooo-macOS-arm64.dmg.sha256
           cat Echooooo-macOS-arm64.dmg.sha256
           ls -lh Echooooo-macOS-arm64.dmg Echooooo-macOS-arm64.dmg.sha256
 
@@ -61,11 +133,24 @@ jobs:
             dist/Echooooo-macOS-arm64.dmg.sha256
           if-no-files-found: error
 
-      - name: Publish GitHub Release
+      - name: Publish or attach DMG safely to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/Echooooo-macOS-arm64.dmg
-            dist/Echooooo-macOS-arm64.dmg.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --generate-notes || true
+          fi
+          gh release upload "$RELEASE_TAG" \
+            dist/Echooooo-macOS-arm64.dmg \
+            dist/Echooooo-macOS-arm64.dmg.sha256 \
+            --clobber
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          fi

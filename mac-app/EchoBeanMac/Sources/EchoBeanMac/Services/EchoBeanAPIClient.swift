@@ -101,6 +101,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
 
     func askMemories(
         question: String,
+        history: [ChatHistoryMessage] = [],
         days: Int = 90,
         limit: Int = 8,
         includeObsidian: Bool = true,
@@ -110,9 +111,112 @@ final class EchoBeanAPIClient: @unchecked Sendable {
             question: question,
             days: max(1, min(365, days)),
             limit: max(1, min(20, limit)),
-            includeObsidian: includeObsidian
+            includeObsidian: includeObsidian,
+            history: history.isEmpty ? nil : history
         )
         return try await request(path: "/api/ask", method: "POST", token: token, body: payload, timeout: 45)
+    }
+
+    // MARK: - v1.6.0 Diagnostics, AI Insights, Per-Memory Chat & Persistence
+
+    func fetchDiagnostics(token: String = "") async throws -> DiagnosticsResponse {
+        try await request(path: "/api/diagnostics", method: "GET", token: token, body: Optional<String>.none, timeout: 15)
+    }
+
+    func repairDiagnostics(action: String = "all", token: String = "") async throws -> DiagnosticsRepairResponse {
+        let payload = DiagnosticsRepairRequest(action: action)
+        return try await request(path: "/api/diagnostics/repair", method: "POST", token: token, body: payload, timeout: 60)
+    }
+
+    func fetchSegmentInsights(
+        segmentId: String,
+        force: Bool = false,
+        token: String = ""
+    ) async throws -> SegmentInsightsResponse {
+        let cleanId = segmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { throw APIError.invalidURL }
+        let url = baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("segments")
+            .appendingPathComponent(cleanId)
+            .appendingPathComponent("insights")
+        let bodyData = try JSONEncoder().encode(SegmentInsightsRequest(force: force))
+        return try await perform(url: url, method: "POST", token: token, bodyData: bodyData, timeout: 90)
+    }
+
+    func chatWithSegment(
+        segmentId: String,
+        question: String,
+        history: [ChatHistoryMessage] = [],
+        includeRelated: Bool = true,
+        token: String = ""
+    ) async throws -> SegmentChatResponse {
+        let cleanId = segmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { throw APIError.invalidURL }
+        let url = baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("segments")
+            .appendingPathComponent(cleanId)
+            .appendingPathComponent("chat")
+        let payload = SegmentChatRequest(question: question, history: history, includeRelated: includeRelated)
+        let bodyData = try JSONEncoder().encode(payload)
+        return try await perform(url: url, method: "POST", token: token, bodyData: bodyData, timeout: 60)
+    }
+
+    func fetchRelatedMemories(
+        segmentId: String,
+        limit: Int = 5,
+        token: String = ""
+    ) async throws -> RelatedMemoriesResponse {
+        let cleanId = segmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { throw APIError.invalidURL }
+        let urlPath = baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("segments")
+            .appendingPathComponent(cleanId)
+            .appendingPathComponent("related")
+        var components = URLComponents(url: urlPath, resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "limit", value: String(max(1, min(15, limit))))]
+        guard let url = components?.url else { throw APIError.invalidURL }
+        return try await perform(url: url, method: "GET", token: token, bodyData: nil, timeout: 15)
+    }
+
+    func setSegmentHighlight(
+        segmentId: String,
+        highlighted: Bool,
+        token: String = ""
+    ) async throws -> SegmentHighlightResponse {
+        let cleanId = segmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { throw APIError.invalidURL }
+        let url = baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("segments")
+            .appendingPathComponent(cleanId)
+            .appendingPathComponent("highlight")
+        let bodyData = try JSONEncoder().encode(SegmentHighlightRequest(highlighted: highlighted))
+        return try await perform(url: url, method: "POST", token: token, bodyData: bodyData, timeout: 15)
+    }
+
+    func updateDailyTodo(
+        date: String,
+        todoKey: String,
+        completed: Bool,
+        token: String = ""
+    ) async throws -> DailyTodoPatchResponse {
+        let cleanDate = date.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanDate.isEmpty else { throw APIError.invalidURL }
+        let url = baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("daily")
+            .appendingPathComponent(cleanDate)
+            .appendingPathComponent("todos")
+        let bodyData = try JSONEncoder().encode(DailyTodoPatchRequest(todoKey: todoKey, completed: completed))
+        return try await perform(url: url, method: "PATCH", token: token, bodyData: bodyData, timeout: 15)
+    }
+
+    func previewClip(text: String, token: String = "") async throws -> ClipPreviewResponse {
+        let payload = ClipPreviewRequest(text: text)
+        return try await request(path: "/api/clip/preview", method: "POST", token: token, body: payload, timeout: 15)
     }
 
     func submitClip(url clipURL: String, note: String, sourceApp: String = "mac_app", token: String = "") async throws -> ClipSubmitResponse {
@@ -302,7 +406,11 @@ final class EchoBeanAPIClient: @unchecked Sendable {
 
         let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
         let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? Int64(fileData.count)
-        let hardwareFileId = "\(vendor)_\(UUID().uuidString.prefix(12))_\(fileSize)"
+        let modSec = Int(((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded())
+        let rawStem = fileURL.deletingPathExtension().lastPathComponent
+        let safeStem = rawStem.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" ? Character($0) : "_" }
+        let stemToken = String(String(safeStem).prefix(40))
+        let hardwareFileId = "\(vendor)_\(stemToken.isEmpty ? "audio" : stemToken)_\(modSec)_\(fileSize)"
         let resolvedDeviceName = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? deviceName!
             : (Host.current().localizedName ?? "Mac")
@@ -361,6 +469,183 @@ final class EchoBeanAPIClient: @unchecked Sendable {
                 timeout: sync ? 240 : 120
             )
         }
+    }
+
+    func ingestOfflineADPCMSlot(
+        adpcmData: Data,
+        deviceId: String,
+        deviceName: String,
+        firmwareVersion: String,
+        seq: Int,
+        sampleRate: Int,
+        crc32Hex: String,
+        isHighlight: Bool,
+        transport: String = "usb_serial",
+        sync: Bool = false,
+        token: String = ""
+    ) async throws -> IngestFileResponse {
+        var components = URLComponents(url: baseURL.appendingPathComponent("/api/ingest/audio"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "sync", value: sync ? "1" : "0")]
+        guard let url = components?.url else { throw APIError.invalidURL }
+
+        let safeSr = max(8000, sampleRate)
+        let durationSec = Double(adpcmData.count * 2) / Double(safeSr)
+        let cleanDev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "folotoy-passport-01"
+            : deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCRC = crc32Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let chunkId = cleanCRC.isEmpty
+            ? "offline_\(cleanDev)_s\(seq)"
+            : "offline_\(cleanDev)_s\(seq)_\(cleanCRC)"
+
+        let fields: [(String, String)] = [
+            ("device_type", "esp32"),
+            ("device_id", cleanDev),
+            ("device_name", deviceName.isEmpty ? "FoloToy AI Passport" : deviceName),
+            ("firmware_version", firmwareVersion.isEmpty ? "1.5.0" : firmwareVersion),
+            ("transport", transport),
+            ("codec", "adpcm"),
+            ("sample_rate", String(safeSr)),
+            ("channels", "1"),
+            ("session_id", "offline_\(cleanDev)"),
+            ("seq", String(seq)),
+            ("chunk_id", chunkId),
+            ("duration_sec", String(format: "%.2f", durationSec)),
+            ("is_highlight", isHighlight ? "true" : "false"),
+            ("highlight_note", isHighlight ? "offline_up_key" : "")
+        ]
+
+        return try await performMultipart(
+            url: url,
+            fields: fields,
+            fileField: "file",
+            filename: "offline_\(seq).adpcm",
+            mimeType: "application/octet-stream",
+            fileData: adpcmData,
+            token: token,
+            timeout: sync ? 240 : 120
+        )
+    }
+
+    func sendPassportHeartbeat(
+        deviceId: String = "folotoy-passport-01",
+        deviceName: String = "Echooooo-Passport",
+        firmwareVersion: String = "1.6.0",
+        batteryPct: Int,
+        transport: String = "ble_relay",
+        offlinePending: Int? = nil,
+        isRecording: Bool? = nil,
+        token: String = ""
+    ) async throws {
+        struct HeartbeatBody: Encodable {
+            let battery_pct: Int
+            let firmware_version: String
+            let transport: String
+            let vendor: String
+            let device_name: String
+            let metadata: [String: String]?
+        }
+        struct HeartbeatResp: Decodable {
+            let ok: Bool
+        }
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return }
+        var meta: [String: String] = [:]
+        if let offlinePending {
+            meta["offline_pending"] = String(offlinePending)
+        }
+        if let isRecording {
+            meta["is_recording"] = isRecording ? "true" : "false"
+        }
+        let body = HeartbeatBody(
+            battery_pct: max(0, min(100, batteryPct)),
+            firmware_version: firmwareVersion.isEmpty ? "1.6.0" : firmwareVersion,
+            transport: transport,
+            vendor: "folotoy",
+            device_name: deviceName.isEmpty ? "Echooooo-Passport" : deviceName,
+            metadata: meta.isEmpty ? nil : meta
+        )
+        let _: HeartbeatResp = try await request(
+            path: "/api/devices/\(cleanId)/heartbeat",
+            method: "POST",
+            token: token,
+            body: body
+        )
+    }
+
+    func ingestPassportBLEWAV(
+        wavData: Data,
+        durationSec: TimeInterval,
+        isHighlight: Bool,
+        highlightNote: String,
+        deviceId: String = "folotoy-passport-01",
+        deviceName: String = "Echooooo-Passport",
+        firmwareVersion: String = "1.6.0",
+        batteryPct: Int? = nil,
+        sessionId: String = "",
+        sessionLabel: String = "",
+        seq: Int? = nil,
+        crc32Hex: String = "",
+        isOfflineTransfer: Bool = false,
+        sync: Bool = false,
+        token: String = ""
+    ) async throws -> IngestFileResponse {
+        var components = URLComponents(url: baseURL.appendingPathComponent("/api/ingest/audio"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "sync", value: sync ? "1" : "0")]
+        guard let url = components?.url else { throw APIError.invalidURL }
+
+        let iso = ISO8601DateFormatter()
+        iso.timeZone = TimeZone.current
+        iso.formatOptions = [.withInternetDateTime]
+        let recordedAt = iso.string(from: Date())
+
+        let cleanDev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "folotoy-passport-01"
+            : deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCRC = crc32Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let chunkId: String = {
+            if isOfflineTransfer, let seq {
+                return cleanCRC.isEmpty
+                    ? "offline_\(cleanDev)_s\(seq)"
+                    : "offline_\(cleanDev)_s\(seq)_\(cleanCRC)"
+            }
+            return "ble_\(cleanDev)_\(UUID().uuidString.prefix(12).lowercased())"
+        }()
+
+        var fields: [(String, String)] = [
+            ("device_type", "folotoy-ble"),
+            ("device_id", cleanDev),
+            ("device_name", deviceName.isEmpty ? "Echooooo-Passport (BLE)" : deviceName),
+            ("firmware_version", firmwareVersion.isEmpty ? "1.6.0" : firmwareVersion),
+            ("transport", "ble_relay"),
+            ("codec", "wav"),
+            ("sample_rate", "16000"),
+            ("channels", "1"),
+            ("recorded_at", recordedAt),
+            ("duration_sec", String(format: "%.2f", max(0.1, durationSec))),
+            ("session_id", sessionId),
+            ("session_label", sessionLabel.isEmpty ? (isOfflineTransfer ? "AI工牌离线同步 (Mac蓝牙)" : "AI工牌蓝牙录音 (Mac)") : sessionLabel),
+            ("chunk_id", chunkId),
+            ("is_highlight", isHighlight ? "true" : "false"),
+            ("highlight_note", highlightNote)
+        ]
+        if let seq {
+            fields.append(("seq", String(seq)))
+        }
+        if let batteryPct {
+            fields.append(("battery_pct", String(max(0, min(100, batteryPct)))))
+        }
+
+        return try await performMultipart(
+            url: url,
+            fields: fields,
+            fileField: "file",
+            filename: "\(chunkId).wav",
+            mimeType: "audio/wav",
+            fileData: wavData,
+            token: token,
+            timeout: sync ? 240 : 120
+        )
     }
 
     private static func audioMimeType(for ext: String) -> String {

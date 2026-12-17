@@ -9,8 +9,15 @@ private struct AskStarterPrompt: Identifiable {
     let color: Color
 }
 
+private struct AskConversationTurn: Identifiable {
+    let id = UUID()
+    let question: String
+    let response: AskMemoryResponse
+}
+
 struct AskEchoesSheet: View {
     @ObservedObject var appState: AppState
+    var initialQuestion: String? = nil
     let onSelectCitation: (AskCitationItem) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -20,11 +27,16 @@ struct AskEchoesSheet: View {
     @State private var selectedDays: Int = 90
     @State private var includeObsidian: Bool = true
     @State private var isAsking: Bool = false
-    @State private var response: AskMemoryResponse?
+    @State private var turns: [AskConversationTurn] = []
     @State private var errorMessage: String?
     @State private var didCopyAnswer: Bool = false
     @State private var hoveredCitationId: String?
+    @State private var didAutoSubmitInitial: Bool = false
     @FocusState private var isInputFocused: Bool
+
+    private var latestResponse: AskMemoryResponse? {
+        turns.last?.response
+    }
 
     private let starterPrompts: [AskStarterPrompt] = [
         AskStarterPrompt(
@@ -63,15 +75,42 @@ struct AskEchoesSheet: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if isAsking {
-                        loadingStateCard
-                    } else if let errorMessage {
-                        errorStateCard(errorMessage)
-                    } else if let res = response {
-                        answerCard(res)
-                        citationsSection(res.citations)
-                    } else {
+                    if turns.isEmpty && !isAsking && errorMessage == nil {
                         starterPromptsSection
+                    } else {
+                        ForEach(Array(turns.enumerated()), id: \.element.id) { idx, turn in
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "person.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(DesignTokens.Colors.accent)
+                                    Text(turn.question)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .textSelection(.enabled)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(DesignTokens.Colors.accent.opacity(0.09))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                                answerCard(turn.response)
+
+                                if idx == turns.count - 1 {
+                                    if let followups = turn.response.suggestedFollowups, !followups.isEmpty, !isAsking {
+                                        suggestedFollowupsStrip(followups)
+                                    }
+                                    citationsSection(turn.response.citations)
+                                }
+                            }
+                        }
+
+                        if isAsking {
+                            loadingStateCard
+                        }
+                        if let errorMessage {
+                            errorStateCard(errorMessage)
+                        }
                     }
                 }
                 .padding(20)
@@ -85,9 +124,17 @@ struct AskEchoesSheet: View {
 
             footerBar
         }
-        .frame(width: 650, height: 540)
+        .frame(width: 670, height: 580)
         .background(DesignTokens.Colors.windowBackground)
         .onAppear {
+            if !didAutoSubmitInitial,
+               let preset = initialQuestion?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !preset.isEmpty {
+                didAutoSubmitInitial = true
+                question = preset
+                submitQuery()
+                return
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                 isInputFocused = true
             }
@@ -109,7 +156,7 @@ struct AskEchoesSheet: View {
                         .foregroundStyle(.white)
                 }
 
-                TextField("问问过去的自己：项目进展、某次讨论、关键词…", text: $question)
+                TextField(turns.isEmpty ? "问问过去的自己：项目进展、某次讨论、关键词…" : "继续追问（支持多轮上下文）…", text: $question)
                     .textFieldStyle(.plain)
                     .font(.system(size: 15, weight: .medium))
                     .focused($isInputFocused)
@@ -117,19 +164,19 @@ struct AskEchoesSheet: View {
                         submitQuery()
                     }
 
-                if !question.isEmpty && !isAsking {
+                if (!question.isEmpty || !turns.isEmpty) && !isAsking {
                     Button {
                         question = ""
-                        response = nil
+                        turns = []
                         errorMessage = nil
                         isInputFocused = true
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
+                        Image(systemName: turns.isEmpty ? "xmark.circle.fill" : "arrow.counterclockwise.circle.fill")
                             .font(.system(size: 14))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("清空输入")
+                    .help(turns.isEmpty ? "清空输入" : "开启新对话")
                 }
 
                 Button {
@@ -181,7 +228,9 @@ struct AskEchoesSheet: View {
                     let active = selectedDays == option.days
                     Button {
                         selectedDays = option.days
-                        if response != nil {
+                        if let lastQ = turns.last?.question {
+                            question = lastQ
+                            turns.removeLast()
                             submitQuery()
                         }
                     } label: {
@@ -208,7 +257,9 @@ struct AskEchoesSheet: View {
 
                 Button {
                     includeObsidian.toggle()
-                    if response != nil {
+                    if let lastQ = turns.last?.question {
+                        question = lastQ
+                        turns.removeLast()
                         submitQuery()
                     }
                 } label: {
@@ -705,12 +756,49 @@ struct AskEchoesSheet: View {
         .background(DesignTokens.Colors.subtleSurface)
     }
 
-    // MARK: - Action
+    // MARK: - Suggested Follow-Ups & Action
+
+    private func suggestedFollowupsStrip(_ followups: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("继续追问")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            FlowLayout(spacing: 6) {
+                ForEach(followups, id: \.self) { item in
+                    Button {
+                        question = item
+                        submitQuery()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.turn.down.right")
+                                .font(.system(size: 9.5))
+                            Text(item)
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(DesignTokens.Colors.indigo)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(DesignTokens.Colors.indigo.opacity(0.10))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
 
     private func submitQuery() {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isAsking else { return }
 
+        let historyPayload: [ChatHistoryMessage] = turns.flatMap { turn in
+            [
+                ChatHistoryMessage(role: "user", content: turn.question),
+                ChatHistoryMessage(role: "assistant", content: turn.response.answer)
+            ]
+        }
+
+        question = ""
         isAsking = true
         errorMessage = nil
         didCopyAnswer = false
@@ -720,13 +808,15 @@ struct AskEchoesSheet: View {
             do {
                 let res = try await appState.askMemories(
                     question: trimmed,
+                    history: historyPayload,
                     days: selectedDays,
                     limit: 8,
                     includeObsidian: includeObsidian
                 )
-                response = res
+                turns.append(AskConversationTurn(question: trimmed, response: res))
             } catch {
                 errorMessage = error.localizedDescription
+                question = trimmed
             }
         }
     }

@@ -12,9 +12,15 @@ let package = Package(
             targets: ["EchoBeanMac"]
         )
     ],
+    dependencies: [
+        .package(path: "../../ios/EchoBeanCore")
+    ],
     targets: [
         .executableTarget(
             name: "EchoBeanMac",
+            dependencies: [
+                .product(name: "EchoBeanCore", package: "EchoBeanCore")
+            ],
             path: "Sources/EchoBeanMac"
         )
     ]
