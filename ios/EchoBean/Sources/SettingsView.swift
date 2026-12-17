@@ -20,6 +20,11 @@ struct SettingsView: View {
     @State private var showQRScanner = false
     @State private var showAdvancedSettings = false
     @State private var testStatusMessage: String?
+    @State private var tokenPromptService: DiscoveredMacService?
+    @State private var showTokenPromptAlert = false
+    @State private var tokenPromptDraft = ""
+    @State private var didUserEditPort = false
+    @State private var isSyncingFieldsFromManager = false
 
     var body: some View {
         NavigationStack {
@@ -28,6 +33,7 @@ struct SettingsView: View {
                 wearablesAndImportSection
                 syncStatusSection
                 shortcutShareSection
+                aboutSection
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.large)
@@ -36,6 +42,27 @@ struct SettingsView: View {
                     onScannedPairingURL(code)
                     syncFromManager()
                 }
+            }
+            .alert("输入电脑配对口令", isPresented: $showTokenPromptAlert) {
+                TextField("输入或粘贴 Mac 配对口令", text: $tokenPromptDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("立即配对连接") {
+                    submitTokenPrompt()
+                }
+                Button("改用扫码配对") {
+                    tokenPromptDraft = ""
+                    tokenPromptService = nil
+                    showQRScanner = true
+                }
+                Button("取消", role: .cancel) {
+                    tokenPromptDraft = ""
+                    tokenPromptService = nil
+                }
+            } message: {
+                let targetName = tokenPromptService?.displayName
+                    ?? (syncManager.configuredName.isEmpty ? "你的 Mac" : syncManager.configuredName)
+                Text("「\(targetName)」已开启安全配对口令保护。请输入电脑端的配对口令，或直接扫码自动填入。")
             }
             .onAppear {
                 syncFromManager()
@@ -66,6 +93,26 @@ struct SettingsView: View {
             .buttonStyle(.plain)
             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
 
+            if syncManager.needsPairingAuthPrompt {
+                tokenPairingRequiredCard
+            }
+
+            if !syncManager.connectionState.isConnected {
+                HStack(spacing: 10) {
+                    Text("电脑不在身边？可复制 Mac 端配对链接后点击粘贴")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    PasteButton(payloadType: String.self) { items in
+                        handlePastedPairingOrToken(items)
+                    }
+                    .labelStyle(.titleAndIcon)
+                    .buttonBorderShape(.capsule)
+                    .tint(EchoBeanTheme.teal)
+                    .controlSize(.small)
+                }
+            }
+
             if syncManager.discoveredServices.isEmpty {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -83,19 +130,28 @@ struct SettingsView: View {
             } else {
                 ForEach(syncManager.discoveredServices) { service in
                     Button {
-                        syncManager.selectDiscoveredService(service)
-                        onShowToast("正在连接 \(service.displayName)…")
+                        handleServiceTap(service)
                     } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: "desktopcomputer")
+                            Image(systemName: service.tokenRequired && syncManager.configuredToken.isEmpty ? "lock.desktopcomputer" : "desktopcomputer")
                                 .font(.body)
-                                .foregroundStyle(EchoBeanTheme.teal)
+                                .foregroundStyle(service.tokenRequired && syncManager.configuredToken.isEmpty ? EchoBeanTheme.amber : EchoBeanTheme.teal)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(service.displayName)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                Text(isConnectedService(service) ? "当前已连接" : "点击连接这台电脑")
+                                HStack(spacing: 6) {
+                                    Text(service.displayName)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    if service.tokenRequired {
+                                        Text("需口令")
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(EchoBeanTheme.amber.opacity(0.16), in: Capsule())
+                                            .foregroundStyle(EchoBeanTheme.amber)
+                                    }
+                                }
+                                Text(serviceSubtitle(for: service))
                                     .font(.caption)
                                     .foregroundStyle(isConnectedService(service) ? .green : .secondary)
                             }
@@ -127,6 +183,116 @@ struct SettingsView: View {
             .font(.subheadline.weight(.medium))
         } header: {
             Text("连接电脑")
+        }
+    }
+
+    private var tokenPairingRequiredCard: some View {
+        let targetName = syncManager.pendingTokenProtectedService?.displayName
+            ?? (syncManager.configuredName.isEmpty ? "Mac 电脑" : syncManager.configuredName)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.shield.fill")
+                    .foregroundStyle(EchoBeanTheme.amber)
+                Text("已发现「\(targetName)」，需要配对口令")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+            }
+            Text("该电脑开启了安全访问保护，无法跳过口令自动连接。请扫码或输入电脑端配对口令。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button {
+                    showQRScanner = true
+                } label: {
+                    Label("扫码配对", systemImage: "qrcode.viewfinder")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(EchoBeanTheme.teal, in: Capsule())
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    tokenPromptService = syncManager.pendingTokenProtectedService
+                    tokenPromptDraft = syncManager.configuredToken
+                    showTokenPromptAlert = true
+                } label: {
+                    Label("输入口令", systemImage: "key.fill")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(EchoBeanTheme.amber.opacity(0.18), in: Capsule())
+                        .foregroundStyle(EchoBeanTheme.amber)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func serviceSubtitle(for service: DiscoveredMacService) -> String {
+        if isConnectedService(service) {
+            return "当前已连接 · \(syncManager.resolvedEndpointLabel)"
+        }
+        if service.tokenRequired && syncManager.configuredToken.isEmpty {
+            return "点击扫码或输入配对口令连接"
+        }
+        return "点击连接这台电脑"
+    }
+
+    private func handleServiceTap(_ service: DiscoveredMacService) {
+        if service.tokenRequired && syncManager.configuredToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            tokenPromptService = service
+            tokenPromptDraft = ""
+            showTokenPromptAlert = true
+            return
+        }
+        syncManager.selectDiscoveredService(service)
+        onShowToast("正在连接 \(service.displayName)…")
+    }
+
+    private func submitTokenPrompt() {
+        let cleanToken = tokenPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetService = tokenPromptService ?? syncManager.pendingTokenProtectedService
+        tokenPromptDraft = ""
+        tokenPromptService = nil
+        guard !cleanToken.isEmpty else { return }
+
+        if let targetService {
+            syncManager.pairDiscoveredService(targetService, token: cleanToken)
+            onShowToast("正在验证口令并连接 \(targetService.displayName)…")
+        } else {
+            syncManager.updateManualEndpoint(
+                host: hostInput.isEmpty ? syncManager.configuredHost : hostInput,
+                port: Int(portInput.trimmingCharacters(in: .whitespacesAndNewlines)),
+                token: cleanToken,
+                name: nameInput.isEmpty ? syncManager.configuredName : nameInput,
+                explicitPort: syncManager.configuredExplicitPort
+            )
+            onShowToast("正在验证口令并连接电脑…")
+        }
+        syncFromManager()
+    }
+
+    private func handlePastedPairingOrToken(_ items: [String]) {
+        guard let raw = items.first?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return
+        }
+        if raw.lowercased().hasPrefix("echobean://") {
+            onScannedPairingURL(raw)
+            syncFromManager()
+        } else if let resolved = EndpointURLResolver.resolve(host: raw, port: nil, explicitPort: false) {
+            hostInput = resolved.scheme == "https" ? "\(resolved.scheme)://\(resolved.host)\(resolved.basePath)" : resolved.host
+            portInput = resolved.port.map(String.init) ?? ""
+            didUserEditPort = resolved.hasExplicitPort
+            saveAndTestManualConnection()
+        } else if let svc = syncManager.pendingTokenProtectedService {
+            syncManager.pairDiscoveredService(svc, token: raw)
+            syncFromManager()
+            onShowToast("已使用粘贴口令尝试配对 \(svc.displayName)…")
         }
     }
 
@@ -379,13 +545,63 @@ struct SettingsView: View {
     private var shortcutShareSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 10) {
-                guideStepRow(number: "1", text: "在抖音、小红书或 B 站看到想留下的内容，点「分享」→「复制链接」。")
-                guideStepRow(number: "2", text: "打开录音豆「录音」页，点底部的「粘贴链接收内容」就能自动整理。")
-                guideStepRow(number: "3", text: "也可以在苹果「快捷指令」里设置共享菜单，点分享时直接「存入录音豆」。")
+                guideStepRow(number: "1", text: "仓库内置可直接导入的快捷指令文件：shortcuts/Echooooo_Clip.shortcut（共享菜单一键收藏）与 Echooooo_Highlight.shortcut（快速标重点）。")
+                guideStepRow(number: "2", text: "在 Mac 上对 .shortcut 执行个人签名或打开导入快捷指令（详见 EchoBean_Share_Guide.md），隔空投送至 iPhone 即可一步添加；若发布者提供了 iCloud 快捷指令链接也可直接安装。")
+                guideStepRow(number: "3", text: "在抖音、小红书、B站、YouTube 或小宇宙点「分享 → 存入 Echooooo」，或复制链接后在「录音 / 记录」页轻点「粘贴」即可自动提炼。")
             }
             .padding(.vertical, 4)
         } header: {
-            Text("从抖音/小红书一键收藏")
+            Text("一键收录视频、播客与网页")
+        }
+    }
+
+    // MARK: - 4. 关于 Echooooo
+
+    private var appVersionDisplay: String {
+        let short = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.6.0"
+        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return build.isEmpty ? "v\(short)" : "v\(short) (\(build))"
+    }
+
+    private var aboutSection: some View {
+        Section {
+            HStack {
+                Text("当前版本")
+                Spacer()
+                Text(appVersionDisplay)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            if let privacyURL = URL(string: "https://github.com/zujianzhao4-coder/Echooooo/blob/main/SECURITY.md") {
+                Link(destination: privacyURL) {
+                    HStack {
+                        Label("隐私与本地存储说明", systemImage: "lock.shield")
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+
+            if let supportURL = URL(string: "https://github.com/zujianzhao4-coder/Echooooo/issues") {
+                Link(destination: supportURL) {
+                    HStack {
+                        Label("帮助与问题反馈", systemImage: "questionmark.circle")
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+        } header: {
+            Text("关于 Echooooo")
+        } footer: {
+            Text("Echooooo 默认将录音与知识保存在您的设备本地，绝不未经允许上传云端。")
         }
     }
 
@@ -410,17 +626,34 @@ struct SettingsView: View {
     @ViewBuilder
     private var advancedSettingsContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("手动连接（局域网 / Tailscale）")
+            Text("手动连接（局域网 / Tailscale / HTTPS）")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.secondary)
 
-            TextField("Mac IP（如 192.168.1.20）", text: $hostInput)
+            TextField("Mac 地址（如 192.168.1.20 或 https://mac.ts.net）", text: $hostInput)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
+                .onChange(of: hostInput) { _, newValue in
+                    let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if (trimmed.hasPrefix("https://") || trimmed.hasPrefix("wss://")),
+                       !didUserEditPort,
+                       portInput == "8765" {
+                        portInput = ""
+                    }
+                }
 
-            TextField("端口（默认 8765）", text: $portInput)
+            TextField("端口（HTTPS 可留空，局域网默认 8765）", text: $portInput)
                 .keyboardType(.numberPad)
+                .onChange(of: portInput) { _, _ in
+                    if !isSyncingFieldsFromManager {
+                        didUserEditPort = true
+                    }
+                }
+
+            Text("异地组网支持直接填入 Tailscale HTTPS（https://节点.ts.net）或 MagicDNS（节点.ts.net）；若使用 Tailscale Funnel / Serve，端口留空即可。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
 
             SecureField("配对 Token（未设置可留空）", text: $tokenInput)
                 .textInputAutocapitalization(.never)
@@ -514,23 +747,61 @@ struct SettingsView: View {
     // MARK: - Helpers
 
     private func syncFromManager() {
+        isSyncingFieldsFromManager = true
         hostInput = syncManager.configuredHost
-        portInput = String(syncManager.configuredPort)
+        let lowerHost = syncManager.configuredHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if (lowerHost.hasPrefix("https://") || lowerHost.hasPrefix("wss://")) && !syncManager.configuredExplicitPort {
+            portInput = ""
+        } else {
+            portInput = String(syncManager.configuredPort)
+        }
+        didUserEditPort = syncManager.configuredExplicitPort
         tokenInput = syncManager.configuredToken
         nameInput = syncManager.configuredName
+        isSyncingFieldsFromManager = false
     }
 
     private func saveAndTestManualConnection() {
-        let port = Int(portInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? URLSchemeParser.defaultPort
+        let trimmedHost = hostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerHost = trimmedHost.lowercased()
+        let trimmedPort = portInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isHTTPSHost = lowerHost.hasPrefix("https://") || lowerHost.hasPrefix("wss://")
+
+        let resolvedPort: Int?
+        let explicitPort: Bool
+        if trimmedPort.isEmpty {
+            resolvedPort = nil
+            explicitPort = false
+        } else if let parsed = Int(trimmedPort), (1...65_535).contains(parsed) {
+            if isHTTPSHost && parsed == URLSchemeParser.defaultPort && !didUserEditPort {
+                resolvedPort = nil
+                explicitPort = false
+            } else {
+                resolvedPort = parsed
+                explicitPort = true
+            }
+        } else {
+            resolvedPort = isHTTPSHost ? nil : URLSchemeParser.defaultPort
+            explicitPort = false
+        }
+
         syncManager.updateManualEndpoint(
-            host: hostInput,
-            port: port,
+            host: trimmedHost,
+            port: resolvedPort,
             token: tokenInput,
-            name: nameInput
+            name: nameInput,
+            explicitPort: explicitPort
         )
+        syncFromManager()
         Task {
             let ok = await syncManager.checkHealthAndSyncIfReady()
-            testStatusMessage = ok ? "连接成功，已开始同步。" : "连接失败，请确认电脑端已开启并在同一网络下。"
+            if ok {
+                testStatusMessage = "连接成功，已开始同步。"
+            } else if case .offline(_, _, _, let reason) = syncManager.connectionState, !reason.isEmpty {
+                testStatusMessage = "连接失败：\(reason)"
+            } else {
+                testStatusMessage = "连接失败，请确认电脑端已开启并在同一网络或 Tailscale 下。"
+            }
         }
     }
 }

@@ -2,11 +2,98 @@ import AVFoundation
 import Combine
 import EchoBeanCore
 import Foundation
+import os
 import UIKit
 
-/// Manages background-capable multi-session VAD-gated 16kHz mono `.m4a` recording,
-/// continuous session safety capture (zero silent drops on manual split/pause/stop),
-/// call interruptions, and audio route changes.
+/// Isolated high-frequency (~20Hz max) live recording meter model.
+/// Observed ONLY by the waveform & timer subview so `ContentView`, `TabView`, and `SettingsView`
+/// experience zero SwiftUI invalidations during active recording.
+@MainActor
+final class RecordingLiveMeter: ObservableObject {
+    static let barCount = 48
+
+    @Published private(set) var isSpeechActive: Bool = false
+    @Published private(set) var currentDBFS: Float = -60.0
+    @Published private(set) var elapsedWholeSeconds: Int = 0
+    @Published private(set) var sessionElapsedSeconds: TimeInterval = 0
+    @Published private(set) var currentChunkDuration: TimeInterval = 0
+    @Published private(set) var currentSegmentElapsed: TimeInterval = 0
+    @Published private(set) var todaySpeechSeconds: TimeInterval = 0
+    @Published private(set) var todaySavedSilenceWholeSeconds: Int = 0
+    @Published private(set) var todaySavedSilenceSeconds: TimeInterval = 0
+    @Published private(set) var waveformSamples: [Float] = Array(repeating: 0.06, count: barCount)
+
+    func apply(_ telemetry: LiveRecordingTelemetry) {
+        if isSpeechActive != telemetry.isSpeechActive {
+            isSpeechActive = telemetry.isSpeechActive
+        }
+        currentDBFS = telemetry.rmsDBFS
+        currentChunkDuration = telemetry.currentChunkDuration
+        currentSegmentElapsed = telemetry.currentSegmentElapsed
+        sessionElapsedSeconds = telemetry.sessionElapsedSeconds
+
+        let wholeElapsed = max(0, Int(telemetry.sessionElapsedSeconds))
+        if elapsedWholeSeconds != wholeElapsed {
+            elapsedWholeSeconds = wholeElapsed
+        }
+
+        todaySpeechSeconds = telemetry.todaySpeechSeconds
+        todaySavedSilenceSeconds = telemetry.todaySavedSilenceSeconds
+        let wholeSilence = max(0, Int(telemetry.todaySavedSilenceSeconds))
+        if todaySavedSilenceWholeSeconds != wholeSilence {
+            todaySavedSilenceWholeSeconds = wholeSilence
+        }
+
+        waveformSamples = telemetry.waveformSamples
+    }
+
+    func applyDailyStats(_ stats: DailyAcousticStats) {
+        todaySpeechSeconds = stats.recordedSpeechSec
+        todaySavedSilenceSeconds = stats.savedSilenceSec
+        let wholeSilence = max(0, Int(stats.savedSilenceSec))
+        if todaySavedSilenceWholeSeconds != wholeSilence {
+            todaySavedSilenceWholeSeconds = wholeSilence
+        }
+    }
+
+    func resetLiveSegmentOnly() {
+        isSpeechActive = false
+        currentDBFS = -60.0
+        currentChunkDuration = 0
+        currentSegmentElapsed = 0
+    }
+
+    func resetSessionVisuals() {
+        isSpeechActive = false
+        currentDBFS = -60.0
+        elapsedWholeSeconds = 0
+        sessionElapsedSeconds = 0
+        currentChunkDuration = 0
+        currentSegmentElapsed = 0
+        waveformSamples = Array(repeating: 0.06, count: Self.barCount)
+    }
+
+    #if DEBUG
+    func applyUITestActiveSample() {
+        isSpeechActive = true
+        currentDBFS = -24.0
+        sessionElapsedSeconds = 18.4
+        elapsedWholeSeconds = 18
+        todaySavedSilenceSeconds = 6.0
+        todaySavedSilenceWholeSeconds = 6
+        waveformSamples = [
+            0.14, 0.22, 0.45, 0.76, 0.58, 0.31, 0.19, 0.42, 0.84, 0.67, 0.49, 0.28,
+            0.20, 0.54, 0.79, 0.63, 0.39, 0.24, 0.46, 0.88, 0.71, 0.52, 0.33, 0.18,
+            0.36, 0.68, 0.82, 0.55, 0.29, 0.17, 0.44, 0.73, 0.59, 0.34, 0.21, 0.15,
+            0.28, 0.56, 0.74, 0.61, 0.42, 0.25, 0.38, 0.69, 0.81, 0.53, 0.30, 0.16
+        ]
+    }
+    #endif
+}
+
+/// Manages zero-friction, background-capable, single-encoder VAD-gated 16kHz mono `.m4a` recording
+/// with atomic `.tmp.m4a -> .m4a` rotation, O(1) waveform ring buffering, coalesced 20Hz UI metering,
+/// zero synchronous `@MainActor` queue blocking, and full `AVAudioSession`/`AVAudioEngine` self-healing.
 @MainActor
 final class AudioRecorderManager: NSObject, ObservableObject {
     enum RecordingState: String {
@@ -34,15 +121,11 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
     }
 
+    /// Dedicated high-frequency telemetry object observed only by the live waveform/timer stage.
+    let liveMeter = RecordingLiveMeter()
+
+    // Coarse lifecycle state ONLY — never mutated per audio frame.
     @Published private(set) var state: RecordingState = .idle
-    @Published private(set) var isSpeechActive: Bool = false
-    @Published private(set) var currentDBFS: Float = -60.0
-    @Published private(set) var currentChunkDuration: TimeInterval = 0
-    @Published private(set) var currentSegmentElapsed: TimeInterval = 0
-    @Published private(set) var sessionElapsedSeconds: TimeInterval = 0
-    @Published private(set) var waveformSamples: [Float] = Array(repeating: 0.06, count: 36)
-    @Published private(set) var todaySpeechSeconds: TimeInterval = 0
-    @Published private(set) var todaySavedSilenceSeconds: TimeInterval = 0
     @Published private(set) var currentChunkHighlighted: Bool = false
     @Published private(set) var currentHighlightNote: String = ""
     @Published private(set) var lastErrorMessage: String?
@@ -54,8 +137,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         didSet {
             UserDefaults.standard.set(currentSessionTag.rawValue, forKey: Self.sessionTagDefaultsKey)
             let label = currentSessionTag.rawValue
-            vadQueue.async { [weak self] in
-                self?.vadSessionLabel = label
+            audioQueue.async { [weak self] in
+                self?.pipelineSessionLabel = label
             }
         }
     }
@@ -65,8 +148,9 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     @Published var vadThresholdDBFS: Float {
         didSet {
             UserDefaults.standard.set(vadThresholdDBFS, forKey: Self.thresholdDefaultsKey)
-            vadQueue.async { [weak self, vadThresholdDBFS] in
-                self?.vadDetector.config.rmsThresholdDBFS = vadThresholdDBFS
+            let threshold = vadThresholdDBFS
+            audioQueue.async { [weak self] in
+                self?.pipeline.vadDetector.config.rmsThresholdDBFS = threshold
             }
         }
     }
@@ -74,8 +158,9 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     @Published var hangoverDuration: TimeInterval {
         didSet {
             UserDefaults.standard.set(hangoverDuration, forKey: Self.hangoverDefaultsKey)
-            vadQueue.async { [weak self, hangoverDuration] in
-                self?.vadDetector.config.hangoverDuration = hangoverDuration
+            let hangover = hangoverDuration
+            audioQueue.async { [weak self] in
+                self?.pipeline.vadDetector.config.hangoverDuration = hangover
             }
         }
     }
@@ -83,53 +168,89 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     @Published var maxChunkDuration: TimeInterval {
         didSet {
             UserDefaults.standard.set(maxChunkDuration, forKey: Self.maxChunkDefaultsKey)
-            vadQueue.async { [weak self, maxChunkDuration] in
-                self?.vadDetector.config.maxChunkDuration = maxChunkDuration
+            let maxDur = maxChunkDuration
+            audioQueue.async { [weak self] in
+                self?.pipeline.vadDetector.config.maxChunkDuration = maxDur
             }
         }
     }
 
-    // Use `.v2` key so older `-38.0` cached values do not override the Stage 9 `-48.0` default.
+    // Convenience read-through accessors (non-publishing) for views reading snapshots.
+    var isSpeechActive: Bool { liveMeter.isSpeechActive }
+    var currentDBFS: Float { liveMeter.currentDBFS }
+    var currentChunkDuration: TimeInterval { liveMeter.currentChunkDuration }
+    var currentSegmentElapsed: TimeInterval { liveMeter.currentSegmentElapsed }
+    var sessionElapsedSeconds: TimeInterval { liveMeter.sessionElapsedSeconds }
+    var waveformSamples: [Float] { liveMeter.waveformSamples }
+    var todaySpeechSeconds: TimeInterval { liveMeter.todaySpeechSeconds }
+    var todaySavedSilenceSeconds: TimeInterval { liveMeter.todaySavedSilenceSeconds }
+
+    // Use `.v2` keys so legacy defaults do not override tuned acoustic & 90s rolling-chunk defaults.
     private static let thresholdDefaultsKey = "echobean.vad.thresholdDBFS.v2"
     private static let hangoverDefaultsKey = "echobean.vad.hangoverSec"
-    private static let maxChunkDefaultsKey = "echobean.vad.maxChunkSec"
+    private static let maxChunkDefaultsKey = "echobean.vad.maxChunkSec.v2"
     private static let sessionTagDefaultsKey = "echobean.session.tag"
     private static let sessionCountDateKey = "echobean.session.countDate"
     private static let sessionCountValueKey = "echobean.session.countValue"
     private nonisolated static let minimumManualSegmentSeconds: TimeInterval = 0.4
+    private nonisolated static let maxInFlightTapBuffers = 12
 
     private let queueStore: SyncQueueStore
-    private let onChunkEnqueued: () -> Void
-    private let audioEngine = AVAudioEngine()
-    private let vadQueue = DispatchQueue(label: "com.echobean.audio.vad", qos: .userInitiated)
+    private let onChunkEnqueued: @MainActor () -> Void
+    private let cachedDeviceName: String
 
-    // Accessed exclusively on `vadQueue`.
-    nonisolated(unsafe) private let vadDetector: VADDetector
-    nonisolated(unsafe) private let preRollBuffer = PreRollRingBuffer(maxDuration: 0.40, maxBuffers: 5)
+    // Rebuilt cleanly whenever `mediaServicesWereResetNotification` fires.
+    private var audioEngine = AVAudioEngine()
+
+    // Dedicated serial audio processing & file writer queue with per-work-item autorelease draining.
+    private let audioQueue = DispatchQueue(
+        label: "com.echobean.audio.pipeline",
+        qos: .userInitiated,
+        autoreleaseFrequency: .workItem
+    )
+
+    // Real-time tap bridge state (O(1) unfair lock, zero allocation, zero I/O).
+    private struct TapBridgeState {
+        var isAcceptingBuffers: Bool = false
+        var inFlightCount: Int = 0
+        var sessionGeneration: UInt64 = 0
+    }
+    private let tapBridgeLock = OSAllocatedUnfairLock(initialState: TapBridgeState())
+
+    // Single-slot coalesced telemetry state: at most ONE MainActor flush task can ever be in flight.
+    private struct PendingTelemetryState {
+        var latest: LiveRecordingTelemetry?
+        var isFlushScheduled: Bool = false
+    }
+    private let telemetryLock = OSAllocatedUnfairLock(initialState: PendingTelemetryState())
+
+    // Accessed exclusively on `audioQueue`.
+    nonisolated(unsafe) private let pipeline: RecordingPipelineStateMachine
     nonisolated(unsafe) private var audioConverter: AVAudioConverter?
+    nonisolated(unsafe) private var converterInputSampleRate: Double = 0
+    nonisolated(unsafe) private var converterInputChannels: AVAudioChannelCount = 0
+    nonisolated(unsafe) private var converterInputFormat: AVAudioCommonFormat = .pcmFormatFloat32
     nonisolated(unsafe) private var targetPCMFormat: AVAudioFormat
 
+    // Single-encoder invariant: at most ONE of `activeAudioFile` or `fallbackAudioFile` is open at any time.
+    nonisolated(unsafe) private var activeAudioFile: AVAudioFile?
     nonisolated(unsafe) private var activeChunkId: UUID?
-    nonisolated(unsafe) private var activeChunkFileName: String?
+    nonisolated(unsafe) private var activeChunkFinalFileName: String?
+    nonisolated(unsafe) private var activeChunkTempURL: URL?
     nonisolated(unsafe) private var activeChunkStartDate: Date?
     nonisolated(unsafe) private var activeChunkPreRollDuration: TimeInterval = 0
     nonisolated(unsafe) private var activeChunkWrittenDuration: TimeInterval = 0
-    nonisolated(unsafe) private var activeAudioFile: AVAudioFile?
-    nonisolated(unsafe) private var activeChunkHighlightFlag = false
-    nonisolated(unsafe) private var activeChunkHighlightNote = ""
 
-    nonisolated(unsafe) private var safetyChunkId: UUID?
-    nonisolated(unsafe) private var safetyFileName: String?
-    nonisolated(unsafe) private var safetyStartDate: Date?
-    nonisolated(unsafe) private var safetyWrittenDuration: TimeInterval = 0
-    nonisolated(unsafe) private var safetyAudioFile: AVAudioFile?
-    nonisolated(unsafe) private var safetyHighlightFlag = false
-    nonisolated(unsafe) private var safetyHighlightNote = ""
+    nonisolated(unsafe) private var fallbackAudioFile: AVAudioFile?
+    nonisolated(unsafe) private var fallbackChunkId: UUID?
+    nonisolated(unsafe) private var fallbackFinalFileName: String?
+    nonisolated(unsafe) private var fallbackTempURL: URL?
+    nonisolated(unsafe) private var fallbackStartDate: Date?
+    nonisolated(unsafe) private var fallbackWrittenDuration: TimeInterval = 0
 
-    nonisolated(unsafe) private var pendingSilenceFlushCounter: TimeInterval = 0
-    nonisolated(unsafe) private var vadSessionId: String
-    nonisolated(unsafe) private var vadSessionLabel: String
-    nonisolated(unsafe) private var vadSessionElapsed: TimeInterval = 0
+    nonisolated(unsafe) private var pipelineSessionId: String
+    nonisolated(unsafe) private var pipelineSessionLabel: String
+    nonisolated(unsafe) private var cachedDailyStats: DailyAcousticStats
 
     private static let conflictRetryDelaysNanoseconds: [UInt64] = [
         600_000_000,   // 0.6s
@@ -141,29 +262,34 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     private var pendingAutoResumeOnConflict = false
     private var conflictRetryAttempt = 0
     nonisolated(unsafe) private var conflictRetryTask: Task<Void, Never>?
+    nonisolated(unsafe) private var reconfigureTask: Task<Void, Never>?
     private var isTapInstalled = false
     private var installedInputSampleRate: Double = 0
     private var installedInputChannelCount: AVAudioChannelCount = 0
     private var notificationTokens: [NSObjectProtocol] = []
 
-    init(queueStore: SyncQueueStore, onChunkEnqueued: @escaping () -> Void) {
+    init(queueStore: SyncQueueStore, onChunkEnqueued: @escaping @MainActor () -> Void) {
         self.queueStore = queueStore
         self.onChunkEnqueued = onChunkEnqueued
 
+        let rawDeviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.cachedDeviceName = rawDeviceName.isEmpty ? "iPhone" : rawDeviceName
+
         let storedThreshold = UserDefaults.standard.object(forKey: Self.thresholdDefaultsKey) as? Float ?? -48.0
         let storedHangover = UserDefaults.standard.object(forKey: Self.hangoverDefaultsKey) as? TimeInterval ?? 2.5
-        let storedMaxChunk = UserDefaults.standard.object(forKey: Self.maxChunkDefaultsKey) as? TimeInterval ?? 300.0
+        let storedMaxChunk = UserDefaults.standard.object(forKey: Self.maxChunkDefaultsKey) as? TimeInterval ?? 90.0
         let storedTagRaw = UserDefaults.standard.string(forKey: Self.sessionTagDefaultsKey) ?? SessionTag.meeting.rawValue
         let initialTag = SessionTag(rawValue: storedTagRaw) ?? .meeting
         let initialSessionId = Self.makeSessionId()
 
         self.vadThresholdDBFS = storedThreshold
         self.hangoverDuration = storedHangover
-        self.maxChunkDuration = storedMaxChunk
+        self.maxChunkDuration = max(60.0, min(300.0, storedMaxChunk))
         self.currentSessionTag = initialTag
         self.currentSessionId = initialSessionId
-        self.vadSessionId = initialSessionId
-        self.vadSessionLabel = ""
+        self.pipelineSessionId = initialSessionId
+        self.pipelineSessionLabel = ""
+        self.cachedDailyStats = queueStore.dailyStatsSnapshot()
 
         let config = VADConfig(
             sampleRate: 16_000,
@@ -171,11 +297,19 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             minZCR: 0.015,
             maxZCR: 0.50,
             hangoverDuration: storedHangover,
-            maxChunkDuration: storedMaxChunk,
+            maxChunkDuration: max(60.0, min(300.0, storedMaxChunk)),
             minChunkDuration: 0.4,
             minVoicedFrames: 2
         )
-        self.vadDetector = VADDetector(config: config)
+        self.pipeline = RecordingPipelineStateMachine(
+            vadConfig: config,
+            preRollMaxDuration: 0.40,
+            preRollMaxBuffers: 6,
+            waveformCapacity: RecordingLiveMeter.barCount,
+            maxMeterHz: 20.0,
+            silenceFlushBatchSeconds: 30.0,
+            maxFallbackDurationSeconds: 90.0
+        )
         self.targetPCMFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: 16_000,
@@ -187,11 +321,12 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
         loadTodaySessionCount()
         refreshDailyMetricsFromStore()
-        observeAudioSessionNotifications()
+        observeSystemAndAudioNotifications()
     }
 
     deinit {
         conflictRetryTask?.cancel()
+        reconfigureTask?.cancel()
         for token in notificationTokens {
             NotificationCenter.default.removeObserver(token)
         }
@@ -201,8 +336,10 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
     func toggleRecording() {
         switch state {
-        case .idle, .pausedByUser, .pausedByInterruption:
+        case .idle:
             startRecording()
+        case .pausedByUser, .pausedByInterruption:
+            resumeRecording()
         case .recording:
             pauseRecording(byUser: true)
         }
@@ -221,29 +358,33 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
 
         let wasRecording = (state == .recording)
-        if wasRecording {
-            _ = splitAndFinalizeOnQueue(note: "", reopenSafety: true)
-        } else if hasActiveSession {
-            stopEngineAndFlushActiveChunk()
-        }
-
         let newId = Self.makeSessionId()
         let label = currentSessionTag.rawValue
+
+        if wasRecording {
+            enqueueSplitOnAudioQueue(note: "", nextSessionId: newId, nextSessionLabel: label, resetSessionClock: true)
+        } else if hasActiveSession {
+            teardownEngineAndFinalizeAsync(
+                resetSessionAfterFlush: true,
+                nextSessionId: newId,
+                nextSessionLabel: label
+            )
+        } else {
+            audioQueue.async { [weak self] in
+                guard let self else { return }
+                self.pipelineSessionId = newId
+                self.pipelineSessionLabel = label
+                self.pipeline.resetForNewSession()
+            }
+        }
+
         currentSessionId = newId
         hasActiveSession = true
-        sessionElapsedSeconds = 0
-        currentChunkDuration = 0
-        currentSegmentElapsed = 0
         currentChunkHighlighted = false
         currentHighlightNote = ""
+        liveMeter.resetSessionVisuals()
         sessionNeedsCountIncrement = false
         incrementTodaySessionCount()
-
-        vadQueue.sync {
-            vadSessionId = newId
-            vadSessionLabel = label
-            vadSessionElapsed = 0
-        }
 
         if !wasRecording {
             startRecording()
@@ -253,6 +394,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     func startRecording() {
         clearAudioConflictAndErrorState()
         wasRecordingBeforeInterruption = false
+        let isResumingExisting = hasActiveSession && (state == .pausedByUser || state == .pausedByInterruption)
+
         requestMicrophonePermissionIfNeeded { [weak self] granted in
             guard let self else { return }
             guard granted else {
@@ -269,8 +412,12 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                     self.sessionNeedsCountIncrement = false
                 }
             }
-            self.configureAndStartEngine()
+            self.configureAndStartEngine(resetSessionClock: !isResumingExisting)
         }
+    }
+
+    func resumeRecording() {
+        startRecording()
     }
 
     func pauseRecording(byUser: Bool = true) {
@@ -280,43 +427,41 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         } else {
             cancelConflictRetryTask()
         }
-        stopEngineAndFlushActiveChunk()
+        teardownEngineAndFinalizeAsync(
+            resetSessionAfterFlush: false,
+            nextSessionId: nil,
+            nextSessionLabel: nil
+        )
         state = byUser ? .pausedByUser : .pausedByInterruption
-        isSpeechActive = false
-        currentDBFS = -60.0
-        currentChunkDuration = 0
-        currentSegmentElapsed = 0
         currentChunkHighlighted = false
         currentHighlightNote = ""
+        liveMeter.resetLiveSegmentOnly()
     }
 
     func stopRecording() {
         stopAndFinishSession()
     }
 
-    /// Stops recording, force-transcribes any captured audio (>= 0.4s), and ends the active session.
+    /// Stops recording, atomically commits any captured audio (>= 0.4s) in the background with
+    /// UIApplication background-task protection, and ends the active session without blocking MainActor.
     func stopAndFinishSession() {
         clearAudioConflictAndErrorState()
         wasRecordingBeforeInterruption = false
-        stopEngineAndFlushActiveChunk()
+        let nextId = Self.makeSessionId()
+
+        teardownEngineAndFinalizeAsync(
+            resetSessionAfterFlush: true,
+            nextSessionId: nextId,
+            nextSessionLabel: ""
+        )
+
         state = .idle
         hasActiveSession = false
         sessionNeedsCountIncrement = true
-        isSpeechActive = false
-        currentDBFS = -60.0
-        currentChunkDuration = 0
-        currentSegmentElapsed = 0
-        sessionElapsedSeconds = 0
+        currentSessionId = nextId
         currentChunkHighlighted = false
         currentHighlightNote = ""
-
-        let nextId = Self.makeSessionId()
-        currentSessionId = nextId
-        vadQueue.sync {
-            vadSessionId = nextId
-            vadSessionLabel = ""
-            vadSessionElapsed = 0
-        }
+        liveMeter.resetSessionVisuals()
     }
 
     /// Immediately cuts the current live recording into the upload queue (`forceTranscribe: true`)
@@ -325,39 +470,39 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     func splitAndSendCurrentSegment(note: String = "") -> Bool {
         guard state == .recording else { return false }
         let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        let committed = splitAndFinalizeOnQueue(note: trimmed, reopenSafety: true)
+        let likelyHasAudio = liveMeter.currentSegmentElapsed >= Self.minimumManualSegmentSeconds
 
-        isSpeechActive = false
-        currentChunkDuration = 0
-        currentSegmentElapsed = 0
+        enqueueSplitOnAudioQueue(
+            note: trimmed,
+            nextSessionId: nil,
+            nextSessionLabel: nil,
+            resetSessionClock: false
+        )
+
         currentChunkHighlighted = false
         currentHighlightNote = ""
-        refreshDailyMetricsFromStore()
-        return committed
+        liveMeter.resetLiveSegmentOnly()
+        return likelyHasAudio
     }
 
-    /// Marks the currently active speech chunk (and safety capture) as a highlight.
+    /// Marks the currently active speech chunk (or waiting fallback) as a highlight.
     func markCurrentChunkHighlight(note: String) {
         let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
         currentChunkHighlighted = true
         if !trimmed.isEmpty {
             currentHighlightNote = trimmed
         }
-        vadQueue.async { [weak self] in
-            guard let self else { return }
-            self.activeChunkHighlightFlag = true
-            self.safetyHighlightFlag = true
-            if !trimmed.isEmpty {
-                self.activeChunkHighlightNote = trimmed
-                self.safetyHighlightNote = trimmed
-            }
+        audioQueue.async { [weak self] in
+            self?.pipeline.markHighlight(note: trimmed)
         }
     }
 
     func refreshDailyMetricsFromStore() {
-        let stats = queueStore.currentSnapshot().dailyStats
-        todaySpeechSeconds = stats.recordedSpeechSec
-        todaySavedSilenceSeconds = stats.savedSilenceSec
+        let stats = queueStore.dailyStatsSnapshot()
+        liveMeter.applyDailyStats(stats)
+        audioQueue.async { [weak self] in
+            self?.cachedDailyStats = stats
+        }
     }
 
     // MARK: - Session Count Persistence
@@ -392,9 +537,9 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         UserDefaults.standard.set(todaySessionCount, forKey: Self.sessionCountValueKey)
     }
 
-    // MARK: - AVAudioSession & Engine
+    // MARK: - AVAudioSession & Engine Lifecycle (Zero Blocking, Self-Healing)
 
-    private func requestMicrophonePermissionIfNeeded(completion: @escaping (Bool) -> Void) {
+    private func requestMicrophonePermissionIfNeeded(completion: @escaping @MainActor (Bool) -> Void) {
         if #available(iOS 17.0, *) {
             switch AVAudioApplication.shared.recordPermission {
             case .granted:
@@ -435,28 +580,53 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         #else
         let options: AVAudioSession.CategoryOptions = [.mixWithOthers, .allowBluetooth, .defaultToSpeaker]
         #endif
-        // Use `.default` mode instead of `.measurement` so iOS hardware AGC preserves handheld/desk speech clarity.
+        // `.default` mode preserves iOS hardware AGC for handheld/desk speech clarity.
         try session.setCategory(.playAndRecord, mode: .default, options: options)
-        try session.setPreferredSampleRate(16_000)
-        try session.setPreferredIOBufferDuration(0.02)
+        // Prefer 40ms IO buffer (~25Hz hardware cadence) for crisp latency and low battery/CPU wakeups.
+        try? session.setPreferredIOBufferDuration(0.04)
         try session.setActive(true)
     }
 
-    private func configureAndStartEngine() {
+    private func configureAndStartEngine(resetSessionClock: Bool) {
+        reconfigureTask?.cancel()
+        reconfigureTask = nil
+
         do {
             try configureAudioSession()
+
             let sessId = currentSessionId
-            vadQueue.sync {
-                vadSessionId = sessId
-                vadDetector.reset()
-                preRollBuffer.clear()
-                openNewSafetyFileLocked()
+            let stats = queueStore.dailyStatsSnapshot()
+            let generation = tapBridgeLock.withLock { state -> UInt64 in
+                state.isAcceptingBuffers = false
+                state.sessionGeneration &+= 1
+                return state.sessionGeneration
             }
-            try installInputTapIfNeeded()
+
+            audioQueue.async { [weak self] in
+                guard let self else { return }
+                self.pipelineSessionId = sessId
+                self.cachedDailyStats = stats
+                if resetSessionClock {
+                    self.pipeline.resetForNewSession()
+                } else {
+                    self.pipeline.resetForResumeWithinSession()
+                }
+                self.discardAllOpenFilesLocked()
+                self.resetConverterLocked()
+            }
+
+            try installInputTapSafely(generation: generation)
             audioEngine.prepare()
             if !audioEngine.isRunning {
                 try audioEngine.start()
             }
+
+            tapBridgeLock.withLock { state in
+                if state.sessionGeneration == generation {
+                    state.isAcceptingBuffers = true
+                }
+            }
+
             state = .recording
             wasRecordingBeforeInterruption = false
             clearAudioConflictAndErrorState()
@@ -465,100 +635,223 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
     }
 
-    private func installInputTapIfNeeded() throws {
+    private func installInputTapSafely(generation: UInt64) throws {
         let inputNode = audioEngine.inputNode
         if isTapInstalled {
             inputNode.removeTap(onBus: 0)
             isTapInstalled = false
         }
 
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+        // Validate live hardware format; passing `nil` lets AVAudioEngine bind safely to hardware format
+        // without throwing an uncatchable ObjC NSException if sample rate changed mid-route switch.
+        let outputFormat = inputNode.outputFormat(forBus: 0)
+        let hwInputFormat = inputNode.inputFormat(forBus: 0)
+        let validFormat: AVAudioFormat
+        if outputFormat.sampleRate > 0 && outputFormat.channelCount > 0 {
+            validFormat = outputFormat
+        } else if hwInputFormat.sampleRate > 0 && hwInputFormat.channelCount > 0 {
+            validFormat = hwInputFormat
+        } else {
             throw NSError(domain: "EchoBean.Audio", code: -1)
         }
 
-        let targetFormat = targetPCMFormat
-        let converter = AVAudioConverter(from: inputFormat, to: targetFormat)
-        vadQueue.sync {
-            self.audioConverter = converter
-        }
-        installedInputSampleRate = inputFormat.sampleRate
-        installedInputChannelCount = inputFormat.channelCount
+        installedInputSampleRate = validFormat.sampleRate
+        installedInputChannelCount = validFormat.channelCount
 
-        let bufferSize: AVAudioFrameCount = 2048
-        inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: inputFormat) { [weak self] buffer, _ in
+        // 4096 frames @ 48kHz ≈ 85ms (~11.7 callbacks/sec) — eliminates high-frequency interrupt storms.
+        let tapBufferSize: AVAudioFrameCount = 4096
+        inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: validFormat) { [weak self] buffer, _ in
             guard let self else { return }
-            self.vadQueue.async {
-                self.processIncomingAudioBuffer(buffer)
-            }
+            self.enqueueTapBufferRealtime(buffer, generation: generation)
         }
         isTapInstalled = true
     }
 
-    private func stopEngineAndFlushActiveChunk() {
+    /// Real-time CoreAudio tap callback: ZERO I/O, ZERO heavy locks, bounded backpressure, immediate deep copy.
+    nonisolated private func enqueueTapBufferRealtime(_ buffer: AVAudioPCMBuffer, generation: UInt64) {
+        guard buffer.frameLength > 0 else { return }
+
+        let accepted = tapBridgeLock.withLock { state -> Bool in
+            guard state.isAcceptingBuffers,
+                  state.sessionGeneration == generation,
+                  state.inFlightCount < Self.maxInFlightTapBuffers else {
+                return false
+            }
+            state.inFlightCount += 1
+            return true
+        }
+        guard accepted else { return }
+
+        guard let copiedBuffer = Self.clonePCMBuffer(buffer) else {
+            tapBridgeLock.withLock { state in
+                state.inFlightCount = max(0, state.inFlightCount - 1)
+            }
+            return
+        }
+
+        let captureUptime = ProcessInfo.processInfo.systemUptime
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.tapBridgeLock.withLock { state in
+                    state.inFlightCount = max(0, state.inFlightCount - 1)
+                }
+            }
+            autoreleasepool {
+                let stillValid = self.tapBridgeLock.withLock { state in
+                    state.sessionGeneration == generation
+                }
+                guard stillValid else { return }
+                self.processIncomingAudioBuffer(copiedBuffer, uptime: captureUptime)
+            }
+        }
+    }
+
+    /// Fast O(frames) deep copy so CoreAudio can safely recycle its tap buffer immediately.
+    nonisolated private static func clonePCMBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frameCount = source.frameLength
+        guard frameCount > 0,
+              let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: frameCount) else {
+            return nil
+        }
+        copy.frameLength = frameCount
+
+        let channelCount = Int(source.format.channelCount)
+        if let srcFloat = source.floatChannelData, let dstFloat = copy.floatChannelData {
+            let bytes = Int(frameCount) * MemoryLayout<Float>.stride
+            if source.format.isInterleaved {
+                memcpy(dstFloat[0], srcFloat[0], bytes * channelCount)
+            } else {
+                for ch in 0..<channelCount {
+                    memcpy(dstFloat[ch], srcFloat[ch], bytes)
+                }
+            }
+            return copy
+        }
+        if let srcInt16 = source.int16ChannelData, let dstInt16 = copy.int16ChannelData {
+            let bytes = Int(frameCount) * MemoryLayout<Int16>.stride
+            if source.format.isInterleaved {
+                memcpy(dstInt16[0], srcInt16[0], bytes * channelCount)
+            } else {
+                for ch in 0..<channelCount {
+                    memcpy(dstInt16[ch], srcInt16[ch], bytes)
+                }
+            }
+            return copy
+        }
+        if let srcInt32 = source.int32ChannelData, let dstInt32 = copy.int32ChannelData {
+            let bytes = Int(frameCount) * MemoryLayout<Int32>.stride
+            if source.format.isInterleaved {
+                memcpy(dstInt32[0], srcInt32[0], bytes * channelCount)
+            } else {
+                for ch in 0..<channelCount {
+                    memcpy(dstInt32[ch], srcInt32[ch], bytes)
+                }
+            }
+            return copy
+        }
+        return nil
+    }
+
+    /// Stops engine immediately on MainActor (non-blocking) and flushes/commits open `.tmp.m4a` files
+    /// asynchronously on `audioQueue` inside a `UIApplication` background task so iOS never kills mid-flush.
+    private func teardownEngineAndFinalizeAsync(
+        resetSessionAfterFlush: Bool,
+        nextSessionId: String?,
+        nextSessionLabel: String?
+    ) {
+        reconfigureTask?.cancel()
+        reconfigureTask = nil
+
+        tapBridgeLock.withLock { state in
+            state.isAcceptingBuffers = false
+            state.sessionGeneration &+= 1
+        }
+
         if isTapInstalled {
             audioEngine.inputNode.removeTap(onBus: 0)
             isTapInstalled = false
         }
         installedInputSampleRate = 0
         installedInputChannelCount = 0
-        vadQueue.sync {
-            self.audioConverter = nil
-        }
+
         if audioEngine.isRunning {
             audioEngine.stop()
         }
 
-        _ = splitAndFinalizeOnQueue(note: "", reopenSafety: false)
-        refreshDailyMetricsFromStore()
-    }
-
-    @discardableResult
-    private func splitAndFinalizeOnQueue(note: String, reopenSafety: Bool) -> Bool {
-        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        return vadQueue.sync {
-            if !trimmed.isEmpty {
-                activeChunkHighlightFlag = true
-                activeChunkHighlightNote = trimmed
-                safetyHighlightFlag = true
-                safetyHighlightNote = trimmed
-            }
-
-            let flushed = vadDetector.flush()
-            var committed = false
-
-            if activeAudioFile != nil && activeChunkWrittenDuration >= Self.minimumManualSegmentSeconds {
-                let fallbackChunk = VADCompletedChunk(
-                    durationSec: activeChunkWrittenDuration,
-                    pureSpeechSec: flushed?.pureSpeechSec ?? activeChunkWrittenDuration,
-                    savedSilenceSec: flushed?.savedSilenceSec ?? 0,
-                    reason: .manualFlush,
-                    meetsMinimumDuration: true
-                )
-                committed = finalizeActiveFileLocked(completed: flushed ?? fallbackChunk, forceTranscribe: true)
-                discardSafetyFileLocked()
-            } else {
-                discardActiveFileLocked()
-                if safetyAudioFile != nil && safetyWrittenDuration >= Self.minimumManualSegmentSeconds {
-                    committed = finalizeSafetyFileLocked(forceTranscribe: true)
-                } else {
-                    flushPendingSilenceLocked()
-                    discardSafetyFileLocked()
+        let bgTaskId = beginShortBackgroundTask(name: "EchoBeanAudioFinalize")
+        audioQueue.async { [weak self] in
+            defer {
+                Task { @MainActor in
+                    Self.endShortBackgroundTask(bgTaskId)
                 }
             }
-
-            preRollBuffer.clear()
-            if reopenSafety {
-                openNewSafetyFileLocked()
+            guard let self else { return }
+            autoreleasepool {
+                self.resetConverterLocked()
+                _ = self.finalizeCurrentRecordingLocked(note: "")
+                if resetSessionAfterFlush {
+                    if let nextSessionId {
+                        self.pipelineSessionId = nextSessionId
+                    }
+                    if let nextSessionLabel {
+                        self.pipelineSessionLabel = nextSessionLabel
+                    }
+                    self.pipeline.resetForNewSession()
+                }
             }
-            return committed
         }
     }
 
-    // MARK: - Audio Processing (vadQueue)
+    private func enqueueSplitOnAudioQueue(
+        note: String,
+        nextSessionId: String?,
+        nextSessionLabel: String?,
+        resetSessionClock: Bool
+    ) {
+        let bgTaskId = beginShortBackgroundTask(name: "EchoBeanAudioSplit")
+        audioQueue.async { [weak self] in
+            defer {
+                Task { @MainActor in
+                    Self.endShortBackgroundTask(bgTaskId)
+                }
+            }
+            guard let self else { return }
+            autoreleasepool {
+                _ = self.finalizeCurrentRecordingLocked(note: note)
+                if let nextSessionId {
+                    self.pipelineSessionId = nextSessionId
+                }
+                if let nextSessionLabel {
+                    self.pipelineSessionLabel = nextSessionLabel
+                }
+                if resetSessionClock {
+                    self.pipeline.resetForNewSession()
+                }
+            }
+        }
+    }
 
-    nonisolated private func processIncomingAudioBuffer(_ inputBuffer: AVAudioPCMBuffer) {
-        guard let convertedBuffer = convertTo16kMono(inputBuffer),
+    private func beginShortBackgroundTask(name: String) -> UIBackgroundTaskIdentifier {
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+        taskId = UIApplication.shared.beginBackgroundTask(withName: name) {
+            if taskId != .invalid {
+                UIApplication.shared.endBackgroundTask(taskId)
+                taskId = .invalid
+            }
+        }
+        return taskId
+    }
+
+    private static func endShortBackgroundTask(_ taskId: UIBackgroundTaskIdentifier) {
+        guard taskId != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(taskId)
+    }
+
+    // MARK: - Audio Processing Pipeline (`audioQueue` only)
+
+    nonisolated private func processIncomingAudioBuffer(_ inputBuffer: AVAudioPCMBuffer, uptime: TimeInterval) {
+        guard let convertedBuffer = convertTo16kMonoLocked(inputBuffer),
               let channelData = convertedBuffer.floatChannelData?[0] else {
             return
         }
@@ -568,94 +861,125 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
         let samples = Array(UnsafeBufferPointer(start: channelData, count: frameCount))
         let duration = Double(frameCount) / targetPCMFormat.sampleRate
-        vadSessionElapsed += duration
+        let step = pipeline.processFrame(samples: samples, duration: duration, uptime: uptime)
 
-        if safetyAudioFile == nil {
-            openNewSafetyFileLocked()
+        if step.silenceDeltaToPersist > 0 {
+            try? queueStore.recordSavedSilenceOnly(step.silenceDeltaToPersist)
+            cachedDailyStats = queueStore.dailyStatsSnapshot()
         }
-        writeBufferToSafetyFileLocked(convertedBuffer, duration: duration)
 
-        let result = vadDetector.process(samples: samples, duration: duration)
-
-        switch result.event {
-        case .none:
-            if result.isRecordingActive {
-                writeBufferToActiveFileLocked(convertedBuffer, duration: duration)
-            } else {
-                preRollBuffer.append(samples: samples, duration: duration)
-                pendingSilenceFlushCounter += duration
-                if pendingSilenceFlushCounter >= 5.0 {
-                    let delta = pendingSilenceFlushCounter
-                    pendingSilenceFlushCounter = 0
-                    try? queueStore.recordSavedSilenceOnly(delta)
-                }
+        switch step.encoderAction {
+        case .writeFallback(let rotateExisting):
+            if rotateExisting || fallbackAudioFile == nil {
+                discardFallbackFileLocked()
+                openNewFallbackFileLocked()
             }
+            writeBufferToFallbackFileLocked(convertedBuffer, duration: duration)
 
-        case .speechStarted:
-            pendingSilenceFlushCounter = 0
-            let preRollFrames = preRollBuffer.drain()
+        case .startActiveSpeech(let preRollFrames, let inheritHighlight, let inheritNote):
+            // Single-encoder exclusivity: close & remove idle fallback before opening active speech file.
+            discardFallbackFileLocked()
             let preRollDuration = preRollFrames.reduce(0.0) { $0 + $1.duration }
-            openNewAudioFileLocked(
+            openNewActiveFileLocked(
                 preRollDuration: preRollDuration,
-                inheritHighlight: safetyHighlightFlag,
-                inheritNote: safetyHighlightNote
+                inheritHighlight: inheritHighlight,
+                inheritNote: inheritNote
             )
             for frame in preRollFrames {
-                if let pcm = makePCMBuffer(from: frame.samples) {
+                if let pcm = makePCMBufferLocked(from: frame.samples) {
                     writeBufferToActiveFileLocked(pcm, duration: frame.duration)
                 }
             }
             writeBufferToActiveFileLocked(convertedBuffer, duration: duration)
 
-        case .chunkSplit(let completed):
-            writeBufferToActiveFileLocked(convertedBuffer, duration: duration)
-            let committed = finalizeActiveFileLocked(completed: completed, forceTranscribe: false)
-            if committed {
-                resetSafetyFileLocked()
+        case .writeActiveSpeech:
+            if activeAudioFile == nil {
+                openNewActiveFileLocked(preRollDuration: 0, inheritHighlight: false, inheritNote: "")
             }
-            openNewAudioFileLocked(preRollDuration: 0, inheritHighlight: false, inheritNote: "")
+            writeBufferToActiveFileLocked(convertedBuffer, duration: duration)
 
-        case .speechEnded(let completed):
+        case .splitActiveChunk(let completed):
             writeBufferToActiveFileLocked(convertedBuffer, duration: duration)
-            let committed = finalizeActiveFileLocked(completed: completed, forceTranscribe: false)
-            if committed {
-                resetSafetyFileLocked()
-            }
-            preRollBuffer.clear()
+            _ = finalizeActiveFileLocked(completed: completed, forceTranscribe: false)
+            openNewActiveFileLocked(preRollDuration: 0, inheritHighlight: false, inheritNote: "")
+
+        case .finishActiveSpeech(let completed):
+            writeBufferToActiveFileLocked(convertedBuffer, duration: duration)
+            _ = finalizeActiveFileLocked(completed: completed, forceTranscribe: false)
         }
 
-        let snapshot = queueStore.currentSnapshot()
-        let normalizedLevel = max(0.05, min(1.0, (result.rmsDBFS + 60.0) / 55.0))
-        let isSpeech = result.isRecordingActive
-        let chunkDur = result.currentChunkDuration
-        let segmentDur = max(chunkDur, safetyWrittenDuration)
-        let sessionDur = vadSessionElapsed
-        let totalSpeech = snapshot.dailyStats.recordedSpeechSec + chunkDur
-        let totalSaved = snapshot.dailyStats.savedSilenceSec + pendingSilenceFlushCounter
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.isSpeechActive = isSpeech
-            self.currentDBFS = result.rmsDBFS
-            self.currentChunkDuration = chunkDur
-            self.currentSegmentElapsed = segmentDur
-            self.sessionElapsedSeconds = sessionDur
-            self.todaySpeechSeconds = totalSpeech
-            self.todaySavedSilenceSeconds = totalSaved
-            self.appendWaveformBar(normalizedLevel)
+        if step.shouldEmitTelemetry {
+            let chunkDur = step.vadResult.currentChunkDuration
+            let telemetry = LiveRecordingTelemetry(
+                isSpeechActive: step.vadResult.isRecordingActive,
+                rmsDBFS: step.vadResult.rmsDBFS,
+                currentChunkDuration: chunkDur,
+                currentSegmentElapsed: step.currentSegmentElapsed,
+                sessionElapsedSeconds: step.sessionElapsedSeconds,
+                todaySpeechSeconds: cachedDailyStats.recordedSpeechSec + chunkDur,
+                todaySavedSilenceSeconds: cachedDailyStats.savedSilenceSec + pipeline.pendingSilenceFlushCounter,
+                waveformSamples: pipeline.waveformRing.orderedSamples()
+            )
+            scheduleCoalescedTelemetryFlush(telemetry)
         }
     }
 
-    nonisolated private func convertTo16kMono(_ inputBuffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        if inputBuffer.format.sampleRate == targetPCMFormat.sampleRate &&
-            inputBuffer.format.channelCount == 1 &&
-            inputBuffer.format.commonFormat == .pcmFormatFloat32 {
+    nonisolated private func scheduleCoalescedTelemetryFlush(_ telemetry: LiveRecordingTelemetry) {
+        let shouldDispatch = telemetryLock.withLock { state -> Bool in
+            state.latest = telemetry
+            if state.isFlushScheduled {
+                return false
+            }
+            state.isFlushScheduled = true
+            return true
+        }
+        guard shouldDispatch else { return }
+
+        Task { @MainActor [weak self] in
+            self?.drainPendingTelemetry()
+        }
+    }
+
+    private func drainPendingTelemetry() {
+        let snapshot = telemetryLock.withLock { state -> LiveRecordingTelemetry? in
+            let value = state.latest
+            state.latest = nil
+            state.isFlushScheduled = false
+            return value
+        }
+        guard let snapshot, state == .recording else { return }
+        liveMeter.apply(snapshot)
+    }
+
+    nonisolated private func resetConverterLocked() {
+        audioConverter = nil
+        converterInputSampleRate = 0
+        converterInputChannels = 0
+        converterInputFormat = .pcmFormatFloat32
+    }
+
+    nonisolated private func convertTo16kMonoLocked(_ inputBuffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let inFmt = inputBuffer.format
+        if inFmt.sampleRate == targetPCMFormat.sampleRate &&
+            inFmt.channelCount == 1 &&
+            inFmt.commonFormat == .pcmFormatFloat32 &&
+            !inFmt.isInterleaved {
             return inputBuffer
         }
 
+        if audioConverter == nil
+            || abs(converterInputSampleRate - inFmt.sampleRate) > 0.5
+            || converterInputChannels != inFmt.channelCount
+            || converterInputFormat != inFmt.commonFormat {
+            audioConverter = AVAudioConverter(from: inFmt, to: targetPCMFormat)
+            converterInputSampleRate = inFmt.sampleRate
+            converterInputChannels = inFmt.channelCount
+            converterInputFormat = inFmt.commonFormat
+        }
+
         guard let converter = audioConverter else { return nil }
-        let ratio = targetPCMFormat.sampleRate / inputBuffer.format.sampleRate
-        let outCapacity = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 16
+        let ratio = targetPCMFormat.sampleRate / max(1.0, inFmt.sampleRate)
+        let outCapacity = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 64
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetPCMFormat, frameCapacity: outCapacity) else {
             return nil
         }
@@ -672,13 +996,13 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             return inputBuffer
         }
 
-        if status == .error || conversionError != nil {
+        if status == .error || conversionError != nil || outputBuffer.frameLength == 0 {
             return nil
         }
         return outputBuffer
     }
 
-    nonisolated private func makePCMBuffer(from samples: [Float]) -> AVAudioPCMBuffer? {
+    nonisolated private func makePCMBufferLocked(from samples: [Float]) -> AVAudioPCMBuffer? {
         let count = AVAudioFrameCount(samples.count)
         guard count > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: targetPCMFormat, frameCapacity: count),
@@ -702,31 +1026,66 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         ]
     }
 
-    // MARK: - Active VAD File Operations (vadQueue)
+    // MARK: - Single-Encoder Atomic File Operations (`audioQueue` only)
 
-    nonisolated private func openNewAudioFileLocked(
-        preRollDuration: TimeInterval = 0,
-        inheritHighlight: Bool = false,
-        inheritNote: String = ""
+    @discardableResult
+    nonisolated private func finalizeCurrentRecordingLocked(note: String) -> Bool {
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            pipeline.markHighlight(note: trimmed)
+        }
+
+        let flushed = pipeline.flushForManualSplitOrStop()
+        var committed = false
+
+        if activeAudioFile != nil && activeChunkWrittenDuration >= Self.minimumManualSegmentSeconds {
+            let fallbackChunk = VADCompletedChunk(
+                durationSec: activeChunkWrittenDuration,
+                pureSpeechSec: flushed?.pureSpeechSec ?? activeChunkWrittenDuration,
+                savedSilenceSec: flushed?.savedSilenceSec ?? 0,
+                reason: .manualFlush,
+                meetsMinimumDuration: true
+            )
+            committed = finalizeActiveFileLocked(completed: flushed ?? fallbackChunk, forceTranscribe: true)
+            discardFallbackFileLocked()
+        } else {
+            discardActiveFileLocked()
+            if fallbackAudioFile != nil && fallbackWrittenDuration >= Self.minimumManualSegmentSeconds {
+                committed = finalizeFallbackFileLocked(forceTranscribe: true)
+            } else {
+                flushPendingSilenceLocked()
+                discardFallbackFileLocked()
+            }
+        }
+        return committed
+    }
+
+    nonisolated private func openNewActiveFileLocked(
+        preRollDuration: TimeInterval,
+        inheritHighlight: Bool,
+        inheritNote: String
     ) {
+        discardActiveFileLocked()
         let chunkId = UUID()
-        let fileName = "\(chunkId.uuidString).m4a"
-        let fileURL = queueStore.audioDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
+        let finalFileName = "\(chunkId.uuidString).m4a"
+        let tempURL = AtomicAudioFileNaming.temporaryURL(in: queueStore.audioDirectoryURL, finalFileName: finalFileName)
 
         do {
             activeAudioFile = try AVAudioFile(
-                forWriting: fileURL,
+                forWriting: tempURL,
                 settings: makeAACSettings(),
                 commonFormat: .pcmFormatFloat32,
                 interleaved: false
             )
             activeChunkId = chunkId
-            activeChunkFileName = fileName
+            activeChunkFinalFileName = finalFileName
+            activeChunkTempURL = tempURL
             activeChunkPreRollDuration = max(0, preRollDuration)
             activeChunkWrittenDuration = 0
             activeChunkStartDate = Date().addingTimeInterval(-max(0, preRollDuration))
-            activeChunkHighlightFlag = inheritHighlight
-            activeChunkHighlightNote = inheritNote
+            pipeline.activeHighlightFlag = inheritHighlight
+            pipeline.activeHighlightNote = inheritNote
+
             if !inheritHighlight {
                 Task { @MainActor [weak self] in
                     self?.currentChunkHighlighted = false
@@ -734,11 +1093,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                 }
             }
         } catch {
-            activeAudioFile = nil
-            activeChunkId = nil
-            activeChunkFileName = nil
-            activeChunkPreRollDuration = 0
-            activeChunkWrittenDuration = 0
+            discardActiveFileLocked()
             Task { @MainActor [weak self] in
                 self?.audioStatusMessage = nil
                 self?.lastErrorMessage = Self.friendlyAudioErrorMessage(for: error, context: .filePreparation)
@@ -765,75 +1120,80 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         forceTranscribe: Bool
     ) -> Bool {
         let chunkId = activeChunkId
-        let fileName = activeChunkFileName
+        let finalFileName = activeChunkFinalFileName
+        let tempURL = activeChunkTempURL
         let recordedAt = activeChunkStartDate ?? Date()
         let preRollSec = activeChunkPreRollDuration
         let writtenSec = activeChunkWrittenDuration
-        let isHighlight = activeChunkHighlightFlag
-        let highlightNote = activeChunkHighlightNote
+        let isHighlight = pipeline.activeHighlightFlag
+        let highlightNote = pipeline.activeHighlightNote
 
-        // Release AVAudioFile first so the `.m4a` container atom is flushed cleanly to disk.
+        // Release AVAudioFile FIRST so CoreAudio flushes the AAC frames and MP4 `moov` atom cleanly.
         activeAudioFile = nil
         activeChunkId = nil
-        activeChunkFileName = nil
+        activeChunkFinalFileName = nil
+        activeChunkTempURL = nil
         activeChunkStartDate = nil
         activeChunkPreRollDuration = 0
         activeChunkWrittenDuration = 0
-        activeChunkHighlightFlag = false
-        activeChunkHighlightNote = ""
+        pipeline.activeHighlightFlag = false
+        pipeline.activeHighlightNote = ""
 
-        guard let chunkId, let fileName else {
+        guard let chunkId, let finalFileName, let tempURL else {
             if completed.savedSilenceSec > 0 {
                 try? queueStore.recordSavedSilenceOnly(completed.savedSilenceSec)
+                cachedDailyStats = queueStore.dailyStatsSnapshot()
             }
             return false
         }
 
-        let fileURL = queueStore.audioDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
         let effectiveDuration = max(writtenSec, completed.durationSec + preRollSec)
-
         if forceTranscribe {
             guard effectiveDuration >= Self.minimumManualSegmentSeconds else {
-                try? FileManager.default.removeItem(at: fileURL)
+                try? FileManager.default.removeItem(at: tempURL)
                 return false
             }
         } else {
             guard completed.meetsMinimumDuration else {
-                try? FileManager.default.removeItem(at: fileURL)
+                try? FileManager.default.removeItem(at: tempURL)
                 try? queueStore.recordSavedSilenceOnly(completed.savedSilenceSec + completed.durationSec)
+                cachedDailyStats = queueStore.dailyStatsSnapshot()
                 return false
             }
         }
 
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.intValue ?? 0
-        guard fileSize > 0 else {
-            try? FileManager.default.removeItem(at: fileURL)
+        let finalURL = AtomicAudioFileNaming.finalURL(in: queueStore.audioDirectoryURL, finalFileName: finalFileName)
+        let committedBytes = (try? AtomicAudioFileNaming.commitTemporaryFile(at: tempURL, to: finalURL)) ?? 0
+        guard committedBytes > 0 else {
+            try? FileManager.default.removeItem(at: tempURL)
             return false
         }
 
-        let deviceName = ProcessInfo.processInfo.hostName
         let effectiveSavedSilence = forceTranscribe ? 0 : max(0, completed.savedSilenceSec - preRollSec)
         let item = ChunkQueueItem(
             chunkId: chunkId,
-            fileName: fileName,
+            fileName: finalFileName,
             recordedAt: recordedAt,
             durationSec: effectiveDuration,
             savedSilenceSec: effectiveSavedSilence,
             isHighlight: isHighlight,
             highlightNote: highlightNote,
-            deviceName: deviceName,
-            sessionId: vadSessionId,
-            sessionLabel: vadSessionLabel,
+            deviceName: cachedDeviceName,
+            sessionId: pipelineSessionId,
+            sessionLabel: pipelineSessionLabel,
             forceTranscribe: forceTranscribe
         )
 
         do {
             try queueStore.enqueueAudio(item)
+            cachedDailyStats = queueStore.dailyStatsSnapshot()
+            let updatedStats = cachedDailyStats
             Task { @MainActor [weak self] in
-                self?.currentChunkHighlighted = false
-                self?.currentHighlightNote = ""
-                self?.refreshDailyMetricsFromStore()
-                self?.onChunkEnqueued()
+                guard let self else { return }
+                self.currentChunkHighlighted = false
+                self.currentHighlightNote = ""
+                self.liveMeter.applyDailyStats(updatedStats)
+                self.onChunkEnqueued()
             }
             return true
         } catch {
@@ -846,117 +1206,111 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     nonisolated private func discardActiveFileLocked() {
-        if let fileName = activeChunkFileName {
-            let fileURL = queueStore.audioDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
-            try? FileManager.default.removeItem(at: fileURL)
-        }
         activeAudioFile = nil
+        if let tempURL = activeChunkTempURL {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
         activeChunkId = nil
-        activeChunkFileName = nil
+        activeChunkFinalFileName = nil
+        activeChunkTempURL = nil
         activeChunkStartDate = nil
         activeChunkPreRollDuration = 0
         activeChunkWrittenDuration = 0
-        activeChunkHighlightFlag = false
-        activeChunkHighlightNote = ""
+        pipeline.activeHighlightFlag = false
+        pipeline.activeHighlightNote = ""
     }
 
-    // MARK: - Continuous Safety Capture File Operations (vadQueue)
+    // MARK: - Idle Fallback File Operations (Only Open When Active Speech File Is Nil)
 
-    nonisolated private func openNewSafetyFileLocked() {
-        discardSafetyFileLocked()
+    nonisolated private func openNewFallbackFileLocked() {
+        discardFallbackFileLocked()
         let chunkId = UUID()
-        let fileName = "safety_\(chunkId.uuidString).m4a"
-        let fileURL = queueStore.audioDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
+        let finalFileName = "safety_\(chunkId.uuidString).m4a"
+        let tempURL = AtomicAudioFileNaming.temporaryURL(in: queueStore.audioDirectoryURL, finalFileName: finalFileName)
 
         do {
-            safetyAudioFile = try AVAudioFile(
-                forWriting: fileURL,
+            fallbackAudioFile = try AVAudioFile(
+                forWriting: tempURL,
                 settings: makeAACSettings(),
                 commonFormat: .pcmFormatFloat32,
                 interleaved: false
             )
-            safetyChunkId = chunkId
-            safetyFileName = fileName
-            safetyStartDate = Date()
-            safetyWrittenDuration = 0
-            safetyHighlightFlag = false
-            safetyHighlightNote = ""
+            fallbackChunkId = chunkId
+            fallbackFinalFileName = finalFileName
+            fallbackTempURL = tempURL
+            fallbackStartDate = Date()
+            fallbackWrittenDuration = 0
         } catch {
-            safetyAudioFile = nil
-            safetyChunkId = nil
-            safetyFileName = nil
-            safetyStartDate = nil
-            safetyWrittenDuration = 0
+            discardFallbackFileLocked()
         }
     }
 
-    nonisolated private func writeBufferToSafetyFileLocked(_ buffer: AVAudioPCMBuffer, duration: TimeInterval) {
-        guard let safetyAudioFile, buffer.frameLength > 0 else { return }
+    nonisolated private func writeBufferToFallbackFileLocked(_ buffer: AVAudioPCMBuffer, duration: TimeInterval) {
+        guard let fallbackAudioFile, buffer.frameLength > 0 else { return }
         do {
-            try safetyAudioFile.write(from: buffer)
-            safetyWrittenDuration += duration
+            try fallbackAudioFile.write(from: buffer)
+            fallbackWrittenDuration += duration
         } catch {
-            // Keep primary VAD path running even if safety write fails transiently.
+            // Keep VAD pipeline healthy even if fallback capture transiently fails.
         }
-    }
-
-    nonisolated private func resetSafetyFileLocked() {
-        openNewSafetyFileLocked()
     }
 
     @discardableResult
-    nonisolated private func finalizeSafetyFileLocked(forceTranscribe: Bool) -> Bool {
-        let chunkId = safetyChunkId
-        let fileName = safetyFileName
-        let recordedAt = safetyStartDate ?? Date()
-        let durationSec = safetyWrittenDuration
-        let isHighlight = safetyHighlightFlag
-        let highlightNote = safetyHighlightNote
+    nonisolated private func finalizeFallbackFileLocked(forceTranscribe: Bool) -> Bool {
+        let chunkId = fallbackChunkId
+        let finalFileName = fallbackFinalFileName
+        let tempURL = fallbackTempURL
+        let recordedAt = fallbackStartDate ?? Date()
+        let durationSec = fallbackWrittenDuration
+        let isHighlight = pipeline.fallbackHighlightFlag
+        let highlightNote = pipeline.fallbackHighlightNote
 
-        // Release AVAudioFile first so the `.m4a` container atom is flushed cleanly to disk.
-        safetyAudioFile = nil
-        safetyChunkId = nil
-        safetyFileName = nil
-        safetyStartDate = nil
-        safetyWrittenDuration = 0
-        safetyHighlightFlag = false
-        safetyHighlightNote = ""
+        fallbackAudioFile = nil
+        fallbackChunkId = nil
+        fallbackFinalFileName = nil
+        fallbackTempURL = nil
+        fallbackStartDate = nil
+        fallbackWrittenDuration = 0
+        pipeline.fallbackHighlightFlag = false
+        pipeline.fallbackHighlightNote = ""
 
-        guard let chunkId, let fileName else { return false }
-        let fileURL = queueStore.audioDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
+        guard let chunkId, let finalFileName, let tempURL else { return false }
         guard durationSec >= Self.minimumManualSegmentSeconds else {
-            try? FileManager.default.removeItem(at: fileURL)
+            try? FileManager.default.removeItem(at: tempURL)
             return false
         }
 
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.intValue ?? 0
-        guard fileSize > 0 else {
-            try? FileManager.default.removeItem(at: fileURL)
+        let finalURL = AtomicAudioFileNaming.finalURL(in: queueStore.audioDirectoryURL, finalFileName: finalFileName)
+        let committedBytes = (try? AtomicAudioFileNaming.commitTemporaryFile(at: tempURL, to: finalURL)) ?? 0
+        guard committedBytes > 0 else {
+            try? FileManager.default.removeItem(at: tempURL)
             return false
         }
 
-        let deviceName = ProcessInfo.processInfo.hostName
         let item = ChunkQueueItem(
             chunkId: chunkId,
-            fileName: fileName,
+            fileName: finalFileName,
             recordedAt: recordedAt,
             durationSec: durationSec,
             savedSilenceSec: 0,
             isHighlight: isHighlight,
             highlightNote: highlightNote,
-            deviceName: deviceName,
-            sessionId: vadSessionId,
-            sessionLabel: vadSessionLabel,
+            deviceName: cachedDeviceName,
+            sessionId: pipelineSessionId,
+            sessionLabel: pipelineSessionLabel,
             forceTranscribe: forceTranscribe
         )
 
         do {
             try queueStore.enqueueAudio(item)
+            cachedDailyStats = queueStore.dailyStatsSnapshot()
+            let updatedStats = cachedDailyStats
             Task { @MainActor [weak self] in
-                self?.currentChunkHighlighted = false
-                self?.currentHighlightNote = ""
-                self?.refreshDailyMetricsFromStore()
-                self?.onChunkEnqueued()
+                guard let self else { return }
+                self.currentChunkHighlighted = false
+                self.currentHighlightNote = ""
+                self.liveMeter.applyDailyStats(updatedStats)
+                self.onChunkEnqueued()
             }
             return true
         } catch {
@@ -968,39 +1322,34 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
     }
 
-    nonisolated private func discardSafetyFileLocked() {
-        if let fileName = safetyFileName {
-            let fileURL = queueStore.audioDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
-            try? FileManager.default.removeItem(at: fileURL)
+    nonisolated private func discardFallbackFileLocked() {
+        fallbackAudioFile = nil
+        if let tempURL = fallbackTempURL {
+            try? FileManager.default.removeItem(at: tempURL)
         }
-        safetyAudioFile = nil
-        safetyChunkId = nil
-        safetyFileName = nil
-        safetyStartDate = nil
-        safetyWrittenDuration = 0
-        safetyHighlightFlag = false
-        safetyHighlightNote = ""
+        fallbackChunkId = nil
+        fallbackFinalFileName = nil
+        fallbackTempURL = nil
+        fallbackStartDate = nil
+        fallbackWrittenDuration = 0
+        pipeline.fallbackHighlightFlag = false
+        pipeline.fallbackHighlightNote = ""
+    }
+
+    nonisolated private func discardAllOpenFilesLocked() {
+        discardActiveFileLocked()
+        discardFallbackFileLocked()
     }
 
     nonisolated private func flushPendingSilenceLocked() {
-        guard pendingSilenceFlushCounter > 0 else { return }
-        let delta = pendingSilenceFlushCounter
-        pendingSilenceFlushCounter = 0
+        let delta = pipeline.drainPendingSilence()
+        guard delta > 0 else { return }
         try? queueStore.recordSavedSilenceOnly(delta)
+        cachedDailyStats = queueStore.dailyStatsSnapshot()
     }
 
-    private func appendWaveformBar(_ level: Float) {
-        var next = waveformSamples
-        if !next.isEmpty {
-            next.removeFirst()
-        }
-        next.append(level)
-        waveformSamples = next
-    }
+    // MARK: - Interruption, Route Change, Engine Config & Media Reset Self-Healing
 
-    // MARK: - Interruption, Foreground & Route Change Handling
-
-    /// Maps audio session / engine / storage errors to plain Chinese copy without OSStatus codes or jargon.
     nonisolated static func friendlyAudioErrorMessage(
         for error: Error,
         context: AudioFailureContext = .startRecording
@@ -1025,14 +1374,15 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     private func enterAudioConflictPendingResume() {
-        stopEngineAndFlushActiveChunk()
+        teardownEngineAndFinalizeAsync(
+            resetSessionAfterFlush: false,
+            nextSessionId: nil,
+            nextSessionLabel: nil
+        )
         state = .pausedByInterruption
-        isSpeechActive = false
-        currentDBFS = -60.0
-        currentChunkDuration = 0
-        currentSegmentElapsed = 0
         currentChunkHighlighted = false
         currentHighlightNote = ""
+        liveMeter.resetLiveSegmentOnly()
         lastErrorMessage = nil
         pendingAutoResumeOnConflict = true
         isWaitingForAudioResume = true
@@ -1080,7 +1430,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                     self.sessionNeedsCountIncrement = false
                 }
             }
-            self.configureAndStartEngine()
+            self.configureAndStartEngine(resetSessionClock: false)
         }
     }
 
@@ -1091,16 +1441,17 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             return
         }
 
-        let hadSessionProgress = hasActiveSession && sessionElapsedSeconds > 0
-        stopEngineAndFlushActiveChunk()
+        let hadSessionProgress = hasActiveSession && liveMeter.sessionElapsedSeconds > 0
+        teardownEngineAndFinalizeAsync(
+            resetSessionAfterFlush: false,
+            nextSessionId: nil,
+            nextSessionLabel: nil
+        )
         clearAudioConflictAndErrorState()
         wasRecordingBeforeInterruption = false
-        isSpeechActive = false
-        currentDBFS = -60.0
-        currentChunkDuration = 0
-        currentSegmentElapsed = 0
         currentChunkHighlighted = false
         currentHighlightNote = ""
+        liveMeter.resetLiveSegmentOnly()
 
         if hadSessionProgress {
             state = .pausedByInterruption
@@ -1111,26 +1462,68 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         lastErrorMessage = Self.friendlyAudioErrorMessage(for: error, context: context)
     }
 
-    private func observeAudioSessionNotifications() {
+    private func observeSystemAndAudioNotifications() {
         let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
 
         let interruptionToken = center.addObserver(
             forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
+            object: session,
             queue: .main
         ) { [weak self] notification in
+            let typeRaw = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+            let optionsRaw = (notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
             Task { @MainActor [weak self] in
-                self?.handleInterruption(notification)
+                self?.handleInterruption(typeRaw: typeRaw, optionsRaw: optionsRaw)
             }
         }
 
         let routeToken = center.addObserver(
             forName: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance(),
+            object: session,
             queue: .main
         ) { [weak self] notification in
+            let reasonRaw = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
             Task { @MainActor [weak self] in
-                self?.handleRouteChange(notification)
+                self?.handleRouteChange(reasonRaw: reasonRaw)
+            }
+        }
+
+        let configChangeToken = center.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let senderId = notification.object.map { ObjectIdentifier($0 as AnyObject) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let senderId, senderId != ObjectIdentifier(self.audioEngine) {
+                    return
+                }
+                self.scheduleSafeEngineReconfiguration(rebuildEngine: false, context: .routeChange)
+            }
+        }
+
+        let mediaLostToken = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereLostNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.state == .recording else { return }
+                self.wasRecordingBeforeInterruption = true
+                self.pauseRecording(byUser: false)
+                self.audioStatusMessage = "系统音频服务重置中，稍后自动续录"
+            }
+        }
+
+        let mediaResetToken = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMediaServicesReset()
             }
         }
 
@@ -1144,10 +1537,33 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             }
         }
 
-        notificationTokens = [interruptionToken, routeToken, foregroundToken]
+        let terminateToken = center.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.state == .recording else { return }
+                self.stopAndFinishSession()
+            }
+        }
+
+        notificationTokens = [
+            interruptionToken,
+            routeToken,
+            configChangeToken,
+            mediaLostToken,
+            mediaResetToken,
+            foregroundToken,
+            terminateToken
+        ]
     }
 
     private func handleWillEnterForeground() {
+        if state == .recording && !audioEngine.isRunning {
+            scheduleSafeEngineReconfiguration(rebuildEngine: false, context: .routeChange)
+            return
+        }
         guard state != .recording else { return }
         guard pendingAutoResumeOnConflict || wasRecordingBeforeInterruption else { return }
         conflictRetryAttempt = 0
@@ -1155,10 +1571,23 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         attemptAutoResume()
     }
 
-    private func handleInterruption(_ notification: Notification) {
-        guard let userInfo = notification.userInfo,
-              let typeRaw = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
+    private func handleMediaServicesReset() {
+        let shouldResume = (state == .recording || wasRecordingBeforeInterruption || pendingAutoResumeOnConflict)
+        teardownEngineAndFinalizeAsync(
+            resetSessionAfterFlush: false,
+            nextSessionId: nil,
+            nextSessionLabel: nil
+        )
+        // Apple requirement: discard old AVAudioEngine after mediaServicesWereReset.
+        audioEngine = AVAudioEngine()
+        if shouldResume {
+            wasRecordingBeforeInterruption = true
+            scheduleSafeEngineReconfiguration(rebuildEngine: true, context: .startRecording)
+        }
+    }
+
+    private func handleInterruption(typeRaw: UInt?, optionsRaw: UInt) {
+        guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
             return
         }
 
@@ -1175,13 +1604,12 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                 pauseRecording(byUser: false)
             }
         case .ended:
-            let optionsRaw = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
             if pendingAutoResumeOnConflict {
                 conflictRetryAttempt = 0
                 wasRecordingBeforeInterruption = false
                 attemptAutoResume()
-            } else if wasRecordingBeforeInterruption && options.contains(.shouldResume) {
+            } else if wasRecordingBeforeInterruption && (options.contains(.shouldResume) || UIApplication.shared.applicationState == .active) {
                 conflictRetryAttempt = 0
                 wasRecordingBeforeInterruption = false
                 attemptAutoResume()
@@ -1191,47 +1619,80 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
     }
 
-    private func handleRouteChange(_ notification: Notification) {
-        guard state == .recording else { return }
-        guard let userInfo = notification.userInfo,
-              let reasonRaw = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt else {
-            return
-        }
+    private func handleRouteChange(reasonRaw: UInt?) {
+        guard state == .recording, let reasonRaw else { return }
 
-        // Ignore `.categoryChange`, `.override`, `.routeConfigurationChange`, and other non-hardware events.
         guard !AudioSessionRecoveryHelper.isHarmlessRouteChange(reasonRawValue: reasonRaw) else {
             return
         }
 
         let currentFormat = audioEngine.inputNode.outputFormat(forBus: 0)
-        let converterFormat = vadQueue.sync { audioConverter?.inputFormat }
-        let expectedSampleRate = converterFormat?.sampleRate ?? installedInputSampleRate
-        let expectedChannelCount = converterFormat?.channelCount ?? installedInputChannelCount
-
         guard AudioSessionRecoveryHelper.needsAudioEngineReconfiguration(
             isEngineRunning: audioEngine.isRunning,
             isTapInstalled: isTapInstalled,
             currentSampleRate: currentFormat.sampleRate,
             currentChannelCount: currentFormat.channelCount,
-            converterSampleRate: expectedSampleRate > 0 ? expectedSampleRate : nil,
-            converterChannelCount: expectedChannelCount > 0 ? expectedChannelCount : nil
+            converterSampleRate: installedInputSampleRate > 0 ? installedInputSampleRate : nil,
+            converterChannelCount: installedInputChannelCount > 0 ? installedInputChannelCount : nil
         ) else {
-            // Engine is already running cleanly with the same input format; avoid needless session churn.
             clearAudioConflictAndErrorState()
             return
         }
 
-        do {
-            try configureAudioSession()
-            if audioEngine.isRunning {
-                audioEngine.stop()
+        scheduleSafeEngineReconfiguration(rebuildEngine: false, context: .routeChange)
+    }
+
+    /// Debounced, non-blocking engine reconfiguration that seamlessly recovers from Bluetooth/AirPods
+    /// route changes, hardware sample-rate switches, or `AVAudioEngineConfigurationChange`.
+    private func scheduleSafeEngineReconfiguration(rebuildEngine: Bool, context: AudioFailureContext) {
+        guard state == .recording || wasRecordingBeforeInterruption else { return }
+        reconfigureTask?.cancel()
+        reconfigureTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard self.state == .recording || self.wasRecordingBeforeInterruption else { return }
+
+            let generation = self.tapBridgeLock.withLock { state -> UInt64 in
+                state.isAcceptingBuffers = false
+                state.sessionGeneration &+= 1
+                return state.sessionGeneration
             }
-            try installInputTapIfNeeded()
-            audioEngine.prepare()
-            try audioEngine.start()
-            clearAudioConflictAndErrorState()
-        } catch {
-            handleAudioConfigurationFailure(error, context: .routeChange)
+
+            if self.isTapInstalled {
+                self.audioEngine.inputNode.removeTap(onBus: 0)
+                self.isTapInstalled = false
+            }
+            if self.audioEngine.isRunning {
+                self.audioEngine.stop()
+            }
+
+            if rebuildEngine {
+                self.audioEngine = AVAudioEngine()
+            } else {
+                self.audioEngine.reset()
+            }
+
+            self.audioQueue.async { [weak self] in
+                self?.resetConverterLocked()
+            }
+
+            do {
+                try self.configureAudioSession()
+                try self.installInputTapSafely(generation: generation)
+                self.audioEngine.prepare()
+                try self.audioEngine.start()
+
+                self.tapBridgeLock.withLock { state in
+                    if state.sessionGeneration == generation {
+                        state.isAcceptingBuffers = true
+                    }
+                }
+                self.state = .recording
+                self.wasRecordingBeforeInterruption = false
+                self.clearAudioConflictAndErrorState()
+            } catch {
+                self.handleAudioConfigurationFailure(error, context: context)
+            }
         }
     }
 
@@ -1240,14 +1701,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         guard ProcessInfo.processInfo.arguments.contains("-UITestActiveRecording") else { return }
         state = .recording
         hasActiveSession = true
-        isSpeechActive = true
-        sessionElapsedSeconds = 18.4
-        todaySavedSilenceSeconds = 6.0
-        waveformSamples = [
-            0.14, 0.22, 0.45, 0.76, 0.58, 0.31, 0.19, 0.42, 0.84, 0.67, 0.49, 0.28,
-            0.20, 0.54, 0.79, 0.63, 0.39, 0.24, 0.46, 0.88, 0.71, 0.52, 0.33, 0.18,
-            0.36, 0.68, 0.82, 0.55, 0.29, 0.17, 0.44, 0.73, 0.59, 0.34, 0.21, 0.15
-        ]
+        liveMeter.applyUITestActiveSample()
     }
     #endif
 }

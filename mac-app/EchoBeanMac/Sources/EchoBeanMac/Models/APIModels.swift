@@ -1,3 +1,4 @@
+import EchoBeanCore
 import Foundation
 
 // MARK: - GET /api/health
@@ -8,8 +9,12 @@ struct HealthResponse: Codable, Equatable {
     let version: String
     let port: Int
     let lanIP: String
+    let tailscaleIP: String?
+    let tailscaleDNSName: String?
+    let tailscaleHTTPSURL: String?
     let hostname: String
     let pairingURL: String
+    let tailscalePairingURL: String?
     let asrMode: String
     let asrEngine: String
     let asrReady: Bool
@@ -33,11 +38,18 @@ struct HealthResponse: Codable, Equatable {
     let autoSummarizeEnabled: Bool
     let autoSummarizeDebounceSec: Int
     let autoSummarizeStatus: AutoSummarizeStatus?
+    let ytDlpMode: String?
+    let stuckTasksCount: Int?
+    let localLLMDetected: String?
 
     enum CodingKeys: String, CodingKey {
         case ok, service, version, port, hostname
         case lanIP = "lan_ip"
+        case tailscaleIP = "tailscale_ip"
+        case tailscaleDNSName = "tailscale_dns_name"
+        case tailscaleHTTPSURL = "tailscale_https_url"
         case pairingURL = "pairing_url"
+        case tailscalePairingURL = "tailscale_pairing_url"
         case asrMode = "asr_mode"
         case asrEngine = "asr_engine"
         case asrReady = "asr_ready"
@@ -61,6 +73,9 @@ struct HealthResponse: Codable, Equatable {
         case autoSummarizeEnabled = "auto_summarize_enabled"
         case autoSummarizeDebounceSec = "auto_summarize_debounce_sec"
         case autoSummarizeStatus = "auto_summarize_status"
+        case ytDlpMode = "yt_dlp_mode"
+        case stuckTasksCount = "stuck_tasks_count"
+        case localLLMDetected = "local_llm_detected"
     }
 
     init(from decoder: Decoder) throws {
@@ -70,8 +85,16 @@ struct HealthResponse: Codable, Equatable {
         version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1.0.0"
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 8765
         lanIP = try c.decodeIfPresent(String.self, forKey: .lanIP) ?? "127.0.0.1"
+        let rawTSIP = try c.decodeIfPresent(String.self, forKey: .tailscaleIP)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        tailscaleIP = rawTSIP.isEmpty ? nil : rawTSIP
+        let rawTSDNS = try c.decodeIfPresent(String.self, forKey: .tailscaleDNSName)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        tailscaleDNSName = rawTSDNS.isEmpty ? nil : rawTSDNS
+        let rawTSHTTPS = try c.decodeIfPresent(String.self, forKey: .tailscaleHTTPSURL)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        tailscaleHTTPSURL = rawTSHTTPS.isEmpty ? nil : rawTSHTTPS
         hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ProcessInfo.processInfo.hostName
         pairingURL = try c.decodeIfPresent(String.self, forKey: .pairingURL) ?? ""
+        let rawTSPair = try c.decodeIfPresent(String.self, forKey: .tailscalePairingURL)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        tailscalePairingURL = rawTSPair.isEmpty ? nil : rawTSPair
         asrMode = try c.decodeIfPresent(String.self, forKey: .asrMode) ?? "local"
         asrEngine = try c.decodeIfPresent(String.self, forKey: .asrEngine) ?? "auto"
         asrReady = try c.decodeIfPresent(Bool.self, forKey: .asrReady) ?? false
@@ -96,6 +119,19 @@ struct HealthResponse: Codable, Equatable {
         autoSummarizeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSummarizeEnabled) ?? true
         autoSummarizeDebounceSec = try c.decodeIfPresent(Int.self, forKey: .autoSummarizeDebounceSec) ?? 45
         autoSummarizeStatus = try c.decodeIfPresent(AutoSummarizeStatus.self, forKey: .autoSummarizeStatus)
+        ytDlpMode = try c.decodeIfPresent(String.self, forKey: .ytDlpMode)
+        stuckTasksCount = try c.decodeIfPresent(Int.self, forKey: .stuckTasksCount)
+        if let providerStr = try? c.decodeIfPresent(String.self, forKey: .localLLMDetected) {
+            localLLMDetected = providerStr
+        } else if let detectedBool = try? c.decodeIfPresent(Bool.self, forKey: .localLLMDetected), detectedBool {
+            localLLMDetected = "local"
+        } else {
+            localLLMDetected = nil
+        }
+    }
+
+    var hasTailscale: Bool {
+        tailscalePairingURL != nil || tailscaleIP != nil || tailscaleHTTPSURL != nil
     }
 }
 
@@ -106,11 +142,89 @@ struct TasksResponse: Codable, Equatable {
     let tasks: [TaskItem]
 }
 
+struct MemoryFlashcard: Codable, Identifiable, Equatable, Hashable {
+    let front: String
+    let back: String
+
+    var id: String { "\(front)||\(back)" }
+
+    init(front: String, back: String) {
+        self.front = front
+        self.back = back
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        front = try c.decodeIfPresent(String.self, forKey: .front) ?? ""
+        back = try c.decodeIfPresent(String.self, forKey: .back) ?? ""
+    }
+}
+
+struct SegmentInsights: Codable, Equatable {
+    let oneLiner: String
+    let keyPoints: [String]
+    let goldenQuotes: [String]
+    let actionItems: [String]
+    let tags: [String]
+    let flashcards: [MemoryFlashcard]
+    let generatedAt: String?
+    let mode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case tags, flashcards, mode
+        case oneLiner = "one_liner"
+        case keyPoints = "key_points"
+        case goldenQuotes = "golden_quotes"
+        case actionItems = "action_items"
+        case generatedAt = "generated_at"
+    }
+
+    init(
+        oneLiner: String = "",
+        keyPoints: [String] = [],
+        goldenQuotes: [String] = [],
+        actionItems: [String] = [],
+        tags: [String] = [],
+        flashcards: [MemoryFlashcard] = [],
+        generatedAt: String? = nil,
+        mode: String? = nil
+    ) {
+        self.oneLiner = oneLiner
+        self.keyPoints = keyPoints
+        self.goldenQuotes = goldenQuotes
+        self.actionItems = actionItems
+        self.tags = tags
+        self.flashcards = flashcards
+        self.generatedAt = generatedAt
+        self.mode = mode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        oneLiner = try c.decodeIfPresent(String.self, forKey: .oneLiner) ?? ""
+        keyPoints = try c.decodeIfPresent([String].self, forKey: .keyPoints) ?? []
+        goldenQuotes = try c.decodeIfPresent([String].self, forKey: .goldenQuotes) ?? []
+        actionItems = try c.decodeIfPresent([String].self, forKey: .actionItems) ?? []
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        flashcards = try c.decodeIfPresent([MemoryFlashcard].self, forKey: .flashcards) ?? []
+        generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+    }
+
+    var isMeaningful: Bool {
+        !oneLiner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !keyPoints.isEmpty
+            || !goldenQuotes.isEmpty
+            || !actionItems.isEmpty
+            || !flashcards.isEmpty
+    }
+}
+
 struct TaskItem: Codable, Identifiable, Equatable {
     let id: String
     let kind: String
-    let status: String
-    let title: String
+    var status: String
+    var title: String
     let localHhmm: String?
     let sourceURL: String?
     let author: String?
@@ -127,10 +241,17 @@ struct TaskItem: Codable, Identifiable, Equatable {
     let sessionLabel: String?
     let deviceType: String?
     let createdAt: String?
-    let error: String?
+    var error: String?
+    var stage: String?
+    var stageLabel: String?
+    var progressPct: Int?
+    var coverUrl: String?
+    var highlighted: Bool?
+    var insights: SegmentInsights?
 
     enum CodingKeys: String, CodingKey {
         case id, kind, status, title, author, platform, transcript, error
+        case stage, highlighted, insights
         case localHhmm = "local_hhmm"
         case sourceURL = "source_url"
         case durationSec = "duration_sec"
@@ -144,6 +265,9 @@ struct TaskItem: Codable, Identifiable, Equatable {
         case sessionLabel = "session_label"
         case deviceType = "device_type"
         case createdAt = "created_at"
+        case stageLabel = "stage_label"
+        case progressPct = "progress_pct"
+        case coverUrl = "cover_url"
     }
 
     init(
@@ -167,7 +291,13 @@ struct TaskItem: Codable, Identifiable, Equatable {
         sessionLabel: String? = nil,
         deviceType: String? = nil,
         createdAt: String? = nil,
-        error: String? = nil
+        error: String? = nil,
+        stage: String? = nil,
+        stageLabel: String? = nil,
+        progressPct: Int? = nil,
+        coverUrl: String? = nil,
+        highlighted: Bool? = nil,
+        insights: SegmentInsights? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -190,6 +320,12 @@ struct TaskItem: Codable, Identifiable, Equatable {
         self.deviceType = deviceType
         self.createdAt = createdAt
         self.error = error
+        self.stage = stage
+        self.stageLabel = stageLabel
+        self.progressPct = progressPct
+        self.coverUrl = coverUrl
+        self.highlighted = highlighted
+        self.insights = insights
     }
 
     init(from decoder: Decoder) throws {
@@ -215,18 +351,43 @@ struct TaskItem: Codable, Identifiable, Equatable {
         deviceType = try c.decodeIfPresent(String.self, forKey: .deviceType)
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
         error = try c.decodeIfPresent(String.self, forKey: .error)
+        stage = try c.decodeIfPresent(String.self, forKey: .stage)
+        stageLabel = try c.decodeIfPresent(String.self, forKey: .stageLabel)
+        progressPct = try c.decodeIfPresent(Int.self, forKey: .progressPct)
+        coverUrl = try c.decodeIfPresent(String.self, forKey: .coverUrl)
+        highlighted = try c.decodeIfPresent(Bool.self, forKey: .highlighted)
+        insights = try c.decodeIfPresent(SegmentInsights.self, forKey: .insights)
+    }
+
+    var isProcessingActive: Bool {
+        let s = status.lowercased()
+        return s == "queued" || s == "processing" || s == "pending" || s == "running"
+    }
+
+    var displayStageLabel: String {
+        if let label = stageLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        switch (stage ?? "").lowercased() {
+        case "queued": return "排队处理中..."
+        case "resolving_url": return "解析链接中..."
+        case "fetching_metadata": return "获取封面与标题..."
+        case "extracting_audio": return "提取音轨中..."
+        case "transcribing": return "语音转文字中..."
+        case "generating_insights": return "AI 提炼洞察中..."
+        case "exporting": return "写入知识库中..."
+        case "done": return "已完成"
+        case "error": return "处理异常"
+        default: return isProcessingActive ? "整理中..." : ""
+        }
     }
 
     var inferredPlatform: String {
-        guard let urlStr = sourceURL?.lowercased(), !urlStr.isEmpty else {
+        guard let urlStr = sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines), !urlStr.isEmpty else {
             return kind == "audio" ? "语音" : "网页"
         }
-        if urlStr.contains("youtube.com") || urlStr.contains("youtu.be") { return "YouTube" }
-        if urlStr.contains("bilibili.com") || urlStr.contains("b23.tv") { return "B站" }
-        if urlStr.contains("xiaohongshu.com") || urlStr.contains("xhslink.com") { return "小红书" }
-        if urlStr.contains("douyin.com") || urlStr.contains("iesdouyin.com") { return "抖音" }
-        if urlStr.contains("x.com") || urlStr.contains("twitter.com") { return "X" }
-        return "网页视频"
+        let source = URLSchemeParser.inferSourceApp(for: urlStr)
+        return source == "web" ? "网页视频" : URLSchemeParser.platformDisplayName(for: source)
     }
 
     var displayPlatform: String {
@@ -356,82 +517,29 @@ enum ShareTextExtractor {
     struct Result: Equatable {
         let url: String
         let platform: String
+        let sourceApp: String
         let suggestedNote: String
         let hadSurroundingCopy: Bool
+        let isRecognizedMediaSource: Bool
     }
 
     static func extract(from rawInput: String) -> Result? {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>"'\[\]（）【】《》「」]+"#, options: [.caseInsensitive]) else {
+        guard let payload = URLSchemeParser.extractSharePayload(from: trimmed) else {
             return nil
         }
-        let nsRange = NSRange(trimmed.startIndex..., in: trimmed)
-        guard let match = regex.firstMatch(in: trimmed, range: nsRange),
-              let range = Range(match.range, in: trimmed) else {
-            return nil
-        }
-
-        var urlStr = String(trimmed[range])
-        let trailingTrimChars = CharacterSet(charactersIn: ".,!?;:。，！？、；：\"'”’）】》」")
-        while let last = urlStr.unicodeScalars.last, trailingTrimChars.contains(last) {
-            urlStr.removeLast()
-        }
-        guard !urlStr.isEmpty, URL(string: urlStr) != nil else { return nil }
-
-        let platform = inferPlatform(from: urlStr)
-        let hadSurrounding = trimmed != urlStr
-
-        // Try extracting meaningful title from surrounding share copy
-        var noteCandidate = ""
-        if hadSurrounding {
-            if let bracketRegex = try? NSRegularExpression(pattern: #"【([^】]{2,80})】"#),
-               let bracketMatch = bracketRegex.firstMatch(in: trimmed, range: nsRange),
-               let innerRange = Range(bracketMatch.range(at: 1), in: trimmed) {
-                let inner = String(trimmed[innerRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let boilerplateBrackets = Set(["小红书", "抖音", "哔哩哔哩", "B站", "微信"])
-                if !boilerplateBrackets.contains(inner) && !inner.hasPrefix("分享") {
-                    noteCandidate = inner
-                }
-            }
-            if noteCandidate.isEmpty {
-                var leftover = trimmed.replacingOccurrences(of: urlStr, with: " ")
-                let noisePatterns = [
-                    #"\d+(\.\d+)?\s*复制打开抖音[，,]?\s*看看"#,
-                    #"复制此链接[，,]?\s*打开(Dou音|抖音)搜索[，,]?\s*直接观看视频[!！]?"#,
-                    #"复制本条信息[，,]?\s*打开【?小红书】?App查看精彩内容[!！]?"#,
-                    #"打开【?小红书】?App查看精彩内容[!！]?"#,
-                    #"😆\s*[A-Za-z0-9]+\s*😆"#
-                ]
-                for pat in noisePatterns {
-                    leftover = leftover.replacingOccurrences(of: pat, with: " ", options: .regularExpression)
-                }
-                leftover = leftover
-                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if leftover.count >= 4 && leftover.count <= 90 {
-                    noteCandidate = leftover
-                }
-            }
-        }
-
         return Result(
-            url: urlStr,
-            platform: platform,
-            suggestedNote: noteCandidate,
-            hadSurroundingCopy: hadSurrounding
+            url: payload.url,
+            platform: payload.platformLabel,
+            sourceApp: payload.sourceApp,
+            suggestedNote: payload.formattedNote,
+            hadSurroundingCopy: trimmed != payload.url,
+            isRecognizedMediaSource: payload.isRecognizedMediaSource
         )
     }
 
     static func inferPlatform(from urlStr: String) -> String {
-        let lower = urlStr.lowercased()
-        if lower.contains("youtube.com") || lower.contains("youtu.be") { return "YouTube" }
-        if lower.contains("bilibili.com") || lower.contains("b23.tv") { return "Bilibili" }
-        if lower.contains("xiaohongshu.com") || lower.contains("xhslink.com") { return "小红书" }
-        if lower.contains("douyin.com") || lower.contains("iesdouyin.com") { return "抖音" }
-        if lower.contains("x.com") || lower.contains("twitter.com") { return "X" }
-        return "网页"
+        URLSchemeParser.platformDisplayName(for: URLSchemeParser.inferSourceApp(for: urlStr))
     }
 }
 
@@ -528,16 +636,7 @@ enum ASREngineCatalog {
     }
 
     static func platformDisplayName(_ raw: String) -> String {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch lower {
-        case "youtube": return "YouTube"
-        case "bilibili", "b站": return "B站"
-        case "xiaohongshu", "xhs": return "小红书"
-        case "douyin": return "抖音"
-        case "x", "twitter": return "X"
-        case "webhook": return "快捷推送"
-        default: return raw
-        }
+        URLSchemeParser.platformDisplayName(for: raw)
     }
 }
 
@@ -684,9 +783,10 @@ struct ClipSubmitResponse: Codable {
     let clipID: String?
     let status: String?
     let url: String?
+    let error: String?
 
     enum CodingKeys: String, CodingKey {
-        case ok, status, url
+        case ok, status, url, error
         case taskID = "task_id"
         case clipID = "clip_id"
     }
@@ -830,6 +930,7 @@ struct DailyResponse: Codable, Equatable {
     let summaryStructured: SummaryStructured?
     let obsidianDailyPath: String?
     let notebooklmDailyPath: String?
+    var todoStates: [String: Bool]?
 
     enum CodingKeys: String, CodingKey {
         case date, stats, tasks
@@ -838,6 +939,7 @@ struct DailyResponse: Codable, Equatable {
         case summaryStructured = "summary_structured"
         case obsidianDailyPath = "obsidian_daily_path"
         case notebooklmDailyPath = "notebooklm_daily_path"
+        case todoStates = "todo_states"
     }
 
     init(from decoder: Decoder) throws {
@@ -850,6 +952,7 @@ struct DailyResponse: Codable, Equatable {
         summaryStructured = try c.decodeIfPresent(SummaryStructured.self, forKey: .summaryStructured)
         obsidianDailyPath = try c.decodeIfPresent(String.self, forKey: .obsidianDailyPath)
         notebooklmDailyPath = try c.decodeIfPresent(String.self, forKey: .notebooklmDailyPath)
+        todoStates = try c.decodeIfPresent([String: Bool].self, forKey: .todoStates)
     }
 }
 
@@ -1155,6 +1258,7 @@ struct ConfigPatchPayload: Encodable {
     var asrEngine: String?
     var autoSummarizeEnabled: Bool?
     var autoSummarizeDebounceSec: Int?
+    var recognitionLanguage: String?
 
     enum CodingKeys: String, CodingKey {
         case obsidianEnabled = "obsidian_enabled"
@@ -1170,6 +1274,7 @@ struct ConfigPatchPayload: Encodable {
         case asrEngine = "asr_engine"
         case autoSummarizeEnabled = "auto_summarize_enabled"
         case autoSummarizeDebounceSec = "auto_summarize_debounce_sec"
+        case recognitionLanguage = "recognition_language"
     }
 }
 
@@ -1202,6 +1307,7 @@ struct BackendConfig: Codable, Equatable {
     var plaudApiBase: String?
     var autoSummarizeEnabled: Bool?
     var autoSummarizeDebounceSec: Int?
+    var recognitionLanguage: String?
 
     enum CodingKeys: String, CodingKey {
         case obsidianVaultDir = "obsidian_vault_dir"
@@ -1232,6 +1338,7 @@ struct BackendConfig: Codable, Equatable {
         case plaudApiBase = "plaud_api_base"
         case autoSummarizeEnabled = "auto_summarize_enabled"
         case autoSummarizeDebounceSec = "auto_summarize_debounce_sec"
+        case recognitionLanguage = "recognition_language"
     }
 
     static let `default` = BackendConfig(
@@ -1262,7 +1369,8 @@ struct BackendConfig: Codable, Equatable {
         plaudApiKey: nil,
         plaudApiBase: "",
         autoSummarizeEnabled: true,
-        autoSummarizeDebounceSec: 45
+        autoSummarizeDebounceSec: 45,
+        recognitionLanguage: "auto"
     )
 
     init(
@@ -1293,7 +1401,8 @@ struct BackendConfig: Codable, Equatable {
         plaudApiKey: String? = nil,
         plaudApiBase: String? = "",
         autoSummarizeEnabled: Bool? = true,
-        autoSummarizeDebounceSec: Int? = 45
+        autoSummarizeDebounceSec: Int? = 45,
+        recognitionLanguage: String? = "auto"
     ) {
         self.obsidianVaultDir = obsidianVaultDir
         self.syncDirs = syncDirs
@@ -1323,6 +1432,7 @@ struct BackendConfig: Codable, Equatable {
         self.plaudApiBase = plaudApiBase
         self.autoSummarizeEnabled = autoSummarizeEnabled
         self.autoSummarizeDebounceSec = autoSummarizeDebounceSec
+        self.recognitionLanguage = recognitionLanguage
     }
 
     init(from decoder: Decoder) throws {
@@ -1355,6 +1465,7 @@ struct BackendConfig: Codable, Equatable {
         plaudApiBase = try c.decodeIfPresent(String.self, forKey: .plaudApiBase)
         autoSummarizeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSummarizeEnabled)
         autoSummarizeDebounceSec = try c.decodeIfPresent(Int.self, forKey: .autoSummarizeDebounceSec)
+        recognitionLanguage = try c.decodeIfPresent(String.self, forKey: .recognitionLanguage)
     }
 }
 
@@ -2044,14 +2155,44 @@ struct ActivityResponse: Codable, Equatable {
 
 // MARK: - POST /api/ask (Ask My Echoes)
 
+struct ChatHistoryMessage: Codable, Equatable, Identifiable {
+    let id: String
+    let role: String
+    let content: String
+
+    enum CodingKeys: String, CodingKey {
+        case role, content
+    }
+
+    init(id: String = UUID().uuidString, role: String, content: String) {
+        self.id = id
+        self.role = role
+        self.content = content
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = UUID().uuidString
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? "user"
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(role, forKey: .role)
+        try c.encode(content, forKey: .content)
+    }
+}
+
 struct AskMemoryRequest: Encodable {
     let question: String
     let days: Int
     let limit: Int
     let includeObsidian: Bool
+    let history: [ChatHistoryMessage]?
 
     enum CodingKeys: String, CodingKey {
-        case question, days, limit
+        case question, days, limit, history
         case includeObsidian = "include_obsidian"
     }
 }
@@ -2152,11 +2293,13 @@ struct AskMemoryResponse: Codable, Equatable {
     let citations: [AskCitationItem]
     let obsidianMatched: Int?
     let obsidianScanned: Int?
+    let suggestedFollowups: [String]?
 
     enum CodingKeys: String, CodingKey {
         case ok, question, answer, mode, citations
         case obsidianMatched = "obsidian_matched"
         case obsidianScanned = "obsidian_scanned"
+        case suggestedFollowups = "suggested_followups"
     }
 
     init(
@@ -2166,7 +2309,8 @@ struct AskMemoryResponse: Codable, Equatable {
         mode: String = "local",
         citations: [AskCitationItem] = [],
         obsidianMatched: Int? = nil,
-        obsidianScanned: Int? = nil
+        obsidianScanned: Int? = nil,
+        suggestedFollowups: [String]? = nil
     ) {
         self.ok = ok
         self.question = question
@@ -2175,6 +2319,7 @@ struct AskMemoryResponse: Codable, Equatable {
         self.citations = citations
         self.obsidianMatched = obsidianMatched
         self.obsidianScanned = obsidianScanned
+        self.suggestedFollowups = suggestedFollowups
     }
 
     init(from decoder: Decoder) throws {
@@ -2186,5 +2331,301 @@ struct AskMemoryResponse: Codable, Equatable {
         citations = try c.decodeIfPresent([AskCitationItem].self, forKey: .citations) ?? []
         obsidianMatched = try c.decodeIfPresent(Int.self, forKey: .obsidianMatched)
         obsidianScanned = try c.decodeIfPresent(Int.self, forKey: .obsidianScanned)
+        suggestedFollowups = try c.decodeIfPresent([String].self, forKey: .suggestedFollowups)
     }
+}
+
+// MARK: - v1.6.0 AI-Native Memory, Diagnostics, SSE & Persistence Models
+
+struct SegmentInsightsRequest: Encodable {
+    let force: Bool
+}
+
+struct SegmentInsightsResponse: Codable, Equatable {
+    let ok: Bool
+    let taskId: String
+    let insights: SegmentInsights?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, insights
+        case taskId = "task_id"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId) ?? ""
+        insights = try c.decodeIfPresent(SegmentInsights.self, forKey: .insights)
+    }
+}
+
+struct SegmentChatRequest: Encodable {
+    let question: String
+    let history: [ChatHistoryMessage]
+    let includeRelated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case question, history
+        case includeRelated = "include_related"
+    }
+}
+
+struct SegmentChatResponse: Codable, Equatable {
+    let ok: Bool
+    let taskId: String
+    let answer: String
+    let mode: String
+    let model: String?
+    let suggestedFollowups: [String]
+    let relatedIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, answer, mode, model
+        case taskId = "task_id"
+        case suggestedFollowups = "suggested_followups"
+        case relatedIds = "related_ids"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId) ?? ""
+        answer = try c.decodeIfPresent(String.self, forKey: .answer) ?? ""
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "local"
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        suggestedFollowups = try c.decodeIfPresent([String].self, forKey: .suggestedFollowups) ?? []
+        relatedIds = try c.decodeIfPresent([String].self, forKey: .relatedIds) ?? []
+    }
+}
+
+struct RelatedMemoryItem: Codable, Identifiable, Equatable {
+    let taskId: String
+    let date: String
+    let title: String
+    let kind: String
+    let platform: String?
+    let snippet: String
+    let score: Double
+    let sharedTerms: [String]
+
+    var id: String { "\(date)_\(taskId)" }
+
+    enum CodingKeys: String, CodingKey {
+        case date, title, kind, platform, snippet, score
+        case taskId = "task_id"
+        case sharedTerms = "shared_terms"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId) ?? ""
+        date = try c.decodeIfPresent(String.self, forKey: .date) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "audio"
+        platform = try c.decodeIfPresent(String.self, forKey: .platform)
+        snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? ""
+        score = try c.decodeIfPresent(Double.self, forKey: .score) ?? 0
+        sharedTerms = try c.decodeIfPresent([String].self, forKey: .sharedTerms) ?? []
+    }
+}
+
+struct RelatedMemoriesResponse: Codable, Equatable {
+    let ok: Bool
+    let taskId: String
+    let related: [RelatedMemoryItem]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, related
+        case taskId = "task_id"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId) ?? ""
+        related = try c.decodeIfPresent([RelatedMemoryItem].self, forKey: .related) ?? []
+    }
+}
+
+struct DiagnosticCheckItem: Codable, Identifiable, Equatable {
+    let code: String
+    let severity: String
+    let title: String
+    let detail: String
+    let repairAction: String?
+
+    var id: String { code.isEmpty ? title : code }
+
+    enum CodingKeys: String, CodingKey {
+        case code, severity, title, detail
+        case repairAction = "repair_action"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        code = try c.decodeIfPresent(String.self, forKey: .code) ?? ""
+        severity = try c.decodeIfPresent(String.self, forKey: .severity) ?? "ok"
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        repairAction = try c.decodeIfPresent(String.self, forKey: .repairAction)
+    }
+}
+
+struct DiagnosticsResponse: Codable, Equatable {
+    let status: String
+    let version: String
+    let checks: [DiagnosticCheckItem]
+    let stuckTasksCount: Int
+    let ytDlpMode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status, version, checks
+        case stuckTasksCount = "stuck_tasks_count"
+        case ytDlpMode = "yt_dlp_mode"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "ok"
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        checks = try c.decodeIfPresent([DiagnosticCheckItem].self, forKey: .checks) ?? []
+        stuckTasksCount = try c.decodeIfPresent(Int.self, forKey: .stuckTasksCount) ?? 0
+        ytDlpMode = try c.decodeIfPresent(String.self, forKey: .ytDlpMode)
+    }
+
+    var hasIssues: Bool {
+        status.lowercased() != "ok" || stuckTasksCount > 0 || checks.contains {
+            let sev = $0.severity.lowercased()
+            return sev == "warning" || sev == "warn" || sev == "error"
+        }
+    }
+}
+
+struct DiagnosticsRepairRequest: Encodable {
+    let action: String
+}
+
+struct DiagnosticsRepairResponse: Codable, Equatable {
+    let ok: Bool
+    let actionsRun: [String]
+    let recoveredTasks: Int
+    let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok, message
+        case actionsRun = "actions_run"
+        case recoveredTasks = "recovered_tasks"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        actionsRun = try c.decodeIfPresent([String].self, forKey: .actionsRun) ?? []
+        recoveredTasks = try c.decodeIfPresent(Int.self, forKey: .recoveredTasks) ?? 0
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+}
+
+struct ClipPreviewRequest: Encodable {
+    let text: String
+}
+
+struct ClipPreviewResponse: Codable, Equatable {
+    let ok: Bool
+    let url: String?
+    let platform: String?
+    let platformLabel: String?
+    let supported: Bool
+    let suggestedTitle: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, url, platform, supported
+        case platformLabel = "platform_label"
+        case suggestedTitle = "suggested_title"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        url = try c.decodeIfPresent(String.self, forKey: .url)
+        platform = try c.decodeIfPresent(String.self, forKey: .platform)
+        platformLabel = try c.decodeIfPresent(String.self, forKey: .platformLabel)
+        supported = try c.decodeIfPresent(Bool.self, forKey: .supported) ?? false
+        suggestedTitle = try c.decodeIfPresent(String.self, forKey: .suggestedTitle)
+    }
+}
+
+struct SegmentHighlightRequest: Encodable {
+    let highlighted: Bool
+}
+
+struct SegmentHighlightResponse: Codable, Equatable {
+    let ok: Bool
+    let taskId: String
+    let highlighted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ok, highlighted
+        case taskId = "task_id"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId) ?? ""
+        highlighted = try c.decodeIfPresent(Bool.self, forKey: .highlighted) ?? false
+    }
+}
+
+struct DailyTodoPatchRequest: Encodable {
+    let todoKey: String
+    let completed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case completed
+        case todoKey = "todo_key"
+    }
+}
+
+struct DailyTodoPatchResponse: Codable, Equatable {
+    let ok: Bool
+    let date: String
+    let todoStates: [String: Bool]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, date
+        case todoStates = "todo_states"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        date = try c.decodeIfPresent(String.self, forKey: .date) ?? ""
+        todoStates = try c.decodeIfPresent([String: Bool].self, forKey: .todoStates) ?? [:]
+    }
+}
+
+struct SSETaskPayload: Codable, Equatable, Sendable {
+    let taskId: String?
+    let status: String?
+    let stage: String?
+    let stageLabel: String?
+    let progressPct: Int?
+    let title: String?
+    let coverUrl: String?
+    let error: String?
+    let date: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status, stage, title, error, date
+        case taskId = "task_id"
+        case stageLabel = "stage_label"
+        case progressPct = "progress_pct"
+        case coverUrl = "cover_url"
+    }
+}
+
+struct SSEEventMessage: Equatable, Sendable {
+    let eventName: String
+    let payload: SSETaskPayload
 }

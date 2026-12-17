@@ -1,4 +1,5 @@
 #include "echobean_provisioning.h"
+#include "echobean_offline_store.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
@@ -42,6 +44,51 @@ static bool ssid_is_valid(const char *ssid)
     }
     return true;
 }
+
+bool echobean_prov_device_id_is_placeholder(const char *device_id)
+{
+    if (!device_id) {
+        return true;
+    }
+    while (*device_id != '\0' && isspace((unsigned char)*device_id)) {
+        device_id++;
+    }
+    if (*device_id == '\0') {
+        return true;
+    }
+    if (strcmp(device_id, "folotoy-passport-01") == 0) {
+        return true;
+    }
+    return false;
+}
+
+void echobean_prov_format_mac_device_id(const uint8_t mac[6], char *out, size_t out_size)
+{
+    if (!out || out_size == 0) {
+        return;
+    }
+    if (!mac) {
+        snprintf(out, out_size, "folotoy-passport-01");
+        return;
+    }
+    snprintf(
+        out,
+        out_size,
+        "passport-%02x%02x%02x",
+        (unsigned)mac[3],
+        (unsigned)mac[4],
+        (unsigned)mac[5]);
+}
+
+#ifndef ESP_PLATFORM
+void echobean_prov_default_device_id(char *out, size_t out_size)
+{
+    if (!out || out_size == 0) {
+        return;
+    }
+    snprintf(out, out_size, "folotoy-passport-01");
+}
+#endif
 
 bool echobean_prov_has_wifi_creds(const echobean_prov_config_t *cfg)
 {
@@ -568,6 +615,170 @@ static void trim_ascii_ws(char *s)
     s[len - start] = '\0';
 }
 
+static size_t base64_encode_into(
+    const uint8_t *src,
+    size_t src_len,
+    char *dst,
+    size_t dst_size)
+{
+    static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t encoded_len = ((src_len + 2U) / 3U) * 4U;
+    if (!dst || dst_size <= encoded_len) {
+        return 0U;
+    }
+    size_t out = 0U;
+    for (size_t i = 0; i < src_len; i += 3U) {
+        uint32_t a = src[i];
+        uint32_t b = (i + 1U < src_len) ? src[i + 1U] : 0U;
+        uint32_t c = (i + 2U < src_len) ? src[i + 2U] : 0U;
+        uint32_t triple = (a << 16) | (b << 8) | c;
+        dst[out++] = k_b64[(triple >> 18) & 0x3FU];
+        dst[out++] = k_b64[(triple >> 12) & 0x3FU];
+        dst[out++] = (i + 1U < src_len) ? k_b64[(triple >> 6) & 0x3FU] : '=';
+        dst[out++] = (i + 2U < src_len) ? k_b64[triple & 0x3FU] : '=';
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+static bool parse_u32_arg(const char **cursor, uint32_t *out_val)
+{
+    if (!cursor || !*cursor || !out_val) {
+        return false;
+    }
+    const char *p = *cursor;
+    while (*p != '\0' && isspace((unsigned char)*p)) {
+        p++;
+    }
+    if (!isdigit((unsigned char)*p)) {
+        return false;
+    }
+    char *end = NULL;
+    unsigned long v = strtoul(p, &end, 10);
+    if (end == p || v > 0xFFFFFFFFUL) {
+        return false;
+    }
+    *out_val = (uint32_t)v;
+    *cursor = end;
+    return true;
+}
+
+static int handle_offline_serial_cmd(const char *p, char *out_reply, size_t reply_size)
+{
+    if (strncmp(p, "ECHOBEAN_OFFLINE_PEEK", 21) == 0 &&
+        (p[21] == '\0' || isspace((unsigned char)p[21]))) {
+        if (echobean_offline_is_recording()) {
+            snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_PEEK_ACK {\"ok\":false,\"error\":\"recording_active\"}");
+            return 1;
+        }
+        echobean_offline_slot_info_t slot;
+        int rc = echobean_offline_peek_oldest(&slot);
+        if (rc == ECHOBEAN_OFFLINE_ERR_EMPTY) {
+            snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_PEEK_ACK {\"ok\":true,\"empty\":true,\"pending\":0}");
+            return 1;
+        }
+        if (rc != ECHOBEAN_OFFLINE_OK) {
+            snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_PEEK_ACK {\"ok\":false,\"error\":\"unavailable\"}");
+            return 1;
+        }
+        echobean_offline_touch_usb_sync();
+        int n = snprintf(
+            out_reply,
+            reply_size,
+            "ECHOBEAN_OFFLINE_PEEK_ACK {\"ok\":true,\"empty\":false,\"pending\":%u,"
+            "\"slot\":%lu,\"seq\":%lu,\"sample_rate\":%lu,\"data_len\":%lu,"
+            "\"crc32\":\"%08lx\",\"hl\":%s}",
+            (unsigned)echobean_offline_pending_count(),
+            (unsigned long)slot.slot_index,
+            (unsigned long)slot.seq,
+            (unsigned long)slot.sample_rate,
+            (unsigned long)slot.data_len,
+            (unsigned long)slot.crc32,
+            slot.is_highlight ? "true" : "false");
+        return (n > 0 && (size_t)n < reply_size) ? 1 : -1;
+    }
+
+    if (strncmp(p, "ECHOBEAN_OFFLINE_READ", 21) == 0 &&
+        (p[21] == '\0' || isspace((unsigned char)p[21]))) {
+        if (echobean_offline_is_recording()) {
+            snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_READ_ACK {\"ok\":false,\"error\":\"recording_active\"}");
+            return 1;
+        }
+        const char *cursor = p + 21;
+        uint32_t req_seq = 0U, offset = 0U, req_len = 0U;
+        if (!parse_u32_arg(&cursor, &req_seq) ||
+            !parse_u32_arg(&cursor, &offset) ||
+            !parse_u32_arg(&cursor, &req_len) ||
+            req_seq == 0U || req_len == 0U || req_len > 768U) {
+            snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_READ_ACK {\"ok\":false,\"error\":\"invalid_args\"}");
+            return 1;
+        }
+        echobean_offline_slot_info_t slot;
+        int prc = echobean_offline_peek_oldest(&slot);
+        if (prc == ECHOBEAN_OFFLINE_ERR_EMPTY) {
+            snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_READ_ACK {\"ok\":false,\"error\":\"empty\"}");
+            return 1;
+        }
+        if (prc != ECHOBEAN_OFFLINE_OK || slot.seq != req_seq) {
+            snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_READ_ACK {\"ok\":false,\"error\":\"seq_mismatch\"}");
+            return 1;
+        }
+        uint8_t raw[768];
+        int got = echobean_offline_read_chunk(slot.slot_index, (size_t)offset, raw, (size_t)req_len);
+        if (got < 0) {
+            snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_READ_ACK {\"ok\":false,\"error\":\"io\"}");
+            return 1;
+        }
+        char b64[1028];
+        if (got > 0 && base64_encode_into(raw, (size_t)got, b64, sizeof(b64)) == 0U) {
+            return -1;
+        }
+        if (got == 0) {
+            b64[0] = '\0';
+        }
+        echobean_offline_touch_usb_sync();
+        int n = snprintf(
+            out_reply,
+            reply_size,
+            "ECHOBEAN_OFFLINE_READ_ACK {\"ok\":true,\"seq\":%lu,\"offset\":%lu,\"len\":%d,\"data\":\"%s\"}",
+            (unsigned long)slot.seq,
+            (unsigned long)offset,
+            got,
+            b64);
+        return (n > 0 && (size_t)n < reply_size) ? 1 : -1;
+    }
+
+    if (strncmp(p, "ECHOBEAN_OFFLINE_POP", 20) == 0 &&
+        (p[20] == '\0' || isspace((unsigned char)p[20]))) {
+        if (echobean_offline_is_recording()) {
+            snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_POP_ACK {\"ok\":false,\"error\":\"recording_active\"}");
+            return 1;
+        }
+        const char *cursor = p + 20;
+        uint32_t req_seq = 0U;
+        if (!parse_u32_arg(&cursor, &req_seq) || req_seq == 0U) {
+            snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_POP_ACK {\"ok\":false,\"error\":\"invalid_args\"}");
+            return 1;
+        }
+        int rc = echobean_offline_pop_if_seq(req_seq);
+        if (rc == ECHOBEAN_OFFLINE_OK) {
+            echobean_offline_touch_usb_sync();
+            snprintf(
+                out_reply,
+                reply_size,
+                "ECHOBEAN_OFFLINE_POP_ACK {\"ok\":true,\"popped_seq\":%lu,\"pending\":%u}",
+                (unsigned long)req_seq,
+                (unsigned)echobean_offline_pending_count());
+            return 1;
+        }
+        const char *err = (rc == ECHOBEAN_OFFLINE_ERR_EMPTY) ? "empty" : "seq_mismatch";
+        snprintf(out_reply, reply_size, "ECHOBEAN_OFFLINE_POP_ACK {\"ok\":false,\"error\":\"%s\"}", err);
+        return 1;
+    }
+
+    return 0;
+}
+
 int echobean_prov_handle_serial_line(
     const char *line,
     const char *device_id,
@@ -592,25 +803,37 @@ int echobean_prov_handle_serial_line(
         (p[13] == '\0' || isspace((unsigned char)p[13]))) {
         char esc_id[96];
         char esc_fw[64];
+        const char *eff_id = NULL;
+        if (io_cfg && !echobean_prov_device_id_is_placeholder(io_cfg->device_id)) {
+            eff_id = io_cfg->device_id;
+        } else if (device_id && device_id[0] != '\0') {
+            eff_id = device_id;
+        } else {
+            eff_id = "folotoy-passport-01";
+        }
+        json_escape_into(eff_id, esc_id, sizeof(esc_id));
         json_escape_into(
-            (device_id && device_id[0] != '\0') ? device_id : "folotoy-passport-01",
-            esc_id,
-            sizeof(esc_id));
-        json_escape_into(
-            (firmware_version && firmware_version[0] != '\0') ? firmware_version : "1.4.0",
+            (firmware_version && firmware_version[0] != '\0') ? firmware_version : "1.6.0",
             esc_fw,
             sizeof(esc_fw));
         bool has_wifi = (io_cfg != NULL) && echobean_prov_has_wifi_creds(io_cfg);
+        size_t offline_pending = echobean_offline_pending_count();
         int n = snprintf(
             out_reply,
             reply_size,
             "ECHOBEAN_INFO_ACK {\"ok\":true,\"board\":\"%s\",\"device_id\":\"%s\","
-            "\"firmware\":\"%s\",\"mdns\":true,\"has_wifi\":%s}",
+            "\"firmware\":\"%s\",\"mdns\":true,\"has_wifi\":%s,\"offline_pending\":%u}",
             ECHOBEAN_PROV_BOARD_NAME,
             esc_id,
             esc_fw,
-            has_wifi ? "true" : "false");
+            has_wifi ? "true" : "false",
+            (unsigned)offline_pending);
         return (n > 0 && (size_t)n < reply_size) ? 1 : -1;
+    }
+
+    int off_rc = handle_offline_serial_cmd(p, out_reply, reply_size);
+    if (off_rc != 0) {
+        return off_rc;
     }
 
     if (strncmp(p, "ECHOBEAN_PROV", 13) == 0 &&
@@ -661,6 +884,30 @@ int echobean_prov_handle_serial_line(
             }
         }
 
+        bool has_device_id_field = echobean_prov_parse_json_string(
+            json,
+            "device_id",
+            next_cfg.device_id,
+            sizeof(next_cfg.device_id));
+        trim_ascii_ws(next_cfg.device_id);
+        if (echobean_prov_device_id_is_placeholder(next_cfg.device_id)) {
+            if (has_device_id_field) {
+#ifdef ESP_PLATFORM
+                echobean_prov_default_device_id(next_cfg.device_id, sizeof(next_cfg.device_id));
+#else
+                next_cfg.device_id[0] = '\0';
+#endif
+            } else if (!echobean_prov_device_id_is_placeholder(io_cfg->device_id)) {
+                snprintf(next_cfg.device_id, sizeof(next_cfg.device_id), "%s", io_cfg->device_id);
+            } else {
+#ifdef ESP_PLATFORM
+                echobean_prov_default_device_id(next_cfg.device_id, sizeof(next_cfg.device_id));
+#else
+                next_cfg.device_id[0] = '\0';
+#endif
+            }
+        }
+
         if (!echobean_prov_has_wifi_creds(&next_cfg)) {
             snprintf(out_reply, reply_size, "ECHOBEAN_PROV_ACK {\"ok\":false,\"error\":\"missing_ssid\"}");
             return 1;
@@ -705,6 +952,9 @@ int echobean_prov_handle_serial_line(
 #ifndef CONFIG_ECHOBEAN_DEVICE_NAME
 #define CONFIG_ECHOBEAN_DEVICE_NAME "FoloToy AI Passport"
 #endif
+#ifndef CONFIG_ECHOBEAN_DEVICE_ID
+#define CONFIG_ECHOBEAN_DEVICE_ID ""
+#endif
 #ifndef CONFIG_ECHOBEAN_DEVICE_TOKEN
 #define CONFIG_ECHOBEAN_DEVICE_TOKEN ""
 #endif
@@ -717,11 +967,24 @@ static volatile bool s_dns_running = false;
 static TaskHandle_t s_dns_task = NULL;
 static echobean_prov_config_t s_portal_cfg;
 static TaskHandle_t s_serial_task = NULL;
-static char s_serial_device_id[64] = "folotoy-passport-01";
-static char s_serial_fw_ver[32] = "1.4.0";
+static char s_serial_device_id[48] = "";
+static char s_serial_fw_ver[32] = "1.6.0";
 static echobean_prov_config_t s_serial_cfg;
 static echobean_serial_event_cb_t s_serial_evt_cb = NULL;
 static void *s_serial_evt_ctx = NULL;
+
+void echobean_prov_default_device_id(char *out, size_t out_size)
+{
+    if (!out || out_size == 0) {
+        return;
+    }
+    uint8_t mac[6] = {0};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+        echobean_prov_format_mac_device_id(mac, out, out_size);
+    } else {
+        snprintf(out, out_size, "folotoy-passport-01");
+    }
+}
 
 void echobean_prov_set_serial_event_cb(echobean_serial_event_cb_t cb, void *user_ctx)
 {
@@ -747,6 +1010,12 @@ static void apply_kconfig_defaults(echobean_prov_config_t *cfg)
     snprintf(cfg->pairing_token, sizeof(cfg->pairing_token), "%s", CONFIG_ECHOBEAN_DEVICE_TOKEN);
     snprintf(cfg->device_name, sizeof(cfg->device_name), "%s",
              CONFIG_ECHOBEAN_DEVICE_NAME[0] ? CONFIG_ECHOBEAN_DEVICE_NAME : "FoloToy AI Passport");
+    if (!echobean_prov_device_id_is_placeholder(CONFIG_ECHOBEAN_DEVICE_ID)) {
+        snprintf(cfg->device_id, sizeof(cfg->device_id), "%s", CONFIG_ECHOBEAN_DEVICE_ID);
+        trim_ascii_ws(cfg->device_id);
+    } else {
+        echobean_prov_default_device_id(cfg->device_id, sizeof(cfg->device_id));
+    }
 }
 
 static void read_nvs_str_or_keep(nvs_handle_t h, const char *key, char *dst, size_t dst_size)
@@ -789,6 +1058,13 @@ int echobean_prov_load_config(echobean_prov_config_t *out_cfg)
     read_nvs_str_or_keep(h, "pairing_token", out_cfg->pairing_token, sizeof(out_cfg->pairing_token));
     read_nvs_str_or_keep(h, "device_name", out_cfg->device_name, sizeof(out_cfg->device_name));
 
+    char nvs_dev_id[48] = {0};
+    read_nvs_str_or_keep(h, "device_id", nvs_dev_id, sizeof(nvs_dev_id));
+    trim_ascii_ws(nvs_dev_id);
+    if (!echobean_prov_device_id_is_placeholder(nvs_dev_id)) {
+        snprintf(out_cfg->device_id, sizeof(out_cfg->device_id), "%s", nvs_dev_id);
+    }
+
     uint16_t port = 0;
     if (nvs_get_u16(h, "server_port", &port) == ESP_OK && port > 0) {
         out_cfg->server_port = port;
@@ -800,6 +1076,9 @@ int echobean_prov_load_config(echobean_prov_config_t *out_cfg)
     }
     if (out_cfg->device_name[0] == '\0') {
         snprintf(out_cfg->device_name, sizeof(out_cfg->device_name), "FoloToy AI Passport");
+    }
+    if (echobean_prov_device_id_is_placeholder(out_cfg->device_id)) {
+        echobean_prov_default_device_id(out_cfg->device_id, sizeof(out_cfg->device_id));
     }
     return 0;
 }
@@ -820,6 +1099,14 @@ int echobean_prov_save_config(const echobean_prov_config_t *cfg)
     const char *name = (cfg->device_name[0] != '\0') ? cfg->device_name : "FoloToy AI Passport";
     uint16_t port = (cfg->server_port > 0) ? cfg->server_port : ECHOBEAN_PROV_DEFAULT_PORT;
 
+    char resolved_dev_id[48] = {0};
+    if (!echobean_prov_device_id_is_placeholder(cfg->device_id)) {
+        snprintf(resolved_dev_id, sizeof(resolved_dev_id), "%s", cfg->device_id);
+        trim_ascii_ws(resolved_dev_id);
+    } else {
+        echobean_prov_default_device_id(resolved_dev_id, sizeof(resolved_dev_id));
+    }
+
     err = nvs_set_str(h, "wifi_ssid", cfg->wifi_ssid);
     if (err == ESP_OK) err = nvs_set_str(h, "wifi_pass", cfg->wifi_pass);
     if (err == ESP_OK) err = nvs_set_str(h, "ssid1", cfg->wifi_backup_ssid[0]);
@@ -830,6 +1117,7 @@ int echobean_prov_save_config(const echobean_prov_config_t *cfg)
     if (err == ESP_OK) err = nvs_set_u16(h, "server_port", port);
     if (err == ESP_OK) err = nvs_set_str(h, "pairing_token", cfg->pairing_token);
     if (err == ESP_OK) err = nvs_set_str(h, "device_name", name);
+    if (err == ESP_OK) err = nvs_set_str(h, "device_id", resolved_dev_id);
     if (err == ESP_OK) err = nvs_commit(h);
 
     nvs_close(h);
@@ -837,6 +1125,10 @@ int echobean_prov_save_config(const echobean_prov_config_t *cfg)
         ESP_LOGE(TAG, "nvs_commit failed: %s", esp_err_to_name(err));
         return -1;
     }
+
+    s_serial_cfg = *cfg;
+    snprintf(s_serial_cfg.device_id, sizeof(s_serial_cfg.device_id), "%s", resolved_dev_id);
+    snprintf(s_serial_device_id, sizeof(s_serial_device_id), "%s", resolved_dev_id);
     return 0;
 }
 
@@ -875,15 +1167,17 @@ static esp_err_t portal_root_get_handler(httpd_req_t *req)
     char esc_ssid2[96];
     char esc_host[144];
     char esc_name[96];
+    char esc_dev_id[96];
     html_escape(s_portal_cfg.wifi_ssid, esc_ssid, sizeof(esc_ssid));
     html_escape(s_portal_cfg.wifi_backup_ssid[0], esc_ssid1, sizeof(esc_ssid1));
     html_escape(s_portal_cfg.wifi_backup_ssid[1], esc_ssid2, sizeof(esc_ssid2));
     html_escape(echobean_prov_host_is_auto(&s_portal_cfg) ? "" : s_portal_cfg.server_host, esc_host, sizeof(esc_host));
     html_escape(s_portal_cfg.device_name, esc_name, sizeof(esc_name));
+    html_escape(s_portal_cfg.device_id, esc_dev_id, sizeof(esc_dev_id));
 
     uint16_t port = s_portal_cfg.server_port ? s_portal_cfg.server_port : ECHOBEAN_PROV_DEFAULT_PORT;
 
-    static char page[3584];
+    static char page[4096];
     int len = snprintf(
         page,
         sizeof(page),
@@ -901,7 +1195,7 @@ static esp_err_t portal_root_get_handler(httpd_req_t *req)
         "button{width:100%%;margin-top:16px;padding:12px;border:0;border-radius:10px;background:#6366f1;"
         "color:#fff;font-size:15px;font-weight:600;cursor:pointer;}"
         "</style></head><body><div class='card'>"
-        "<h1>Echooooo Passport v1.4</h1>"
+        "<h1>Echooooo Passport Setup</h1>"
         "<p>Configure up to 3 Wi-Fi networks (Home/Office/Hotspot) and Mac endpoint.</p>"
         "<form method='POST' action='/save'>"
         "<label>Primary 2.4GHz Wi-Fi SSID *</label>"
@@ -923,6 +1217,8 @@ static esp_err_t portal_root_get_handler(httpd_req_t *req)
         "<input name='port' type='number' min='1' max='65535' value='%u'>"
         "<label>Pairing Token (optional)</label>"
         "<input name='token' maxlength='63' placeholder='Matches Mac settings if enabled'>"
+        "<label>Device ID (optional)</label>"
+        "<input name='device_id' maxlength='47' value='%s' placeholder='passport-xxxxxx'>"
         "<label>Device Name</label>"
         "<input name='name' maxlength='63' value='%s'>"
         "<button type='submit'>Save &amp; Connect</button>"
@@ -932,6 +1228,7 @@ static esp_err_t portal_root_get_handler(httpd_req_t *req)
         esc_ssid2,
         esc_host,
         (unsigned)port,
+        esc_dev_id,
         esc_name);
 
     if (len < 0 || (size_t)len >= sizeof(page)) {
@@ -983,6 +1280,7 @@ static esp_err_t portal_save_post_handler(httpd_req_t *req)
     echobean_prov_parse_form_field(body, "pass2", next_cfg.wifi_backup_pass[1], sizeof(next_cfg.wifi_backup_pass[1]));
     echobean_prov_parse_form_field(body, "host", next_cfg.server_host, sizeof(next_cfg.server_host));
     echobean_prov_parse_form_field(body, "token", next_cfg.pairing_token, sizeof(next_cfg.pairing_token));
+    echobean_prov_parse_form_field(body, "device_id", next_cfg.device_id, sizeof(next_cfg.device_id));
     echobean_prov_parse_form_field(body, "name", next_cfg.device_name, sizeof(next_cfg.device_name));
 
     char port_buf[16] = {0};
@@ -999,6 +1297,10 @@ static esp_err_t portal_save_post_handler(httpd_req_t *req)
     }
     if (next_cfg.device_name[0] == '\0') {
         snprintf(next_cfg.device_name, sizeof(next_cfg.device_name), "FoloToy AI Passport");
+    }
+    trim_ascii_ws(next_cfg.device_id);
+    if (echobean_prov_device_id_is_placeholder(next_cfg.device_id)) {
+        echobean_prov_default_device_id(next_cfg.device_id, sizeof(next_cfg.device_id));
     }
 
     if (echobean_prov_save_config(&next_cfg) != 0) {
@@ -1205,7 +1507,19 @@ int echobean_prov_discover_server(
             ESP_LOGW(TAG, "mdns_init failed: %s", esp_err_to_name(err));
             return -1;
         }
-        (void)mdns_hostname_set("echobean-passport");
+        char mdns_host[48] = "echobean-";
+        size_t w = strlen(mdns_host);
+        const char *id_src = !echobean_prov_device_id_is_placeholder(s_serial_device_id)
+            ? s_serial_device_id
+            : "passport";
+        for (size_t i = 0; id_src[i] != '\0' && w + 1 < sizeof(mdns_host); ++i) {
+            unsigned char ch = (unsigned char)id_src[i];
+            if (isalnum(ch) || ch == '-') {
+                mdns_host[w++] = (char)tolower(ch);
+            }
+        }
+        mdns_host[w] = '\0';
+        (void)mdns_hostname_set((w > 9U) ? mdns_host : "echobean-passport");
         s_mdns_initialized = true;
     }
 
@@ -1217,27 +1531,72 @@ int echobean_prov_discover_server(
         return -1;
     }
     if (!results) {
+        ESP_LOGW(TAG, "mDNS query _echobean._tcp timed out after %lu ms (0 results)",
+                 (unsigned long)wait_ms);
         return -1;
     }
 
     int found = -1;
+    uint16_t fallback_port = ECHOBEAN_PROV_DEFAULT_PORT;
+    char fallback_host[64] = {0};
+
     for (mdns_result_t *r = results; r != NULL && found != 0; r = r->next) {
         for (mdns_ip_addr_t *a = r->addr; a != NULL; a = a->next) {
             if (a->addr.type == ESP_IPADDR_TYPE_V4 && a->addr.u_addr.ip4.addr != 0) {
-                snprintf(out_host, host_size, IPSTR, IP2STR(&(a->addr.u_addr.ip4)));
-                if (out_port) {
-                    *out_port = (r->port > 0) ? r->port : ECHOBEAN_PROV_DEFAULT_PORT;
+                uint32_t raw_ip = a->addr.u_addr.ip4.addr;
+                uint8_t oct0 = (uint8_t)(raw_ip & 0xFFU);
+                uint8_t oct1 = (uint8_t)((raw_ip >> 8) & 0xFFU);
+                bool is_routable = (oct0 != 127U) && !(oct0 == 169U && oct1 == 254U);
+                if (is_routable) {
+                    snprintf(out_host, host_size, IPSTR, IP2STR(&(a->addr.u_addr.ip4)));
+                    if (out_port) {
+                        *out_port = (r->port > 0) ? r->port : ECHOBEAN_PROV_DEFAULT_PORT;
+                    }
+                    found = 0;
+                    break;
+                } else if (fallback_host[0] == '\0') {
+                    snprintf(fallback_host, sizeof(fallback_host), IPSTR, IP2STR(&(a->addr.u_addr.ip4)));
+                    fallback_port = (r->port > 0) ? r->port : ECHOBEAN_PROV_DEFAULT_PORT;
                 }
-                found = 0;
-                break;
             }
         }
+        /* Some mDNS responders (including macOS Bonjour dns-sd in sleep/proxy setups)
+         * return SRV hostname + port without inline A records in PTR responses. */
+        if (found != 0 && r->hostname != NULL && r->hostname[0] != '\0') {
+            esp_ip4_addr_t addr4 = {0};
+            if (mdns_query_a(r->hostname, 1500, &addr4) == ESP_OK && addr4.addr != 0) {
+                uint8_t oct0 = (uint8_t)(addr4.addr & 0xFFU);
+                uint8_t oct1 = (uint8_t)((addr4.addr >> 8) & 0xFFU);
+                bool is_routable = (oct0 != 127U) && !(oct0 == 169U && oct1 == 254U);
+                if (is_routable) {
+                    snprintf(out_host, host_size, IPSTR, IP2STR(&addr4));
+                    if (out_port) {
+                        *out_port = (r->port > 0) ? r->port : ECHOBEAN_PROV_DEFAULT_PORT;
+                    }
+                    found = 0;
+                    break;
+                } else if (fallback_host[0] == '\0') {
+                    snprintf(fallback_host, sizeof(fallback_host), IPSTR, IP2STR(&addr4));
+                    fallback_port = (r->port > 0) ? r->port : ECHOBEAN_PROV_DEFAULT_PORT;
+                }
+            }
+        }
+    }
+
+    if (found != 0 && fallback_host[0] != '\0') {
+        snprintf(out_host, host_size, "%s", fallback_host);
+        if (out_port) {
+            *out_port = fallback_port;
+        }
+        found = 0;
     }
 
     mdns_query_results_free(results);
     if (found == 0) {
         ESP_LOGI(TAG, "mDNS discovered _echobean._tcp -> %s:%u",
                  out_host, (unsigned)(out_port ? *out_port : ECHOBEAN_PROV_DEFAULT_PORT));
+    } else {
+        ESP_LOGW(TAG, "mDNS returned results for _echobean._tcp but no valid IPv4 address");
     }
     return found;
 }
@@ -1250,19 +1609,28 @@ static void serial_write_reply_line(const char *reply)
     /* Leading newline isolates ACK even if an ESP_LOG line was mid-flush */
     (void)usb_serial_jtag_write_bytes("\r\n", 2, pdMS_TO_TICKS(100));
     size_t len = strlen(reply);
-    if (len > 0) {
-        (void)usb_serial_jtag_write_bytes(reply, len, pdMS_TO_TICKS(200));
+    size_t sent = 0U;
+    while (sent < len) {
+        size_t chunk = len - sent;
+        if (chunk > 512U) {
+            chunk = 512U;
+        }
+        int w = usb_serial_jtag_write_bytes(reply + sent, chunk, pdMS_TO_TICKS(250));
+        if (w <= 0) {
+            break;
+        }
+        sent += (size_t)w;
     }
     (void)usb_serial_jtag_write_bytes("\r\n", 2, pdMS_TO_TICKS(100));
-    (void)usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(200));
+    (void)usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(250));
 }
 
 static void serial_listener_task_fn(void *arg)
 {
     (void)arg;
 
-    static char line_buf[768];
-    static char reply_buf[384];
+    static char line_buf[1024];
+    static char reply_buf[1536];
     size_t line_len = 0;
     bool overflow = false;
     uint8_t rx_buf[64];
@@ -1330,7 +1698,7 @@ int echobean_prov_start_serial_listener(
     }
     if (!usb_serial_jtag_is_driver_installed()) {
         usb_serial_jtag_driver_config_t usj_cfg = {
-            .tx_buffer_size = 512,
+            .tx_buffer_size = 2048,
             .rx_buffer_size = 1024,
         };
         esp_err_t err = usb_serial_jtag_driver_install(&usj_cfg);
@@ -1340,8 +1708,10 @@ int echobean_prov_start_serial_listener(
         }
         usb_serial_jtag_vfs_use_driver();
     }
-    if (device_id && device_id[0] != '\0') {
+    if (!echobean_prov_device_id_is_placeholder(device_id)) {
         snprintf(s_serial_device_id, sizeof(s_serial_device_id), "%s", device_id);
+    } else {
+        echobean_prov_default_device_id(s_serial_device_id, sizeof(s_serial_device_id));
     }
     if (firmware_version && firmware_version[0] != '\0') {
         snprintf(s_serial_fw_ver, sizeof(s_serial_fw_ver), "%s", firmware_version);
@@ -1350,6 +1720,11 @@ int echobean_prov_start_serial_listener(
         s_serial_cfg = *initial_cfg;
     } else {
         (void)echobean_prov_load_config(&s_serial_cfg);
+    }
+    if (echobean_prov_device_id_is_placeholder(s_serial_cfg.device_id)) {
+        snprintf(s_serial_cfg.device_id, sizeof(s_serial_cfg.device_id), "%s", s_serial_device_id);
+    } else {
+        snprintf(s_serial_device_id, sizeof(s_serial_device_id), "%s", s_serial_cfg.device_id);
     }
     BaseType_t ok = xTaskCreate(
         serial_listener_task_fn,
@@ -1365,6 +1740,21 @@ int echobean_prov_start_serial_listener(
     }
     ESP_LOGI(TAG, "USB-Serial/JTAG provisioning listener ready (interrupt driver)");
     return 0;
+}
+
+void echobean_prov_update_serial_identity(
+    const char *device_id,
+    const echobean_prov_config_t *cfg)
+{
+    if (cfg) {
+        s_serial_cfg = *cfg;
+    }
+    if (!echobean_prov_device_id_is_placeholder(device_id)) {
+        snprintf(s_serial_device_id, sizeof(s_serial_device_id), "%s", device_id);
+        snprintf(s_serial_cfg.device_id, sizeof(s_serial_cfg.device_id), "%s", device_id);
+    } else if (!echobean_prov_device_id_is_placeholder(s_serial_cfg.device_id)) {
+        snprintf(s_serial_device_id, sizeof(s_serial_device_id), "%s", s_serial_cfg.device_id);
+    }
 }
 
 #else /* Host unit-test stubs */
@@ -1415,6 +1805,14 @@ int echobean_prov_start_serial_listener(
     (void)firmware_version;
     (void)initial_cfg;
     return -1;
+}
+
+void echobean_prov_update_serial_identity(
+    const char *device_id,
+    const echobean_prov_config_t *cfg)
+{
+    (void)device_id;
+    (void)cfg;
 }
 
 #endif /* ESP_PLATFORM */

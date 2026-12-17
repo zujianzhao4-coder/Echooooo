@@ -12,7 +12,7 @@ from typing import Any, Callable
 from backend import storage
 from backend.config import resolve_path
 
-SUPPORTED_AUDIO_EXTENSIONS = (".m4a", ".mp3", ".wav", ".opus", ".ogg", ".aac", ".flac")
+SUPPORTED_AUDIO_EXTENSIONS = (".m4a", ".mp3", ".wav", ".opus", ".ogg", ".aac", ".flac", ".caf", ".aiff")
 _IGNORED_SUFFIXES = (".tmp", ".part", ".crdownload", ".download")
 
 

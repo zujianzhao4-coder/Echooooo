@@ -49,6 +49,7 @@ final class PassportBLERelayManager: ObservableObject {
     @Published private(set) var firmwareVersion: String?
     @Published private(set) var offlinePendingCount: Int = 0
     @Published private(set) var isRemoteRecording: Bool = false
+    @Published private(set) var isReceivingOfflineSlot: Bool = false
     @Published private(set) var isHighlightActive: Bool = false
     @Published private(set) var liveAudioLevel: Float = 0
     @Published private(set) var activeSessionDurationSec: TimeInterval = 0
@@ -64,6 +65,9 @@ final class PassportBLERelayManager: ObservableObject {
     var statusHeadline: String {
         switch connectionState {
         case .connected(let name):
+            if isReceivingOfflineSlot {
+                return "\(name) 正在传回离线录音"
+            }
             if isRemoteRecording {
                 return "\(name) 正在蓝牙录音"
             }
@@ -85,6 +89,9 @@ final class PassportBLERelayManager: ObservableObject {
     var statusSubtitle: String {
         switch connectionState {
         case .connected:
+            if isReceivingOfflineSlot {
+                return "正在通过 BLE 5.0 接收工牌闪存中的离线录音，完成后将自动传给 Mac 转写"
+            }
             if isRemoteRecording {
                 return "户外实时串流至 iPhone（每 60 秒自动切片落盘，支持锁屏后台录音）"
             }
@@ -97,7 +104,7 @@ final class PassportBLERelayManager: ObservableObject {
         case .scanning:
             return "请开启 AI Passport 电源并靠近手机（广播名 \(PassportBLEConstants.advertisedName)）"
         case .disconnected:
-            return "连接 AI Passport v1.5.0 后，户外无 Wi-Fi 也能借手机无限时长录音"
+            return "打开工牌蓝牙模式即可自动发现并无感回传离线/实时录音"
         case .bluetoothUnavailable:
             return "请在系统「设置 → 蓝牙」中允许 Echooooo 使用蓝牙"
         }
@@ -160,6 +167,45 @@ final class PassportBLERelayManager: ObservableObject {
         worker.sendControlCommand(.status)
     }
 
+    func triggerOfflineDrain() {
+        lastErrorMessage = nil
+        worker.sendControlCommand(.drain)
+    }
+
+    func switchToWiFiMode() {
+        lastErrorMessage = nil
+        worker.sendControlCommand(.wifiMode)
+    }
+
+    @discardableResult
+    func sendWirelessConfig(
+        ssid: String?,
+        password: String?,
+        host: String?,
+        port: UInt16?,
+        token: String? = nil,
+        rebootWiFi: Bool = false
+    ) -> Bool {
+        lastErrorMessage = nil
+        guard let payload = PassportBLEConstants.setConfigJSONData(
+            ssid: ssid,
+            password: password,
+            host: host,
+            port: port,
+            token: token,
+            rebootWiFi: rebootWiFi
+        ) else {
+            lastErrorMessage = "无线配置参数格式无效"
+            return false
+        }
+        worker.writeControlPayload(payload)
+        return true
+    }
+
+    func ensureAutoDiscovery() {
+        worker.ensureAutoDiscovery()
+    }
+
     // MARK: - Worker Event Reducer
 
     private func handleWorkerEvent(_ event: PassportBLEWorkerEvent) {
@@ -181,6 +227,7 @@ final class PassportBLERelayManager: ObservableObject {
             }
             if !state.isConnected {
                 isRemoteRecording = false
+                isReceivingOfflineSlot = false
                 isHighlightActive = false
                 liveAudioLevel = 0
                 activeSessionDurationSec = 0
@@ -198,9 +245,15 @@ final class PassportBLERelayManager: ObservableObject {
             }
             offlinePendingCount = telemetry.offlinePendingCount
             isRemoteRecording = telemetry.isRecording
-            if !telemetry.isRecording {
+            if !telemetry.isRecording && !isReceivingOfflineSlot {
                 liveAudioLevel = 0
                 isHighlightActive = false
+            }
+
+        case .offlineTransferStateChanged(let receiving):
+            isReceivingOfflineSlot = receiving
+            if !receiving && !isRemoteRecording {
+                liveAudioLevel = 0
             }
 
         case .recordingStateChanged(let recording, let highlightActive):
@@ -247,6 +300,7 @@ private enum PassportBLEWorkerEvent: Sendable {
     case connectionStateChanged(PassportBLERelayManager.ConnectionState, deviceName: String?)
     case discoveredDevicesUpdated([DiscoveredPassport])
     case telemetryReceived(PassportTelemetry)
+    case offlineTransferStateChanged(Bool)
     case recordingStateChanged(recording: Bool, highlightActive: Bool)
     case audioMeterUpdated(level: Float, durationSec: TimeInterval, highlightActive: Bool)
     case segmentSaved(durationSec: TimeInterval, highlighted: Bool)
@@ -256,16 +310,22 @@ private enum PassportBLEWorkerEvent: Sendable {
 
 private final class PassportBLEWorker: NSObject, @unchecked Sendable {
     private static let lastPeripheralKey = "echobean.passport.ble.last_peripheral_uuid"
+    private static let syncedOfflineKeysKey = "echobean.passport.ble.synced_offline_keys.v1"
     private static let serviceCBUUID = CBUUID(string: PassportBLEConstants.serviceUUIDString)
     private static let audioCharCBUUID = CBUUID(string: PassportBLEConstants.audioStreamCharUUIDString)
     private static let controlCharCBUUID = CBUUID(string: PassportBLEConstants.controlWriteCharUUIDString)
     private static let telemetryCharCBUUID = CBUUID(string: PassportBLEConstants.telemetryNotifyCharUUIDString)
 
     private static let maxSegmentSamples = PassportBLEConstants.defaultSampleRate * 60 // ~60s slice (~1.92 MB)
+    private static let maxOfflineSegmentSamples = PassportBLEConstants.defaultSampleRate * 120 // safety cap if BLE sessionEnd drops
     private static let minSegmentSamples = PassportBLEConstants.defaultSampleRate * 3 / 10 // 0.3s minimum
 
     private let queueStore: SyncQueueStore
-    private let bleQueue = DispatchQueue(label: "com.echobean.passport.ble.worker", qos: .userInitiated)
+    private let bleQueue = DispatchQueue(
+        label: "com.echobean.passport.ble.worker",
+        qos: .userInitiated,
+        autoreleaseFrequency: .workItem
+    )
 
     var onEvent: ((PassportBLEWorkerEvent) -> Void)?
 
@@ -280,9 +340,15 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
     private var shouldAutoConnectFirst = false
     private var userInitiatedDisconnect = false
     private var scanStopWorkItem: DispatchWorkItem?
+    private var passiveDiscoveryWorkItem: DispatchWorkItem?
 
     // Streaming audio session accumulator (bleQueue-confined)
     private var isSessionActive = false
+    private var isOfflineTransferSession = false
+    private var activeSessionMetadata: PassportSessionMetadata?
+    private var lastTelemetryBatteryPct: Int?
+    private var lastTelemetryFirmwareVersion: String?
+    private var syncedOfflineKeys: Set<String>
     private var activeSessionId = ""
     private var segmentStartDate = Date()
     private var pcmBuffer = Data()
@@ -294,6 +360,8 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
 
     init(queueStore: SyncQueueStore) {
         self.queueStore = queueStore
+        let savedOffline = UserDefaults.standard.stringArray(forKey: Self.syncedOfflineKeysKey) ?? []
+        self.syncedOfflineKeys = Set(savedOffline)
         super.init()
     }
 
@@ -303,52 +371,71 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
             self.centralManager = CBCentralManager(
                 delegate: self,
                 queue: self.bleQueue,
-                options: [CBCentralManagerOptionShowPowerAlertKey: false]
+                options: [
+                    CBCentralManagerOptionShowPowerAlertKey: false,
+                    CBCentralManagerOptionRestoreIdentifierKey: "com.echobean.passport.ble.central",
+                ]
             )
         }
     }
 
     func startScanning(autoConnectFirst: Bool) {
         bleQueue.async { [weak self] in
+            self?.startScanningLocked(autoConnectFirst: autoConnectFirst, reportOffError: true)
+        }
+    }
+
+    func ensureAutoDiscovery() {
+        bleQueue.async { [weak self] in
+            guard let self, !self.userInitiatedDisconnect, self.activePeripheral == nil,
+                  let central = self.centralManager, central.state == .poweredOn, !central.isScanning else {
+                return
+            }
+            self.attemptAutoReconnectOrDiscoverLocked()
+        }
+    }
+
+    private func startScanningLocked(autoConnectFirst: Bool, reportOffError: Bool) {
+        guard let central = centralManager else { return }
+        guard central.state == .poweredOn else {
+            if reportOffError {
+                emit(.errorOccurred("请先开启手机蓝牙后再扫描 AI Passport"))
+            }
+            return
+        }
+
+        userInitiatedDisconnect = false
+        shouldAutoConnectFirst = autoConnectFirst
+
+        // Check OS-level already connected peripherals advertising our service first.
+        let alreadyConnected = central.retrieveConnectedPeripherals(withServices: [Self.serviceCBUUID])
+        if let existing = alreadyConnected.first {
+            peripheralsById[existing.identifier] = existing
+            connectLocked(to: existing)
+            return
+        }
+
+        discoveredById.removeAll()
+        emit(.discoveredDevicesUpdated([]))
+        emit(.connectionStateChanged(.scanning, deviceName: nil))
+
+        central.scanForPeripherals(
+            withServices: [Self.serviceCBUUID],
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+        )
+
+        scanStopWorkItem?.cancel()
+        let stopWork = DispatchWorkItem { [weak self] in
             guard let self, let central = self.centralManager else { return }
-            guard central.state == .poweredOn else {
-                self.emit(.errorOccurred("请先开启手机蓝牙后再扫描 AI Passport"))
-                return
-            }
-
-            self.userInitiatedDisconnect = false
-            self.shouldAutoConnectFirst = autoConnectFirst
-
-            // Check OS-level already connected peripherals advertising our service first.
-            let alreadyConnected = central.retrieveConnectedPeripherals(withServices: [Self.serviceCBUUID])
-            if let existing = alreadyConnected.first {
-                self.peripheralsById[existing.identifier] = existing
-                self.connectLocked(to: existing)
-                return
-            }
-
-            self.discoveredById.removeAll()
-            self.emit(.discoveredDevicesUpdated([]))
-            self.emit(.connectionStateChanged(.scanning, deviceName: nil))
-
-            central.scanForPeripherals(
-                withServices: [Self.serviceCBUUID],
-                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
-            )
-
-            self.scanStopWorkItem?.cancel()
-            let stopWork = DispatchWorkItem { [weak self] in
-                guard let self, let central = self.centralManager else { return }
-                if central.isScanning {
-                    central.stopScan()
-                    if self.activePeripheral == nil {
-                        self.emit(.connectionStateChanged(.disconnected, deviceName: nil))
-                    }
+            if central.isScanning {
+                central.stopScan()
+                if self.activePeripheral == nil {
+                    self.emit(.connectionStateChanged(.disconnected, deviceName: nil))
                 }
             }
-            self.scanStopWorkItem = stopWork
-            self.bleQueue.asyncAfter(deadline: .now() + 18.0, execute: stopWork)
         }
+        scanStopWorkItem = stopWork
+        bleQueue.asyncAfter(deadline: .now() + 18.0, execute: stopWork)
     }
 
     func stopScanning() {
@@ -401,6 +488,10 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
     }
 
     func sendControlCommand(_ command: PassportBLEConstants.ControlCommand) {
+        writeControlPayload(command.jsonData, highlightRequested: command == .highlight)
+    }
+
+    func writeControlPayload(_ payload: Data, highlightRequested: Bool = false) {
         bleQueue.async { [weak self] in
             guard let self else { return }
             guard let peripheral = self.activePeripheral,
@@ -412,9 +503,9 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
             let writeType: CBCharacteristicWriteType = controlChar.properties.contains(.write)
                 ? .withResponse
                 : .withoutResponse
-            peripheral.writeValue(command.jsonData, for: controlChar, type: writeType)
+            peripheral.writeValue(payload, for: controlChar, type: writeType)
 
-            if command == .highlight && self.isSessionActive {
+            if highlightRequested && self.isSessionActive {
                 self.segmentHasHighlight = true
             }
         }
@@ -442,22 +533,40 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
     }
 
     private func attemptAutoReconnectSavedPeripheralLocked() {
+        attemptAutoReconnectOrDiscoverLocked()
+    }
+
+    private func attemptAutoReconnectOrDiscoverLocked() {
         guard !userInitiatedDisconnect,
               activePeripheral == nil,
               let central = centralManager,
-              central.state == .poweredOn,
-              let savedString = UserDefaults.standard.string(forKey: Self.lastPeripheralKey),
-              let savedUUID = UUID(uuidString: savedString) else {
+              central.state == .poweredOn else {
             return
         }
 
-        if let peripheral = central.retrievePeripherals(withIdentifiers: [savedUUID]).first {
+        if let savedString = UserDefaults.standard.string(forKey: Self.lastPeripheralKey),
+           let savedUUID = UUID(uuidString: savedString),
+           let peripheral = central.retrievePeripherals(withIdentifiers: [savedUUID]).first {
             peripheralsById[savedUUID] = peripheral
             activePeripheral = peripheral
             peripheral.delegate = self
             // Pending connection wakes automatically in foreground or background when Passport is in range.
             central.connect(peripheral, options: nil)
+
+            // Also probe active broadcasters after 2s in case Passport rotated identity or wasn't cached.
+            passiveDiscoveryWorkItem?.cancel()
+            let fallbackScan = DispatchWorkItem { [weak self] in
+                guard let self, let c = self.centralManager, c.state == .poweredOn else { return }
+                if self.activePeripheral?.state != .connected && !self.userInitiatedDisconnect {
+                    self.startScanningLocked(autoConnectFirst: true, reportOffError: false)
+                }
+            }
+            passiveDiscoveryWorkItem = fallbackScan
+            bleQueue.asyncAfter(deadline: .now() + 2.0, execute: fallbackScan)
+            return
         }
+
+        startScanningLocked(autoConnectFirst: true, reportOffError: false)
     }
 
     private func normalizedPeripheralName(_ rawName: String?) -> String {
@@ -479,13 +588,13 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
                     flushCurrentSegmentLocked(endSession: true)
                 }
                 startSessionLocked(
-                    sessionId: meta.sessionId,
-                    initialHighlight: flags.contains(.highlightActive)
+                    metadata: meta,
+                    initialHighlight: flags.contains(.highlightActive) || (meta.isHighlight == true)
                 )
                 if meta.batteryPct != nil || meta.firmwareVersion != nil {
                     emit(.telemetryReceived(PassportTelemetry(
                         batteryPercent: meta.batteryPct,
-                        isRecording: true,
+                        isRecording: !meta.isOfflineTransfer,
                         offlinePendingCount: 0,
                         firmwareVersion: meta.firmwareVersion
                     )))
@@ -493,7 +602,7 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
 
             case .audioFrame(let frame):
                 if !isSessionActive {
-                    startSessionLocked(sessionId: nil, initialHighlight: frame.isHighlightActive)
+                    startSessionLocked(metadata: nil, initialHighlight: frame.isHighlightActive)
                 }
                 if frame.isHighlightActive {
                     segmentHasHighlight = true
@@ -517,7 +626,8 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
                     ))
                 }
 
-                if segmentSampleCount >= Self.maxSegmentSamples {
+                let segmentLimit = isOfflineTransferSession ? Self.maxOfflineSegmentSamples : Self.maxSegmentSamples
+                if segmentSampleCount >= segmentLimit {
                     flushCurrentSegmentLocked(endSession: false)
                 }
 
@@ -538,6 +648,11 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
                 emit(.highlightReceived(note: trimmedNote))
 
             case .sessionEnd(_, let flags, let meta):
+                if meta.isAborted {
+                    discardCurrentSegmentLocked(endSession: true)
+                    emit(.errorOccurred("AI Passport 离线录音传输中断，已自动保留等待重传"))
+                    return
+                }
                 if flags.contains(.highlightActive) || meta.isHighlight == true {
                     segmentHasHighlight = true
                 }
@@ -553,23 +668,67 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
 
     private func handleTelemetryNotificationLocked(_ data: Data) {
         guard let telemetry = try? PassportBLEPacketParser.parseTelemetry(data) else { return }
-        if !telemetry.isRecording && isSessionActive && segmentSampleCount >= Self.minSegmentSamples {
+        if let bat = telemetry.batteryPercent {
+            lastTelemetryBatteryPct = bat
+        }
+        if let fw = telemetry.firmwareVersion, !fw.isEmpty {
+            lastTelemetryFirmwareVersion = fw
+        }
+        if !telemetry.isRecording && isSessionActive && !isOfflineTransferSession && segmentSampleCount >= Self.minSegmentSamples {
             flushCurrentSegmentLocked(endSession: true)
         }
         emit(.telemetryReceived(telemetry))
     }
 
-    private func startSessionLocked(sessionId: String?, initialHighlight: Bool) {
+    private func startSessionLocked(metadata: PassportSessionMetadata?, initialHighlight: Bool) {
         isSessionActive = true
-        let cleaned = (sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        activeSessionMetadata = metadata
+        let cleaned = (metadata?.sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         activeSessionId = cleaned.isEmpty ? "passport_ble_\(Int(Date().timeIntervalSince1970))" : cleaned
+        isOfflineTransferSession = metadata?.isOfflineTransfer ?? cleaned.hasPrefix("offline")
         segmentStartDate = Date()
         pcmBuffer.removeAll(keepingCapacity: true)
         segmentSampleCount = 0
         sessionTotalSampleCount = 0
         segmentHasHighlight = initialHighlight
         segmentHighlightNotes.removeAll()
-        emit(.recordingStateChanged(recording: true, highlightActive: initialHighlight))
+        if isOfflineTransferSession {
+            emit(.offlineTransferStateChanged(true))
+        } else {
+            emit(.recordingStateChanged(recording: true, highlightActive: initialHighlight))
+        }
+    }
+
+    private func resetCurrentSegmentBufferLocked(endSession: Bool) {
+        pcmBuffer.removeAll(keepingCapacity: !endSession)
+        segmentSampleCount = 0
+        segmentStartDate = Date()
+        segmentHasHighlight = false
+        segmentHighlightNotes.removeAll()
+
+        if endSession {
+            let wasOffline = isOfflineTransferSession
+            isSessionActive = false
+            isOfflineTransferSession = false
+            activeSessionMetadata = nil
+            sessionTotalSampleCount = 0
+            if wasOffline {
+                emit(.offlineTransferStateChanged(false))
+            }
+            emit(.recordingStateChanged(recording: false, highlightActive: false))
+        }
+    }
+
+    private func discardCurrentSegmentLocked(endSession: Bool) {
+        resetCurrentSegmentBufferLocked(endSession: endSession)
+    }
+
+    private func finishSessionOnLinkDropLocked() {
+        if isOfflineTransferSession {
+            discardCurrentSegmentLocked(endSession: true)
+        } else {
+            flushCurrentSegmentLocked(endSession: true)
+        }
     }
 
     private func flushCurrentSegmentLocked(endSession: Bool) {
@@ -579,21 +738,37 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
         let highlighted = segmentHasHighlight
         let notes = segmentHighlightNotes
         let sessionId = activeSessionId
+        let meta = activeSessionMetadata
+        let wasOffline = isOfflineTransferSession
+        let batPct = meta?.batteryPct ?? lastTelemetryBatteryPct
+        let fwVer = meta?.firmwareVersion ?? lastTelemetryFirmwareVersion
 
-        pcmBuffer.removeAll(keepingCapacity: !endSession)
-        segmentSampleCount = 0
-        segmentStartDate = Date()
-        segmentHasHighlight = false
-        segmentHighlightNotes.removeAll()
-
-        if endSession {
-            isSessionActive = false
-            sessionTotalSampleCount = 0
-            emit(.recordingStateChanged(recording: false, highlightActive: false))
-        }
+        resetCurrentSegmentBufferLocked(endSession: endSession)
 
         guard samplesToWrite >= Self.minSegmentSamples, !pcmToWrite.isEmpty else {
             return
+        }
+
+        let peripheralFallbackId: String = {
+            if let uuidStr = activePeripheral?.identifier.uuidString, !uuidStr.isEmpty {
+                return "passport-\(uuidStr.prefix(8).lowercased())"
+            }
+            return "folotoy-passport-01"
+        }()
+        let trimmedMetaDevId = meta?.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let devId = trimmedMetaDevId.isEmpty ? peripheralFallbackId : trimmedMetaDevId
+        var offlineDedupKey: String? = nil
+        var extChunkId: String? = nil
+        if wasOffline, let seq = meta?.seq {
+            let cleanCRC = meta?.crc32?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let dedup = cleanCRC.isEmpty ? "offline_s\(seq)" : "offline_s\(seq)_\(cleanCRC)"
+            if syncedOfflineKeys.contains(dedup) {
+                return
+            }
+            offlineDedupKey = dedup
+            extChunkId = cleanCRC.isEmpty
+                ? "offline_\(devId)_s\(seq)"
+                : "offline_\(devId)_s\(seq)_\(cleanCRC)"
         }
 
         let durationSec = Double(samplesToWrite) / Double(PassportBLEConstants.defaultSampleRate)
@@ -623,13 +798,26 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
                 savedSilenceSec: 0,
                 isHighlight: highlighted,
                 highlightNote: resolvedNote,
-                deviceName: "AI Passport · 蓝牙",
+                deviceName: wasOffline ? "AI Passport · 蓝牙离线同步" : "AI Passport · 蓝牙",
                 deviceType: PassportBLEConstants.deviceType,
                 sessionId: sessionId.isEmpty ? nil : sessionId,
-                sessionLabel: "AI Passport · 蓝牙",
-                forceTranscribe: true
+                sessionLabel: wasOffline ? "AI工牌离线同步 (手机蓝牙)" : "AI Passport · 蓝牙",
+                forceTranscribe: true,
+                deviceId: devId,
+                transport: "ble_relay",
+                externalChunkId: extChunkId,
+                seq: meta?.seq,
+                batteryPct: batPct,
+                firmwareVersion: fwVer
             )
             try queueStore.enqueueAudio(item)
+            if let offlineDedupKey {
+                syncedOfflineKeys.insert(offlineDedupKey)
+                if syncedOfflineKeys.count > 500 {
+                    syncedOfflineKeys = Set(Array(syncedOfflineKeys.suffix(300)))
+                }
+                UserDefaults.standard.set(Array(syncedOfflineKeys), forKey: Self.syncedOfflineKeysKey)
+            }
             emit(.segmentSaved(durationSec: durationSec, highlighted: highlighted))
         } catch {
             emit(.errorOccurred("保存 AI Passport 蓝牙录音失败：\(error.localizedDescription)"))
@@ -640,13 +828,31 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
 // MARK: - CBCentralManagerDelegate
 
 extension PassportBLEWorker: CBCentralManagerDelegate {
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        guard let restoredPeripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] else {
+            return
+        }
+        for peripheral in restoredPeripherals {
+            peripheralsById[peripheral.identifier] = peripheral
+            peripheral.delegate = self
+            if activePeripheral == nil || peripheral.state == .connected {
+                activePeripheral = peripheral
+            }
+        }
+        if let active = activePeripheral, active.state == .connected {
+            let displayName = normalizedPeripheralName(active.name)
+            emit(.connectionStateChanged(.connected(displayName), deviceName: displayName))
+            active.discoverServices([Self.serviceCBUUID])
+        }
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
             emit(.bluetoothStateChanged(poweredOn: true, unavailableReason: nil))
             attemptAutoReconnectSavedPeripheralLocked()
         case .poweredOff:
-            flushCurrentSegmentLocked(endSession: true)
+            finishSessionOnLinkDropLocked()
             emit(.bluetoothStateChanged(poweredOn: false, unavailableReason: "蓝牙未开启"))
         case .unauthorized:
             emit(.bluetoothStateChanged(poweredOn: false, unavailableReason: "未授予蓝牙权限"))
@@ -670,6 +876,8 @@ extension PassportBLEWorker: CBCentralManagerDelegate {
         let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
         let serviceUUIDs = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
         let matchesName = (localName == PassportBLEConstants.advertisedName)
+            || ((localName ?? "").localizedCaseInsensitiveContains("Passport"))
+            || ((localName ?? "").localizedCaseInsensitiveContains("Echooooo"))
         let matchesService = serviceUUIDs.contains(Self.serviceCBUUID)
         guard matchesName || matchesService else { return }
 
@@ -710,7 +918,7 @@ extension PassportBLEWorker: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: (any Error)?) {
-        flushCurrentSegmentLocked(endSession: true)
+        finishSessionOnLinkDropLocked()
         audioCharacteristic = nil
         controlCharacteristic = nil
         telemetryCharacteristic = nil

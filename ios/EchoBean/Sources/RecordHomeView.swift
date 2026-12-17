@@ -2,7 +2,8 @@ import EchoBeanCore
 import SwiftUI
 import UIKit
 
-/// Tab 1 ("录音"): Apple Voice Memos minimalist one-tap smart recording home screen.
+/// Tab 1 ("录音"): Zero-friction, Apple Design Award-grade minimalist recording home screen.
+/// Live telemetry is isolated in `LiveAcousticStageView` so chrome and tabs experience 0Hz redraws.
 struct RecordHomeView: View {
     @ObservedObject var recorder: AudioRecorderManager
     @ObservedObject var syncManager: BonjourSyncManager
@@ -14,15 +15,30 @@ struct RecordHomeView: View {
     let onOpenManualClipSheet: () -> Void
     let onOpenWearableHub: () -> Void
     let onOpenAskEchoes: () -> Void
+    var onScanPairingQR: (() -> Void)? = nil
     let onShowToast: (String) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("echobean.onboarding.dismissed.v1") private var onboardingDismissed = false
     @State private var pulseExpanded = false
+    @State private var showStatusDrawer = false
     @State private var showHighlightPrompt = false
     @State private var highlightNoteDraft = ""
+    @State private var hasProbableURLInPasteboard = false
+    @State private var dismissedTokenPairingBanner = false
+    @State private var showTokenPairPrompt = false
+    @State private var tokenPairDraft = ""
 
     private var isRecording: Bool {
         recorder.state == .recording
+    }
+
+    private var isPaused: Bool {
+        recorder.state == .pausedByUser || recorder.state == .pausedByInterruption
+    }
+
+    private var isSessionActive: Bool {
+        isRecording || (isPaused && recorder.hasActiveSession)
     }
 
     private var hasAnyTodayRecord: Bool {
@@ -34,10 +50,10 @@ struct RecordHomeView: View {
     private var shouldShowOnboarding: Bool {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-UITestOnboarding") {
-            return !isRecording
+            return !isSessionActive
         }
         #endif
-        return !isRecording && !recorder.hasActiveSession && !hasAnyTodayRecord && !onboardingDismissed
+        return !isSessionActive && !hasAnyTodayRecord && !onboardingDismissed && !showStatusDrawer
     }
 
     var body: some View {
@@ -49,9 +65,19 @@ struct RecordHomeView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 10)
 
-                liveHardwareStrip
-                    .padding(.horizontal, 20)
-                    .padding(.top, 10)
+                if showStatusDrawer {
+                    expandableStatusDrawer
+                        .padding(.horizontal, 20)
+                        .padding(.top, 10)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                if syncManager.needsPairingAuthPrompt && !dismissedTokenPairingBanner && !isSessionActive {
+                    tokenPairingPromptBanner
+                        .padding(.horizontal, 20)
+                        .padding(.top, 10)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
 
                 if shouldShowOnboarding {
                     OnboardingCardView(
@@ -59,19 +85,36 @@ struct RecordHomeView: View {
                             withAnimation(.easeOut(duration: 0.2)) {
                                 onboardingDismissed = true
                             }
-                        }
+                        },
+                        onPairMacCTA: syncManager.connectionState.isConnected ? nil : {
+                            if let onScanPairingQR {
+                                onScanPairingQR()
+                            } else {
+                                onSwitchToSettings()
+                            }
+                        },
+                        needsTokenAuth: syncManager.needsPairingAuthPrompt
                     )
                     .padding(.horizontal, 20)
                     .padding(.top, 14)
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
-                Spacer(minLength: 12)
-
-                centerMeterSection
-                    .padding(.horizontal, 20)
-
                 Spacer(minLength: 16)
+
+                LiveAcousticStageView(
+                    liveMeter: recorder.liveMeter,
+                    recordingState: recorder.state,
+                    hasActiveSession: recorder.hasActiveSession,
+                    currentChunkHighlighted: recorder.currentChunkHighlighted,
+                    currentHighlightNote: recorder.currentHighlightNote,
+                    isWaitingForAudioResume: recorder.isWaitingForAudioResume,
+                    audioStatusMessage: recorder.audioStatusMessage,
+                    lastErrorMessage: recorder.lastErrorMessage
+                )
+                .padding(.horizontal, 20)
+
+                Spacer(minLength: 18)
 
                 bottomThumbZone
                     .padding(.horizontal, 20)
@@ -90,22 +133,66 @@ struct RecordHomeView: View {
         } message: {
             Text("会在当前位置标记重点，方便稍后在「记录」中快速回看。")
         }
+        .alert("输入电脑配对口令", isPresented: $showTokenPairPrompt) {
+            TextField("粘贴或输入 Mac 配对口令", text: $tokenPairDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("连接电脑") {
+                let cleanToken = tokenPairDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                tokenPairDraft = ""
+                guard !cleanToken.isEmpty else { return }
+                if let svc = syncManager.pendingTokenProtectedService {
+                    syncManager.pairDiscoveredService(svc, token: cleanToken)
+                } else {
+                    syncManager.updateManualEndpoint(
+                        host: syncManager.configuredHost,
+                        port: syncManager.configuredPort,
+                        token: cleanToken,
+                        name: syncManager.configuredName,
+                        explicitPort: syncManager.configuredExplicitPort
+                    )
+                }
+                onShowToast("正在验证口令并连接电脑…")
+            }
+            Button("扫码配对") {
+                tokenPairDraft = ""
+                if let onScanPairingQR {
+                    onScanPairingQR()
+                } else {
+                    onSwitchToSettings()
+                }
+            }
+            Button("取消", role: .cancel) {
+                tokenPairDraft = ""
+            }
+        } message: {
+            Text("你的 Mac 已开启配对口令保护。可直接扫描 Mac 上的二维码，或粘贴配对口令完成连接。")
+        }
         .onChange(of: recorder.state) { _, newState in
             updatePulseState(for: newState)
+            if newState == .recording && showStatusDrawer {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    showStatusDrawer = false
+                }
+            }
         }
         .onAppear {
             #if DEBUG
             recorder.applyUITestActiveRecordingIfNeeded()
             #endif
             updatePulseState(for: recorder.state)
+            checkPasteboardPatternSilently()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            checkPasteboardPatternSilently()
         }
     }
 
-    // MARK: - Minimal Header
+    // MARK: - Minimal Header + Unified Dynamic Status Capsule
 
     private var headerBar: some View {
         HStack(alignment: .center, spacing: 8) {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 Circle()
                     .fill(EchoBeanTheme.studioHeroGradient)
                     .frame(width: 28, height: 28)
@@ -116,372 +203,340 @@ struct RecordHomeView: View {
                     )
 
                 Text("Echooooo")
-                    .font(.system(size: 22, weight: .bold, design: .rounded))
-                    .tracking(-0.3)
+                    .font(.system(size: 21, weight: .bold, design: .rounded))
+                    .tracking(-0.4)
             }
 
-            Spacer()
+            Spacer(minLength: 6)
+
+            // Unified silent status capsule (AirPods / Dynamic Island inspired): calm by default, tap to inspect.
+            Button {
+                let generator = UIImpactFeedbackGenerator(style: .light)
+                generator.impactOccurred()
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                    showStatusDrawer.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if syncManager.isSyncing {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(EchoBeanTheme.teal)
+                    } else {
+                        Circle()
+                            .fill(unifiedCapsuleDotColor)
+                            .frame(width: 7, height: 7)
+                    }
+
+                    Text(unifiedCapsuleLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .monospacedDigit()
+
+                    Image(systemName: showStatusDrawer ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(EchoBeanTheme.cardBackground, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        showStatusDrawer ? EchoBeanTheme.teal.opacity(0.35) : EchoBeanTheme.cardBorder,
+                        lineWidth: 1
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("展开设备与同步状态")
 
             Button {
                 let generator = UIImpactFeedbackGenerator(style: .light)
                 generator.impactOccurred()
                 onOpenAskEchoes()
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "sparkles")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(EchoBeanTheme.teal)
-                    Text("问过去")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(EchoBeanTheme.cardBackground, in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-                )
+                Image(systemName: "sparkles")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(EchoBeanTheme.teal)
+                    .frame(width: 32, height: 32)
+                    .background(EchoBeanTheme.cardBackground, in: Circle())
+                    .overlay(
+                        Circle().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                    )
             }
             .buttonStyle(.plain)
             .accessibilityLabel("问问过去的语音记忆")
-
-            Button {
-                onSwitchToSettings()
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(syncManager.connectionState.isConnected ? Color.green : EchoBeanTheme.amber)
-                        .frame(width: 8, height: 8)
-                    Text(syncManager.connectionState.isConnected
-                         ? "已连电脑"
-                         : "离线可录")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(EchoBeanTheme.cardBackground, in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("查看电脑连接状态")
         }
     }
 
-    // MARK: - Live Connected Hardware Strip (AI Passport BLE + Apple Watch)
+    private var unifiedCapsuleDotColor: Color {
+        if passportBLE.isRemoteRecording { return EchoBeanTheme.coral }
+        if syncManager.connectionState.isConnected { return .green }
+        if syncManager.needsPairingAuthPrompt || syncManager.totalPendingCount > 0 { return EchoBeanTheme.amber }
+        return EchoBeanTheme.teal.opacity(0.75)
+    }
 
-    private var liveHardwareStrip: some View {
-        HStack(spacing: 8) {
-            passportHardwarePill
+    private var unifiedCapsuleLabel: String {
+        if passportBLE.isRemoteRecording {
+            return "工牌 \(EchoBeanTheme.formatDuration(passportBLE.activeSessionDurationSec))"
+        }
+        if syncManager.isSyncing {
+            return "静默同步中"
+        }
+        if syncManager.connectionState.isConnected {
+            if syncManager.totalPendingCount > 0 {
+                return "已连 Mac · \(syncManager.totalPendingCount)"
+            }
+            return "已连 Mac"
+        }
+        if syncManager.needsPairingAuthPrompt {
+            return "待配对"
+        }
+        if syncManager.totalPendingCount > 0 {
+            return "待同步 \(syncManager.totalPendingCount)"
+        }
+        return "离线就绪"
+    }
 
-            if watchRelay.isPaired && watchRelay.isWatchAppInstalled {
-                Button {
-                    onOpenWearableHub()
-                } label: {
+    private var tokenPairingPromptBanner: some View {
+        let targetName = syncManager.pendingTokenProtectedService?.displayName
+            ?? (syncManager.configuredName.isEmpty ? "你的 Mac" : syncManager.configuredName)
+        return HStack(spacing: 10) {
+            Image(systemName: "lock.shield.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(EchoBeanTheme.amber)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("发现「\(targetName)」· 需配对口令")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text("扫码或填入口令即可自动同步转写")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("扫码") {
+                if let onScanPairingQR {
+                    onScanPairingQR()
+                } else {
+                    onSwitchToSettings()
+                }
+            }
+            .font(.caption.weight(.bold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(EchoBeanTheme.teal, in: Capsule())
+            .foregroundStyle(.white)
+            .buttonStyle(.plain)
+
+            Button("输口令") {
+                tokenPairDraft = syncManager.configuredToken
+                showTokenPairPrompt = true
+            }
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(EchoBeanTheme.amber.opacity(0.16), in: Capsule())
+            .foregroundStyle(EchoBeanTheme.amber)
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    dismissedTokenPairingBanner = true
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(EchoBeanTheme.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(EchoBeanTheme.amber.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Expandable Silent Status Drawer (Only Shown on User Tap)
+
+    private var expandableStatusDrawer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Row 1: Mac Silent Sync Status
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(syncManager.connectionState.isConnected ? Color.green : EchoBeanTheme.amber)
+                    .frame(width: 8, height: 8)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(macDrawerTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(macDrawerSubtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                if syncManager.totalPendingCount > 0 {
+                    Text("\(syncManager.totalPendingCount) 待传")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(EchoBeanTheme.amber)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(EchoBeanTheme.amber.opacity(0.14), in: Capsule())
+                }
+
+                Button(syncManager.needsPairingAuthPrompt ? "扫码配对" : "设置") {
+                    showStatusDrawer = false
+                    if syncManager.needsPairingAuthPrompt, let onScanPairingQR {
+                        onScanPairingQR()
+                    } else {
+                        onSwitchToSettings()
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(EchoBeanTheme.teal)
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+                .overlay(EchoBeanTheme.hairline)
+
+            // Row 2: Wearables (Watch + AI Passport + Audio Import)
+            HStack(spacing: 8) {
+                if watchRelay.isPaired && watchRelay.isWatchAppInstalled {
                     HStack(spacing: 5) {
                         Image(systemName: "applewatch")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(watchRelay.isReachable ? .green : EchoBeanTheme.indigo)
-                        Text(watchRelay.isReachable ? "Watch" : "Watch 已连")
+                        Text(watchRelay.isReachable ? "Watch 在线" : "Watch 已配对")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(EchoBeanTheme.subtleSurface, in: Capsule())
+                }
+
+                if passportBLE.isConnected {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(passportBLE.isRemoteRecording ? EchoBeanTheme.coral : .green)
+                            .frame(width: 6, height: 6)
+                        Text(passportBLE.deviceName)
+                            .font(.caption2.weight(.semibold))
                             .lineLimit(1)
-                        if watchRelay.receivedRecordingsCount > 0 {
-                            Text("+\(watchRelay.receivedRecordingsCount)")
-                                .font(.caption2.weight(.bold))
-                                .monospacedDigit()
-                                .foregroundStyle(EchoBeanTheme.teal)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(EchoBeanTheme.cardBackground, in: Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Apple Watch 伴侣状态")
-            }
-        }
-    }
-
-    private var passportHardwarePill: some View {
-        HStack(spacing: 8) {
-            Button {
-                onOpenWearableHub()
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(passportStatusDotColor)
-                        .frame(width: 7, height: 7)
-
-                    Image(systemName: "wave.3.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(passportBLE.isConnected ? EchoBeanTheme.teal : .secondary)
-
-                    Text(passportBLE.isConnected ? passportBLE.deviceName : "AI Passport")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-
-                    if let bat = passportBLE.batteryPercent, passportBLE.isConnected {
-                        HStack(spacing: 2) {
-                            Image(systemName: batterySymbolName(bat))
-                                .font(.caption2)
+                        if let bat = passportBLE.batteryPercent {
                             Text("\(bat)%")
-                                .font(.caption2.weight(.semibold))
-                                .monospacedDigit()
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
-                        .foregroundStyle(bat <= 20 ? EchoBeanTheme.coral : .secondary)
                     }
-
-                    if passportBLE.isRemoteRecording {
-                        HStack(spacing: 3) {
-                            Circle()
-                                .fill(EchoBeanTheme.coral)
-                                .frame(width: 6, height: 6)
-                            Text(EchoBeanTheme.formatDuration(passportBLE.activeSessionDurationSec))
-                                .font(.caption2.weight(.bold))
-                                .monospacedDigit()
-                                .foregroundStyle(EchoBeanTheme.coral)
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(EchoBeanTheme.coral.opacity(0.12), in: Capsule())
-                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(EchoBeanTheme.subtleSurface, in: Capsule())
                 }
-            }
-            .buttonStyle(.plain)
 
-            Spacer(minLength: 4)
+                Spacer()
 
-            if passportBLE.isConnected {
-                if passportBLE.isRemoteRecording {
-                    Button {
-                        let generator = UIImpactFeedbackGenerator(style: .light)
-                        generator.impactOccurred()
-                        passportBLE.markRemoteHighlight()
-                        onShowToast("已向工牌发送标重点指令")
-                    } label: {
-                        Image(systemName: "star.fill")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(EchoBeanTheme.amber)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(EchoBeanTheme.amber.opacity(0.15), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("AI Passport 远程标重点")
-
+                if passportBLE.isConnected {
                     Button {
                         let generator = UIImpactFeedbackGenerator(style: .medium)
                         generator.impactOccurred()
-                        passportBLE.stopRemoteRecording()
-                        onShowToast("已停止工牌蓝牙录音")
+                        if passportBLE.isRemoteRecording {
+                            passportBLE.stopRemoteRecording()
+                            onShowToast("已停止工牌录音")
+                        } else {
+                            passportBLE.startRemoteRecording()
+                            onShowToast("已启动工牌蓝牙录音")
+                        }
                     } label: {
-                        Text("停录")
+                        Text(passportBLE.isRemoteRecording ? "停工牌" : "工牌开录")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(EchoBeanTheme.coral, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button {
-                        let generator = UIImpactFeedbackGenerator(style: .medium)
-                        generator.impactOccurred()
-                        passportBLE.startRemoteRecording()
-                        onShowToast("已启动工牌蓝牙户外录音")
-                    } label: {
-                        Text("遥控开录")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(EchoBeanTheme.teal, in: Capsule())
+                            .background(passportBLE.isRemoteRecording ? EchoBeanTheme.coral : EchoBeanTheme.teal, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
-            } else if passportBLE.connectionState.isBusy {
-                HStack(spacing: 4) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text("连接中")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-            } else {
+
                 Button {
-                    let generator = UIImpactFeedbackGenerator(style: .light)
-                    generator.impactOccurred()
-                    if passportBLE.isBluetoothPoweredOn {
-                        passportBLE.startScanning()
-                        onShowToast("正在扫描附近的 AI Passport…")
-                    } else {
-                        onOpenWearableHub()
-                    }
+                    showStatusDrawer = false
+                    onOpenWearableHub()
                 } label: {
-                    Text("连工牌")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(EchoBeanTheme.teal)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(EchoBeanTheme.teal.opacity(0.13), in: Capsule())
+                    HStack(spacing: 3) {
+                        Text("设备与导入")
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(EchoBeanTheme.indigo)
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .frame(maxWidth: .infinity)
-        .background(EchoBeanTheme.cardBackground, in: Capsule())
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
-            Capsule().strokeBorder(
-                passportBLE.isRemoteRecording ? EchoBeanTheme.coral.opacity(0.35) : EchoBeanTheme.cardBorder,
-                lineWidth: 1
-            )
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
         )
+        .shadow(color: .black.opacity(0.05), radius: 10, y: 4)
     }
 
-    private var passportStatusDotColor: Color {
-        if passportBLE.isRemoteRecording { return EchoBeanTheme.coral }
-        if passportBLE.isConnected { return .green }
-        if passportBLE.connectionState.isBusy { return EchoBeanTheme.amber }
-        return .secondary.opacity(0.45)
-    }
-
-    private func batterySymbolName(_ pct: Int) -> String {
-        switch pct {
-        case 85...100: return "battery.100"
-        case 60..<85: return "battery.75"
-        case 35..<60: return "battery.50"
-        case 15..<35: return "battery.25"
-        default: return "battery.0"
+    private var macDrawerTitle: String {
+        switch syncManager.connectionState {
+        case .connected(let macName, _, _):
+            return "已静默连接 \(macName)"
+        case .connecting:
+            return "正在自动连接电脑…"
+        case .discovering:
+            return "后台寻找同一 Wi-Fi 下的电脑"
+        case .offline(let macName, _, _, _):
+            return "\(macName) 暂离线 · 本地安全缓存"
+        case .unconfigured:
+            return "离线独立可用 · 随时自动发现 Mac"
         }
     }
 
-    // MARK: - Center Visual Area
-
-    private var centerMeterSection: some View {
-        VStack(spacing: 16) {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 8, height: 8)
-
-                Text(recordingStatusTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(isRecording && recorder.isSpeechActive ? EchoBeanTheme.teal : .secondary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .background(EchoBeanTheme.cardBackground, in: Capsule())
-            .overlay(
-                Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-            )
-
-            Text(EchoBeanTheme.formatDuration((isRecording || recorder.hasActiveSession) ? recorder.sessionElapsedSeconds : 0))
-                .font(.system(size: 56, weight: .light, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.primary)
-                .contentTransition(.numericText())
-
-            WaveformView(
-                samples: recorder.waveformSamples,
-                isRecording: isRecording,
-                isSpeechActive: recorder.isSpeechActive
-            )
-            .frame(height: 68)
-            .padding(.horizontal, 8)
-
-            if isRecording && recorder.todaySavedSilenceSeconds >= 1 {
-                Text("已自动跳过 \(EchoBeanTheme.formatBlankDuration(recorder.todaySavedSilenceSeconds)) 空白")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-
-            if isRecording && recorder.currentChunkHighlighted {
-                Label(
-                    recorder.currentHighlightNote.isEmpty
-                        ? "当前这段已标重点"
-                        : "重点：\(recorder.currentHighlightNote)",
-                    systemImage: "star.fill"
-                )
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(EchoBeanTheme.amber)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(EchoBeanTheme.amber.opacity(0.14), in: Capsule())
-                .lineLimit(1)
-            }
-
-            if let statusNotice = recorder.audioStatusMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.caption.weight(.semibold))
-                    Text(statusNotice)
-                        .font(.caption.weight(.medium))
-                }
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(EchoBeanTheme.amber.opacity(0.12), in: Capsule())
-            } else if let error = recorder.lastErrorMessage {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(EchoBeanTheme.coral)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-            }
+    private var macDrawerSubtitle: String {
+        if syncManager.connectionState.isConnected {
+            return "长录音每 90 秒自动切片静默传至 Mac 转写"
         }
-    }
-
-    private var statusDotColor: Color {
-        if isRecording {
-            return recorder.isSpeechActive ? EchoBeanTheme.teal : EchoBeanTheme.amber
-        }
-        if recorder.isWaitingForAudioResume || recorder.state == .pausedByInterruption {
-            return EchoBeanTheme.amber
-        }
-        return .secondary.opacity(0.5)
-    }
-
-    private var recordingStatusTitle: String {
-        switch recorder.state {
-        case .recording:
-            return recorder.isSpeechActive ? "正在听你说…" : "轻声待命中"
-        case .pausedByInterruption:
-            if recorder.isWaitingForAudioResume {
-                return "等待其他应用释放声音…"
-            }
-            if recorder.lastErrorMessage != nil {
-                return "录音暂时中断"
-            }
-            return "通话中断，点击红钮继续录音"
-        case .idle, .pausedByUser:
-            return "点击红钮开始录音"
-        }
+        return "无需配置 IP，靠近同一 Wi-Fi 自动发现并补传"
     }
 
     // MARK: - Bottom Thumb Zone
 
     private var bottomThumbZone: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 16) {
             HStack(alignment: .center, spacing: 18) {
-                if isRecording {
+                if isSessionActive {
                     floatingHelperButton(
-                        title: "先转这段",
-                        systemImage: "scissors",
+                        title: isRecording ? "暂停" : "继续",
+                        systemImage: isRecording ? "pause.fill" : "play.fill",
                         tint: EchoBeanTheme.teal
                     ) {
-                        handleSplitAndSend()
+                        if isRecording {
+                            recorder.pauseRecording(byUser: true)
+                            onShowToast("已暂停录音，前段已安全保存")
+                        } else {
+                            playbackController.stop()
+                            recorder.resumeRecording()
+                        }
                     }
                     .transition(.scale.combined(with: .opacity))
                 } else {
@@ -491,7 +546,7 @@ struct RecordHomeView: View {
 
                 mainRecordStopButton
 
-                if isRecording {
+                if isSessionActive {
                     floatingHelperButton(
                         title: "标重点",
                         systemImage: "star.fill",
@@ -508,10 +563,41 @@ struct RecordHomeView: View {
                         .frame(maxWidth: .infinity)
                 }
             }
-            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: isRecording)
+            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85), value: isSessionActive)
 
-            if !isRecording {
-                idlePasteLinkRow
+            if isRecording {
+                HStack(spacing: 10) {
+                    Button {
+                        let generator = UIImpactFeedbackGenerator(style: .light)
+                        generator.impactOccurred()
+                        handleSplitAndSend()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "scissors")
+                                .font(.caption2.weight(.semibold))
+                            Text("先转这段")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(EchoBeanTheme.teal)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(EchoBeanTheme.cardBackground, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(EchoBeanTheme.teal.opacity(0.26), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    compactRecordingClipChip
+                }
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if isPaused && recorder.hasActiveSession {
+                Text("录音已暂停 · 点红钮结束并保存，或点左侧继续")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+            } else {
+                idleClipCapsule
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
@@ -521,32 +607,35 @@ struct RecordHomeView: View {
         Button {
             let generator = UIImpactFeedbackGenerator(style: .medium)
             generator.impactOccurred()
-            if isRecording {
+            if isSessionActive {
                 recorder.stopAndFinishSession()
-                onShowToast("已停止录音，正在为你整理文字")
+                onShowToast("已保存录音，静默整理文字中")
             } else {
                 playbackController.stop()
                 recorder.startRecording()
             }
         } label: {
             ZStack {
-                if isRecording {
+                if isRecording && !reduceMotion {
                     Circle()
-                        .stroke(EchoBeanTheme.recordRed.opacity(pulseExpanded ? 0.14 : 0.36), lineWidth: 3)
-                        .frame(width: 92, height: 92)
-                        .scaleEffect(pulseExpanded ? 1.14 : 1.0)
+                        .stroke(EchoBeanTheme.recordRed.opacity(pulseExpanded ? 0.08 : 0.34), lineWidth: 2.5)
+                        .frame(width: 96, height: 96)
+                        .scaleEffect(pulseExpanded ? 1.18 : 1.0)
                 }
 
                 Circle()
-                    .strokeBorder(EchoBeanTheme.recordRed.opacity(0.28), lineWidth: 3)
-                    .frame(width: 84, height: 84)
+                    .strokeBorder(
+                        isSessionActive ? EchoBeanTheme.recordRed.opacity(0.32) : EchoBeanTheme.recordRed.opacity(0.22),
+                        lineWidth: 2.5
+                    )
+                    .frame(width: 86, height: 86)
 
                 Circle()
                     .fill(EchoBeanTheme.recordActiveGradient)
-                    .frame(width: 70, height: 70)
-                    .shadow(color: EchoBeanTheme.recordRed.opacity(0.32), radius: 14, y: 6)
+                    .frame(width: 72, height: 72)
+                    .shadow(color: EchoBeanTheme.recordRed.opacity(isRecording ? 0.34 : 0.24), radius: 14, y: 6)
 
-                if isRecording {
+                if isSessionActive {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color.white)
                         .frame(width: 24, height: 24)
@@ -556,10 +645,10 @@ struct RecordHomeView: View {
                         .foregroundStyle(.white)
                 }
             }
-            .frame(width: 94, height: 94)
+            .frame(width: 96, height: 96)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(isRecording ? "停止录音并转文字" : "开始录音")
+        .accessibilityLabel(isSessionActive ? "停止录音并保存" : "开始录音")
     }
 
     private func floatingHelperButton(
@@ -574,13 +663,13 @@ struct RecordHomeView: View {
             generator.impactOccurred()
             action()
         } label: {
-            VStack(spacing: 5) {
+            VStack(spacing: 6) {
                 Image(systemName: systemImage)
                     .font(.system(size: 18, weight: .semibold))
                     .frame(width: 52, height: 52)
-                    .background(tint.opacity(0.14), in: Circle())
+                    .background(tint.opacity(0.13), in: Circle())
                     .overlay(
-                        Circle().strokeBorder(tint.opacity(0.32), lineWidth: 1)
+                        Circle().strokeBorder(tint.opacity(0.28), lineWidth: 1)
                     )
                     .foregroundStyle(tint)
 
@@ -594,90 +683,113 @@ struct RecordHomeView: View {
         .buttonStyle(.plain)
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                let generator = UIImpactFeedbackGenerator(style: .medium)
+                generator.impactOccurred()
                 onLongPress?()
             }
         )
     }
 
-    private var idlePasteLinkRow: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    let generator = UIImpactFeedbackGenerator(style: .light)
-                    generator.impactOccurred()
-                    handleOneTapClipboardPaste()
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "doc.on.clipboard")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(EchoBeanTheme.teal)
-                        Text("粘贴链接收内容（抖音 / 小红书 / YouTube）")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.78)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .frame(maxWidth: .infinity)
-                    .background(EchoBeanTheme.cardBackground, in: Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
+    private var compactRecordingClipChip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "link.badge.plus")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(EchoBeanTheme.indigo)
 
-                Button {
-                    onOpenManualClipSheet()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "square.and.pencil")
-                            .font(.caption.weight(.semibold))
-                        Text("手输")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(EchoBeanTheme.teal)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 11)
-                    .background(EchoBeanTheme.cardBackground, in: Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("手动输入视频或网页链接")
+            Spacer(minLength: 2)
+
+            PasteButton(payloadType: String.self) { items in
+                handlePastedStrings(items)
             }
+            .labelStyle(.titleOnly)
+            .buttonBorderShape(.capsule)
+            .tint(EchoBeanTheme.indigo)
+            .controlSize(.small)
 
             Button {
-                let generator = UIImpactFeedbackGenerator(style: .light)
-                generator.impactOccurred()
-                onOpenWearableHub()
+                onOpenManualClipSheet()
             } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "tray.and.arrow.down.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(EchoBeanTheme.indigo)
-                    Text("导入 Plaud / 语音备忘录 · Apple Watch 与硬件中心")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity)
-                .background(EchoBeanTheme.cardBackground, in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-                )
+                Image(systemName: "square.and.pencil")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(EchoBeanTheme.teal)
+                    .frame(width: 28, height: 28)
+                    .background(EchoBeanTheme.teal.opacity(0.12), in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("打开穿戴硬件与音频导入中心")
+            .accessibilityLabel("手动输入视频链接")
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(EchoBeanTheme.cardBackground, in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private var idleClipCapsule: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(EchoBeanTheme.indigo.opacity(0.12))
+                    .frame(width: 36, height: 36)
+                Image(systemName: "link.badge.plus")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(EchoBeanTheme.indigo)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("粘贴链接收录")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    if hasProbableURLInPasteboard {
+                        Text("检测到链接")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(EchoBeanTheme.indigo)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(EchoBeanTheme.indigo.opacity(0.12), in: Capsule())
+                    }
+                }
+                Text("B站 · 抖音 · YouTube · 小红书 · 播客")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            PasteButton(payloadType: String.self) { items in
+                handlePastedStrings(items)
+            }
+            .labelStyle(.titleOnly)
+            .buttonBorderShape(.capsule)
+            .tint(EchoBeanTheme.indigo)
+            .controlSize(.small)
+
+            Button {
+                onOpenManualClipSheet()
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(EchoBeanTheme.teal)
+                    .frame(width: 32, height: 32)
+                    .background(EchoBeanTheme.teal.opacity(0.11), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("手动输入视频或网页链接")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(
+                    hasProbableURLInPasteboard ? EchoBeanTheme.indigo.opacity(0.32) : EchoBeanTheme.cardBorder,
+                    lineWidth: 1
+                )
+        )
     }
 
     // MARK: - Actions
@@ -685,7 +797,7 @@ struct RecordHomeView: View {
     private func handleSplitAndSend() {
         let committed = recorder.splitAndSendCurrentSegment()
         if committed {
-            onShowToast("正在整理刚才这段，继续录音中")
+            onShowToast("已切段静默送去转写，继续录音中")
         } else {
             onShowToast("当前这段不足 1 秒，继续录音中")
         }
@@ -694,37 +806,189 @@ struct RecordHomeView: View {
     private func triggerHighlight(note: String) {
         let generator = UINotificationFeedbackGenerator()
         generator.notificationOccurred(.success)
-        if recorder.state == .recording {
+        if recorder.state == .recording || recorder.hasActiveSession {
             recorder.markCurrentChunkHighlight(note: note)
         }
         syncManager.enqueueHighlight(note: note)
         onShowToast(note.isEmpty ? "已标重点" : "已标重点：\(note)")
     }
 
-    private func handleOneTapClipboardPaste() {
-        guard let pasteText = UIPasteboard.general.string,
-              !pasteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            onShowToast("剪贴板里还没有链接，可点右侧「手输」")
+    private func checkPasteboardPatternSilently() {
+        UIPasteboard.general.detectPatterns(for: [.probableWebURL]) { result in
+            DispatchQueue.main.async {
+                if case .success(let patterns) = result, patterns.contains(.probableWebURL) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        hasProbableURLInPasteboard = true
+                    }
+                } else {
+                    hasProbableURLInPasteboard = false
+                }
+            }
+        }
+    }
+
+    private func handlePastedStrings(_ items: [String]) {
+        guard let pasteText = items.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !pasteText.isEmpty else {
+            onShowToast("剪贴板里还没有链接，可点右侧手输")
             return
         }
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred()
         if let payload = syncManager.enqueueShareText(pasteText) {
             let sourceName = EchoBeanTheme.sourceDisplayName(payload.sourceApp)
-            onShowToast("已收藏\(sourceName)内容，正在整理")
+            hasProbableURLInPasteboard = false
+            onShowToast("已收录\(sourceName)内容，静默整理中")
         } else {
-            onShowToast("未识别到链接，可点右侧「手输」")
+            onShowToast("未识别到有效链接，可点右侧手动输入")
         }
     }
 
     private func updatePulseState(for state: AudioRecorderManager.RecordingState) {
+        guard !reduceMotion else {
+            pulseExpanded = false
+            return
+        }
         if state == .recording {
             pulseExpanded = false
-            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
+            withAnimation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true)) {
                 pulseExpanded = true
             }
         } else {
             withAnimation(.easeOut(duration: 0.2)) {
                 pulseExpanded = false
             }
+        }
+    }
+}
+
+/// Isolated subview that observes ONLY `RecordingLiveMeter` (~20Hz max), preventing full-view SwiftUI diffing.
+private struct LiveAcousticStageView: View {
+    @ObservedObject var liveMeter: RecordingLiveMeter
+    let recordingState: AudioRecorderManager.RecordingState
+    let hasActiveSession: Bool
+    let currentChunkHighlighted: Bool
+    let currentHighlightNote: String
+    let isWaitingForAudioResume: Bool
+    let audioStatusMessage: String?
+    let lastErrorMessage: String?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isRecording: Bool {
+        recordingState == .recording
+    }
+
+    var body: some View {
+        VStack(spacing: 18) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 7, height: 7)
+
+                Text(recordingStatusTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isRecording && liveMeter.isSpeechActive ? EchoBeanTheme.teal : .secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(EchoBeanTheme.cardBackground, in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+            )
+
+            Group {
+                let displaySeconds = (isRecording || hasActiveSession) ? TimeInterval(liveMeter.elapsedWholeSeconds) : 0
+                if reduceMotion {
+                    Text(EchoBeanTheme.formatDuration(displaySeconds))
+                } else {
+                    Text(EchoBeanTheme.formatDuration(displaySeconds))
+                        .contentTransition(.numericText())
+                        .animation(.easeOut(duration: 0.16), value: liveMeter.elapsedWholeSeconds)
+                }
+            }
+            .font(.system(size: 58, weight: .light, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(.primary)
+
+            WaveformView(
+                samples: liveMeter.waveformSamples,
+                isRecording: isRecording,
+                isSpeechActive: liveMeter.isSpeechActive
+            )
+            .frame(height: 76)
+            .padding(.horizontal, 4)
+
+            if isRecording && liveMeter.todaySavedSilenceWholeSeconds >= 1 {
+                Text("已静默跳过 \(EchoBeanTheme.formatBlankDuration(TimeInterval(liveMeter.todaySavedSilenceWholeSeconds))) 空白")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            if (isRecording || hasActiveSession) && currentChunkHighlighted {
+                Label(
+                    currentHighlightNote.isEmpty
+                        ? "当前这段已标重点"
+                        : "重点：\(currentHighlightNote)",
+                    systemImage: "star.fill"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(EchoBeanTheme.amber)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(EchoBeanTheme.amber.opacity(0.14), in: Capsule())
+                .lineLimit(1)
+            }
+
+            if let statusNotice = audioStatusMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.caption.weight(.semibold))
+                    Text(statusNotice)
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(EchoBeanTheme.amber.opacity(0.12), in: Capsule())
+            } else if let error = lastErrorMessage {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(EchoBeanTheme.coral)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+            }
+        }
+    }
+
+    private var statusDotColor: Color {
+        if isRecording {
+            return liveMeter.isSpeechActive ? EchoBeanTheme.teal : EchoBeanTheme.amber
+        }
+        if isWaitingForAudioResume || recordingState == .pausedByInterruption || recordingState == .pausedByUser {
+            return EchoBeanTheme.amber
+        }
+        return .secondary.opacity(0.45)
+    }
+
+    private var recordingStatusTitle: String {
+        switch recordingState {
+        case .recording:
+            return liveMeter.isSpeechActive ? "正在听你说…" : "轻声待命中"
+        case .pausedByUser:
+            return "已暂停录音"
+        case .pausedByInterruption:
+            if isWaitingForAudioResume {
+                return "等待其他应用释放声音…"
+            }
+            if lastErrorMessage != nil {
+                return "录音暂时中断"
+            }
+            return "通话中断，点继续即可续录"
+        case .idle:
+            return "轻点红钮，随时开录"
         }
     }
 }

@@ -41,10 +41,46 @@ public enum PassportBLEConstants {
         case stop
         case highlight
         case status
+        case wifiMode = "wifi_mode"
+        case drain
 
         public var jsonData: Data {
             Data("{\"cmd\":\"\(rawValue)\"}".utf8)
         }
+    }
+
+    public static func setConfigJSONData(
+        ssid: String? = nil,
+        password: String? = nil,
+        host: String? = nil,
+        port: UInt16? = nil,
+        token: String? = nil,
+        deviceName: String? = nil,
+        rebootWiFi: Bool = false
+    ) -> Data? {
+        var payload: [String: Any] = ["cmd": "set_config"]
+        if let cleanSSID = ssid?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanSSID.isEmpty {
+            payload["ssid"] = cleanSSID
+            if let password {
+                payload["pass"] = password
+            }
+        }
+        if let cleanHost = host?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanHost.isEmpty {
+            payload["host"] = cleanHost
+        }
+        if let port, port > 0 {
+            payload["port"] = Int(port)
+        }
+        if let cleanToken = token?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanToken.isEmpty {
+            payload["token"] = cleanToken
+        }
+        if let cleanName = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanName.isEmpty {
+            payload["name"] = cleanName
+        }
+        if rebootWiFi {
+            payload["reboot_wifi"] = true
+        }
+        return try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
     }
 }
 
@@ -329,6 +365,8 @@ public struct PassportSessionMetadata: Codable, Equatable, Sendable {
     public let reason: String?
     public let note: String?
     public let batteryPct: Int?
+    public let seq: Int?
+    public let crc32: String?
 
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
@@ -345,6 +383,8 @@ public struct PassportSessionMetadata: Codable, Equatable, Sendable {
         case reason
         case note
         case batteryPct = "bat"
+        case seq
+        case crc32
     }
 
     public init(
@@ -360,7 +400,9 @@ public struct PassportSessionMetadata: Codable, Equatable, Sendable {
         durationMs: Int? = nil,
         reason: String? = nil,
         note: String? = nil,
-        batteryPct: Int? = nil
+        batteryPct: Int? = nil,
+        seq: Int? = nil,
+        crc32: String? = nil
     ) {
         self.sessionId = sessionId
         self.deviceId = deviceId
@@ -375,6 +417,19 @@ public struct PassportSessionMetadata: Codable, Equatable, Sendable {
         self.reason = reason
         self.note = note
         self.batteryPct = batteryPct
+        self.seq = seq
+        self.crc32 = crc32
+    }
+
+    public var isAborted: Bool {
+        reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "aborted"
+    }
+
+    public var isOfflineTransfer: Bool {
+        if let sessionId, sessionId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("offline") {
+            return true
+        }
+        return seq != nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -399,6 +454,8 @@ public struct PassportSessionMetadata: Codable, Equatable, Sendable {
         self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
         self.note = try c.decodeIfPresent(String.self, forKey: .note)
         self.batteryPct = try c.decodeIfPresent(Int.self, forKey: .batteryPct)
+        self.seq = try c.decodeIfPresent(Int.self, forKey: .seq)
+        self.crc32 = try c.decodeIfPresent(String.self, forKey: .crc32)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -416,6 +473,8 @@ public struct PassportSessionMetadata: Codable, Equatable, Sendable {
         try c.encodeIfPresent(reason, forKey: .reason)
         try c.encodeIfPresent(note, forKey: .note)
         try c.encodeIfPresent(batteryPct, forKey: .batteryPct)
+        try c.encodeIfPresent(seq, forKey: .seq)
+        try c.encodeIfPresent(crc32, forKey: .crc32)
     }
 }
 

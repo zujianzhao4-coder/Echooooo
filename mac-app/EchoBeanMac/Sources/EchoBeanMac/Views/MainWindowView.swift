@@ -90,8 +90,8 @@ struct MainWindowView: View {
             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.banner)
             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.isUploadingAudioFile)
             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.isUploadingRecording)
-            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleGlobalAudioDrop(providers)
+            .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $isDropTargeted) { providers in
+                handleGlobalDrop(providers)
             }
             .background(
                 Button("") {
@@ -160,7 +160,7 @@ struct MainWindowView: View {
                     Text("Echooooo")
                         .font(.system(size: 16.5, weight: .bold, design: .rounded))
                         .foregroundStyle(.primary)
-                    Text("MEMORY STUDIO · v1.5.0")
+                    Text("MEMORY STUDIO · v\(Self.appShortVersion)")
                         .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                         .tracking(0.5)
                         .foregroundStyle(.secondary)
@@ -507,11 +507,11 @@ struct MainWindowView: View {
                         .foregroundStyle(DesignTokens.Colors.accent)
                 }
 
-                Text("松开即可导入音频并自动转写")
+                Text("松开即可导入音频或解析视频链接")
                     .font(.title3.bold())
                     .foregroundStyle(.primary)
 
-                Text("支持 m4a · mp3 · wav · opus · ogg · aac · flac")
+                Text("支持音频文件（m4a / mp3 / wav / opus）或浏览器拖入的 B站 / YouTube / 小宇宙 / 网页链接")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -531,21 +531,52 @@ struct MainWindowView: View {
         .allowsHitTesting(false)
     }
 
-    private func handleGlobalAudioDrop(_ providers: [NSItemProvider]) -> Bool {
+    private static var appShortVersion: String {
+        let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return v.isEmpty ? "1.6.0" : v
+    }
+
+    private func handleGlobalDrop(_ providers: [NSItemProvider]) -> Bool {
         let fileProviders = providers.filter {
             $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
         }
-        guard !fileProviders.isEmpty else { return false }
-
-        Task { @MainActor in
-            var urls: [URL] = []
-            for provider in fileProviders {
-                if let url = await Self.extractDroppedFileURL(from: provider) {
-                    urls.append(url)
+        if !fileProviders.isEmpty {
+            Task { @MainActor in
+                var fileURLs: [URL] = []
+                var webStrings: [String] = []
+                for provider in fileProviders {
+                    if let url = await Self.extractDroppedFileURL(from: provider) {
+                        if url.isFileURL {
+                            fileURLs.append(url)
+                        } else {
+                            webStrings.append(url.absoluteString)
+                        }
+                    }
+                }
+                if !fileURLs.isEmpty {
+                    await appState.uploadDroppedAudioFiles(fileURLs)
+                } else if let firstWeb = webStrings.first {
+                    _ = await appState.submitClip(url: firstWeb, note: "")
                 }
             }
-            guard !urls.isEmpty else { return }
-            await appState.uploadDroppedAudioFiles(urls)
+            return true
+        }
+
+        let urlOrTextProviders = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.url.identifier)
+                || $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+        }
+        guard !urlOrTextProviders.isEmpty else { return false }
+
+        Task { @MainActor in
+            for provider in urlOrTextProviders {
+                if let droppedText = await Self.extractDroppedWebText(from: provider),
+                   ShareTextExtractor.extract(from: droppedText) != nil {
+                    _ = await appState.submitClip(url: droppedText, note: "")
+                    return
+                }
+            }
         }
         return true
     }
@@ -562,6 +593,37 @@ struct MainWindowView: View {
                 continuation.resume(returning: nil)
             }
         }
+    }
+
+    private static func extractDroppedWebText(from provider: NSItemProvider) async -> String? {
+        if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+            let urlText: String? = await withCheckedContinuation { continuation in
+                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.url.identifier) { data, _ in
+                    if let data,
+                       let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !str.isEmpty {
+                        continuation.resume(returning: str)
+                        return
+                    }
+                    continuation.resume(returning: nil)
+                }
+            }
+            if let urlText { return urlText }
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+            return await withCheckedContinuation { continuation in
+                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.plainText.identifier) { data, _ in
+                    if let data,
+                       let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !str.isEmpty {
+                        continuation.resume(returning: str)
+                        return
+                    }
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        return nil
     }
 
     private func uploadingToast(_ message: String) -> some View {

@@ -30,13 +30,18 @@ struct AddClipSheet: View {
 
                             Spacer()
 
-                            Button("从剪贴板粘贴") {
-                                readClipboard(force: true)
+                            PasteButton(payloadType: String.self) { items in
+                                if let text = items.first {
+                                    applyPastedText(text)
+                                }
                             }
-                            .font(.caption.weight(.medium))
+                            .labelStyle(.titleAndIcon)
+                            .buttonBorderShape(.capsule)
+                            .tint(EchoBeanTheme.teal)
+                            .controlSize(.small)
                         }
 
-                        TextField("粘贴抖音 / YouTube / B站 / 小红书分享文本或链接", text: $rawInput, axis: .vertical)
+                        TextField("粘贴 B站 / 抖音 / YouTube / 小红书 / 播客或网页链接", text: $rawInput, axis: .vertical)
                             .lineLimit(2...5)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -70,23 +75,28 @@ struct AddClipSheet: View {
                 }
 
                 Section {
-                    HStack(spacing: 12) {
-                        Image(systemName: "square.and.arrow.up")
-                            .foregroundStyle(EchoBeanTheme.teal)
-                        Text("提示：在抖音、B站、YouTube 或小红书点击「分享 → 存入录音豆」即可通过系统快捷指令一键入库。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "square.and.arrow.up")
+                                .foregroundStyle(EchoBeanTheme.teal)
+                            Text("提示：在抖音、B站、YouTube、小红书或小宇宙点击「分享 → 存入 Echooooo」即可通过系统快捷指令一键入库。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("可通过仓库 shortcuts/Echooooo_Clip.shortcut 预置文件直接导入快捷指令（详见使用指南）。")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
                 }
             }
-            .navigationTitle("添加视频链接")
+            .navigationTitle("添加视频 / 音频链接")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("存入录音豆") {
+                    Button("存入 Echooooo") {
                         submit()
                     }
                     .fontWeight(.semibold)
@@ -94,7 +104,7 @@ struct AddClipSheet: View {
                 }
             }
             .onAppear {
-                readClipboard(force: false)
+                detectClipboardHintSilently()
             }
         }
     }
@@ -113,22 +123,29 @@ struct AddClipSheet: View {
         return trimmed
     }
 
-    private func readClipboard(force: Bool) {
-        guard force || rawInput.isEmpty,
-              let pasteText = UIPasteboard.general.string,
-              !pasteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
+    private func detectClipboardHintSilently() {
+        UIPasteboard.general.detectPatterns(for: [.probableWebURL]) { result in
+            DispatchQueue.main.async {
+                if case .success(let patterns) = result, patterns.contains(.probableWebURL), rawInput.isEmpty {
+                    clipboardBanner = "检测到剪贴板中有链接，轻点上方「粘贴」即可一键填入"
+                }
+            }
         }
+    }
 
-        if let payload = URLSchemeParser.extractSharePayload(from: pasteText) {
-            rawInput = pasteText
+    private func applyPastedText(_ pasteText: String) {
+        let trimmed = pasteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if let payload = URLSchemeParser.extractSharePayload(from: trimmed) {
+            rawInput = trimmed
             extractedURL = payload.url
             detectedSource = payload.sourceApp
             applyExtractedNote(payload.formattedNote)
-            clipboardBanner = "已自动识别剪贴板中的\(EchoBeanTheme.sourceDisplayName(payload.sourceApp))链接"
-        } else if force {
-            rawInput = pasteText
-            analyzeInput(pasteText)
+            clipboardBanner = "已识别\(EchoBeanTheme.sourceDisplayName(payload.sourceApp))链接"
+        } else {
+            rawInput = trimmed
+            analyzeInput(trimmed)
         }
     }
 

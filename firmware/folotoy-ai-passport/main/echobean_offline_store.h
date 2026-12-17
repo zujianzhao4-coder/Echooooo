@@ -58,11 +58,14 @@ int echobean_offline_read_chunk(
     uint8_t *out_buf,
     size_t len);
 int echobean_offline_pop_oldest(void);
+int echobean_offline_pop_if_seq(uint32_t expected_seq);
 
-/* Introspection helpers */
+/* Introspection & coordination helpers */
 bool echobean_offline_is_recording(void);
 size_t echobean_offline_active_bytes(void);
 size_t echobean_offline_slot_capacity_bytes(void);
+void echobean_offline_touch_usb_sync(void);
+bool echobean_offline_is_usb_sync_busy(uint32_t quiet_ms);
 
 #ifndef ESP_PLATFORM
 /* Host unit-test backing-memory injection (emulates NOR flash 0xFF erase & bit-AND writes) */

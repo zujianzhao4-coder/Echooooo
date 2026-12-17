@@ -1,0 +1,17 @@
+{
+  "name": "Echooooo DIY — ESP32-S3 DevKitC-1 + INMP441",
+  "version": "1.6.0",
+  "new_install_prompt_erase": true,
+  "funding_url": "https://github.com/zujianzhao4-coder/Echooooo",
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-DIY-esp32s3_inmp441-full.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}

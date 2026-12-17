@@ -1,8 +1,10 @@
 import EchoBeanCore
 import SwiftUI
+import UIKit
 
 @main
 struct EchoBeanApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var syncManager: BonjourSyncManager
     @StateObject private var recorder: AudioRecorderManager
     @StateObject private var playbackController: AudioPlaybackController
@@ -31,24 +33,13 @@ struct EchoBeanApp: App {
         let storeURL = rootDir.appendingPathComponent("sync_queue.json")
         let audioDir = rootDir.appendingPathComponent("audio_chunks", isDirectory: true)
 
-        let queueStore: SyncQueueStore
-        do {
-            queueStore = try SyncQueueStore(storeFileURL: storeURL, audioDirectoryURL: audioDir)
-        } catch {
-            // Fallback to temporary directory if Application Support is temporarily unavailable.
-            let fallbackRoot = FileManager.default.temporaryDirectory.appendingPathComponent("EchoBeanFallback", isDirectory: true)
-            queueStore = try! SyncQueueStore(
-                storeFileURL: fallbackRoot.appendingPathComponent("sync_queue.json"),
-                audioDirectoryURL: fallbackRoot.appendingPathComponent("audio_chunks", isDirectory: true)
-            )
-        }
+        let queueStore = Self.makeResilientQueueStore(storeURL: storeURL, audioDir: audioDir)
+        let deviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let sync = BonjourSyncManager(queueStore: queueStore)
         let audio = AudioRecorderManager(queueStore: queueStore) {
-            Task { @MainActor in
-                sync.reloadQueueState()
-                sync.triggerSync()
-            }
+            sync.reloadQueueState()
+            sync.triggerSync()
         }
         let playback = AudioPlaybackController {
             audio.state == .recording
@@ -66,6 +57,40 @@ struct EchoBeanApp: App {
         _playbackController = StateObject(wrappedValue: playback)
         _watchRelay = StateObject(wrappedValue: relay)
         _passportBLE = StateObject(wrappedValue: passport)
+
+        // Crash-recovery: purge stale `.tmp.m4a` fragments and recover any finalized unqueued `.m4a` files off main thread.
+        if !isUITestSeed {
+            let resolvedDevice = deviceName.isEmpty ? "iPhone" : deviceName
+            DispatchQueue.global(qos: .utility).async {
+                let recovery = queueStore.recoverOrphanedAudioFiles(deviceName: resolvedDevice)
+                if recovery.recoveredCount > 0 {
+                    Task { @MainActor in
+                        sync.reloadQueueState()
+                        sync.triggerSync()
+                    }
+                }
+            }
+        }
+    }
+
+    private static func makeResilientQueueStore(storeURL: URL, audioDir: URL) -> SyncQueueStore {
+        if let primary = try? SyncQueueStore(storeFileURL: storeURL, audioDirectoryURL: audioDir) {
+            return primary
+        }
+        let fallbackRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EchoBeanFallback-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        if let fallback = try? SyncQueueStore(
+            storeFileURL: fallbackRoot.appendingPathComponent("sync_queue.json"),
+            audioDirectoryURL: fallbackRoot.appendingPathComponent("audio_chunks", isDirectory: true)
+        ) {
+            return fallback
+        }
+        // Final deterministic fallback inside temp root.
+        let emergencyRoot = FileManager.default.temporaryDirectory.appendingPathComponent("EchoBeanEmergency", isDirectory: true)
+        return try! SyncQueueStore(
+            storeFileURL: emergencyRoot.appendingPathComponent("sync_queue.json"),
+            audioDirectoryURL: emergencyRoot.appendingPathComponent("audio_chunks", isDirectory: true)
+        )
     }
 
     var body: some Scene {
@@ -80,6 +105,11 @@ struct EchoBeanApp: App {
             )
             .onOpenURL { url in
                 handleIncomingURL(url)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    syncManager.handleAppBecameActive()
+                }
             }
         }
     }

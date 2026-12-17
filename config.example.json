@@ -11,6 +11,7 @@
   "asr_engine": "auto",
   "asr_model": "",
   "asr_language": "zh-en",
+  "recognition_language": "auto",
   "asr_mode": "local",
   "asr_cloud_preset": "siliconflow",
   "asr_cloud_base_url": "https://api.siliconflow.cn/v1",
@@ -27,5 +28,7 @@
   "watch_folder_poll_sec": 5,
   "plaud_client_id": "",
   "plaud_api_key": "",
-  "plaud_api_base": "https://platform.plaud.cn/api"
+  "plaud_api_base": "https://platform.plaud.cn/api",
+  "auto_summarize_enabled": true,
+  "auto_summarize_debounce_sec": 45
 }

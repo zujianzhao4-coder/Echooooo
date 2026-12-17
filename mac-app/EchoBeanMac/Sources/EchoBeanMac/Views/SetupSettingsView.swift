@@ -112,9 +112,11 @@ struct SetupSettingsView: View {
     private let cloudASRPresets = ASREngineCatalog.cloudPresets
 
     private let recognitionLanguages: [(id: String, title: String)] = [
-        ("zh-en", "中英混合"),
-        ("zh", "中文"),
-        ("en", "英文")
+        ("auto", "自动识别（中英日韩）"),
+        ("zh", "中文优先"),
+        ("en", "英文优先"),
+        ("ja", "日文优先"),
+        ("ko", "韩文优先")
     ]
 
     init(appState: AppState) {
@@ -129,6 +131,7 @@ struct SetupSettingsView: View {
                 generalAndRecordingSection
                 transcriptionAndSummarySection
                 storageAndPrivacySection
+                systemHealthAndRepairSection
                 advancedSettingsDisclosure
             }
             .padding(24)
@@ -139,6 +142,7 @@ struct SetupSettingsView: View {
         .onAppear {
             audioRecorder.refreshInputDevices()
             syncDraftFromAppState()
+            Task { await appState.refreshDiagnostics(force: true) }
             if appState.expandPairingInSettings {
                 showAdvancedSettings = true
             }
@@ -228,10 +232,14 @@ struct SetupSettingsView: View {
                     Spacer(minLength: DesignTokens.Spacing.sm)
 
                     Picker("", selection: Binding(
-                        get: { appState.recognitionLanguage },
+                        get: { AppState.normalizedRecognitionLanguage(appState.recognitionLanguage) },
                         set: { newVal in
                             appState.recognitionLanguage = newVal
-                            flashSavedBadge()
+                            draftConfig.recognitionLanguage = newVal
+                            Task {
+                                await appState.updateRecognitionLanguage(newVal)
+                                flashSavedBadge()
+                            }
                         }
                     )) {
                         ForEach(recognitionLanguages, id: \.id) { lang in
@@ -563,6 +571,142 @@ struct SetupSettingsView: View {
         }
     }
 
+    // MARK: - Group 3B: 系统健康与一键修复
+
+    private var systemHealthAndRepairSection: some View {
+        let diag = appState.diagnostics
+        let hasIssues = diag?.hasIssues ?? false
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("系统健康与一键修复")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    Task { await appState.refreshDiagnostics(force: true) }
+                } label: {
+                    Label("重新检测", systemImage: "arrow.clockwise")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill((hasIssues ? DesignTokens.Colors.amber : DesignTokens.Colors.accent).opacity(0.13))
+                            .frame(width: 36, height: 36)
+                        Image(systemName: hasIssues ? "exclamationmark.triangle.fill" : "checkmark.shield.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(hasIssues ? DesignTokens.Colors.amber : DesignTokens.Colors.accent)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hasIssues ? "发现待修复项" : "本地引擎运行健康")
+                            .font(.subheadline.weight(.semibold))
+                        Text(
+                            hasIssues
+                                ? "点击右侧按钮可自动恢复卡住任务并检测音视频解析组件。"
+                                : "语音识别、音视频解析与本地知识库写入通道均正常。"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        Task { await appState.runDiagnosticsRepair(action: "all") }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if appState.isRunningDiagnosticsRepair {
+                                ProgressView().controlSize(.mini).tint(.white)
+                            } else {
+                                Image(systemName: "wrench.and.screwdriver.fill")
+                                    .font(.caption2)
+                            }
+                            Text(appState.isRunningDiagnosticsRepair ? "修复中..." : "一键体检修复")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(hasIssues ? DesignTokens.Colors.amber : DesignTokens.Colors.accent)
+                    .controlSize(.small)
+                    .disabled(appState.isRunningDiagnosticsRepair)
+                }
+
+                if let checks = diag?.checks, !checks.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(checks) { item in
+                            let sev = item.severity.lowercased()
+                            let iconName = sev == "error" ? "xmark.circle.fill" : ((sev == "warning" || sev == "warn") ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                            let tint: Color = sev == "error" ? .red : ((sev == "warning" || sev == "warn") ? DesignTokens.Colors.amber : .green)
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: iconName)
+                                    .font(.caption)
+                                    .foregroundStyle(tint)
+                                    .padding(.top, 2)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    if !item.detail.isEmpty {
+                                        Text(item.detail)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 6)
+                                if let action = item.repairAction, !action.isEmpty {
+                                    Button("修复") {
+                                        Task { await appState.runDiagnosticsRepair(action: action) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(appState.isRunningDiagnosticsRepair)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if appState.pendingLocalUploadsCount > 0 {
+                    Divider()
+                    HStack(spacing: 8) {
+                        Image(systemName: "tray.full.fill")
+                            .font(.caption)
+                            .foregroundStyle(DesignTokens.Colors.indigo)
+                        Text("本地有 \(appState.pendingLocalUploadsCount) 段待补传录音（已安全保存）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(appState.isRetryingPendingUploads ? "补传中..." : "立即补传") {
+                            Task { await appState.retryPendingLocalUploadsIfNeeded() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(appState.isRetryingPendingUploads)
+                    }
+                }
+            }
+            .padding(16)
+            .background(
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .fill(DesignTokens.Colors.cardBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .strokeBorder(
+                        hasIssues ? DesignTokens.Colors.amber.opacity(0.32) : DesignTokens.Colors.hairlineBorder,
+                        lineWidth: DesignTokens.Layout.hairline
+                    )
+            )
+        }
+    }
+
     // MARK: - Bottom Collapsed Advanced Settings Disclosure
 
     private var advancedSettingsDisclosure: some View {
@@ -657,7 +801,7 @@ struct SetupSettingsView: View {
                             Text("• 数据线安装：使用个人 Apple ID 在 Xcode 中运行 ios 工程并安装到 iPhone。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text("• 快捷指令剪藏：在「快捷指令」新建指令打开 echobean://clip?url=[快捷指令输入]，即可一键分享视频到 Echooooo。")
+                            Text("• 快捷指令剪藏：在「快捷指令」先对「快捷指令输入」执行「URL 编码」，再打开 echobean://clip?url=[URL编码后的文本]，即可一键分享视频到 Echooooo。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

@@ -56,34 +56,46 @@ public final class SyncQueueStore: @unchecked Sendable {
 
         let todayKey = Self.dateKey(for: now)
         if fileManager.fileExists(atPath: storeFileURL.path) {
-            let data = try Data(contentsOf: storeFileURL)
-            var loaded = try decoder.decode(SyncQueueSnapshot.self, from: data)
-            if loaded.dailyStats.dateKey != todayKey {
-                loaded.dailyStats = DailyAcousticStats(dateKey: todayKey)
+            do {
+                let data = try Data(contentsOf: storeFileURL)
+                var loaded = try decoder.decode(SyncQueueSnapshot.self, from: data)
+                if loaded.dailyStats.dateKey != todayKey {
+                    loaded.dailyStats = DailyAcousticStats(dateKey: todayKey)
+                }
+                // Recover any items left in `.uploading` state after an unexpected app termination.
+                for idx in loaded.audioChunks.indices where loaded.audioChunks[idx].status == .uploading {
+                    loaded.audioChunks[idx].status = .pending
+                }
+                for idx in loaded.clips.indices where loaded.clips[idx].status == .uploading {
+                    loaded.clips[idx].status = .pending
+                }
+                for idx in loaded.highlights.indices where loaded.highlights[idx].status == .uploading {
+                    loaded.highlights[idx].status = .pending
+                }
+                self.snapshot = loaded
+            } catch {
+                // Quarantine corrupted JSON (e.g. sudden battery loss) instead of crashing launch.
+                let backupName = "sync_queue.corrupt.\(Int(now.timeIntervalSince1970)).json"
+                let backupURL = storeFileURL.deletingLastPathComponent().appendingPathComponent(backupName)
+                try? fileManager.moveItem(at: storeFileURL, to: backupURL)
+                self.snapshot = SyncQueueSnapshot(dailyStats: DailyAcousticStats(dateKey: todayKey))
+                try persistLocked()
             }
-            // Recover any items left in `.uploading` state after an unexpected app termination.
-            for idx in loaded.audioChunks.indices where loaded.audioChunks[idx].status == .uploading {
-                loaded.audioChunks[idx].status = .pending
-            }
-            for idx in loaded.clips.indices where loaded.clips[idx].status == .uploading {
-                loaded.clips[idx].status = .pending
-            }
-            for idx in loaded.highlights.indices where loaded.highlights[idx].status == .uploading {
-                loaded.highlights[idx].status = .pending
-            }
-            self.snapshot = loaded
         } else {
             self.snapshot = SyncQueueSnapshot(dailyStats: DailyAcousticStats(dateKey: todayKey))
             try persistLocked()
         }
     }
 
+    private static let gregorianCalendar = Calendar(identifier: .gregorian)
+
+    /// Thread-safe, zero-DateFormatter `yyyy-MM-dd` date key calculation in the local timezone.
     public static func dateKey(for date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        let comps = gregorianCalendar.dateComponents(in: TimeZone.current, from: date)
+        let year = comps.year ?? 1970
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        return String(format: "%04d-%02d-%02d", year, month, day)
     }
 
     // MARK: - Queries
@@ -93,6 +105,14 @@ public final class SyncQueueStore: @unchecked Sendable {
         defer { lock.unlock() }
         rolloverDailyStatsIfNeededLocked(now: now)
         return snapshot
+    }
+
+    /// Lightweight O(1) query returning only daily acoustic stats without copying queue arrays.
+    public func dailyStatsSnapshot(now: Date = Date()) -> DailyAcousticStats {
+        lock.lock()
+        defer { lock.unlock() }
+        rolloverDailyStatsIfNeededLocked(now: now)
+        return snapshot.dailyStats
     }
 
     public func pendingAudioChunks() -> [ChunkQueueItem] {
@@ -321,6 +341,64 @@ public final class SyncQueueStore: @unchecked Sendable {
         }
         try persistLocked()
         return removedOrphans
+    }
+
+    /// Cleans up stale `.tmp` files left behind by an interrupted recording and recovers any valid
+    /// finalized audio files on disk that are not yet registered in `sync_queue.json`.
+    @discardableResult
+    public func recoverOrphanedAudioFiles(
+        deviceName: String = "iPhone",
+        now: Date = Date()
+    ) -> (recoveredCount: Int, purgedTempCount: Int) {
+        let purgedTemp = AtomicAudioFileNaming.purgeTemporaryFiles(in: audioDirectoryURL, fileManager: fileManager)
+
+        lock.lock()
+        let knownNames = Set(snapshot.audioChunks.map(\.fileName))
+        lock.unlock()
+
+        let allowedExts: Set<String> = ["m4a", "wav", "mp3", "aac", "ogg", "opus"]
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: audioDirectoryURL,
+            includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (0, purgedTemp)
+        }
+
+        var recovered = 0
+        for url in urls {
+            let name = url.lastPathComponent
+            guard !knownNames.contains(name),
+                  !AtomicAudioFileNaming.isTemporaryFileName(name),
+                  allowedExts.contains(url.pathExtension.lowercased()) else {
+                continue
+            }
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
+            let size = values?.fileSize ?? 0
+            guard size > 512 else {
+                try? fileManager.removeItem(at: url)
+                continue
+            }
+            let base = url.deletingPathExtension().lastPathComponent
+            let chunkId = UUID(uuidString: base) ?? UUID()
+            let recordedAt = values?.creationDate ?? now
+            // Estimate duration conservatively from 48kbps AAC (~6 KB/s) when metadata was lost on crash.
+            let estimatedDuration = max(1.0, Double(size) / 6_000.0)
+            let item = ChunkQueueItem(
+                chunkId: chunkId,
+                fileName: name,
+                recordedAt: recordedAt,
+                durationSec: estimatedDuration,
+                savedSilenceSec: 0,
+                deviceName: deviceName,
+                sessionLabel: "自动恢复录音",
+                forceTranscribe: true
+            )
+            if (try? enqueueAudio(item, now: now)) == true {
+                recovered += 1
+            }
+        }
+        return (recovered, purgedTemp)
     }
 
     // MARK: - Private

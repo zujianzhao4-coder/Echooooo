@@ -17,9 +17,11 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Echooooo 需要使用 Apple Watch 麦克风录制语音备忘，并自动回传到 iPhone 与 Mac 整理为笔记。 / Echooooo uses the Apple Watch microphone to capture voice memos and relay them automatically to iPhone and Mac.</string>
 	<key>UIBackgroundModes</key>
@@ -29,6 +31,8 @@
 	<key>WKApplication</key>
 	<true/>
 	<key>WKCompanionAppBundleIdentifier</key>
-	<string>com.echobean.ios</string>
+	<string>$(ECHO_COMPANION_BUNDLE_ID)</string>
+	<key>WKRunsIndependentlyOfCompanionApp</key>
+	<true/>
 </dict>
 </plist>

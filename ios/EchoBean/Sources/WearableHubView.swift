@@ -175,6 +175,13 @@ struct WearableHubView: View {
     @State private var lastImportFeedback: String?
     @State private var showPlaudSDKGuide = false
     @State private var showPassportWiFiGuide = false
+    @State private var showPassportWirelessConfigSheet = false
+    @State private var configSSID = ""
+    @State private var configPassword = ""
+    @State private var configUseAutoMDNS = true
+    @State private var configHost = ""
+    @State private var configPort = "8765"
+    @State private var configRebootWiFi = true
 
     private let plaudBridge: any PlaudHardwareBridgeAdapter = PlaudBridgeFactory.makeDefault()
 
@@ -219,6 +226,12 @@ struct WearableHubView: View {
                 allowsMultipleSelection: true
             ) { result in
                 handleFileImport(result)
+            }
+            .onAppear {
+                passportBLE.ensureAutoDiscovery()
+            }
+            .sheet(isPresented: $showPassportWirelessConfigSheet) {
+                passportWirelessConfigSheet
             }
         }
     }
@@ -383,9 +396,9 @@ struct WearableHubView: View {
                     .background(EchoBeanTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Plaud 硬件直连桥接（SDK 预留）")
+                    Text("Plaud 录音卡同步")
                         .font(.subheadline.weight(.bold))
-                    Text(plaudBridge.isNativeSDKLinked ? "PlaudBleSDK 已链接" : "已预置 PlaudHardwareBridgeAdapter 接口")
+                    Text(plaudBridge.isNativeSDKLinked ? "蓝牙直连已就绪" : "推荐通过文件导入或共享菜单同步")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -393,16 +406,16 @@ struct WearableHubView: View {
                 Spacer()
             }
 
-            Text("已按官方 Plaud-AI/plaud-sdk-public 规范预留 BLE / Wi-Fi 直连适配层（#if canImport(PlaudBleSDK)）。开源默认构建不捆绑闭源二进制，零依赖即可使用上方文件导入；开发者拖入官方 XCFramework 即可开启蓝牙直连同步。")
+            Text("在 Plaud App 中导出或分享录音文件，轻点上方「选择本地音频导入」即可免费本地转写并归档至 Echooooo，无需额外月费订阅。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            DisclosureGroup("查看开发者 SDK 接入说明", isExpanded: $showPlaudSDKGuide) {
+            DisclosureGroup("查看 Plaud 导入步骤", isExpanded: $showPlaudSDKGuide) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("1. 从 GitHub 获取 Plaud-AI/plaud-sdk-public 中的 PlaudBleSDK.xcframework 与 PlaudWiFiSDK.xcframework。")
-                    Text("2. 拖入 Xcode Target「EchoBean」-> Frameworks, Libraries, and Embedded Content（Embed & Sign）。")
-                    Text("3. 在 PlaudOfficialSDKBridgeAdapter.configureSDK 中填入你的 AppKey / AppSecret 即可启用直连。")
+                    Text("1. 在 Plaud App 打开录音记录，选择导出音频（m4a / mp3 / wav）。")
+                    Text("2. 存至「文件」App 或直接通过系统共享菜单发送到 Echooooo。")
+                    Text("3. 回到电脑端同一 Wi-Fi 后，自动免费转写并生成每日复盘笔记。")
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -574,10 +587,35 @@ struct WearableHubView: View {
                 }
 
                 HStack(spacing: 10) {
+                    if passportBLE.offlinePendingCount > 0 {
+                        Button {
+                            passportBLE.triggerOfflineDrain()
+                            onShowToast("已请求 AI Passport 通过蓝牙传回离线录音")
+                        } label: {
+                            Label("立即拉取离线 (\(passportBLE.offlinePendingCount))", systemImage: "arrow.down.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(EchoBeanTheme.indigo)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        if case .connected(_, let host, let port) = syncManager.connectionState {
+                            if configHost.isEmpty { configHost = host }
+                            configPort = String(port)
+                        }
+                        showPassportWirelessConfigSheet = true
+                    } label: {
+                        Label("蓝牙配网 / 切 Wi-Fi", systemImage: "wifi")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(EchoBeanTheme.indigo)
+                    }
+                    .buttonStyle(.plain)
+
                     Button {
                         passportBLE.requestTelemetryStatus()
                     } label: {
-                        Label("刷新电量状态", systemImage: "arrow.clockwise")
+                        Label("刷新", systemImage: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(EchoBeanTheme.teal)
                     }
@@ -589,7 +627,7 @@ struct WearableHubView: View {
                         passportBLE.disconnect()
                         onShowToast("已断开 AI Passport 蓝牙连接")
                     } label: {
-                        Text("断开蓝牙")
+                        Text("断开")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(EchoBeanTheme.coral)
                     }
@@ -744,6 +782,69 @@ struct WearableHubView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var passportWirelessConfigSheet: some View {
+        NavigationStack {
+            Form {
+                Section("2.4GHz Wi-Fi 配置（可选，不改可留空）") {
+                    TextField("Wi-Fi 名称 (SSID)", text: $configSSID)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("Wi-Fi 密码", text: $configPassword)
+                }
+
+                Section("Mac 接收端地址") {
+                    Toggle("使用 Bonjour / mDNS 自动发现", isOn: $configUseAutoMDNS)
+                    if !configUseAutoMDNS {
+                        TextField("Mac 局域网 IP 或远程地址（如 https://...）", text: $configHost)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("端口（HTTPS 可填 443，默认 8765）", text: $configPort)
+                            .keyboardType(.numberPad)
+                    }
+                }
+
+                Section {
+                    Toggle("保存后立即切回 Wi-Fi 同步模式", isOn: $configRebootWiFi)
+
+                    Button {
+                        let parsedPort = UInt16(configPort.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let hostVal = configUseAutoMDNS ? "auto" : configHost
+                        let ok = passportBLE.sendWirelessConfig(
+                            ssid: configSSID.isEmpty ? nil : configSSID,
+                            password: configSSID.isEmpty ? nil : configPassword,
+                            host: hostVal.isEmpty ? nil : hostVal,
+                            port: parsedPort,
+                            token: syncManager.configuredToken.isEmpty ? nil : syncManager.configuredToken,
+                            rebootWiFi: configRebootWiFi
+                        )
+                        if ok {
+                            onShowToast(configRebootWiFi ? "已无线推送配置，工牌正切回 Wi-Fi…" : "已通过蓝牙写入无线配置")
+                            showPassportWirelessConfigSheet = false
+                        }
+                    } label: {
+                        Label("通过蓝牙推送配置到 AI Passport", systemImage: "wave.3.right")
+                            .frame(maxWidth: .infinity)
+                            .fontWeight(.semibold)
+                    }
+
+                    Button("仅指令工牌切回 Wi-Fi 模式") {
+                        passportBLE.switchToWiFiMode()
+                        onShowToast("已发送切回 Wi-Fi 同步指令")
+                        showPassportWirelessConfigSheet = false
+                    }
+                }
+            }
+            .navigationTitle("无线配置 AI 工牌")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { showPassportWirelessConfigSheet = false }
+                }
+            }
         }
     }
 

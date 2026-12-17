@@ -25,9 +25,13 @@ typedef struct {
     uint16_t server_port;
     char pairing_token[64];
     char device_name[64];
+    char device_id[48];
 } echobean_prov_config_t;
 
 /* Pure-C config, multi-Wi-Fi, endpoint URL & HTTP form helpers (host-testable) */
+bool echobean_prov_device_id_is_placeholder(const char *device_id);
+void echobean_prov_format_mac_device_id(const uint8_t mac[6], char *out, size_t out_size);
+void echobean_prov_default_device_id(char *out, size_t out_size);
 bool echobean_prov_has_wifi_creds(const echobean_prov_config_t *cfg);
 bool echobean_prov_host_is_auto(const echobean_prov_config_t *cfg);
 size_t echobean_prov_get_wifi_slots(
@@ -86,6 +90,9 @@ int echobean_prov_start_serial_listener(
     const char *device_id,
     const char *firmware_version,
     const echobean_prov_config_t *initial_cfg);
+void echobean_prov_update_serial_identity(
+    const char *device_id,
+    const echobean_prov_config_t *cfg);
 
 /* SoftAP captive portal (blocks or runs server until user saves and device reboots) */
 int echobean_prov_start_softap_portal(const echobean_prov_config_t *current_cfg);

@@ -145,6 +145,9 @@ jobs:
           PY
           python -m compileall -q backend adapters scripts tests
 
+      - name: Verify multi-platform release readiness
+        run: python3 scripts/verify_release_readiness.py
+
   python-tests:
     name: Python Backend Portable Tests (Ubuntu)
     runs-on: ubuntu-latest
@@ -166,20 +169,24 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install --no-cache-dir \
-            fastapi uvicorn httpx numpy sherpa-onnx onnxruntime \
-            pydantic python-multipart websockets yt-dlp pytest
+          if [ -f backend/requirements.txt ]; then
+            pip install --no-cache-dir -r backend/requirements.txt pytest
+          else
+            pip install --no-cache-dir \
+              fastapi uvicorn httpx numpy sherpa-onnx onnxruntime \
+              pydantic python-multipart websockets yt-dlp pytest
+          fi
 
       - name: Import sanity check
         run: |
           python -c "import backend.server, backend.transcriber, backend.models_manager, adapters.plaud.plaud_bridge, adapters.watch_folder.watcher, scripts.simulate_hardware; print('Imports OK')"
 
-      - name: Run portable backend E2E tests
+      - name: Run portable backend & bridge tests
         env:
           ECHOBEAN_MODELS_DIR: ${{ runner.temp }}/empty-models
         run: |
           mkdir -p "$ECHOBEAN_MODELS_DIR"
-          pytest -v tests/test_backend_e2e.py -k "test_detect_cloud_dirs_resolves_writable_gdrive_subfolder or test_llm_test_endpoint_and_fallback_diagnostics or test_gdrive_status_and_dual_mode_sync or test_detect_lan_ip_skips_clash_fake_ip or test_share_payload_parser_and_4level_clip_fallbacks or test_device_registry_heartbeat_and_online_status or test_plaud_token_exchange_and_secret_masking or test_models_status_and_download_progress_and_bundled_binary or test_stage13_config_obsidian_toggle_and_asr_language_persistence or test_stage13_summary_quality_noise_and_orphan_cleanup"
+          pytest -q tests/ -k "not (test_health_and_config_masking_and_token_auth or test_real_chinese_audio_upload_asr_idempotency_and_exports or test_vtt_parsing_and_dual_track_video_clip or test_bonjour_registration_lifecycle_and_live_uvicorn or test_utc_to_local_timezone_conversion or test_anti_hallucination_silence_gate_and_sensevoice_accuracy or test_segment_audio_retranscribe_delete_and_structured_summary or test_pluggable_cloud_asr_config_masking_and_transcription or test_esp32_ingest_pcm16_http_and_websocket or test_force_transcribe_soft_speech_and_session_metadata or test_plaud_ingest_file_adpcm_codec_and_ws_stream or test_webhook_ingest_text_and_audio_url or test_watch_folder_real_chinese_asr_and_sha256_dedup or test_ws_ingest_folotoy_adpcm_small_frames_and_highlight_control or test_ingest_file_formats_temp_cleanup_and_sanitized_errors or test_auto_summarize_debounced_pipeline_and_deferral or test_ytdlp_python_module_fallback_and_clip_metadata_cleanup or test_podcast_direct_media_preview_and_ssrf_guard)"
 
   macos-tests:
     name: macOS SwiftPM & Backend Tests (arm64)
@@ -204,9 +211,13 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install --no-cache-dir \
-            fastapi uvicorn httpx numpy sherpa-onnx onnxruntime \
-            pydantic python-multipart websockets yt-dlp pytest
+          if [ -f backend/requirements.txt ]; then
+            pip install --no-cache-dir -r backend/requirements.txt pytest
+          else
+            pip install --no-cache-dir \
+              fastapi uvicorn httpx numpy sherpa-onnx onnxruntime \
+              pydantic python-multipart websockets yt-dlp pytest
+          fi
 
       - name: Run iOS Core SwiftPM unit tests
         run: swift test --package-path ios/EchoBeanCore
@@ -214,9 +225,9 @@ jobs:
       - name: Build macOS Echooooo SwiftPM target (release)
         run: swift build --package-path mac-app/EchoBeanMac -c release
 
-      - name: Run portable backend E2E tests on macOS
+      - name: Run portable backend & bridge tests on macOS
         env:
           ECHOBEAN_MODELS_DIR: ${{ runner.temp }}/empty-models
         run: |
           mkdir -p "$ECHOBEAN_MODELS_DIR"
-          pytest -v tests/test_backend_e2e.py -k "test_detect_cloud_dirs_resolves_writable_gdrive_subfolder or test_llm_test_endpoint_and_fallback_diagnostics or test_gdrive_status_and_dual_mode_sync or test_detect_lan_ip_skips_clash_fake_ip or test_share_payload_parser_and_4level_clip_fallbacks or test_device_registry_heartbeat_and_online_status or test_plaud_token_exchange_and_secret_masking or test_models_status_and_download_progress_and_bundled_binary or test_stage13_config_obsidian_toggle_and_asr_language_persistence or test_stage13_summary_quality_noise_and_orphan_cleanup"
+          pytest -q tests/ -k "not (test_health_and_config_masking_and_token_auth or test_real_chinese_audio_upload_asr_idempotency_and_exports or test_vtt_parsing_and_dual_track_video_clip or test_bonjour_registration_lifecycle_and_live_uvicorn or test_utc_to_local_timezone_conversion or test_anti_hallucination_silence_gate_and_sensevoice_accuracy or test_segment_audio_retranscribe_delete_and_structured_summary or test_pluggable_cloud_asr_config_masking_and_transcription or test_esp32_ingest_pcm16_http_and_websocket or test_force_transcribe_soft_speech_and_session_metadata or test_plaud_ingest_file_adpcm_codec_and_ws_stream or test_webhook_ingest_text_and_audio_url or test_watch_folder_real_chinese_asr_and_sha256_dedup or test_ws_ingest_folotoy_adpcm_small_frames_and_highlight_control or test_ingest_file_formats_temp_cleanup_and_sanitized_errors or test_auto_summarize_debounced_pipeline_and_deferral or test_ytdlp_python_module_fallback_and_clip_metadata_cleanup or test_podcast_direct_media_preview_and_ssrf_guard)"

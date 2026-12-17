@@ -57,6 +57,7 @@ _GDRIVE_SUBFOLDERS = ("我的云端硬盘", "My Drive")
 _VALID_GDRIVE_MODES = ("auto", "desktop", "rclone", "disabled")
 _VALID_ASR_MODES = ("local", "cloud")
 _VALID_ASR_LANGUAGES = ("zh-en", "zh", "en")
+_VALID_RECOGNITION_LANGUAGES = ("auto", "zh", "en", "ja", "ko")
 
 
 def get_cloud_storage_root() -> Path:
@@ -127,6 +128,7 @@ class EchoBeanConfig:
     asr_engine: str = "auto"
     asr_model: str = ""
     asr_language: str = "zh-en"
+    recognition_language: str = "auto"
     asr_mode: str = "local"
     asr_cloud_preset: str = "siliconflow"
     asr_cloud_base_url: str = "https://api.siliconflow.cn/v1"
@@ -183,6 +185,11 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
     raw_asr_lang = str(raw.get("asr_language") or defaults.asr_language).strip().lower()
     asr_language = raw_asr_lang if raw_asr_lang in _VALID_ASR_LANGUAGES else defaults.asr_language
 
+    raw_rec_lang = str(raw.get("recognition_language") or defaults.recognition_language).strip().lower()
+    recognition_language = (
+        raw_rec_lang if raw_rec_lang in _VALID_RECOGNITION_LANGUAGES else defaults.recognition_language
+    )
+
     watch_folders_raw = raw.get("watch_folders", defaults.watch_folders)
     if isinstance(watch_folders_raw, list):
         watch_folders = list(dict.fromkeys(str(x).strip() for x in watch_folders_raw if str(x).strip()))
@@ -219,6 +226,7 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         asr_engine=str(raw.get("asr_engine") or defaults.asr_engine),
         asr_model=str(raw.get("asr_model") if raw.get("asr_model") is not None else defaults.asr_model),
         asr_language=asr_language,
+        recognition_language=recognition_language,
         asr_mode=asr_mode,
         asr_cloud_preset=str(raw.get("asr_cloud_preset") or defaults.asr_cloud_preset).strip().lower(),
         asr_cloud_base_url=str(

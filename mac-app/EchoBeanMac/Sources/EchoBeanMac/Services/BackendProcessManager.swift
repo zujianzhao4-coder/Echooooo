@@ -70,7 +70,9 @@ final class BackendProcessManager: ObservableObject {
     private var errorPipe: Pipe?
     private var intentionallyStopped = false
     private var autoRestartAttempts = 0
-    private static let maxAutoRestartAttempts = 2
+    private static let maxAutoRestartAttempts = 5
+    private var livenessWatchdogTask: Task<Void, Never>?
+    private var consecutiveWatchdogFailures = 0
 
     private let logTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -177,20 +179,68 @@ final class BackendProcessManager: ObservableObject {
     // MARK: - Health & Lifecycle
 
     private func probeEchoBeanHealth(at candidatePort: Int) async -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:\(candidatePort)/api/health") else { return false }
+        let probe = await probeBackendCompatibility(at: candidatePort)
+        return probe.isEchoBean && !probe.shouldReplace
+    }
+
+    private func probeBackendCompatibility(at candidatePort: Int) async -> (isEchoBean: Bool, shouldReplace: Bool) {
+        guard let url = URL(string: "http://127.0.0.1:\(candidatePort)/api/health") else {
+            return (false, false)
+        }
         var req = URLRequest(url: url, timeoutInterval: 1.5)
         req.httpMethod = "GET"
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return false
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["service"] as? String) == "echobean-backend" else {
+                return (false, false)
             }
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let svc = obj["service"] as? String {
-                return svc == "echobean-backend"
+        } catch {
+            return (false, false)
+        }
+
+        if childProcess?.isRunning == true {
+            return (true, false)
+        }
+
+        // Verify /api/hardware/events exists (404 means an outdated Echooooo binary is squatting on the port)
+        var missingRoutes = false
+        if let hwURL = URL(string: "http://127.0.0.1:\(candidatePort)/api/hardware/events?limit=1") {
+            var hwReq = URLRequest(url: hwURL, timeoutInterval: 1.2)
+            hwReq.httpMethod = "GET"
+            if let (_, hwResp) = try? await URLSession.shared.data(for: hwReq),
+               let hwHTTP = hwResp as? HTTPURLResponse,
+               hwHTTP.statusCode == 404 {
+                missingRoutes = true
             }
-        } catch {}
-        return false
+        }
+
+        let ownBundledPath = findBundledRuntimeExecutable()?.path
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let externalConflict = await Task.detached(priority: .utility) {
+            let pids = Self.queryListeningPIDs(portSpec: "\(candidatePort)")
+            for pid in pids where pid > 0 && pid != currentPID {
+                let cmd = Self.queryProcessCommand(pid: pid)
+                let isBundled = cmd.range(
+                    of: #"(?:^|/|\s)echobean-backend(?:\s|$)"#,
+                    options: [.regularExpression, .caseInsensitive]
+                ) != nil
+                if isBundled {
+                    // Replace stale standalone `echobean-backend` binaries from other app bundles or when running repo source.
+                    if let ownBundledPath, !ownBundledPath.isEmpty {
+                        if !cmd.contains(ownBundledPath) {
+                            return true
+                        }
+                    } else {
+                        return true
+                    }
+                }
+            }
+            return false
+        }.value
+
+        return (true, missingRoutes || externalConflict)
     }
 
     func probeHealthOnce() async -> Bool {
@@ -204,8 +254,8 @@ final class BackendProcessManager: ObservableObject {
         return 8765
     }
 
-    private func canBindPort(_ candidatePort: Int) -> Bool {
-        if isPortActivelyListening(candidatePort) {
+    nonisolated private static func canBindPortSync(_ candidatePort: Int) -> Bool {
+        if !queryListeningPIDs(portSpec: "\(candidatePort)").isEmpty {
             return false
         }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -226,6 +276,19 @@ final class BackendProcessManager: ObservableObject {
         return res == 0
     }
 
+    private func selectAvailablePort(preferred fixedPort: Int) async -> Int {
+        await Task.detached(priority: .userInitiated) {
+            if Self.canBindPortSync(fixedPort) {
+                return fixedPort
+            }
+            let fallbackCandidates = Array(8766...8785).filter { $0 != fixedPort }
+            if let freePort = fallbackCandidates.first(where: { Self.canBindPortSync($0) }) {
+                return freePort
+            }
+            return fixedPort
+        }.value
+    }
+
     private func setActivePort(_ newPort: Int) {
         if port != newPort {
             port = newPort
@@ -235,15 +298,20 @@ final class BackendProcessManager: ObservableObject {
 
     func ensureStartedOnLaunch() async {
         let fixedPort = preferredPort
-        if await probeEchoBeanHealth(at: fixedPort) {
-            setActivePort(fixedPort)
-            if childProcess?.isRunning == true {
-                runState = .runningManaged
+        let probe = await probeBackendCompatibility(at: fixedPort)
+        if probe.isEchoBean {
+            if probe.shouldReplace {
+                appendLog(stream: "SYS", text: "检测到旧版或外部独立的 Echooooo 后端占用端口 \(fixedPort)，正在自动替换为当前版本...")
             } else {
-                runState = .runningExternal
-                appendLog(stream: "SYS", text: "检测到本地 127.0.0.1:\(fixedPort) 已有 Echooooo 后端运行，已自动连接。")
+                setActivePort(fixedPort)
+                if childProcess?.isRunning == true {
+                    runState = .runningManaged
+                } else {
+                    runState = .runningExternal
+                    appendLog(stream: "SYS", text: "检测到本地 127.0.0.1:\(fixedPort) 已有 Echooooo 后端运行，已自动连接。")
+                }
+                return
             }
-            return
         }
         await startBackend()
     }
@@ -255,7 +323,8 @@ final class BackendProcessManager: ObservableObject {
         }
 
         let fixedPort = preferredPort
-        if await probeEchoBeanHealth(at: fixedPort) {
+        let probe = await probeBackendCompatibility(at: fixedPort)
+        if probe.isEchoBean && !probe.shouldReplace {
             setActivePort(fixedPort)
             runState = .runningExternal
             appendLog(stream: "SYS", text: "端口 \(fixedPort) 已有 Echooooo 后端服务在运行，已自动连接。")
@@ -267,14 +336,10 @@ final class BackendProcessManager: ObservableObject {
         // Clean up any stale leftover `echobean-backend` or `python -m backend` processes squatting on 8765..8775
         await cleanupStaleEchoBeanProcesses(ports: 8765...8775)
 
-        // Re-check fixed port; only fall back to 8766...8785 if held by an unrelated third-party app
-        var targetPort = fixedPort
-        if !canBindPort(fixedPort) {
-            let fallbackCandidates = Array(8766...8785).filter { $0 != fixedPort }
-            if let freePort = fallbackCandidates.first(where: { canBindPort($0) }) {
-                appendLog(stream: "SYS", text: "端口 \(fixedPort) 已被其他第三方进程占用，自动切换至空闲端口 \(freePort)。")
-                targetPort = freePort
-            }
+        // Re-check fixed port off @MainActor; only fall back to 8766...8785 if held by an unrelated third-party app
+        let targetPort = await selectAvailablePort(preferred: fixedPort)
+        if targetPort != fixedPort {
+            appendLog(stream: "SYS", text: "端口 \(fixedPort) 已被其他第三方进程占用，自动切换至空闲端口 \(targetPort)。")
         }
         setActivePort(targetPort)
 
@@ -368,9 +433,10 @@ final class BackendProcessManager: ObservableObject {
                     if self.autoRestartAttempts < Self.maxAutoRestartAttempts {
                         self.autoRestartAttempts += 1
                         let attempt = self.autoRestartAttempts
-                        self.appendLog(stream: "SYS", text: "将在 1.5 秒后尝试自动恢复后台服务（第 \(attempt) 次）...")
+                        let delaySec = min(15.0, 1.5 * pow(2.0, Double(attempt - 1)))
+                        self.appendLog(stream: "SYS", text: String(format: "将在 %.1f 秒后尝试自动恢复后台服务（第 %d/%d 次）...", delaySec, attempt, Self.maxAutoRestartAttempts))
                         Task { @MainActor [weak self] in
-                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
                             guard let self, !self.intentionallyStopped else { return }
                             await self.startBackend()
                         }
@@ -389,8 +455,10 @@ final class BackendProcessManager: ObservableObject {
                 if process.isRunning == false { break }
                 if await probeHealthOnce() {
                     autoRestartAttempts = 0
+                    consecutiveWatchdogFailures = 0
                     runState = .runningManaged
                     appendLog(stream: "SYS", text: "后端就绪：http://127.0.0.1:\(port)")
+                    startLivenessWatchdog()
                     return
                 }
                 try? await Task.sleep(nanoseconds: 500_000_000)
@@ -398,6 +466,7 @@ final class BackendProcessManager: ObservableObject {
 
             if process.isRunning {
                 runState = .runningManaged
+                startLivenessWatchdog()
             }
         } catch {
             cleanupPipes()
@@ -408,6 +477,7 @@ final class BackendProcessManager: ObservableObject {
     }
 
     func stopBackend() {
+        stopLivenessWatchdog()
         guard let proc = childProcess else {
             if case .runningExternal = runState {
                 appendLog(stream: "SYS", text: "当前连接的是外部启动的后端进程，应用退出或停止时不会强行终止外部进程。")
@@ -436,6 +506,7 @@ final class BackendProcessManager: ObservableObject {
     }
 
     func stopBackendSyncOnQuit() {
+        stopLivenessWatchdog()
         guard let proc = childProcess, proc.isRunning else { return }
         intentionallyStopped = true
         proc.terminate()
@@ -455,10 +526,13 @@ final class BackendProcessManager: ObservableObject {
             stopBackend()
             try? await Task.sleep(nanoseconds: 600_000_000)
         } else if case .runningExternal = runState {
-            appendLog(stream: "SYS", text: "外部后端运行中：将重新探测端口健康状态。")
-            let alive = await probeHealthOnce()
-            runState = alive ? .runningExternal : .stopped
-            if alive { return }
+            let probe = await probeBackendCompatibility(at: port)
+            if probe.isEchoBean && !probe.shouldReplace {
+                appendLog(stream: "SYS", text: "外部后端运行中：已验证接口兼容。")
+                runState = .runningExternal
+                return
+            }
+            appendLog(stream: "SYS", text: "外部后端不可用或版本过期：将切换为当前托管后端。")
         }
         await startBackend()
     }
@@ -467,10 +541,35 @@ final class BackendProcessManager: ObservableObject {
         logs.removeAll()
     }
 
-    // MARK: - Stale EchoBean Process Inspection & Cleanup
+    // MARK: - Active Liveness Watchdog & Stale Process Cleanup
 
-    private func isPortActivelyListening(_ candidatePort: Int) -> Bool {
-        !listeningPIDs(portSpec: "\(candidatePort)").isEmpty
+    private func startLivenessWatchdog() {
+        stopLivenessWatchdog()
+        livenessWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                guard let self, !Task.isCancelled, !self.intentionallyStopped else { break }
+                guard case .runningManaged = self.runState else { continue }
+                let healthy = await self.probeHealthOnce()
+                if healthy {
+                    self.consecutiveWatchdogFailures = 0
+                } else {
+                    self.consecutiveWatchdogFailures += 1
+                    if self.consecutiveWatchdogFailures >= 3 {
+                        self.consecutiveWatchdogFailures = 0
+                        self.appendLog(stream: "SYS", text: "检测到后台服务连续 3 次健康探活无响应，正在自动重启恢复...")
+                        await self.restartBackend()
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopLivenessWatchdog() {
+        livenessWatchdogTask?.cancel()
+        livenessWatchdogTask = nil
+        consecutiveWatchdogFailures = 0
     }
 
     private func cleanupStaleEchoBeanProcesses(ports: ClosedRange<Int>) async {
@@ -523,10 +622,6 @@ final class BackendProcessManager: ObservableObject {
 
         // Allow kernel socket teardown a short moment
         try? await Task.sleep(nanoseconds: 100_000_000)
-    }
-
-    private func listeningPIDs(portSpec: String) -> [pid_t] {
-        Self.queryListeningPIDs(portSpec: portSpec)
     }
 
     nonisolated private static func resolveExecutable(_ candidates: [String]) -> String? {

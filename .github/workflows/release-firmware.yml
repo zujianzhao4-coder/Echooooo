@@ -1,0 +1,269 @@
+name: Release Firmware (FoloToy Passport & DIY ESP32)
+
+on:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - main
+    paths:
+      - "firmware/folotoy-ai-passport/**"
+      - "firmware/esp32/**"
+      - ".github/workflows/release-firmware.yml"
+  pull_request:
+    paths:
+      - "firmware/folotoy-ai-passport/**"
+      - "firmware/esp32/**"
+      - ".github/workflows/release-firmware.yml"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag label for manual artifact build"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-passport:
+    name: Build FoloToy AI Passport (ESP32-C3, 8MB)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run pure-C host logic tests
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror \
+            -Ifirmware/folotoy-ai-passport/main \
+            firmware/folotoy-ai-passport/tests/test_host_logic.c \
+            firmware/folotoy-ai-passport/main/echobean_streamer.c \
+            firmware/folotoy-ai-passport/main/echobean_provisioning.c \
+            firmware/folotoy-ai-passport/main/echobean_blufi.c \
+            firmware/folotoy-ai-passport/main/echobean_ble_audio.c \
+            firmware/folotoy-ai-passport/main/echobean_offline_store.c \
+            firmware/folotoy-ai-passport/main/passport_ui.c \
+            -o "${RUNNER_TEMP}/test_host_logic" -lm
+          "${RUNNER_TEMP}/test_host_logic"
+
+      - name: Generate OFL Noto Sans CJK SC 16px font (100% UI glyph coverage)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/NotoSansCJKsc-Medium.otf" \
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Medium.otf"
+          SYMBOLS="$(python3 - <<'PY'
+          import pathlib, re
+          chars = set()
+          for src in ("firmware/folotoy-ai-passport/main/passport_ui.c", "firmware/folotoy-ai-passport/main/main_example.c"):
+              text = pathlib.Path(src).read_text(encoding="utf-8")
+              for s in re.findall(r'"((?:[^"\\]|\\.)*)"', text):
+                  for ch in s:
+                      if ord(ch) > 127:
+                          chars.add(ch)
+          print("".join(sorted(chars)))
+          PY
+          )"
+          echo "Generating echooooo_font_16.c for ${#SYMBOLS} unique CJK/symbol glyphs..."
+          npx --yes lv_font_conv \
+            --font "${RUNNER_TEMP}/NotoSansCJKsc-Medium.otf" \
+            --range 0x20-0x7E \
+            --symbols "${SYMBOLS}" \
+            --size 16 --bpp 4 --format lvgl --no-compress \
+            --lv-font-name echooooo_font_16 \
+            --lv-include lvgl.h \
+            --output firmware/folotoy-ai-passport/main/echooooo_font_16.c
+          python3 - <<'PY'
+          import pathlib, re, sys
+          font_src = pathlib.Path("firmware/folotoy-ai-passport/main/echooooo_font_16.c").read_text(encoding="utf-8")
+          cmaps = re.findall(r"\.range_start\s*=\s*(\d+)\s*,\s*\.range_length\s*=\s*(\d+)[^}]+?\.unicode_list\s*=\s*(NULL|unicode_list_\d+)", font_src, re.S)
+          real_cps = set()
+          for rs, rl, ulist in cmaps:
+              rs_i, rl_i = int(rs), int(rl)
+              if ulist == "NULL":
+                  real_cps.update(range(rs_i, rs_i + rl_i))
+              else:
+                  lm = re.search(rf"{ulist}\[\]\s*=\s*\{{([^}}]+)\}}", font_src)
+                  if lm:
+                      for off in lm.group(1).split(","):
+                          off = off.strip()
+                          if off:
+                              real_cps.add(rs_i + int(off, 0))
+          ui_chars = set()
+          for src in ("firmware/folotoy-ai-passport/main/passport_ui.c", "firmware/folotoy-ai-passport/main/main_example.c"):
+              text = pathlib.Path(src).read_text(encoding="utf-8")
+              for s in re.findall(r'"((?:[^"\\]|\\.)*)"', text):
+                  for ch in s:
+                      if ord(ch) > 127:
+                          ui_chars.add(ch)
+          missing = sorted(c for c in ui_chars if ord(c) not in real_cps)
+          print(f"echooooo_font_16.c audit: {len(ui_chars) - len(missing)}/{len(ui_chars)} glyphs covered")
+          if missing:
+              print("MISSING GLYPHS:", " ".join(f"{c}(U+{ord(c):04X})" for c in missing), file=sys.stderr)
+              sys.exit(1)
+          print("ALL UI GLYPHS COVERED 100%!")
+          PY
+
+      - name: Build ESP32-C3 firmware and merge 0x0 binary
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.3
+          target: esp32c3
+          path: firmware/folotoy-ai-passport
+          command: |
+            set -euo pipefail
+            idf.py set-target esp32c3
+            idf.py build
+            idf.py merge-bin -o "$(pwd)/build/Echooooo-AI-Passport-full.bin" -f raw
+
+      - name: Verify firmware size and generate SHA-256
+        run: |
+          set -euo pipefail
+          BIN_SRC="firmware/folotoy-ai-passport/build/Echooooo-AI-Passport-full.bin"
+          test -f "$BIN_SRC"
+          mkdir -p dist
+          cp "$BIN_SRC" dist/Echooooo-AI-Passport-full.bin
+
+          SIZE_BYTES="$(wc -c < dist/Echooooo-AI-Passport-full.bin | tr -d '[:space:]')"
+          echo "Merged Passport firmware size: ${SIZE_BYTES} bytes"
+          if [ "$SIZE_BYTES" -le 102400 ]; then
+            echo "Error: merged firmware is unexpectedly small (<= 100 KB): ${SIZE_BYTES} bytes" >&2
+            exit 1
+          fi
+          if [ "$SIZE_BYTES" -gt 8388608 ]; then
+            echo "Error: merged firmware exceeds 8MB flash limit: ${SIZE_BYTES} bytes" >&2
+            exit 1
+          fi
+
+          cd dist
+          sha256sum Echooooo-AI-Passport-full.bin > Echooooo-AI-Passport-full.bin.sha256
+          sha256sum -c Echooooo-AI-Passport-full.bin.sha256
+          ls -lh Echooooo-AI-Passport-full.bin Echooooo-AI-Passport-full.bin.sha256
+
+      - name: Upload Passport firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Echooooo-AI-Passport-${{ inputs.release_tag || github.ref_name }}
+          path: |
+            dist/Echooooo-AI-Passport-full.bin
+            dist/Echooooo-AI-Passport-full.bin.sha256
+          if-no-files-found: error
+
+  build-diy-esp32:
+    name: Build DIY ESP32 (${{ matrix.pio_env }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pio_env: esp32c3_supermini_inmp441
+            max_bytes: 4194304
+          - pio_env: m5stack_atom_echo
+            max_bytes: 4194304
+          - pio_env: esp32s3_inmp441
+            max_bytes: 8388608
+          - pio_env: xiao_esp32s3_sense
+            max_bytes: 8388608
+          - pio_env: esp32_inmp441
+            max_bytes: 4194304
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO toolchains & packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: ${{ runner.os }}-pio-${{ matrix.pio_env }}-${{ hashFiles('firmware/esp32/platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-pio-${{ matrix.pio_env }}-
+            ${{ runner.os }}-pio-
+
+      - name: Install PlatformIO CLI
+        run: python -m pip install --no-cache-dir platformio
+
+      - name: Build and merge 0x0 binary (${{ matrix.pio_env }})
+        run: |
+          set -euo pipefail
+          cd firmware/esp32
+          pio run -e "${{ matrix.pio_env }}"
+
+      - name: Verify merged binary size and generate SHA-256
+        run: |
+          set -euo pipefail
+          BIN_NAME="Echooooo-DIY-${{ matrix.pio_env }}-full.bin"
+          BIN_SRC="firmware/esp32/.pio/build/${{ matrix.pio_env }}/${BIN_NAME}"
+          test -f "$BIN_SRC"
+          mkdir -p dist
+          cp "$BIN_SRC" "dist/${BIN_NAME}"
+
+          SIZE_BYTES="$(wc -c < "dist/${BIN_NAME}" | tr -d '[:space:]')"
+          echo "Merged ${BIN_NAME} size: ${SIZE_BYTES} bytes"
+          if [ "$SIZE_BYTES" -le 102400 ]; then
+            echo "Error: ${BIN_NAME} is unexpectedly small (<= 100 KB): ${SIZE_BYTES} bytes" >&2
+            exit 1
+          fi
+          if [ "$SIZE_BYTES" -gt "${{ matrix.max_bytes }}" ]; then
+            echo "Error: ${BIN_NAME} exceeds flash limit (${{ matrix.max_bytes }}): ${SIZE_BYTES} bytes" >&2
+            exit 1
+          fi
+
+          cd dist
+          sha256sum "${BIN_NAME}" > "${BIN_NAME}.sha256"
+          sha256sum -c "${BIN_NAME}.sha256"
+          ls -lh "${BIN_NAME}" "${BIN_NAME}.sha256"
+
+      - name: Upload DIY firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Echooooo-DIY-${{ matrix.pio_env }}-${{ inputs.release_tag || github.ref_name }}
+          path: |
+            dist/Echooooo-DIY-${{ matrix.pio_env }}-full.bin
+            dist/Echooooo-DIY-${{ matrix.pio_env }}-full.bin.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Attach All Firmware Binaries to GitHub Release
+    needs: [build-passport, build-diy-esp32]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify all 6 firmware binaries and checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for name in \
+            Echooooo-AI-Passport-full.bin \
+            Echooooo-DIY-esp32c3_supermini_inmp441-full.bin \
+            Echooooo-DIY-m5stack_atom_echo-full.bin \
+            Echooooo-DIY-esp32s3_inmp441-full.bin \
+            Echooooo-DIY-xiao_esp32s3_sense-full.bin \
+            Echooooo-DIY-esp32_inmp441-full.bin; do
+            test -f "$name"
+            test -f "${name}.sha256"
+            sha256sum -c "${name}.sha256"
+          done
+          ls -lh
+
+      - name: Attach firmware binaries to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.bin
+            release-assets/*.sha256

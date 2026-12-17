@@ -10,19 +10,26 @@ private struct MobileAskStarterPrompt: Identifiable {
     let tint: Color
 }
 
+private struct MobileAskTurn: Identifiable {
+    let id = UUID()
+    let question: String
+    let response: MobileAskMemoryResponse
+}
+
 /// Mobile "问问过去" (Ask My Echoes) sheet:
-/// - Connected to Mac: calls `POST /api/ask` with `include_obsidian: true` to query Mac memories + Obsidian vault.
+/// - Connected to Mac: calls `POST /api/ask` with `include_obsidian: true` and multi-turn `history`.
 /// - Offline away from Mac: gracefully searches local `SyncQueueStore` audio, highlights, clips, and cached transcripts.
 struct AskEchoesMobileView: View {
     @Environment(\.dismiss) private var dismiss
 
     @ObservedObject var syncManager: BonjourSyncManager
+    @ObservedObject var playbackController: AudioPlaybackController
     let onShowToast: (String) -> Void
 
     @State private var question: String = ""
     @State private var selectedDays: Int = 90
     @State private var isAsking: Bool = false
-    @State private var response: MobileAskMemoryResponse?
+    @State private var turns: [MobileAskTurn] = []
     @State private var copiedAnswer: Bool = false
     @FocusState private var isInputFocused: Bool
 
@@ -60,13 +67,50 @@ struct AskEchoesMobileView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if isAsking {
-                            loadingCard
-                        } else if let res = response {
-                            answerCard(res)
-                            citationsSection(res.citations)
-                        } else {
+                        if turns.isEmpty && !isAsking {
                             starterSection
+                        } else {
+                            ForEach(Array(turns.enumerated()), id: \.element.id) { idx, turn in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "person.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(EchoBeanTheme.teal)
+                                        Text(turn.question)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(EchoBeanTheme.teal.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                    answerCard(turn.response)
+
+                                    if idx == turns.count - 1 {
+                                        if let followups = turn.response.suggestedFollowups, !followups.isEmpty, !isAsking {
+                                            ScrollView(.horizontal, showsIndicators: false) {
+                                                HStack(spacing: 7) {
+                                                    ForEach(followups, id: \.self) { item in
+                                                        Button(item) {
+                                                            question = item
+                                                            submitQuery()
+                                                        }
+                                                        .font(.caption.weight(.semibold))
+                                                        .padding(.horizontal, 10)
+                                                        .padding(.vertical, 6)
+                                                        .background(EchoBeanTheme.indigo.opacity(0.12), in: Capsule())
+                                                        .foregroundStyle(EchoBeanTheme.indigo)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        citationsSection(turn.response.citations)
+                                    }
+                                }
+                            }
+                            if isAsking {
+                                loadingCard
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -82,6 +126,15 @@ struct AskEchoesMobileView: View {
                         dismiss()
                     }
                 }
+                if !turns.isEmpty {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("新对话") {
+                            turns = []
+                            question = ""
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
+                }
             }
         }
     }
@@ -95,7 +148,7 @@ struct AskEchoesMobileView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(EchoBeanTheme.teal)
 
-                TextField("问问过去的自己或 Obsidian 笔记…", text: $question)
+                TextField(turns.isEmpty ? "问问过去的自己或 Obsidian 笔记…" : "继续追问（支持多轮上下文）…", text: $question)
                     .font(.subheadline)
                     .textInputAutocapitalization(.never)
                     .submitLabel(.search)
@@ -107,7 +160,6 @@ struct AskEchoesMobileView: View {
                 if !question.isEmpty && !isAsking {
                     Button {
                         question = ""
-                        response = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.subheadline)
@@ -150,7 +202,9 @@ struct AskEchoesMobileView: View {
                     let active = selectedDays == option.days
                     Button {
                         selectedDays = option.days
-                        if response != nil {
+                        if let lastQ = turns.last?.question {
+                            question = lastQ
+                            turns.removeLast()
                             submitQuery()
                         }
                     } label: {
@@ -382,10 +436,62 @@ struct AskEchoesMobileView: View {
                     .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             } else {
                 ForEach(citations) { citation in
-                    citationCard(citation)
+                    if citation.isObsidian {
+                        Button {
+                            let textToCopy = citation.snippet.isEmpty ? citation.title : "\(citation.title)\n\(citation.snippet)"
+                            UIPasteboard.general.string = textToCopy
+                            onShowToast("已复制 Obsidian 引用摘要（可在 Mac 端直接打开笔记）")
+                        } label: {
+                            citationCard(citation)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        NavigationLink {
+                            RecordDetailView(
+                                initialEntry: resolveRecordEntry(for: citation),
+                                syncManager: syncManager,
+                                playbackController: playbackController,
+                                onShowToast: onShowToast
+                            )
+                        } label: {
+                            citationCard(citation)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
         }
+    }
+
+    private func resolveRecordEntry(for citation: MobileAskCitationItem) -> RecordEntry {
+        let tid = citation.taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tid.isEmpty {
+            if let remote = syncManager.remoteHistoryTasks.first(where: { $0.id == tid })
+                ?? syncManager.remoteTasks.first(where: { $0.id == tid }) {
+                return .remote(remote)
+            }
+            if let audio = syncManager.recentAudioChunks.first(where: { $0.chunkId.uuidString == tid }) {
+                return .localAudio(audio)
+            }
+            if let clip = syncManager.recentClips.first(where: { $0.clipId.uuidString == tid }) {
+                return .localClip(clip)
+            }
+        }
+        return .remote(
+            RemoteSegmentItem(
+                id: tid.isEmpty ? citation.id : tid,
+                kind: citation.kind,
+                status: "done",
+                title: citation.title,
+                localHHMM: citation.time.isEmpty ? nil : citation.time,
+                sourceURL: nil,
+                author: nil,
+                platform: nil,
+                transcript: citation.snippet,
+                isHighlight: citation.kind.lowercased() == "highlight",
+                createdAt: citation.date.isEmpty ? nil : "\(citation.date)T12:00:00Z"
+            )
+        )
     }
 
     private func citationCard(_ citation: MobileAskCitationItem) -> some View {
@@ -422,6 +528,11 @@ struct AskEchoesMobileView: View {
                         .lineSpacing(3)
                 }
             }
+
+            Image(systemName: citation.isObsidian ? "doc.on.doc" : "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .padding(.top, 4)
         }
         .padding(13)
         .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
@@ -445,6 +556,13 @@ struct AskEchoesMobileView: View {
     private func submitQuery() {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isAsking else { return }
+        let historyPayload: [MobileChatMessage] = turns.flatMap { t in
+            [
+                MobileChatMessage(role: "user", content: t.question),
+                MobileChatMessage(role: "assistant", content: t.response.answer)
+            ]
+        }
+        question = ""
         isInputFocused = false
         isAsking = true
         copiedAnswer = false
@@ -452,11 +570,12 @@ struct AskEchoesMobileView: View {
         Task {
             let res = await syncManager.askMemories(
                 question: trimmed,
+                history: historyPayload,
                 days: selectedDays,
                 limit: 8,
                 includeObsidian: true
             )
-            response = res
+            turns.append(MobileAskTurn(question: trimmed, response: res))
             isAsking = false
         }
     }

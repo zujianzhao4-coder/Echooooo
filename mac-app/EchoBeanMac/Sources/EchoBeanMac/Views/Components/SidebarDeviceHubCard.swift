@@ -56,14 +56,43 @@ struct SidebarDeviceHubCard: View {
             )
         }
 
+        // 1b. Direct Mac CoreBluetooth AI Passport (works even outside home Wi-Fi or isolated LAN)
+        if appState.passportBLE.isPassportConnected {
+            let batPct = appState.passportBLE.telemetry?.batteryPercent
+            let offlineCount = appState.passportBLE.telemetry?.offlinePendingCount ?? 0
+            let bleSubtitle: String = {
+                if appState.passportBLE.isReceivingOfflineSlot { return "蓝牙正在接收离线录音…" }
+                if appState.passportBLE.isDeviceRecording { return "蓝牙实时录音中…" }
+                if offlineCount > 0 { return "蓝牙已连 · 待传 \(offlineCount) 段" }
+                if let batPct { return "蓝牙直连 · 电量 \(batPct)%" }
+                return "蓝牙已连 · 可同步离线录音"
+            }()
+            list.append(
+                SidebarSourceEntry(
+                    id: "mac-ble:\(appState.passportBLE.resolvedDeviceId)",
+                    title: appState.passportBLE.peripheralName.isEmpty ? "Echooooo-Passport" : appState.passportBLE.peripheralName,
+                    subtitle: bleSubtitle,
+                    icon: "wave.3.right.circle.fill",
+                    tint: DesignTokens.Colors.indigo,
+                    isActive: true,
+                    badgeText: batPct.map { "\($0)%" } ?? "蓝牙",
+                    kind: .wirelessDevice(online: true, batteryPct: batPct, chunksIngested: appState.passportBLE.offlineSyncedCount)
+                )
+            )
+        }
+
         // 2. Registered Wireless / Companion Devices (Wi-Fi Passport, iPhone, Watch, ESP32, Plaud API...)
         let serialBoardIds = Set(discovery.detectedSerialDevices.compactMap { $0.probedInfo?.deviceId })
+        let activeBLEDeviceId = appState.passportBLE.isPassportConnected ? appState.passportBLE.resolvedDeviceId : nil
         let sortedExternal = appState.externalDevices.sorted { lhs, rhs in
             if lhs.online != rhs.online { return lhs.online && !rhs.online }
             return lhs.chunksIngested > rhs.chunksIngested
         }
         for device in sortedExternal {
             if serialBoardIds.contains(device.deviceId) && !device.online {
+                continue
+            }
+            if let activeBLEDeviceId, device.deviceId == activeBLEDeviceId {
                 continue
             }
             let batText = device.batteryPct.map { "\($0)%" }

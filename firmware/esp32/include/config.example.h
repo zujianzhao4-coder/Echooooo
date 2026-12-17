@@ -4,10 +4,11 @@
  * Echooooo DIY ESP32 Firmware Configuration Template
  *
  * Zero-config options:
- *   1. Recommended: Flash firmware as-is and plug USB-C into Mac running Echooooo.app.
- *      Echooooo detects the device over USB Serial (ECHOBEAN_INFO / ECHOBEAN_PROV,
- *      115200 8N1) and saves Wi-Fi + Mac discovery settings into NVS Preferences.
- *   2. Or copy this file to `include/config.h` (gitignored) and fill in your
+ *   1. Recommended (Zero-USB): Flash firmware and connect to SoftAP
+ *      `Echooooo-ESP32-<last4hex>` @ http://192.168.4.1 from iPhone/Mac browser.
+ *   2. Or plug USB-C into Mac running Echooooo.app for 1-click USB Serial
+ *      provisioning (ECHOBEAN_INFO / ECHOBEAN_PROV, 115200 8N1).
+ *   3. Or copy this file to `include/config.h` (gitignored) and fill in your
  *      local Wi-Fi credentials before flashing.
  * NEVER commit real Wi-Fi passwords or pairing tokens!
  */
@@ -33,8 +34,9 @@
 
 // Mac Echooooo server host:
 //   - "auto" (recommended): automatically discover Mac via Bonjour/mDNS (_echobean._tcp)
-//   - Explicit LAN IP (e.g. "192.168.1.100"): connect directly without mDNS
-//   - Can also be provisioned anytime over USB Serial (Preferences namespace "echobean_cfg")
+//   - Explicit LAN IP (e.g. "192.168.1.100") or remote HTTPS/Tailscale Funnel URL
+//     (e.g. "https://my-mac.tail12345.ts.net")
+//   - Can also be provisioned anytime via SoftAP portal or USB Serial (namespace "echobean_cfg")
 #ifndef ECHOBEAN_HOST
 #define ECHOBEAN_HOST "auto"
 #endif
@@ -43,9 +45,10 @@
 #define ECHOBEAN_PORT 8765
 #endif
 
-// Unique device identifier & friendly name shown in Echooooo device registry
+// Unique device identifier & friendly name shown in Echooooo device registry.
+// Leave ECHOBEAN_DEVICE_ID empty ("") to auto-derive unique `esp32-<last6hex>` from eFuse MAC.
 #ifndef ECHOBEAN_DEVICE_ID
-#define ECHOBEAN_DEVICE_ID "esp32-diy-bean01"
+#define ECHOBEAN_DEVICE_ID ""
 #endif
 
 #ifndef ECHOBEAN_DEVICE_NAME
@@ -60,7 +63,7 @@
 
 // Firmware version reported during /api/devices/register & ECHOBEAN_INFO_ACK
 #ifndef ECHOBEAN_FIRMWARE_VERSION
-#define ECHOBEAN_FIRMWARE_VERSION "1.1.0"
+#define ECHOBEAN_FIRMWARE_VERSION "1.6.0"
 #endif
 
 // Hacker Capture Mode (can also be toggled anytime by DOUBLE-CLICKING the button,

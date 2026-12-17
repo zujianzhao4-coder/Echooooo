@@ -137,34 +137,67 @@ enum EchoBeanTheme {
         return "\(secs) 秒"
     }
 
-    static func formatLocalHHMM(_ date: Date) -> String {
+    private static let formatterLock = NSLock()
+    private static let hhmmFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone.current
         formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+    private static let hhmmssFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+    private static let cnMonthDayTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter
+    }()
+    private static let isoFractionalParser: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoStandardParser: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    static func formatLocalHHMM(_ date: Date) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        hhmmFormatter.timeZone = TimeZone.current
+        return hhmmFormatter.string(from: date)
     }
 
     static func formatLocalHHMMSS(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone.current
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter.string(from: date)
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        hhmmssFormatter.timeZone = TimeZone.current
+        return hhmmssFormatter.string(from: date)
+    }
+
+    static func formatMonthDayTime(_ date: Date) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        cnMonthDayTimeFormatter.timeZone = TimeZone.current
+        return cnMonthDayTimeFormatter.string(from: date)
     }
 
     static func parseISODate(_ raw: String?) -> Date? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: raw) {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        if let date = isoFractionalParser.date(from: raw) {
             return date
         }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: raw)
+        return isoStandardParser.date(from: raw)
     }
 
     static func asrDisplayName(_ engine: String?) -> String {
@@ -187,13 +220,8 @@ enum EchoBeanTheme {
     }
 
     static func sourceDisplayName(_ sourceApp: String) -> String {
-        switch sourceApp.lowercased() {
-        case "douyin": return "抖音"
-        case "youtube": return "YouTube"
-        case "bilibili": return "B站"
-        case "xiaohongshu": return "小红书"
-        default: return "网页链接"
-        }
+        let label = URLSchemeParser.platformDisplayName(for: sourceApp)
+        return label == "网页" ? "网页链接" : label
     }
 
     static func sourceSymbolName(_ sourceApp: String) -> String {
@@ -202,6 +230,9 @@ enum EchoBeanTheme {
         case "youtube": return "play.rectangle.fill"
         case "bilibili": return "tv.fill"
         case "xiaohongshu": return "bookmark.fill"
+        case "xiaoyuzhou", "podcast", "rss": return "headphones"
+        case "direct_media": return "waveform.circle.fill"
+        case "x", "twitter": return "bubble.left.fill"
         default: return "link"
         }
     }

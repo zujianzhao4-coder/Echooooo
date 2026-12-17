@@ -97,7 +97,7 @@ struct QRScannerView: View {
                 .frame(width: 240, height: 240)
                 .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
 
-            Text("将电脑上的录音豆二维码放入框内即可配对")
+            Text("将电脑上的 Echooooo 二维码放入框内即可配对")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.white.opacity(0.9))
                 .padding(.horizontal, 16)
@@ -117,7 +117,7 @@ struct QRScannerView: View {
             Text("未开启相机权限")
                 .font(.headline)
                 .foregroundStyle(.white)
-            Text("请在「系统设置 → 录音豆」中开启相机权限，或返回设置页的「高级连接与识别设置」手动连接。")
+            Text("请在「系统设置 → Echooooo」中开启相机权限，或返回设置页的「高级连接与识别设置」手动连接。")
                 .font(.subheadline)
                 .foregroundStyle(.white.opacity(0.75))
                 .multilineTextAlignment(.center)

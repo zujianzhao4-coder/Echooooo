@@ -47,6 +47,17 @@ struct SyncQueueView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if let err = syncManager.lastError {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(EchoBeanTheme.amber)
+                            .padding(.top, 1)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if let playError = playbackController.errorMessage {
                     Text(playError)
                         .font(.caption)

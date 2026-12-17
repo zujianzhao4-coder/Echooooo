@@ -23,6 +23,10 @@ struct ServerHealthInfo: Decodable, Equatable {
     let version: String?
     let port: Int?
     let lanIp: String?
+    let tailscaleIp: String?
+    let tailscaleDnsName: String?
+    let tailscaleHttpsUrl: String?
+    let tailscalePairingUrl: String?
     let hostname: String?
     let asrEngine: String?
     let asrReady: Bool?
@@ -36,12 +40,182 @@ struct ServerHealthInfo: Decodable, Equatable {
         case version
         case port
         case lanIp = "lan_ip"
+        case tailscaleIp = "tailscale_ip"
+        case tailscaleDnsName = "tailscale_dns_name"
+        case tailscaleHttpsUrl = "tailscale_https_url"
+        case tailscalePairingUrl = "tailscale_pairing_url"
         case hostname
         case asrEngine = "asr_engine"
         case asrReady = "asr_ready"
         case asrModel = "asr_model"
         case ytDlpReady = "yt_dlp_ready"
         case ffmpegReady = "ffmpeg_ready"
+    }
+}
+
+struct MobileMemoryFlashcard: Codable, Identifiable, Equatable, Hashable {
+    var id: String { "\(front)||\(back)" }
+    let front: String
+    let back: String
+
+    init(front: String, back: String) {
+        self.front = front
+        self.back = back
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        front = (try? c.decode(String.self, forKey: .front)) ?? ""
+        back = (try? c.decode(String.self, forKey: .back)) ?? ""
+    }
+}
+
+struct MobileSegmentInsights: Codable, Equatable {
+    let oneLiner: String
+    let keyPoints: [String]
+    let goldenQuotes: [String]
+    let actionItems: [String]
+    let tags: [String]
+    let flashcards: [MobileMemoryFlashcard]
+    let generatedAt: String?
+    let mode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case tags, flashcards, mode
+        case oneLiner = "one_liner"
+        case keyPoints = "key_points"
+        case goldenQuotes = "golden_quotes"
+        case actionItems = "action_items"
+        case generatedAt = "generated_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        oneLiner = (try? c.decode(String.self, forKey: .oneLiner)) ?? ""
+        keyPoints = (try? c.decode([String].self, forKey: .keyPoints)) ?? []
+        goldenQuotes = (try? c.decode([String].self, forKey: .goldenQuotes)) ?? []
+        actionItems = (try? c.decode([String].self, forKey: .actionItems)) ?? []
+        tags = (try? c.decode([String].self, forKey: .tags)) ?? []
+        flashcards = (try? c.decode([MobileMemoryFlashcard].self, forKey: .flashcards)) ?? []
+        generatedAt = try? c.decode(String.self, forKey: .generatedAt)
+        mode = try? c.decode(String.self, forKey: .mode)
+    }
+
+    var isMeaningful: Bool {
+        !oneLiner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !keyPoints.isEmpty
+            || !goldenQuotes.isEmpty
+            || !actionItems.isEmpty
+            || !flashcards.isEmpty
+    }
+}
+
+struct MobileChatMessage: Codable, Identifiable, Equatable {
+    let id: String
+    let role: String
+    let content: String
+
+    enum CodingKeys: String, CodingKey {
+        case role, content
+    }
+
+    init(id: String = UUID().uuidString, role: String, content: String) {
+        self.id = id
+        self.role = role
+        self.content = content
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = UUID().uuidString
+        role = (try? c.decode(String.self, forKey: .role)) ?? "user"
+        content = (try? c.decode(String.self, forKey: .content)) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(role, forKey: .role)
+        try c.encode(content, forKey: .content)
+    }
+}
+
+struct MobileSegmentInsightsResponse: Codable, Equatable {
+    let ok: Bool?
+    let taskId: String?
+    let insights: MobileSegmentInsights?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, insights
+        case taskId = "task_id"
+    }
+}
+
+struct MobileSegmentChatResponse: Codable, Equatable {
+    let ok: Bool?
+    let taskId: String?
+    let answer: String
+    let mode: String
+    let model: String?
+    let suggestedFollowups: [String]
+    let relatedIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, answer, mode, model
+        case taskId = "task_id"
+        case suggestedFollowups = "suggested_followups"
+        case relatedIds = "related_ids"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try? c.decode(Bool.self, forKey: .ok)
+        taskId = try? c.decode(String.self, forKey: .taskId)
+        answer = (try? c.decode(String.self, forKey: .answer)) ?? ""
+        mode = (try? c.decode(String.self, forKey: .mode)) ?? "local"
+        model = try? c.decode(String.self, forKey: .model)
+        suggestedFollowups = (try? c.decode([String].self, forKey: .suggestedFollowups)) ?? []
+        relatedIds = (try? c.decode([String].self, forKey: .relatedIds)) ?? []
+    }
+}
+
+struct MobileRelatedMemoryItem: Codable, Identifiable, Equatable {
+    var id: String { "\(date)_\(taskId)" }
+    let taskId: String
+    let date: String
+    let title: String
+    let kind: String
+    let platform: String?
+    let snippet: String
+    let score: Double
+    let sharedTerms: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case date, title, kind, platform, snippet, score
+        case taskId = "task_id"
+        case sharedTerms = "shared_terms"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        taskId = (try? c.decode(String.self, forKey: .taskId)) ?? ""
+        date = (try? c.decode(String.self, forKey: .date)) ?? ""
+        title = (try? c.decode(String.self, forKey: .title)) ?? ""
+        kind = (try? c.decode(String.self, forKey: .kind)) ?? "audio"
+        platform = try? c.decode(String.self, forKey: .platform)
+        snippet = (try? c.decode(String.self, forKey: .snippet)) ?? ""
+        score = (try? c.decode(Double.self, forKey: .score)) ?? 0
+        sharedTerms = (try? c.decode([String].self, forKey: .sharedTerms)) ?? []
+    }
+}
+
+struct MobileRelatedMemoriesResponse: Codable, Equatable {
+    let ok: Bool?
+    let taskId: String?
+    let related: [MobileRelatedMemoryItem]?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, related
+        case taskId = "task_id"
     }
 }
 
@@ -67,6 +241,12 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
     let error: String?
     let sessionId: String?
     let sessionLabel: String?
+    let stage: String?
+    let stageLabel: String?
+    let progressPct: Int?
+    let coverUrl: String?
+    var highlighted: Bool?
+    var insights: MobileSegmentInsights?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -89,6 +269,94 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
         case error
         case sessionId = "session_id"
         case sessionLabel = "session_label"
+        case stage
+        case stageLabel = "stage_label"
+        case progressPct = "progress_pct"
+        case coverUrl = "cover_url"
+        case highlighted
+        case insights
+    }
+
+    init(
+        id: String,
+        kind: String,
+        status: String,
+        title: String? = nil,
+        localHHMM: String? = nil,
+        sourceURL: String? = nil,
+        author: String? = nil,
+        platform: String? = nil,
+        transcript: String? = nil,
+        durationSec: Double? = nil,
+        savedSilenceSec: Double? = nil,
+        isHighlight: Bool? = nil,
+        highlightNote: String? = nil,
+        hasAudio: Bool? = nil,
+        audioURL: String? = nil,
+        asrEngine: String? = nil,
+        createdAt: String? = nil,
+        error: String? = nil,
+        sessionId: String? = nil,
+        sessionLabel: String? = nil,
+        stage: String? = nil,
+        stageLabel: String? = nil,
+        progressPct: Int? = nil,
+        coverUrl: String? = nil,
+        highlighted: Bool? = nil,
+        insights: MobileSegmentInsights? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.status = status
+        self.title = title
+        self.localHHMM = localHHMM
+        self.sourceURL = sourceURL
+        self.author = author
+        self.platform = platform
+        self.transcript = transcript
+        self.durationSec = durationSec
+        self.savedSilenceSec = savedSilenceSec
+        self.isHighlight = isHighlight
+        self.highlightNote = highlightNote
+        self.hasAudio = hasAudio
+        self.audioURL = audioURL
+        self.asrEngine = asrEngine
+        self.createdAt = createdAt
+        self.error = error
+        self.sessionId = sessionId
+        self.sessionLabel = sessionLabel
+        self.stage = stage
+        self.stageLabel = stageLabel
+        self.progressPct = progressPct
+        self.coverUrl = coverUrl
+        self.highlighted = highlighted
+        self.insights = insights
+    }
+
+    var isProcessingActive: Bool {
+        let s = status.lowercased()
+        return s == "queued" || s == "processing" || s == "pending" || s == "running"
+    }
+
+    var displayStageLabel: String {
+        if let label = stageLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        switch (stage ?? "").lowercased() {
+        case "queued": return "排队处理中..."
+        case "resolving_url": return "解析链接中..."
+        case "fetching_metadata": return "获取标题与封面..."
+        case "extracting_audio": return "提取音轨中..."
+        case "transcribing": return "语音转文字中..."
+        case "generating_insights": return "AI 提炼洞察中..."
+        case "exporting": return "写入知识库中..."
+        default: return isProcessingActive ? "整理中..." : ""
+        }
+    }
+
+    var effectiveHighlighted: Bool {
+        if let highlighted { return highlighted }
+        return isHighlight == true || kind.lowercased() == "highlight"
     }
 }
 
@@ -253,9 +521,45 @@ struct MobileAskMemoryResponse: Codable, Equatable {
     let answer: String
     let mode: String
     let citations: [MobileAskCitationItem]
+    let suggestedFollowups: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, question, answer, mode, citations
+        case suggestedFollowups = "suggested_followups"
+    }
+
+    init(
+        ok: Bool? = true,
+        question: String? = nil,
+        answer: String,
+        mode: String,
+        citations: [MobileAskCitationItem],
+        suggestedFollowups: [String]? = nil
+    ) {
+        self.ok = ok
+        self.question = question
+        self.answer = answer
+        self.mode = mode
+        self.citations = citations
+        self.suggestedFollowups = suggestedFollowups
+    }
 
     var isOfflineFallback: Bool {
         mode.lowercased() == "offline_local"
+    }
+}
+
+/// Thread-safe one-shot gate preventing `CheckedContinuation` double-resume across NWConnection callbacks and timeouts.
+private final class SingleShotContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didFinish = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !didFinish else { return false }
+        didFinish = true
+        return true
     }
 }
 
@@ -305,6 +609,9 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     @Published var configuredPort: Int {
         didSet { UserDefaults.standard.set(configuredPort, forKey: Self.portKey) }
     }
+    @Published var configuredExplicitPort: Bool {
+        didSet { UserDefaults.standard.set(configuredExplicitPort, forKey: Self.explicitPortKey) }
+    }
     @Published var configuredToken: String {
         didSet { UserDefaults.standard.set(configuredToken, forKey: Self.tokenKey) }
     }
@@ -319,27 +626,63 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     var resolvedEndpointLabel: String {
         switch connectionState {
         case .connected(_, let host, let port), .offline(_, let host, let port, _):
-            return "\(host):\(port)"
+            return EndpointURLResolver.displayLabel(
+                host: host,
+                port: port,
+                explicitPort: configuredExplicitPort
+            )
         default:
             if !configuredHost.isEmpty {
-                return "\(configuredHost):\(configuredPort)"
+                return EndpointURLResolver.displayLabel(
+                    host: configuredHost,
+                    port: configuredPort,
+                    explicitPort: configuredExplicitPort
+                )
             }
             return "未配对"
         }
     }
 
+    var pendingTokenProtectedService: DiscoveredMacService? {
+        guard !connectionState.isConnected else { return nil }
+        if configuredHost.isEmpty {
+            return discoveredServices.first(where: { $0.tokenRequired })
+        }
+        if case .offline(_, _, _, let reason) = connectionState,
+           reason.contains("Token") || reason.contains("401") || reason.contains("口令") {
+            return matchingDiscoveredService(in: discoveredServices)
+                ?? discoveredServices.first(where: { $0.tokenRequired })
+        }
+        return nil
+    }
+
+    var needsPairingAuthPrompt: Bool {
+        if case .offline(_, _, _, let reason) = connectionState,
+           reason.contains("Token") || reason.contains("401") || reason.contains("口令") {
+            return true
+        }
+        return pendingTokenProtectedService != nil
+    }
+
     private static let hostKey = "echobean.server.host"
     private static let portKey = "echobean.server.port"
+    private static let explicitPortKey = "echobean.server.explicit_port"
     private static let tokenKey = "echobean.server.token"
     private static let nameKey = "echobean.server.name"
 
     private let queueStore: SyncQueueStore
     private let session: URLSession
     private var browser: NWBrowser?
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "com.echobean.network.monitor", qos: .utility)
+    private var lastPathWasSatisfied: Bool = false
     private var activeResolutions: [String: NWConnection] = [:]
     private var netServiceResolver: NetService?
     private var netServiceContinuation: CheckedContinuation<(host: String, port: Int)?, Never>?
+    private var netServiceGate: SingleShotContinuationGate?
     private var syncTask: Task<Void, Never>?
+    private var needsAnotherSyncPass: Bool = false
+    private var isCheckingHealth: Bool = false
     private var bonjourRefreshTask: Task<Void, Never>?
     private var periodicSyncTimer: Timer?
 
@@ -356,12 +699,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     }
 
     private func localDateKey(from date: Date = Date()) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone.current
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        SyncQueueStore.dateKey(for: date)
     }
 
     init(queueStore: SyncQueueStore) {
@@ -375,6 +713,11 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         self.configuredHost = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
         let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
         self.configuredPort = savedPort > 0 ? savedPort : URLSchemeParser.defaultPort
+        if UserDefaults.standard.object(forKey: Self.explicitPortKey) != nil {
+            self.configuredExplicitPort = UserDefaults.standard.bool(forKey: Self.explicitPortKey)
+        } else {
+            self.configuredExplicitPort = savedPort > 0 && savedPort != URLSchemeParser.defaultPort && savedPort != 443
+        }
         self.configuredToken = UserDefaults.standard.string(forKey: Self.tokenKey) ?? ""
         self.configuredName = UserDefaults.standard.string(forKey: Self.nameKey) ?? ""
 
@@ -388,22 +731,66 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         }
         #endif
         startBonjourBrowsing()
+        startNetworkPathMonitoring()
         startPeriodicSyncLoop()
 
         if !configuredHost.isEmpty {
-            Task {
-                await checkHealthAndSyncIfReady()
-            }
+            triggerSync()
         }
     }
 
     deinit {
         browser?.cancel()
+        pathMonitor?.cancel()
         bonjourRefreshTask?.cancel()
         periodicSyncTimer?.invalidate()
+        netServiceResolver?.stop()
+        if let gate = netServiceGate, gate.claim() {
+            netServiceContinuation?.resume(returning: nil)
+        }
+        netServiceContinuation = nil
         for connection in activeResolutions.values {
             connection.cancel()
         }
+    }
+
+    /// Called when the app returns to foreground so zero-friction discovery & sync resumes silently.
+    func handleAppBecameActive() {
+        reloadQueueState()
+        if browser == nil {
+            startBonjourBrowsing()
+        }
+        if !configuredHost.isEmpty && (totalPendingCount > 0 || !connectionState.isConnected) {
+            triggerSync()
+        } else if connectionState.isConnected {
+            Task {
+                await fetchRemoteDailyAndTasks()
+            }
+        }
+    }
+
+    private func startNetworkPathMonitoring() {
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = (path.status == .satisfied)
+            let onWifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let becameOnline = satisfied && !self.lastPathWasSatisfied
+                self.lastPathWasSatisfied = satisfied
+                if satisfied && (becameOnline || (onWifi && !self.connectionState.isConnected)) {
+                    if self.discoveredServices.isEmpty {
+                        self.startBonjourBrowsing()
+                    }
+                    if !self.configuredHost.isEmpty {
+                        self.triggerSync()
+                    }
+                }
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        pathMonitor = monitor
     }
 
     // MARK: - Queue Refresh & Enqueue Helpers
@@ -558,6 +945,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     func applyPairing(_ payload: PairURLPayload) {
         configuredHost = payload.host
         configuredPort = payload.port
+        configuredExplicitPort = payload.hasExplicitPort
         configuredToken = payload.token
         configuredName = payload.name
         Task {
@@ -565,9 +953,32 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         }
     }
 
-    func updateManualEndpoint(host: String, port: Int, token: String, name: String) {
-        configuredHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        configuredPort = (1...65_535).contains(port) ? port : URLSchemeParser.defaultPort
+    func updateManualEndpoint(
+        host: String,
+        port: Int?,
+        token: String,
+        name: String,
+        explicitPort: Bool? = nil
+    ) {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedExplicit = explicitPort ?? (port != nil && port != URLSchemeParser.defaultPort)
+        if let resolved = EndpointURLResolver.resolve(host: trimmedHost, port: port, explicitPort: resolvedExplicit) {
+            let lowerRaw = trimmedHost.lowercased()
+            let hadScheme = lowerRaw.hasPrefix("https://")
+                || lowerRaw.hasPrefix("wss://")
+                || lowerRaw.hasPrefix("http://")
+                || lowerRaw.hasPrefix("ws://")
+            configuredHost = hadScheme
+                ? "\(resolved.scheme)://\(resolved.host)\(resolved.basePath)"
+                : (resolved.basePath.isEmpty ? resolved.host : "\(resolved.host)\(resolved.basePath)")
+            configuredPort = resolved.port ?? (resolved.scheme == "https" ? 443 : URLSchemeParser.defaultPort)
+            configuredExplicitPort = resolved.hasExplicitPort
+        } else {
+            configuredHost = trimmedHost
+            let validPort = port.flatMap { (1...65_535).contains($0) ? $0 : nil }
+            configuredPort = validPort ?? URLSchemeParser.defaultPort
+            configuredExplicitPort = resolvedExplicit
+        }
         configuredToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         configuredName = trimmedName.isEmpty ? configuredHost : trimmedName
@@ -576,12 +987,18 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         }
     }
 
+    func pairDiscoveredService(_ service: DiscoveredMacService, token: String) {
+        configuredToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        selectDiscoveredService(service)
+    }
+
     func selectDiscoveredService(_ service: DiscoveredMacService) {
         Task {
             connectionState = .connecting
             if let resolved = await resolveEndpoint(service, forceRefresh: true) {
                 configuredHost = resolved.host
                 configuredPort = resolved.port
+                configuredExplicitPort = true
                 configuredName = service.displayName
                 await checkHealthAndSyncIfReady()
             } else {
@@ -667,6 +1084,8 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         if configuredHost.isEmpty {
             if let autoTarget = discoveredServices.first(where: { !$0.tokenRequired }) {
                 selectDiscoveredService(autoTarget)
+            } else if let protectedTarget = discoveredServices.first(where: { $0.tokenRequired }) {
+                lastSyncMessage = "发现 Mac「\(protectedTarget.displayName)」（已开启配对口令保护），请扫码或输入口令完成配对"
             }
         } else if let candidate = matchingDiscoveredService(in: discoveredServices) {
             refreshConfiguredEndpointFromBonjour(candidate)
@@ -703,8 +1122,15 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
             let endpointChanged = (resolved.host != self.configuredHost) || (resolved.port != self.configuredPort)
             if endpointChanged || !self.connectionState.isConnected {
-                self.configuredHost = resolved.host
-                self.configuredPort = resolved.port
+                // Only overwrite a remote HTTPS / Tailscale endpoint with a local Bonjour IP if we weren't already using HTTPS/Tailscale,
+                // or if we aren't connected and the remote endpoint is unreachable.
+                let lowerConfigured = self.configuredHost.lowercased()
+                let isRemoteHTTPS = lowerConfigured.hasPrefix("https://") || EndpointURLResolver.isTailscaleDomain(lowerConfigured)
+                if !isRemoteHTTPS {
+                    self.configuredHost = resolved.host
+                    self.configuredPort = resolved.port
+                    self.configuredExplicitPort = true
+                }
                 if self.configuredName.isEmpty {
                     self.configuredName = service.displayName
                 }
@@ -742,11 +1168,11 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         await withCheckedContinuation { continuation in
             let connection = NWConnection(to: service.endpoint, using: .tcp)
             let key = service.id
-            var finished = false
+            let gate = SingleShotContinuationGate()
 
-            let finish: ((host: String, port: Int)?) -> Void = { [weak self] result in
-                guard !finished else { return }
-                finished = true
+            let finish: @Sendable ((host: String, port: Int)?) -> Void = { [weak self] result in
+                guard gate.claim() else { return }
+                connection.stateUpdateHandler = nil
                 connection.cancel()
                 Task { @MainActor [weak self] in
                     self?.activeResolutions.removeValue(forKey: key)
@@ -780,12 +1206,30 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     private func resolveViaNetService(serviceName: String) async -> (host: String, port: Int)? {
         await withCheckedContinuation { continuation in
+            if let previousGate = self.netServiceGate, previousGate.claim() {
+                self.netServiceContinuation?.resume(returning: nil)
+            }
+            self.netServiceContinuation = nil
+            self.netServiceGate = nil
             netServiceResolver?.stop()
+
+            let gate = SingleShotContinuationGate()
             let resolver = NetService(domain: "local.", type: "_echobean._tcp.", name: serviceName)
             resolver.delegate = self
             self.netServiceResolver = resolver
+            self.netServiceGate = gate
             self.netServiceContinuation = continuation
             resolver.resolve(withTimeout: 3.0)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+                guard let self, self.netServiceGate === gate, gate.claim() else { return }
+                self.netServiceResolver?.stop()
+                self.netServiceResolver = nil
+                self.netServiceGate = nil
+                let cont = self.netServiceContinuation
+                self.netServiceContinuation = nil
+                cont?.resume(returning: nil)
+            }
         }
     }
 
@@ -803,13 +1247,27 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         }
     }
 
+    @Published var lastError: String?
+    @Published var segmentInsightsCache: [String: MobileSegmentInsights] = [:]
+    private var consecutiveSyncFailures: Int = 0
+    private var nextAutoRetryAt: Date = .distantPast
+
     // MARK: - Health & Sync Engine
 
     func triggerSync() {
-        guard syncTask == nil else { return }
-        syncTask = Task {
-            await checkHealthAndSyncIfReady()
-            syncTask = nil
+        consecutiveSyncFailures = 0
+        nextAutoRetryAt = .distantPast
+        if syncTask != nil {
+            needsAnotherSyncPass = true
+            return
+        }
+        syncTask = Task { [weak self] in
+            guard let self else { return }
+            repeat {
+                self.needsAnotherSyncPass = false
+                _ = await self.checkHealthAndSyncIfReady()
+            } while self.needsAnotherSyncPass && !Task.isCancelled
+            self.syncTask = nil
         }
     }
 
@@ -819,6 +1277,12 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             connectionState = discoveredServices.isEmpty ? .unconfigured : .discovering
             return false
         }
+        guard !isCheckingHealth else {
+            needsAnotherSyncPass = true
+            return connectionState.isConnected
+        }
+        isCheckingHealth = true
+        defer { isCheckingHealth = false }
 
         let displayName = configuredName.isEmpty ? configuredHost : configuredName
         if !connectionState.isConnected {
@@ -855,16 +1319,30 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             let resolvedMacName = decoded?.hostname ?? displayName
             configuredName = resolvedMacName
             connectionState = .connected(macName: resolvedMacName, host: configuredHost, port: configuredPort)
+            consecutiveSyncFailures = 0
+            nextAutoRetryAt = .distantPast
+            lastError = nil
 
             await syncPendingQueue()
             await fetchRemoteDailyAndTasks(includePastDays: remoteHistoryTasks.isEmpty)
             return true
         } catch {
+            consecutiveSyncFailures += 1
+            let backoffSec = min(120.0, 10.0 * pow(2.0, Double(max(0, consecutiveSyncFailures - 1))))
+            nextAutoRetryAt = Date().addingTimeInterval(backoffSec)
+            let friendlyReason: String
+            if let urlErr = error as? URLError,
+               urlErr.code == .appTransportSecurityRequiresSecureConnection {
+                friendlyReason = "iOS 要求异地连接使用 HTTPS（请在 Mac 执行 tailscale serve --bg 8765 或使用 *.ts.net）"
+            } else {
+                friendlyReason = error.localizedDescription
+            }
+            lastError = "暂无法连接电脑（\(friendlyReason)），已暂存在手机，稍后自动重试"
             connectionState = .offline(
                 macName: displayName,
                 host: configuredHost,
                 port: configuredPort,
-                reason: error.localizedDescription
+                reason: friendlyReason
             )
             return false
         }
@@ -873,24 +1351,59 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     func syncPendingQueue() async {
         guard connectionState.isConnected, !isSyncing else { return }
         isSyncing = true
+        var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+        bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "EchoBeanSilentSync") {
+            if bgTaskId != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskId)
+                bgTaskId = .invalid
+            }
+        }
         defer {
             isSyncing = false
             reloadQueueState()
+            if bgTaskId != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskId)
+                bgTaskId = .invalid
+            }
         }
 
-        let pendingChunks = queueStore.pendingAudioChunks()
-        for chunk in pendingChunks {
-            await uploadAudioChunk(chunk)
+        var didUploadAny = false
+        var attemptedIds = Set<UUID>()
+
+        // Loop to drain any chunks finalized while earlier chunks were uploading.
+        for _ in 0..<8 {
+            let pendingChunks = queueStore.pendingAudioChunks().filter { !attemptedIds.contains($0.chunkId) }
+            let pendingClips = queueStore.pendingClips().filter { !attemptedIds.contains($0.clipId) }
+            let pendingHighlights = queueStore.pendingHighlights().filter { !attemptedIds.contains($0.id) }
+
+            if pendingChunks.isEmpty && pendingClips.isEmpty && pendingHighlights.isEmpty {
+                break
+            }
+
+            for chunk in pendingChunks {
+                attemptedIds.insert(chunk.chunkId)
+                if await uploadAudioChunk(chunk) {
+                    didUploadAny = true
+                }
+            }
+
+            for clip in pendingClips {
+                attemptedIds.insert(clip.clipId)
+                if await uploadClip(clip) {
+                    didUploadAny = true
+                }
+            }
+
+            for highlight in pendingHighlights {
+                attemptedIds.insert(highlight.id)
+                if await uploadHighlight(highlight) {
+                    didUploadAny = true
+                }
+            }
         }
 
-        let pendingClips = queueStore.pendingClips()
-        for clip in pendingClips {
-            await uploadClip(clip)
-        }
-
-        let pendingHighlights = queueStore.pendingHighlights()
-        for highlight in pendingHighlights {
-            await uploadHighlight(highlight)
+        if didUploadAny {
+            await fetchRemoteDailyAndTasks()
         }
     }
 
@@ -901,28 +1414,19 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         let error: String?
     }
 
-    private func uploadAudioChunk(_ chunk: ChunkQueueItem) async {
-        guard let url = buildURL(path: "/api/audio/upload?sync=1") else { return }
+    @discardableResult
+    private func uploadAudioChunk(_ chunk: ChunkQueueItem) async -> Bool {
+        // Use `sync=0` for immediate non-blocking persistence ACK on Mac (<50ms) so live long recordings
+        // never hit HTTP timeouts waiting on ASR inference.
+        guard let url = buildURL(path: "/api/audio/upload?sync=0") else { return false }
         let fileURL = chunk.fileURL(in: queueStore.audioDirectoryURL)
-        guard FileManager.default.fileExists(atPath: fileURL.path),
-              let audioData = try? Data(contentsOf: fileURL) else {
-            // If file vanished from sandbox, do not loop forever.
-            try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "本地音频文件不存在")
-            return
-        }
-
-        try? queueStore.markAudioUploading(chunkId: chunk.chunkId)
-
         let boundary = "Boundary-\(UUID().uuidString)"
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 60
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        applyAuthHeader(&request)
+        let mimeType = EchoBeanTheme.audioMimeType(forFileName: chunk.fileName)
+        let recordedAtISO = localISOString(from: chunk.recordedAt)
 
         var fields: [(String, String)] = [
-            ("chunk_id", chunk.chunkId.uuidString),
-            ("recorded_at", localISOString(from: chunk.recordedAt)),
+            ("chunk_id", chunk.externalChunkId ?? chunk.chunkId.uuidString),
+            ("recorded_at", recordedAtISO),
             ("duration_sec", String(format: "%.2f", chunk.durationSec)),
             ("saved_silence_sec", String(format: "%.2f", chunk.savedSilenceSec)),
             ("is_highlight", chunk.isHighlight ? "true" : "false"),
@@ -935,31 +1439,74 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         if let deviceType = chunk.deviceType, !deviceType.isEmpty {
             fields.append(("device_type", deviceType))
         }
-
-        var body = Data()
-        for (name, value) in fields {
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
-            body.append("\(value)\r\n".data(using: .utf8)!)
+        if let deviceId = chunk.deviceId, !deviceId.isEmpty {
+            fields.append(("device_id", deviceId))
+        } else if chunk.deviceType == PassportBLEConstants.deviceType {
+            fields.append(("device_id", "folotoy-passport-01"))
+        }
+        if let transport = chunk.transport, !transport.isEmpty {
+            fields.append(("transport", transport))
+        } else if chunk.deviceType == PassportBLEConstants.deviceType {
+            fields.append(("transport", "ble_relay"))
+        }
+        if let seq = chunk.seq {
+            fields.append(("seq", String(seq)))
+        }
+        if let batteryPct = chunk.batteryPct {
+            fields.append(("battery_pct", String(batteryPct)))
+        }
+        if let fw = chunk.firmwareVersion, !fw.isEmpty {
+            fields.append(("firmware_version", fw))
         }
 
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(chunk.fileName)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: \(EchoBeanTheme.audioMimeType(forFileName: chunk.fileName))\r\n\r\n".data(using: .utf8)!)
-        body.append(audioData)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        // Offload file read and multipart assembly off @MainActor
+        let assembledBody: Data? = await Task.detached(priority: .userInitiated) {
+            guard FileManager.default.fileExists(atPath: fileURL.path),
+                  let audioData = try? Data(contentsOf: fileURL) else {
+                return nil
+            }
+            var body = Data()
+            body.reserveCapacity(audioData.count + 1024)
+            for (name, value) in fields {
+                body.append("--\(boundary)\r\n".data(using: .utf8)!)
+                body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+                body.append("\(value)\r\n".data(using: .utf8)!)
+            }
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(chunk.fileName)\"\r\n".data(using: .utf8)!)
+            body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
+            body.append(audioData)
+            body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+            return body
+        }.value
 
+        guard let body = assembledBody else {
+            try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "本地音频文件不存在")
+            lastError = "部分本地音频文件已丢失，无法上传"
+            return false
+        }
+
+        try? queueStore.markAudioUploading(chunkId: chunk.chunkId)
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
         request.httpBody = body
 
         do {
             let (data, response) = try await session.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "无效响应")
-                return
+                lastError = "同步响应异常，将在稍后自动重试"
+                return false
             }
             if httpResponse.statusCode == 200 {
                 // Only delete local .m4a file after confirmed HTTP 200.
                 _ = try? queueStore.markAudioUploaded(chunkId: chunk.chunkId)
+                reloadQueueState()
+                lastError = nil
                 let decoded = try? JSONDecoder().decode(UploadSyncResponse.self, from: data)
                 if let err = decoded?.error, !err.isEmpty {
                     lastSyncMessage = "已上传，但转写异常：\(err)"
@@ -968,19 +1515,24 @@ final class BonjourSyncManager: NSObject, ObservableObject {
                     let preview = text.count > 24 ? "\(text.prefix(24))…" : text
                     lastSyncMessage = "已转写：\(preview)"
                 } else {
-                    lastSyncMessage = "已同步一条录音（\(EchoBeanTheme.formatChineseDuration(chunk.durationSec))）"
+                    lastSyncMessage = "已静默同步录音（\(EchoBeanTheme.formatChineseDuration(chunk.durationSec))）"
                 }
-                await fetchRemoteDailyAndTasks()
+                return true
             } else {
                 try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "HTTP \(httpResponse.statusCode)")
+                lastError = "录音上传受阻（HTTP \(httpResponse.statusCode)），稍后自动重试"
+                return false
             }
         } catch {
             try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: error.localizedDescription)
+            lastError = "录音同步中断，将在网络恢复后自动重试"
+            return false
         }
     }
 
-    private func uploadClip(_ clip: ClipQueueItem) async {
-        guard let url = buildURL(path: "/api/clip") else { return }
+    @discardableResult
+    private func uploadClip(_ clip: ClipQueueItem) async -> Bool {
+        guard let url = buildURL(path: "/api/clip") else { return false }
         try? queueStore.markClipUploading(clipId: clip.clipId)
 
         var request = URLRequest(url: url)
@@ -998,7 +1550,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
             try? queueStore.markClipFailed(clipId: clip.clipId, error: "JSON 编码失败")
-            return
+            return false
         }
         request.httpBody = body
 
@@ -1006,22 +1558,26 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             let (_, response) = try await session.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 try? queueStore.markClipFailed(clipId: clip.clipId, error: "无效响应")
-                return
+                return false
             }
             if httpResponse.statusCode == 200 {
                 try? queueStore.markClipUploaded(clipId: clip.clipId)
+                reloadQueueState()
                 lastSyncMessage = "已同步一条\(EchoBeanTheme.sourceDisplayName(clip.sourceApp))收藏"
-                await fetchRemoteDailyAndTasks()
+                return true
             } else {
                 try? queueStore.markClipFailed(clipId: clip.clipId, error: "HTTP \(httpResponse.statusCode)")
+                return false
             }
         } catch {
             try? queueStore.markClipFailed(clipId: clip.clipId, error: error.localizedDescription)
+            return false
         }
     }
 
-    private func uploadHighlight(_ highlight: HighlightQueueItem) async {
-        guard let url = buildURL(path: "/api/highlight") else { return }
+    @discardableResult
+    private func uploadHighlight(_ highlight: HighlightQueueItem) async -> Bool {
+        guard let url = buildURL(path: "/api/highlight") else { return false }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -1032,20 +1588,24 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             "timestamp": localISOString(from: highlight.timestamp),
             "note": highlight.note
         ]
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return false }
         request.httpBody = body
 
         do {
             let (_, response) = try await session.data(for: request)
             if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
                 try? queueStore.markHighlightUploaded(id: highlight.id)
+                reloadQueueState()
                 lastSyncMessage = "已同步重点标记"
+                return true
             } else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? -1
                 try? queueStore.markHighlightFailed(id: highlight.id, error: "HTTP \(code)")
+                return false
             }
         } catch {
             try? queueStore.markHighlightFailed(id: highlight.id, error: error.localizedDescription)
+            return false
         }
     }
 
@@ -1054,6 +1614,34 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     private struct RemoteTasksResponse: Decodable {
         let date: String?
         let tasks: [RemoteSegmentItem]?
+    }
+
+    func fetchRemoteDaily(for dateKey: String) async -> RemoteDailyResponse? {
+        guard connectionState.isConnected, let url = buildURL(path: "/api/daily?date=\(dateKey)") else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 8
+        applyAuthHeader(&request)
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(RemoteDailyResponse.self, from: data)
+            if let tasks = decoded.tasks, !tasks.isEmpty {
+                var byId = Dictionary(uniqueKeysWithValues: remoteHistoryTasks.map { ($0.id, $0) })
+                for task in tasks {
+                    byId[task.id] = task
+                }
+                remoteHistoryTasks = byId.values.sorted { ($0.createdAt ?? "") > ($1.createdAt ?? "") }
+            }
+            return decoded
+        } catch {
+            return nil
+        }
     }
 
     func fetchRemoteDailyAndTasks(includePastDays: Bool = false) async {
@@ -1157,9 +1745,13 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         remoteHistoryTasks = (todayTasks + preserved).sorted { ($0.createdAt ?? "") > ($1.createdAt ?? "") }
     }
 
-    func requestRemoteSummarize() async {
+    func requestRemoteSummarize(date: String? = nil) async {
         guard connectionState.isConnected, !isGeneratingSummary else { return }
         guard let url = buildURL(path: "/api/summarize") else { return }
+
+        let targetDate = (date?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? date!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : localDateKey()
 
         isGeneratingSummary = true
         defer { isGeneratingSummary = false }
@@ -1171,7 +1763,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         applyAuthHeader(&request)
 
         let bodyDict: [String: Any] = [
-            "date": localDateKey(),
+            "date": targetDate,
             "provider": "auto"
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: bodyDict)
@@ -1179,11 +1771,130 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         do {
             let (_, response) = try await session.data(for: request)
             if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
-                await fetchRemoteDailyAndTasks()
-                lastSyncMessage = "已更新今日要点与待办"
+                if targetDate == localDateKey() {
+                    await fetchRemoteDailyAndTasks()
+                }
+                lastSyncMessage = "已更新 \(targetDate) 要点与待办"
             }
         } catch {
             lastSyncMessage = "生成要点失败，请稍后重试"
+        }
+    }
+
+    // MARK: - v1.6.0 Per-Segment AI Insights, Follow-Up Chat, Related Memories & Highlight Sync
+
+    func fetchSegmentInsights(segmentId: String, force: Bool = false) async -> MobileSegmentInsights? {
+        guard connectionState.isConnected,
+              let url = buildURL(path: "/api/segments/\(segmentId)/insights") else {
+            return segmentInsightsCache[segmentId]
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["force": force])
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let decoded = try? JSONDecoder().decode(MobileSegmentInsightsResponse.self, from: data),
+                  let insights = decoded.insights else {
+                return nil
+            }
+            segmentInsightsCache[segmentId] = insights
+            if let idx = remoteTasks.firstIndex(where: { $0.id == segmentId }) {
+                remoteTasks[idx].insights = insights
+            }
+            if let idx = remoteHistoryTasks.firstIndex(where: { $0.id == segmentId }) {
+                remoteHistoryTasks[idx].insights = insights
+            }
+            return insights
+        } catch {
+            return nil
+        }
+    }
+
+    func chatWithSegment(
+        segmentId: String,
+        question: String,
+        history: [MobileChatMessage] = []
+    ) async throws -> MobileSegmentChatResponse {
+        guard connectionState.isConnected,
+              let url = buildURL(path: "/api/segments/\(segmentId)/chat") else {
+            throw NSError(domain: "EchoBean.AI", code: -1, userInfo: [NSLocalizedDescriptionKey: "请先连接电脑后再使用单条 AI 对话"])
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
+
+        let historyDicts = history.map { ["role": $0.role, "content": $0.content] }
+        let body: [String: Any] = [
+            "question": question,
+            "history": historyDicts,
+            "include_related": true
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw NSError(domain: "EchoBean.AI", code: code, userInfo: [NSLocalizedDescriptionKey: "AI 对话请求失败（HTTP \(code)）"])
+        }
+        return try JSONDecoder().decode(MobileSegmentChatResponse.self, from: data)
+    }
+
+    func fetchRelatedMemories(segmentId: String, limit: Int = 5) async -> [MobileRelatedMemoryItem] {
+        guard connectionState.isConnected,
+              let url = buildURL(path: "/api/segments/\(segmentId)/related?limit=\(max(1, min(15, limit)))") else {
+            return []
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 12
+        applyAuthHeader(&request)
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let decoded = try? JSONDecoder().decode(MobileRelatedMemoriesResponse.self, from: data) else {
+                return []
+            }
+            return decoded.related ?? []
+        } catch {
+            return []
+        }
+    }
+
+    @discardableResult
+    func setSegmentHighlight(segmentId: String, highlighted: Bool) async -> Bool {
+        if let idx = remoteTasks.firstIndex(where: { $0.id == segmentId }) {
+            remoteTasks[idx].highlighted = highlighted
+        }
+        if let idx = remoteHistoryTasks.firstIndex(where: { $0.id == segmentId }) {
+            remoteHistoryTasks[idx].highlighted = highlighted
+        }
+        guard connectionState.isConnected,
+              let url = buildURL(path: "/api/segments/\(segmentId)/highlight") else {
+            return false
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["highlighted": highlighted])
+
+        do {
+            let (_, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                return true
+            }
+            return false
+        } catch {
+            return false
         }
     }
 
@@ -1298,6 +2009,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     func askMemories(
         question: String,
+        history: [MobileChatMessage] = [],
         days: Int = 90,
         limit: Int = 8,
         includeObsidian: Bool = true
@@ -1320,12 +2032,15 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             applyAuthHeader(&request)
 
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "question": trimmed,
                 "days": max(1, min(365, days)),
                 "limit": max(1, min(20, limit)),
                 "include_obsidian": includeObsidian
             ]
+            if !history.isEmpty {
+                payload["history"] = history.map { ["role": $0.role, "content": $0.content] }
+            }
             request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
             do {
@@ -1523,9 +2238,24 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         return score
     }
 
-    private func buildURL(path: String) -> URL? {
+    func buildURL(path: String) -> URL? {
         guard !configuredHost.isEmpty else { return nil }
-        return URL(string: "http://\(configuredHost):\(configuredPort)\(path)")
+        return EndpointURLResolver.buildHTTPURL(
+            host: configuredHost,
+            port: configuredPort,
+            explicitPort: configuredExplicitPort,
+            path: path
+        )
+    }
+
+    func buildWebSocketURL(path: String) -> URL? {
+        guard !configuredHost.isEmpty else { return nil }
+        return EndpointURLResolver.buildWebSocketURL(
+            host: configuredHost,
+            port: configuredPort,
+            explicitPort: configuredExplicitPort,
+            path: path
+        )
     }
 
     private func applyAuthHeader(_ request: inout URLRequest) {
@@ -1541,6 +2271,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
                 guard let self else { return }
                 guard !self.configuredHost.isEmpty else { return }
                 if self.totalPendingCount > 0 || !self.connectionState.isConnected {
+                    guard Date() >= self.nextAutoRetryAt else { return }
                     await self.checkHealthAndSyncIfReady()
                 } else {
                     await self.fetchRemoteDailyAndTasks()
@@ -1696,21 +2427,28 @@ extension BonjourSyncManager: NetServiceDelegate {
         let port = sender.port
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if let hostName, !hostName.isEmpty, port > 0 {
-                self.netServiceContinuation?.resume(returning: (host: hostName, port: port))
-            } else {
-                self.netServiceContinuation?.resume(returning: nil)
-            }
+            guard let gate = self.netServiceGate, gate.claim() else { return }
+            let cont = self.netServiceContinuation
             self.netServiceContinuation = nil
+            self.netServiceGate = nil
             self.netServiceResolver = nil
+            if let hostName, !hostName.isEmpty, port > 0 {
+                cont?.resume(returning: (host: hostName, port: port))
+            } else {
+                cont?.resume(returning: nil)
+            }
         }
     }
 
     nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
         Task { @MainActor [weak self] in
-            self?.netServiceContinuation?.resume(returning: nil)
-            self?.netServiceContinuation = nil
-            self?.netServiceResolver = nil
+            guard let self else { return }
+            guard let gate = self.netServiceGate, gate.claim() else { return }
+            let cont = self.netServiceContinuation
+            self.netServiceContinuation = nil
+            self.netServiceGate = nil
+            self.netServiceResolver = nil
+            cont?.resume(returning: nil)
         }
     }
 }

@@ -3,10 +3,18 @@
 #include <string.h>
 
 #ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
+#include "nvs.h"
 #endif
+
+#define OFFLINE_NVS_NAMESPACE "echobean_cfg"
+#define OFFLINE_NVS_KEY_SEQ   "offline_seq"
 
 /* ============================================================================
  * 64-byte Flash Slot Header (written atomically on commit after payload)
@@ -61,6 +69,7 @@ typedef struct {
 #else
     uint8_t *host_buf;
     size_t host_buf_size;
+    uint32_t host_persisted_next_seq;
 #endif
 } offline_store_ctx_t;
 
@@ -68,6 +77,72 @@ static offline_store_ctx_t s_store;
 
 #ifdef ESP_PLATFORM
 static const char *TAG = "echobean_offline";
+static SemaphoreHandle_t s_store_lock;
+static volatile int64_t s_usb_sync_last_us;
+
+static void offline_lock(void)
+{
+    if (!s_store_lock) {
+        s_store_lock = xSemaphoreCreateRecursiveMutex();
+    }
+    if (s_store_lock) {
+        (void)xSemaphoreTakeRecursive(s_store_lock, portMAX_DELAY);
+    }
+}
+
+static void offline_unlock(void)
+{
+    if (s_store_lock) {
+        (void)xSemaphoreGiveRecursive(s_store_lock);
+    }
+}
+
+static uint32_t load_persisted_min_next_seq(void)
+{
+    nvs_handle_t nvs = 0;
+    if (nvs_open(OFFLINE_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
+        return 1U;
+    }
+    uint32_t seq = 1U;
+    if (nvs_get_u32(nvs, OFFLINE_NVS_KEY_SEQ, &seq) != ESP_OK || seq == 0U) {
+        seq = 1U;
+    }
+    nvs_close(nvs);
+    return seq;
+}
+
+static void persist_min_next_seq(uint32_t candidate_next)
+{
+    if (candidate_next == 0U) {
+        candidate_next = 1U;
+    }
+    nvs_handle_t nvs = 0;
+    if (nvs_open(OFFLINE_NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    uint32_t cur = 0U;
+    if (nvs_get_u32(nvs, OFFLINE_NVS_KEY_SEQ, &cur) != ESP_OK || cur < candidate_next) {
+        if (nvs_set_u32(nvs, OFFLINE_NVS_KEY_SEQ, candidate_next) == ESP_OK) {
+            (void)nvs_commit(nvs);
+        }
+    }
+    nvs_close(nvs);
+}
+#else
+static void offline_lock(void) {}
+static void offline_unlock(void) {}
+
+static uint32_t load_persisted_min_next_seq(void)
+{
+    return (s_store.host_persisted_next_seq > 0U) ? s_store.host_persisted_next_seq : 1U;
+}
+
+static void persist_min_next_seq(uint32_t candidate_next)
+{
+    if (candidate_next > s_store.host_persisted_next_seq) {
+        s_store.host_persisted_next_seq = candidate_next;
+    }
+}
 #endif
 
 /* ============================================================================
@@ -282,6 +357,9 @@ int echobean_offline_host_set_storage(
     s_store.total_size = slot_size * slot_count;
     if (erase_now) {
         memset(backing_buf, 0xFF, s_store.total_size);
+        s_store.host_persisted_next_seq = 1U;
+    } else if (s_store.host_persisted_next_seq == 0U) {
+        s_store.host_persisted_next_seq = 1U;
     }
     return ECHOBEAN_OFFLINE_OK;
 }
@@ -340,7 +418,12 @@ int echobean_offline_init(void)
             }
         }
     }
-    s_store.next_seq = max_seq + 1U;
+    uint32_t flash_next = (max_seq < UINT32_MAX) ? (max_seq + 1U) : 1U;
+    uint32_t persisted_next = load_persisted_min_next_seq();
+    s_store.next_seq = (persisted_next > flash_next) ? persisted_next : flash_next;
+    if (s_store.next_seq == 0U) {
+        s_store.next_seq = 1U;
+    }
     s_store.initialized = true;
 
 #ifdef ESP_PLATFORM
@@ -359,30 +442,35 @@ int echobean_offline_init(void)
 
 size_t echobean_offline_pending_count(void)
 {
-    if (!s_store.initialized) {
-        return 0;
-    }
+    offline_lock();
     size_t count = 0;
-    for (size_t i = 0; i < s_store.slot_count; ++i) {
-        if (s_store.slots[i].valid) {
-            count++;
+    if (s_store.initialized) {
+        for (size_t i = 0; i < s_store.slot_count; ++i) {
+            if (s_store.slots[i].valid) {
+                count++;
+            }
         }
     }
+    offline_unlock();
     return count;
 }
 
 int echobean_offline_begin_slot(bool is_highlight)
 {
+    offline_lock();
     if (!s_store.initialized || s_store.active) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_INVALID;
     }
     int target = pick_write_slot();
     if (target < 0) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_IO;
     }
 
     size_t slot_base = (size_t)target * s_store.slot_size;
     if (flash_erase_sector(slot_base) != ECHOBEAN_OFFLINE_OK) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_IO;
     }
 
@@ -399,20 +487,25 @@ int echobean_offline_begin_slot(bool is_highlight)
     s_store.active_erased_until = ECHOBEAN_OFFLINE_SECTOR_SIZE;
     s_store.active_crc = 0xFFFFFFFFU;
     s_store.active_highlight = is_highlight;
+    offline_unlock();
     return ECHOBEAN_OFFLINE_OK;
 }
 
 int echobean_offline_append_adpcm(const uint8_t *data, size_t len)
 {
+    offline_lock();
     if (!s_store.initialized || !s_store.active || (!data && len > 0)) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_INVALID;
     }
     if (len == 0) {
+        offline_unlock();
         return 0;
     }
 
     size_t max_payload = s_store.slot_size - ECHOBEAN_OFFLINE_HEADER_SIZE;
     if (len > max_payload || s_store.active_len > max_payload - len) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_SLOT_FULL;
     }
 
@@ -423,34 +516,42 @@ int echobean_offline_append_adpcm(const uint8_t *data, size_t len)
     /* Erase flash sectors incrementally on demand (~35ms each, no multi-second stall) */
     while (s_store.active_erased_until < rel_end) {
         if (flash_erase_sector(slot_base + s_store.active_erased_until) != ECHOBEAN_OFFLINE_OK) {
+            offline_unlock();
             return ECHOBEAN_OFFLINE_ERR_IO;
         }
         s_store.active_erased_until += ECHOBEAN_OFFLINE_SECTOR_SIZE;
     }
 
     if (flash_write(slot_base + rel_start, data, len) != ECHOBEAN_OFFLINE_OK) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_IO;
     }
 
     s_store.active_crc = crc32_update(s_store.active_crc, data, len);
     s_store.active_len += len;
+    offline_unlock();
     return (int)len;
 }
 
 void echobean_offline_mark_highlight(void)
 {
+    offline_lock();
     if (s_store.initialized && s_store.active) {
         s_store.active_highlight = true;
     }
+    offline_unlock();
 }
 
 int echobean_offline_commit_slot(void)
 {
+    offline_lock();
     if (!s_store.initialized || !s_store.active) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_INVALID;
     }
     if (s_store.active_len == 0) {
         s_store.active = false;
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_EMPTY;
     }
 
@@ -468,6 +569,7 @@ int echobean_offline_commit_slot(void)
     size_t slot_base = (size_t)s_store.active_slot * s_store.slot_size;
     if (flash_write(slot_base, &hdr, sizeof(hdr)) != ECHOBEAN_OFFLINE_OK) {
         s_store.active = false;
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_IO;
     }
 
@@ -478,6 +580,12 @@ int echobean_offline_commit_slot(void)
     meta->sample_rate = hdr.sample_rate;
     meta->data_len = hdr.data_len;
     meta->crc32 = hdr.crc32;
+
+    uint32_t committed_next = (hdr.seq < UINT32_MAX) ? (hdr.seq + 1U) : 1U;
+    if (s_store.next_seq < committed_next) {
+        s_store.next_seq = committed_next;
+    }
+    persist_min_next_seq(committed_next);
 
     s_store.active = false;
     s_store.active_len = 0;
@@ -491,26 +599,33 @@ int echobean_offline_commit_slot(void)
         (unsigned long)meta->data_len,
         meta->is_highlight ? 1 : 0);
 #endif
+    offline_unlock();
     return ECHOBEAN_OFFLINE_OK;
 }
 
 void echobean_offline_abort_slot(void)
 {
+    offline_lock();
     if (!s_store.initialized || !s_store.active) {
+        offline_unlock();
         return;
     }
     /* Sector 0 header is still 0xFF, so slot remains uncommitted on flash */
     s_store.active = false;
     s_store.active_len = 0;
+    offline_unlock();
 }
 
 int echobean_offline_peek_oldest(echobean_offline_slot_info_t *out_info)
 {
+    offline_lock();
     if (!s_store.initialized || !out_info) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_INVALID;
     }
     int oldest = find_oldest_valid_slot();
     if (oldest < 0) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_EMPTY;
     }
 
@@ -521,6 +636,7 @@ int echobean_offline_peek_oldest(echobean_offline_slot_info_t *out_info)
     out_info->data_len = m->data_len;
     out_info->crc32 = m->crc32;
     out_info->is_highlight = m->is_highlight;
+    offline_unlock();
     return ECHOBEAN_OFFLINE_OK;
 }
 
@@ -530,14 +646,18 @@ int echobean_offline_read_chunk(
     uint8_t *out_buf,
     size_t len)
 {
+    offline_lock();
     if (!s_store.initialized || !out_buf || slot_index >= s_store.slot_count) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_INVALID;
     }
     const slot_meta_t *m = &s_store.slots[slot_index];
     if (!m->valid) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_INVALID;
     }
     if (len == 0 || offset >= m->data_len) {
+        offline_unlock();
         return 0;
     }
 
@@ -545,29 +665,85 @@ int echobean_offline_read_chunk(
     size_t to_read = (len < available) ? len : available;
     size_t abs_offset = (size_t)slot_index * s_store.slot_size + ECHOBEAN_OFFLINE_HEADER_SIZE + offset;
 
-    if (flash_read(abs_offset, out_buf, to_read) != ECHOBEAN_OFFLINE_OK) {
+    int rc = flash_read(abs_offset, out_buf, to_read);
+    offline_unlock();
+    return (rc == ECHOBEAN_OFFLINE_OK) ? (int)to_read : ECHOBEAN_OFFLINE_ERR_IO;
+}
+
+static int pop_slot_at_index(int slot_index)
+{
+    uint32_t popped_seq = s_store.slots[slot_index].seq;
+    size_t slot_base = (size_t)slot_index * s_store.slot_size;
+    if (flash_erase_sector(slot_base) != ECHOBEAN_OFFLINE_OK) {
         return ECHOBEAN_OFFLINE_ERR_IO;
     }
-    return (int)to_read;
+    memset(&s_store.slots[slot_index], 0, sizeof(s_store.slots[slot_index]));
+    uint32_t next_after = (popped_seq < UINT32_MAX) ? (popped_seq + 1U) : 1U;
+    persist_min_next_seq(next_after);
+    if (s_store.next_seq < next_after) {
+        s_store.next_seq = next_after;
+    }
+    return ECHOBEAN_OFFLINE_OK;
 }
 
 int echobean_offline_pop_oldest(void)
 {
+    offline_lock();
     if (!s_store.initialized) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_INVALID;
     }
     int oldest = find_oldest_valid_slot();
     if (oldest < 0) {
+        offline_unlock();
         return ECHOBEAN_OFFLINE_ERR_EMPTY;
     }
+    int rc = pop_slot_at_index(oldest);
+    offline_unlock();
+    return rc;
+}
 
-    size_t slot_base = (size_t)oldest * s_store.slot_size;
-    if (flash_erase_sector(slot_base) != ECHOBEAN_OFFLINE_OK) {
-        return ECHOBEAN_OFFLINE_ERR_IO;
+int echobean_offline_pop_if_seq(uint32_t expected_seq)
+{
+    offline_lock();
+    if (!s_store.initialized || expected_seq == 0U) {
+        offline_unlock();
+        return ECHOBEAN_OFFLINE_ERR_INVALID;
     }
+    int oldest = find_oldest_valid_slot();
+    if (oldest < 0) {
+        offline_unlock();
+        return ECHOBEAN_OFFLINE_ERR_EMPTY;
+    }
+    if (s_store.slots[oldest].seq != expected_seq) {
+        offline_unlock();
+        return ECHOBEAN_OFFLINE_ERR_INVALID;
+    }
+    int rc = pop_slot_at_index(oldest);
+    offline_unlock();
+    return rc;
+}
 
-    memset(&s_store.slots[oldest], 0, sizeof(s_store.slots[oldest]));
-    return ECHOBEAN_OFFLINE_OK;
+void echobean_offline_touch_usb_sync(void)
+{
+#ifdef ESP_PLATFORM
+    s_usb_sync_last_us = esp_timer_get_time();
+#endif
+}
+
+bool echobean_offline_is_usb_sync_busy(uint32_t quiet_ms)
+{
+#ifdef ESP_PLATFORM
+    int64_t last = s_usb_sync_last_us;
+    if (last <= 0) {
+        return false;
+    }
+    int64_t diff_ms = (esp_timer_get_time() - last) / 1000LL;
+    return diff_ms >= 0 && diff_ms < (int64_t)quiet_ms;
+#else
+    (void)quiet_ms;
+    return false;
+#endif
 }
 
 bool echobean_offline_is_recording(void)

@@ -1,8 +1,11 @@
 #include <Arduino.h>
+#include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <WebServer.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <driver/i2s.h>
 #include <esp_system.h>
 #include <ctype.h>
@@ -26,8 +29,11 @@
 #ifndef WIFI_BACKUP_PASS
   #define WIFI_BACKUP_PASS ""
 #endif
+#ifndef ECHOBEAN_DEVICE_ID
+  #define ECHOBEAN_DEVICE_ID ""
+#endif
 #ifndef ECHOBEAN_FIRMWARE_VERSION
-  #define ECHOBEAN_FIRMWARE_VERSION "1.1.0"
+  #define ECHOBEAN_FIRMWARE_VERSION "1.6.0"
 #endif
 #ifndef ECHOBEAN_DEFAULT_CAPTURE_MODE
   #define ECHOBEAN_DEFAULT_CAPTURE_MODE 0
@@ -80,7 +86,10 @@ constexpr uint32_t kButtonDebounceMs = 40;
 constexpr uint32_t kDoubleClickWindowMs = 420;
 constexpr uint32_t kLongPressMs = 900;
 constexpr uint32_t kWifiConnectTimeoutMs = 12000;
+constexpr uint32_t kWifiBootRetryIntervalMs = 2000;
 constexpr uint32_t kWifiRetryIntervalMs = 10000;
+constexpr uint32_t kWifiPortalFallbackMs = 25000;
+constexpr uint32_t kPortalAutoRetryMs = 180000;
 constexpr uint32_t kMdnsRetryIntervalMs = 5000;
 constexpr uint32_t kUploadTimeoutMs = 20000;
 constexpr uint8_t kMaxUploadRetries = 3;
@@ -89,12 +98,15 @@ constexpr const char* kPrefsNamespace = "echobean_cfg";
 struct RuntimeConfig {
   String wifiSsid;
   String wifiPass;
+  String wifiSsid1;
+  String wifiPass1;
   String wifiSsid2;
   String wifiPass2;
   String serverHost;
   uint16_t serverPort;
   String pairingToken;
   String deviceName;
+  String deviceId;
   uint8_t captureMode;
 };
 
@@ -102,9 +114,18 @@ RuntimeConfig g_cfg;
 String g_activeWifiSsid;
 String g_resolvedHost;
 uint16_t g_resolvedPort = ECHOBEAN_PORT;
+bool g_useTls = false;
 bool g_endpointResolved = false;
 bool g_mdnsInitialized = false;
 uint32_t g_lastMdnsAttemptMs = 0;
+uint32_t g_wifiFailSinceMs = 0;
+bool g_wifiEverConnected = false;
+bool g_portalActive = false;
+uint32_t g_portalOpenedMs = 0;
+uint32_t g_portalLastActivityMs = 0;
+uint32_t g_portalLastLedMs = 0;
+WebServer* g_portalServer = nullptr;
+DNSServer* g_dnsServer = nullptr;
 bool g_loggedMissingWifi = false;
 String g_serialLineBuf;
 bool g_serialOverflow = false;
@@ -211,8 +232,180 @@ String urlEncode(const char* raw) {
   return out;
 }
 
-String makeServerUrl(const String& path) {
-  return String("http://") + g_resolvedHost + ":" + String(g_resolvedPort) + path;
+String htmlEscape(const String& raw) {
+  String out;
+  out.reserve(raw.length());
+  for (size_t i = 0; i < raw.length(); ++i) {
+    char c = raw[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else if (c == '\'') out += "&#39;";
+    else out += c;
+  }
+  return out;
+}
+
+bool isPlaceholderDeviceId(const String& rawId) {
+  String clean = rawId;
+  clean.trim();
+  return clean.length() == 0 ||
+         clean == "esp32-diy-bean01" ||
+         clean == "YOUR_DEVICE_ID";
+}
+
+String defaultMacDeviceId() {
+  uint64_t mac = ESP.getEfuseMac();
+  char buf[24];
+  snprintf(
+      buf,
+      sizeof(buf),
+      "esp32-%02x%02x%02x",
+      static_cast<unsigned>((mac >> 24) & 0xFF),
+      static_cast<unsigned>((mac >> 32) & 0xFF),
+      static_cast<unsigned>((mac >> 40) & 0xFF));
+  return String(buf);
+}
+
+String softApSsid() {
+  uint64_t mac = ESP.getEfuseMac();
+  char buf[32];
+  snprintf(
+      buf,
+      sizeof(buf),
+      "Echooooo-ESP32-%02x%02x",
+      static_cast<unsigned>((mac >> 32) & 0xFF),
+      static_cast<unsigned>((mac >> 40) & 0xFF));
+  return String(buf);
+}
+
+bool parseServerEndpointUrl(
+    const String& rawHost,
+    uint16_t defaultPort,
+    String& outHost,
+    uint16_t& outPort,
+    bool& outUseTls) {
+  uint16_t effDefault = (defaultPort > 0) ? defaultPort : 8765;
+  outHost = "";
+  outPort = effDefault;
+  outUseTls = false;
+
+  String s = rawHost;
+  s.trim();
+  if (s.length() == 0 || s.equalsIgnoreCase("auto")) {
+    return false;
+  }
+
+  String lower = s;
+  lower.toLowerCase();
+  bool useTls = false;
+  uint16_t port = effDefault;
+  int startIdx = 0;
+
+  if (lower.startsWith("https://")) {
+    useTls = true;
+    port = 443;
+    startIdx = 8;
+  } else if (lower.startsWith("wss://")) {
+    useTls = true;
+    port = 443;
+    startIdx = 6;
+  } else if (lower.startsWith("http://")) {
+    useTls = false;
+    port = 80;
+    startIdx = 7;
+  } else if (lower.startsWith("ws://")) {
+    useTls = false;
+    port = 80;
+    startIdx = 5;
+  } else if (s.indexOf("://") >= 0) {
+    return false;
+  }
+
+  String rest = s.substring(startIdx);
+  int slashIdx = rest.indexOf('/');
+  int queryIdx = rest.indexOf('?');
+  int hashIdx = rest.indexOf('#');
+  int authEnd = static_cast<int>(rest.length());
+  if (slashIdx >= 0 && slashIdx < authEnd) authEnd = slashIdx;
+  if (queryIdx >= 0 && queryIdx < authEnd) authEnd = queryIdx;
+  if (hashIdx >= 0 && hashIdx < authEnd) authEnd = hashIdx;
+
+  String authority = rest.substring(0, authEnd);
+  authority.trim();
+  if (authority.length() == 0) {
+    return false;
+  }
+
+  int colonIdx = authority.lastIndexOf(':');
+  if (colonIdx >= 0) {
+    String portStr = authority.substring(colonIdx + 1);
+    if (portStr.length() == 0) {
+      return false;
+    }
+    for (size_t i = 0; i < portStr.length(); ++i) {
+      if (!isdigit(static_cast<unsigned char>(portStr[i]))) {
+        return false;
+      }
+    }
+    unsigned long parsed = strtoul(portStr.c_str(), nullptr, 10);
+    if (parsed == 0 || parsed > 65535UL) {
+      return false;
+    }
+    port = static_cast<uint16_t>(parsed);
+    authority = authority.substring(0, colonIdx);
+  }
+
+  if (authority.length() == 0) {
+    return false;
+  }
+  outHost = authority;
+  outPort = port;
+  outUseTls = useTls;
+  return true;
+}
+
+String makeServerUrl(const String& path, bool websocket = false) {
+  String host = g_resolvedHost;
+  uint16_t port = g_resolvedPort;
+  bool useTls = g_useTls;
+
+  String lower = host;
+  lower.toLowerCase();
+  if (lower.startsWith("http://") || lower.startsWith("https://") ||
+      lower.startsWith("ws://") || lower.startsWith("wss://")) {
+    String parsedHost;
+    uint16_t parsedPort = port;
+    bool parsedTls = false;
+    if (parseServerEndpointUrl(host, g_cfg.serverPort, parsedHost, parsedPort, parsedTls)) {
+      host = parsedHost;
+      port = parsedPort;
+      useTls = parsedTls;
+    }
+  }
+
+  String effPath = path;
+  if (effPath.length() > 0 && !effPath.startsWith("/")) {
+    effPath = String("/") + effPath;
+  }
+
+  const char* scheme = websocket ? (useTls ? "wss" : "ws") : (useTls ? "https" : "http");
+  bool omitPort = (port == 0) || (useTls && port == 443) || (!useTls && port == 80);
+  if (omitPort) {
+    return String(scheme) + "://" + host + effPath;
+  }
+  return String(scheme) + "://" + host + ":" + String(port) + effPath;
+}
+
+String makeHttpHostHeader() {
+  bool omitPort = (g_resolvedPort == 0) ||
+                  (g_useTls && g_resolvedPort == 443) ||
+                  (!g_useTls && g_resolvedPort == 80);
+  if (omitPort) {
+    return g_resolvedHost;
+  }
+  return g_resolvedHost + ":" + String(g_resolvedPort);
 }
 
 void attachTokenHeader(HTTPClient& http) {
@@ -230,11 +423,12 @@ bool hasPrimaryWifi() {
 }
 
 bool hasBackupWifi() {
-  return isValidSsid(g_cfg.wifiSsid2) && g_cfg.wifiSsid2 != g_cfg.wifiSsid;
+  return (isValidSsid(g_cfg.wifiSsid1) && g_cfg.wifiSsid1 != g_cfg.wifiSsid) ||
+         (isValidSsid(g_cfg.wifiSsid2) && g_cfg.wifiSsid2 != g_cfg.wifiSsid);
 }
 
 bool hasWifiCreds() {
-  return hasPrimaryWifi() || isValidSsid(g_cfg.wifiSsid2);
+  return hasPrimaryWifi() || isValidSsid(g_cfg.wifiSsid1) || isValidSsid(g_cfg.wifiSsid2);
 }
 
 bool isHostAuto() {
@@ -305,15 +499,23 @@ void loadRuntimeConfig() {
   if (defName.length() == 0) {
     defName = "Echooooo DIY 随身豆";
   }
+  String defDevId = String(ECHOBEAN_DEVICE_ID);
+  defDevId.trim();
+  if (isPlaceholderDeviceId(defDevId)) {
+    defDevId = defaultMacDeviceId();
+  }
 
   g_cfg.wifiSsid = defSsid;
   g_cfg.wifiPass = defPass;
+  g_cfg.wifiSsid1 = "";
+  g_cfg.wifiPass1 = "";
   g_cfg.wifiSsid2 = defSsid2;
   g_cfg.wifiPass2 = defPass2;
   g_cfg.serverHost = defHost;
   g_cfg.serverPort = defPort;
   g_cfg.pairingToken = String(ECHOBEAN_DEVICE_TOKEN);
   g_cfg.deviceName = defName;
+  g_cfg.deviceId = defDevId;
   g_cfg.captureMode = (ECHOBEAN_DEFAULT_CAPTURE_MODE == 1)
                           ? CAPTURE_MODE_TOGGLE
                           : CAPTURE_MODE_VAD;
@@ -328,6 +530,15 @@ void loadRuntimeConfig() {
     }
     if (prefs.isKey("wifi_pass")) {
       g_cfg.wifiPass = prefs.getString("wifi_pass", "");
+    }
+    if (prefs.isKey("wifi_ssid1")) {
+      String s1 = prefs.getString("wifi_ssid1", "");
+      if (s1 != "YOUR_WIFI_SSID") {
+        g_cfg.wifiSsid1 = s1;
+      }
+    }
+    if (prefs.isKey("wifi_pass1")) {
+      g_cfg.wifiPass1 = prefs.getString("wifi_pass1", "");
     }
     if (prefs.isKey("wifi_ssid2")) {
       String s2 = prefs.getString("wifi_ssid2", "");
@@ -359,6 +570,13 @@ void loadRuntimeConfig() {
         g_cfg.deviceName = n;
       }
     }
+    if (prefs.isKey("device_id")) {
+      String d = prefs.getString("device_id", "");
+      d.trim();
+      if (!isPlaceholderDeviceId(d)) {
+        g_cfg.deviceId = d;
+      }
+    }
     if (prefs.isKey("capture_mode")) {
       uint8_t m = prefs.getUChar("capture_mode", g_cfg.captureMode);
       g_cfg.captureMode = (m == CAPTURE_MODE_TOGGLE)
@@ -369,11 +587,11 @@ void loadRuntimeConfig() {
   }
 
   g_resolvedPort = g_cfg.serverPort > 0 ? g_cfg.serverPort : 8765;
-  if (!isHostAuto()) {
-    g_resolvedHost = g_cfg.serverHost;
+  if (parseServerEndpointUrl(g_cfg.serverHost, g_cfg.serverPort, g_resolvedHost, g_resolvedPort, g_useTls)) {
     g_endpointResolved = true;
   } else {
     g_resolvedHost = "";
+    g_useTls = false;
     g_endpointResolved = false;
   }
 }
@@ -394,18 +612,26 @@ bool saveRuntimeConfig(const RuntimeConfig& nextCfg) {
   if (name.length() == 0) {
     name = String(ECHOBEAN_DEVICE_NAME);
   }
+  String devId = nextCfg.deviceId;
+  devId.trim();
+  if (isPlaceholderDeviceId(devId)) {
+    devId = defaultMacDeviceId();
+  }
   uint8_t mode = (nextCfg.captureMode == CAPTURE_MODE_TOGGLE)
                      ? CAPTURE_MODE_TOGGLE
                      : CAPTURE_MODE_VAD;
 
   prefs.putString("wifi_ssid", nextCfg.wifiSsid);
   prefs.putString("wifi_pass", nextCfg.wifiPass);
+  prefs.putString("wifi_ssid1", nextCfg.wifiSsid1);
+  prefs.putString("wifi_pass1", nextCfg.wifiPass1);
   prefs.putString("wifi_ssid2", nextCfg.wifiSsid2);
   prefs.putString("wifi_pass2", nextCfg.wifiPass2);
   prefs.putString("server_host", host);
   prefs.putUShort("server_port", port);
   prefs.putString("pairing_token", nextCfg.pairingToken);
   prefs.putString("device_name", name);
+  prefs.putString("device_id", devId);
   prefs.putUChar("capture_mode", mode);
   prefs.end();
   return true;
@@ -566,7 +792,7 @@ void handleSerialProvisioningLine(const String& rawLine) {
        (line.length() == 13 || isspace(static_cast<unsigned char>(line[13]))))) {
     String reply = String("ECHOBEAN_INFO_ACK {\"ok\":true,\"board\":\"") +
                    jsonEscape(ECHOBEAN_BOARD_NAME) + "\"," +
-                   "\"device_id\":\"" + jsonEscape(ECHOBEAN_DEVICE_ID) + "\"," +
+                   "\"device_id\":\"" + jsonEscape(g_cfg.deviceId.c_str()) + "\"," +
                    "\"firmware\":\"" + jsonEscape(ECHOBEAN_FIRMWARE_VERSION) + "\"," +
                    "\"mdns\":true," +
                    "\"has_wifi\":" + String(hasWifiCreds() ? "true" : "false") + "," +
@@ -586,21 +812,30 @@ void handleSerialProvisioningLine(const String& rawLine) {
       return;
     }
 
-    RuntimeConfig nextCfg = g_cfg;  // preserve backup Wi-Fi & mode if omitted by Mac client
+    RuntimeConfig nextCfg = g_cfg;  // preserve backup Wi-Fi, device_id & mode if omitted
     nextCfg.wifiSsid = "";
     nextCfg.wifiPass = "";
     parseJsonString(json, "ssid", nextCfg.wifiSsid);
     parseJsonString(json, "pass", nextCfg.wifiPass);
 
-    // Optional backup Wi-Fi / phone hotspot fields
-    String backupSsid;
-    if (parseJsonString(json, "ssid2", backupSsid)) {
-      backupSsid.trim();
-      nextCfg.wifiSsid2 = backupSsid;
+    // Optional backup Wi-Fi / phone hotspot fields (accept both ssid1/pass1 and ssid2/pass2)
+    String backupSsid1;
+    if (parseJsonString(json, "ssid1", backupSsid1)) {
+      backupSsid1.trim();
+      nextCfg.wifiSsid1 = backupSsid1;
     }
-    String backupPass;
-    if (parseJsonString(json, "pass2", backupPass)) {
-      nextCfg.wifiPass2 = backupPass;
+    String backupPass1;
+    if (parseJsonString(json, "pass1", backupPass1)) {
+      nextCfg.wifiPass1 = backupPass1;
+    }
+    String backupSsid2;
+    if (parseJsonString(json, "ssid2", backupSsid2)) {
+      backupSsid2.trim();
+      nextCfg.wifiSsid2 = backupSsid2;
+    }
+    String backupPass2;
+    if (parseJsonString(json, "pass2", backupPass2)) {
+      nextCfg.wifiPass2 = backupPass2;
     }
 
     if (!parseJsonString(json, "host", nextCfg.serverHost)) {
@@ -639,6 +874,18 @@ void handleSerialProvisioningLine(const String& rawLine) {
       nextCfg.deviceName = String(ECHOBEAN_DEVICE_NAME);
     }
 
+    String parsedDeviceId;
+    if (parseJsonString(json, "device_id", parsedDeviceId)) {
+      parsedDeviceId.trim();
+      if (isPlaceholderDeviceId(parsedDeviceId)) {
+        nextCfg.deviceId = defaultMacDeviceId();
+      } else {
+        nextCfg.deviceId = parsedDeviceId;
+      }
+    } else if (isPlaceholderDeviceId(nextCfg.deviceId)) {
+      nextCfg.deviceId = defaultMacDeviceId();
+    }
+
     // Optional capture mode override ("vad" | "toggle")
     String parsedMode;
     if (parseJsonString(json, "mode", parsedMode)) {
@@ -664,7 +911,8 @@ void handleSerialProvisioningLine(const String& rawLine) {
 
     g_cfg = nextCfg;
     String reply = String("ECHOBEAN_PROV_ACK {\"ok\":true,\"saved\":true,\"rebooting\":true,\"host\":\"") +
-                   jsonEscape(nextCfg.serverHost.c_str()) + "\",\"mode\":\"" +
+                   jsonEscape(nextCfg.serverHost.c_str()) + "\",\"device_id\":\"" +
+                   jsonEscape(nextCfg.deviceId.c_str()) + "\",\"mode\":\"" +
                    captureModeName(nextCfg.captureMode) + "\"}";
     Serial.println(reply);
     Serial.flush();
@@ -713,8 +961,8 @@ bool ensureMdnsInitialized() {
     return true;
   }
   String mdnsHost = "echobean-";
-  for (size_t i = 0; ECHOBEAN_DEVICE_ID[i] != '\0' && mdnsHost.length() < 32; ++i) {
-    char c = static_cast<char>(tolower(static_cast<unsigned char>(ECHOBEAN_DEVICE_ID[i])));
+  for (size_t i = 0; i < g_cfg.deviceId.length() && mdnsHost.length() < 32; ++i) {
+    char c = static_cast<char>(tolower(static_cast<unsigned char>(g_cfg.deviceId[i])));
     if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
       mdnsHost += c;
     }
@@ -731,10 +979,27 @@ bool ensureMdnsInitialized() {
   return false;
 }
 
+bool isRoutableIpv4(const IPAddress& ip) {
+  if (ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0) {
+    return false;
+  }
+  if (ip[0] == 127) {
+    return false;
+  }
+  if (ip[0] == 169 && ip[1] == 254) {
+    return false;
+  }
+  return true;
+}
+
 bool resolveServerEndpoint(bool force = false) {
-  if (!isHostAuto()) {
-    g_resolvedHost = g_cfg.serverHost;
-    g_resolvedPort = g_cfg.serverPort > 0 ? g_cfg.serverPort : 8765;
+  String parsedHost;
+  uint16_t parsedPort = g_cfg.serverPort > 0 ? g_cfg.serverPort : 8765;
+  bool parsedTls = false;
+  if (parseServerEndpointUrl(g_cfg.serverHost, g_cfg.serverPort, parsedHost, parsedPort, parsedTls)) {
+    g_resolvedHost = parsedHost;
+    g_resolvedPort = parsedPort;
+    g_useTls = parsedTls;
     g_endpointResolved = true;
     return true;
   }
@@ -756,16 +1021,50 @@ bool resolveServerEndpoint(bool force = false) {
   Serial.println("[mDNS] Querying _echobean._tcp.local...");
   int n = MDNS.queryService("echobean", "tcp");
   if (n > 0) {
+    IPAddress fallbackIp(0, 0, 0, 0);
+    uint16_t fallbackPort = g_cfg.serverPort > 0 ? g_cfg.serverPort : 8765;
     for (int i = 0; i < n; ++i) {
       IPAddress ip = MDNS.IP(i);
       if (ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0) {
+        String mHost = MDNS.hostname(i);
+        mHost.trim();
+        if (mHost.endsWith(".local.")) {
+          mHost.remove(mHost.length() - 7);
+        } else if (mHost.endsWith(".local")) {
+          mHost.remove(mHost.length() - 6);
+        } else if (mHost.endsWith(".")) {
+          mHost.remove(mHost.length() - 1);
+        }
+        if (mHost.length() > 0) {
+          ip = MDNS.queryHost(mHost.c_str(), 1500);
+        }
+      }
+      if (ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0) {
         continue;
       }
-      g_resolvedHost = ip.toString();
       uint16_t port = MDNS.port(i);
-      g_resolvedPort = (port > 0) ? port : (g_cfg.serverPort > 0 ? g_cfg.serverPort : 8765);
+      uint16_t effPort = (port > 0) ? port : (g_cfg.serverPort > 0 ? g_cfg.serverPort : 8765);
+      if (isRoutableIpv4(ip)) {
+        g_resolvedHost = ip.toString();
+        g_resolvedPort = effPort;
+        g_useTls = false;
+        g_endpointResolved = true;
+        Serial.printf("[mDNS] Discovered Mac backend -> %s:%u\n",
+                      g_resolvedHost.c_str(),
+                      static_cast<unsigned>(g_resolvedPort));
+        return true;
+      }
+      if (fallbackIp[0] == 0) {
+        fallbackIp = ip;
+        fallbackPort = effPort;
+      }
+    }
+    if (fallbackIp[0] != 0) {
+      g_resolvedHost = fallbackIp.toString();
+      g_resolvedPort = fallbackPort;
+      g_useTls = false;
       g_endpointResolved = true;
-      Serial.printf("[mDNS] Discovered Mac backend -> %s:%u\n",
+      Serial.printf("[mDNS] Discovered Mac backend (fallback) -> %s:%u\n",
                     g_resolvedHost.c_str(),
                     static_cast<unsigned>(g_resolvedPort));
       return true;
@@ -833,51 +1132,117 @@ bool connectSingleWifi(const String& ssid, const String& pass, const char* label
   return false;
 }
 
+void startCaptivePortal(const char* reason);
+
 bool ensureWiFiConnected() {
   pollSerialProvisioning();
+  if (g_portalActive) {
+    return false;
+  }
   if (!hasWifiCreds()) {
     if (!g_loggedMissingWifi) {
       g_loggedMissingWifi = true;
-      Serial.println("[WiFi] No Wi-Fi SSID configured yet; waiting for USB serial pairing (ECHOBEAN_PROV)...");
+      Serial.println("[WiFi] No Wi-Fi SSID configured yet; launching SoftAP portal & USB pairing...");
     }
+    startCaptivePortal("no_wifi_creds");
     return false;
   }
   if (WiFi.status() == WL_CONNECTED) {
+    g_wifiFailSinceMs = 0;
+    g_wifiEverConnected = true;
     return true;
   }
   uint32_t now = millis();
-  if (g_lastWifiAttemptMs != 0 && (now - g_lastWifiAttemptMs) < kWifiRetryIntervalMs) {
+  if (g_wifiFailSinceMs == 0) {
+    g_wifiFailSinceMs = now;
+  }
+  uint32_t retryInterval = g_wifiEverConnected ? kWifiRetryIntervalMs : kWifiBootRetryIntervalMs;
+  if (g_lastWifiAttemptMs != 0 && (now - g_lastWifiAttemptMs) < retryInterval) {
+    if ((now - g_wifiFailSinceMs) >= kWifiPortalFallbackMs) {
+      startCaptivePortal("wifi_timeout_25s");
+    }
     return false;
   }
   g_lastWifiAttemptMs = now;
 
-  if (hasPrimaryWifi() && connectSingleWifi(g_cfg.wifiSsid, g_cfg.wifiPass, "primary")) {
-    return true;
-  }
-  if (isValidSsid(g_cfg.wifiSsid2) && g_cfg.wifiSsid2 != g_cfg.wifiSsid) {
-    if (connectSingleWifi(g_cfg.wifiSsid2, g_cfg.wifiPass2, "backup")) {
+  const String* candSsids[3] = {&g_cfg.wifiSsid, &g_cfg.wifiSsid1, &g_cfg.wifiSsid2};
+  const String* candPasses[3] = {&g_cfg.wifiPass, &g_cfg.wifiPass1, &g_cfg.wifiPass2};
+  const char* candLabels[3] = {"primary", "backup1", "backup2"};
+
+  for (size_t i = 0; i < 3; ++i) {
+    if (!isValidSsid(*candSsids[i])) {
+      continue;
+    }
+    bool duplicate = false;
+    for (size_t j = 0; j < i; ++j) {
+      if (isValidSsid(*candSsids[j]) && *candSsids[j] == *candSsids[i]) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) {
+      continue;
+    }
+    if (connectSingleWifi(*candSsids[i], *candPasses[i], candLabels[i])) {
+      g_wifiFailSinceMs = 0;
+      g_wifiEverConnected = true;
       return true;
     }
   }
+
+  if ((millis() - g_wifiFailSinceMs) >= kWifiPortalFallbackMs) {
+    startCaptivePortal("wifi_timeout_25s");
+  }
   return false;
+}
+
+int postJsonToEndpoint(
+    const String& path,
+    const String& payload,
+    uint32_t timeoutMs,
+    String* outResp = nullptr) {
+  String url = makeServerUrl(path);
+  HTTPClient http;
+  http.setTimeout(timeoutMs);
+
+  WiFiClient plainClient;
+  WiFiClientSecure* secureClient = nullptr;
+  bool began = false;
+
+  if (g_useTls) {
+    secureClient = new WiFiClientSecure();
+    if (!secureClient) {
+      return -1;
+    }
+    secureClient->setInsecure();
+    began = http.begin(*secureClient, url);
+  } else {
+    began = http.begin(plainClient, url);
+  }
+
+  if (!began) {
+    delete secureClient;
+    return -1;
+  }
+  http.addHeader("Content-Type", "application/json");
+  attachTokenHeader(http);
+
+  int code = http.POST(payload);
+  if (outResp) {
+    *outResp = http.getString();
+  }
+  http.end();
+  delete secureClient;
+  return code;
 }
 
 bool registerDevice() {
   if (WiFi.status() != WL_CONNECTED) return false;
   if (!resolveServerEndpoint()) return false;
 
-  HTTPClient http;
-  http.setTimeout(5000);
-  if (!http.begin(makeServerUrl("/api/devices/register"))) {
-    invalidateEndpointIfAuto();
-    return false;
-  }
-  http.addHeader("Content-Type", "application/json");
-  attachTokenHeader(http);
-
   String ipStr = WiFi.localIP().toString();
   String payload = String("{") +
-      "\"device_id\":\"" + jsonEscape(ECHOBEAN_DEVICE_ID) + "\"," +
+      "\"device_id\":\"" + jsonEscape(g_cfg.deviceId.c_str()) + "\"," +
       "\"vendor\":\"esp32\"," +
       "\"device_name\":\"" + jsonEscape(g_cfg.deviceName.c_str()) + "\"," +
       "\"firmware_version\":\"" + jsonEscape(ECHOBEAN_FIRMWARE_VERSION) + "\"," +
@@ -894,10 +1259,12 @@ bool registerDevice() {
       "}" +
       "}";
 
-  int code = http.POST(payload);
-  String resp = http.getString();
-  http.end();
-
+  String resp;
+  int code = postJsonToEndpoint("/api/devices/register", payload, 5000, &resp);
+  if (code < 0) {
+    invalidateEndpointIfAuto();
+    return false;
+  }
   if (code >= 200 && code < 300) {
     g_registered = true;
     g_lastHeartbeatMs = millis();
@@ -905,7 +1272,7 @@ bool registerDevice() {
     return true;
   }
   Serial.printf("[Device] Register failed (%d): %s\n", code, resp.c_str());
-  if (code <= 0 || code >= 500) {
+  if (code >= 500) {
     invalidateEndpointIfAuto();
   }
   return false;
@@ -928,16 +1295,7 @@ void maybeSendHeartbeat() {
   }
 
   g_lastHeartbeatMs = now;
-  HTTPClient http;
-  http.setTimeout(4000);
-  String path = String("/api/devices/") + urlEncode(ECHOBEAN_DEVICE_ID) + "/heartbeat";
-  if (!http.begin(makeServerUrl(path))) {
-    invalidateEndpointIfAuto();
-    return;
-  }
-  http.addHeader("Content-Type", "application/json");
-  attachTokenHeader(http);
-
+  String path = String("/api/devices/") + urlEncode(g_cfg.deviceId.c_str()) + "/heartbeat";
   String ipStr = WiFi.localIP().toString();
   String payload = String("{") +
       "\"battery_pct\":null," +
@@ -949,9 +1307,7 @@ void maybeSendHeartbeat() {
       "\"ip_address\":\"" + jsonEscape(ipStr.c_str()) + "\"" +
       "}";
 
-  int code = http.POST(payload);
-  http.end();
-
+  int code = postJsonToEndpoint(path, payload, 4000);
   if (code == 404) {
     Serial.println("[Device] Server lost device state (404); re-registering...");
     g_registered = false;
@@ -1198,12 +1554,28 @@ bool uploadAudioOnce(
   if (!ensureWiFiConnected()) return false;
   if (!resolveServerEndpoint()) return false;
 
-  WiFiClient client;
-  client.setTimeout(kUploadTimeoutMs);
-  if (!client.connect(g_resolvedHost.c_str(), g_resolvedPort)) {
-    Serial.printf("[Upload] TCP connect failed to %s:%u\n",
+  WiFiClient plainClient;
+  WiFiClientSecure* secureClient = nullptr;
+  WiFiClient* client = nullptr;
+  if (g_useTls) {
+    secureClient = new WiFiClientSecure();
+    if (!secureClient) {
+      return false;
+    }
+    secureClient->setInsecure();
+    secureClient->setTimeout(kUploadTimeoutMs / 1000);
+    client = secureClient;
+  } else {
+    plainClient.setTimeout(kUploadTimeoutMs / 1000);
+    client = &plainClient;
+  }
+
+  if (!client->connect(g_resolvedHost.c_str(), g_resolvedPort)) {
+    Serial.printf("[Upload] %s connect failed to %s:%u\n",
+                  g_useTls ? "TLS" : "TCP",
                   g_resolvedHost.c_str(),
                   static_cast<unsigned>(g_resolvedPort));
+    delete secureClient;
     invalidateEndpointIfAuto();
     return false;
   }
@@ -1212,7 +1584,7 @@ bool uploadAudioOnce(
   String bodyHead;
   bodyHead.reserve(768);
   bodyHead += appendFormField(boundary, "device_type", "esp32");
-  bodyHead += appendFormField(boundary, "device_id", ECHOBEAN_DEVICE_ID);
+  bodyHead += appendFormField(boundary, "device_id", g_cfg.deviceId);
   bodyHead += appendFormField(boundary, "device_name", g_cfg.deviceName);
   bodyHead += appendFormField(boundary, "session_id", g_sessionId);
   bodyHead += appendFormField(boundary, "seq", String(seq));
@@ -1232,7 +1604,7 @@ bool uploadAudioOnce(
   size_t totalLen = bodyHead.length() + pcmBytes + bodyTail.length();
 
   String reqHeader = String("POST /api/ingest/audio HTTP/1.1\r\n") +
-      "Host: " + g_resolvedHost + ":" + String(g_resolvedPort) + "\r\n" +
+      "Host: " + makeHttpHostHeader() + "\r\n" +
       "Connection: close\r\n" +
       "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n" +
       "Content-Length: " + String(totalLen) + "\r\n";
@@ -1243,29 +1615,31 @@ bool uploadAudioOnce(
 
   setLed(true);
   bool ok =
-      writeAll(client, reinterpret_cast<const uint8_t*>(reqHeader.c_str()), reqHeader.length(), kUploadTimeoutMs) &&
-      writeAll(client, reinterpret_cast<const uint8_t*>(bodyHead.c_str()), bodyHead.length(), kUploadTimeoutMs) &&
-      writeAll(client, reinterpret_cast<const uint8_t*>(pcm), pcmBytes, kUploadTimeoutMs) &&
-      writeAll(client, reinterpret_cast<const uint8_t*>(bodyTail.c_str()), bodyTail.length(), kUploadTimeoutMs);
+      writeAll(*client, reinterpret_cast<const uint8_t*>(reqHeader.c_str()), reqHeader.length(), kUploadTimeoutMs) &&
+      writeAll(*client, reinterpret_cast<const uint8_t*>(bodyHead.c_str()), bodyHead.length(), kUploadTimeoutMs) &&
+      writeAll(*client, reinterpret_cast<const uint8_t*>(pcm), pcmBytes, kUploadTimeoutMs) &&
+      writeAll(*client, reinterpret_cast<const uint8_t*>(bodyTail.c_str()), bodyTail.length(), kUploadTimeoutMs);
 
   if (!ok) {
     setLed(false);
-    client.stop();
+    client->stop();
+    delete secureClient;
     Serial.println("[Upload] Failed while streaming multipart body");
     invalidateEndpointIfAuto();
     return false;
   }
 
   uint32_t waitStart = millis();
-  while (!client.available() && client.connected() && (millis() - waitStart) < kUploadTimeoutMs) {
+  while (!client->available() && client->connected() && (millis() - waitStart) < kUploadTimeoutMs) {
     delay(10);
   }
-  String statusLine = client.readStringUntil('\n');
+  String statusLine = client->readStringUntil('\n');
   statusLine.trim();
-  while (client.available()) {
-    client.read();
+  while (client->available()) {
+    client->read();
   }
-  client.stop();
+  client->stop();
+  delete secureClient;
   setLed(false);
 
   int httpStatus = 0;
@@ -1454,6 +1828,10 @@ void handleButtonEvent(ButtonEvent ev) {
 }
 
 void stepVadAutoRecord() {
+  if (!g_chunkBuf || g_chunkCapacitySamples < kFrameSamples) {
+    delay(20);
+    return;
+  }
   static int16_t frameBuf[kFrameSamples];
   size_t got = readAudioFrame(frameBuf, kFrameSamples);
   if (got == 0) {
@@ -1524,7 +1902,7 @@ void stepVadAutoRecord() {
 }
 
 void stepToggleRecord() {
-  if (!g_captureActive) {
+  if (!g_captureActive || !g_chunkBuf || g_chunkCapacitySamples < kFrameSamples) {
     delay(20);
     return;
   }
@@ -1548,15 +1926,313 @@ void stepToggleRecord() {
   g_collectedSamples += got;
 }
 
+void handlePortalRoot() {
+  if (!g_portalServer) return;
+  g_portalLastActivityMs = millis();
+
+  String hostPrefill = isHostAuto() ? String("") : g_cfg.serverHost;
+  String backupPrefill = isValidSsid(g_cfg.wifiSsid2) ? g_cfg.wifiSsid2 : g_cfg.wifiSsid1;
+  uint16_t port = (g_cfg.serverPort > 0) ? g_cfg.serverPort : 8765;
+
+  String html;
+  html.reserve(3200);
+  html += F("<!doctype html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Echooooo ESP32 Setup</title>"
+            "<style>"
+            "body{margin:0;padding:18px;font-family:-apple-system,system-ui,sans-serif;background:#07090e;color:#f1f5f9;}"
+            ".card{max-width:440px;margin:0 auto;background:#121824;border:1px solid #1e293b;border-radius:16px;padding:18px;}"
+            "h1{margin:0 0 6px;font-size:20px;color:#fbbf24;}p{margin:0 0 14px;font-size:13px;color:#94a3b8;}"
+            "label{display:block;font-size:12px;color:#cbd5e1;margin:10px 0 4px;}"
+            "input,select{width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid #334155;"
+            "background:#07090e;color:#f8fafc;font-size:14px;}"
+            ".hint{font-size:11px;color:#64748b;margin-top:4px;}"
+            "button{width:100%;margin-top:16px;padding:12px;border:0;border-radius:10px;background:#2dd4bf;"
+            "color:#07090e;font-size:15px;font-weight:700;cursor:pointer;}"
+            "</style></head><body><div class='card'>"
+            "<h1>Echooooo DIY Bean Setup</h1>"
+            "<p>Zero-USB wireless provisioning (");
+  html += htmlEscape(String(ECHOBEAN_BOARD_NAME));
+  html += F("). Enter 2.4GHz Wi-Fi and Mac endpoint.</p>"
+            "<form method='POST' action='/save'>"
+            "<label>Primary 2.4GHz Wi-Fi SSID *</label>"
+            "<input name='ssid' required maxlength='32' value='");
+  html += htmlEscape(g_cfg.wifiSsid);
+  html += F("' placeholder='HomeWiFi'>"
+            "<label>Primary Wi-Fi Password</label>"
+            "<input name='pass' type='password' maxlength='64' placeholder='Leave blank if open Wi-Fi'>"
+            "<label>Backup Wi-Fi / Hotspot SSID (optional)</label>"
+            "<input name='ssid2' maxlength='32' value='");
+  html += htmlEscape(backupPrefill);
+  html += F("' placeholder='iPhone Hotspot'>"
+            "<label>Backup Wi-Fi Password</label>"
+            "<input name='pass2' type='password' maxlength='64' placeholder='Optional'>"
+            "<label>Mac LAN IP or HTTPS/Tailscale URL (optional)</label>"
+            "<input name='host' maxlength='95' value='");
+  html += htmlEscape(hostPrefill);
+  html += F("' placeholder='auto or https://mac.tailnet.ts.net'>"
+            "<div class='hint'>Leave blank for LAN mDNS (_echobean._tcp), or enter LAN IP / Tailscale Funnel https:// URL.</div>"
+            "<label>Echooooo Port</label>"
+            "<input name='port' type='number' min='1' max='65535' value='");
+  html += String(port);
+  html += F("'>"
+            "<label>Pairing Token (optional)</label>"
+            "<input name='token' maxlength='63' value='");
+  html += htmlEscape(g_cfg.pairingToken);
+  html += F("' placeholder='Matches Mac settings if enabled'>"
+            "<label>Device ID (optional)</label>"
+            "<input name='device_id' maxlength='47' value='");
+  html += htmlEscape(g_cfg.deviceId);
+  html += F("' placeholder='esp32-xxxxxx'>"
+            "<label>Device Name</label>"
+            "<input name='name' maxlength='63' value='");
+  html += htmlEscape(g_cfg.deviceName);
+  html += F("'>"
+            "<label>Capture Mode</label>"
+            "<select name='mode'>"
+            "<option value='vad'");
+  if (g_cfg.captureMode == CAPTURE_MODE_VAD) html += F(" selected");
+  html += F(">Hands-Free VAD (auto slice on silence)</option>"
+            "<option value='toggle'");
+  if (g_cfg.captureMode == CAPTURE_MODE_TOGGLE) html += F(" selected");
+  html += F(">Push / Toggle (click to start &amp; stop)</option>"
+            "</select>"
+            "<button type='submit'>Save &amp; Connect</button>"
+            "</form></div></body></html>");
+
+  g_portalServer->sendHeader("Cache-Control", "no-store");
+  g_portalServer->send(200, "text/html; charset=utf-8", html);
+}
+
+void handlePortalSave() {
+  if (!g_portalServer) return;
+  g_portalLastActivityMs = millis();
+
+  RuntimeConfig nextCfg = g_cfg;
+  nextCfg.wifiSsid = g_portalServer->arg("ssid");
+  nextCfg.wifiSsid.trim();
+  nextCfg.wifiPass = g_portalServer->arg("pass");
+
+  if (g_portalServer->hasArg("ssid1")) {
+    nextCfg.wifiSsid1 = g_portalServer->arg("ssid1");
+    nextCfg.wifiSsid1.trim();
+  }
+  if (g_portalServer->hasArg("pass1")) {
+    nextCfg.wifiPass1 = g_portalServer->arg("pass1");
+  }
+  if (g_portalServer->hasArg("ssid2")) {
+    nextCfg.wifiSsid2 = g_portalServer->arg("ssid2");
+    nextCfg.wifiSsid2.trim();
+  }
+  if (g_portalServer->hasArg("pass2")) {
+    nextCfg.wifiPass2 = g_portalServer->arg("pass2");
+  }
+
+  nextCfg.serverHost = g_portalServer->arg("host");
+  nextCfg.serverHost.trim();
+  if (nextCfg.serverHost.length() == 0) {
+    nextCfg.serverHost = "auto";
+  }
+
+  long parsedPort = g_portalServer->arg("port").toInt();
+  nextCfg.serverPort = (parsedPort > 0 && parsedPort <= 65535L)
+                           ? static_cast<uint16_t>(parsedPort)
+                           : 8765;
+
+  if (g_portalServer->hasArg("token")) {
+    nextCfg.pairingToken = g_portalServer->arg("token");
+    nextCfg.pairingToken.trim();
+  }
+
+  if (g_portalServer->hasArg("device_id")) {
+    String rawId = g_portalServer->arg("device_id");
+    rawId.trim();
+    nextCfg.deviceId = isPlaceholderDeviceId(rawId) ? defaultMacDeviceId() : rawId;
+  } else if (isPlaceholderDeviceId(nextCfg.deviceId)) {
+    nextCfg.deviceId = defaultMacDeviceId();
+  }
+
+  if (g_portalServer->hasArg("name")) {
+    String rawName = g_portalServer->arg("name");
+    rawName.trim();
+    if (rawName.length() > 0) {
+      nextCfg.deviceName = rawName;
+    }
+  }
+  if (nextCfg.deviceName.length() == 0) {
+    nextCfg.deviceName = String(ECHOBEAN_DEVICE_NAME);
+  }
+
+  if (g_portalServer->hasArg("mode")) {
+    String rawMode = g_portalServer->arg("mode");
+    rawMode.trim();
+    if (rawMode.equalsIgnoreCase("toggle") || rawMode == "1") {
+      nextCfg.captureMode = CAPTURE_MODE_TOGGLE;
+    } else if (rawMode.equalsIgnoreCase("vad") || rawMode == "0") {
+      nextCfg.captureMode = CAPTURE_MODE_VAD;
+    }
+  }
+
+  if (!isValidSsid(nextCfg.wifiSsid)) {
+    g_portalServer->send(
+        400,
+        "text/html; charset=utf-8",
+        "<!doctype html><html><body style='font-family:sans-serif;background:#07090e;color:#fecaca;padding:24px'>"
+        "<h2>Wi-Fi SSID is required</h2><p><a href='/' style='color:#2dd4bf'>Go back</a></p></body></html>");
+    return;
+  }
+
+  if (!saveRuntimeConfig(nextCfg)) {
+    g_portalServer->send(500, "text/plain", "Failed to save NVS config");
+    return;
+  }
+
+  g_cfg = nextCfg;
+  const char* savedHtml =
+      "<!doctype html><html><head><meta charset='utf-8'>"
+      "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>Saved</title><style>"
+      "body{margin:0;padding:24px;font-family:-apple-system,system-ui,sans-serif;background:#07090e;color:#f1f5f9;}"
+      ".card{max-width:420px;margin:0 auto;background:#121824;border:1px solid #1e293b;border-radius:16px;padding:20px;}"
+      "</style></head><body><div class='card'>"
+      "<h2>Configuration Saved</h2>"
+      "<p>Echooooo DIY Bean is restarting to join your Wi-Fi and connect to Mac.</p>"
+      "</div></body></html>";
+  g_portalServer->send(200, "text/html; charset=utf-8", savedHtml);
+
+  uint32_t waitStart = millis();
+  while ((millis() - waitStart) < 1000) {
+    if (g_portalServer) {
+      g_portalServer->handleClient();
+    }
+    delay(10);
+  }
+  ESP.restart();
+}
+
+void handleCaptiveRedirect() {
+  if (!g_portalServer) return;
+  g_portalLastActivityMs = millis();
+  g_portalServer->sendHeader("Location", "http://192.168.4.1/", true);
+  g_portalServer->send(302, "text/plain", "");
+}
+
+void stopCaptivePortal() {
+  if (!g_portalActive) return;
+  Serial.println("[Portal] Stopping SoftAP captive portal -> returning to Wi-Fi STA...");
+  if (g_portalServer) {
+    g_portalServer->stop();
+    delete g_portalServer;
+    g_portalServer = nullptr;
+  }
+  if (g_dnsServer) {
+    g_dnsServer->stop();
+    delete g_dnsServer;
+    g_dnsServer = nullptr;
+  }
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  setLed(false);
+  g_portalActive = false;
+
+  if (!g_chunkBuf) {
+    (void)allocateChunkBuffer();
+  }
+}
+
+void startCaptivePortal(const char* reason) {
+  if (g_portalActive) return;
+
+  // Release large DRAM capture chunk buffer before bringing up SoftAP + HTTP/DNS servers
+  if (!psramFound() && g_chunkBuf != nullptr) {
+    free(g_chunkBuf);
+    g_chunkBuf = nullptr;
+    g_chunkCapacitySamples = 0;
+  }
+
+  g_captureActive = false;
+  g_collectedSamples = 0;
+  g_voicedFrames = 0;
+  g_trailingSilenceMs = 0;
+  resetPreRoll();
+
+  String apName = softApSsid();
+  IPAddress apIp(192, 168, 4, 1);
+  IPAddress netMask(255, 255, 255, 0);
+
+  WiFi.disconnect(false, false);
+  WiFi.mode(WIFI_AP);
+  delay(100);
+  WiFi.softAPConfig(apIp, apIp, netMask);
+  WiFi.softAP(apName.c_str());
+
+  g_dnsServer = new DNSServer();
+  if (g_dnsServer) {
+    g_dnsServer->start(53, "*", apIp);
+  }
+
+  g_portalServer = new WebServer(80);
+  if (g_portalServer) {
+    g_portalServer->on("/", HTTP_GET, handlePortalRoot);
+    g_portalServer->on("/save", HTTP_POST, handlePortalSave);
+    g_portalServer->on("/generate_204", HTTP_GET, handleCaptiveRedirect);
+    g_portalServer->on("/gen_204", HTTP_GET, handleCaptiveRedirect);
+    g_portalServer->on("/hotspot-detect.html", HTTP_GET, handleCaptiveRedirect);
+    g_portalServer->on("/library/test/success.html", HTTP_GET, handleCaptiveRedirect);
+    g_portalServer->on("/connecttest.txt", HTTP_GET, handleCaptiveRedirect);
+    g_portalServer->on("/ncsi.txt", HTTP_GET, handleCaptiveRedirect);
+    g_portalServer->on("/success.txt", HTTP_GET, handleCaptiveRedirect);
+    g_portalServer->on("/canonical.html", HTTP_GET, handleCaptiveRedirect);
+    g_portalServer->onNotFound(handleCaptiveRedirect);
+    g_portalServer->begin();
+  }
+
+  g_portalActive = true;
+  g_portalOpenedMs = millis();
+  g_portalLastActivityMs = g_portalOpenedMs;
+  g_portalLastLedMs = g_portalOpenedMs;
+
+  Serial.printf("[Portal] SoftAP ready (%s): SSID=%s URL=http://192.168.4.1 (USB serial also active)\n",
+                reason ? reason : "setup",
+                apName.c_str());
+}
+
+void stepCaptivePortal() {
+  if (g_dnsServer) {
+    g_dnsServer->processNextRequest();
+  }
+  if (g_portalServer) {
+    g_portalServer->handleClient();
+  }
+  pollSerialProvisioning();
+
+  uint32_t now = millis();
+  if (WiFi.softAPgetStationNum() > 0) {
+    g_portalLastActivityMs = now;
+  }
+
+  // Heartbeat LED pattern while waiting in SoftAP portal mode
+  if ((now - g_portalLastLedMs) >= 1200) {
+    g_portalLastLedMs = now;
+    blinkLed(2, 45, 70);
+  }
+
+  if (hasWifiCreds() &&
+      WiFi.softAPgetStationNum() == 0 &&
+      (now - g_portalLastActivityMs) >= kPortalAutoRetryMs) {
+    stopCaptivePortal();
+    g_wifiFailSinceMs = millis();
+    g_lastWifiAttemptMs = 0;
+  } else {
+    delay(5);
+  }
+}
+
 }  // namespace
 
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.printf("\n[Echooooo] Booting %s (fw=%s, device_id=%s)\n",
-                ECHOBEAN_BOARD_NAME,
-                ECHOBEAN_FIRMWARE_VERSION,
-                ECHOBEAN_DEVICE_ID);
 
 #if LED_PIN >= 0
   pinMode(LED_PIN, OUTPUT);
@@ -1575,13 +2251,18 @@ void setup() {
 #endif
 
   loadRuntimeConfig();
+  Serial.printf("\n[Echooooo] Booting %s (fw=%s, device_id=%s)\n",
+                ECHOBEAN_BOARD_NAME,
+                ECHOBEAN_FIRMWARE_VERSION,
+                g_cfg.deviceId.c_str());
   pollSerialProvisioning();
 
   g_sessionId = makeSessionId();
-  Serial.printf("[Echooooo] Session=%s host=%s:%u mode=%s backup_wifi=%s\n",
+  Serial.printf("[Echooooo] Session=%s host=%s:%u tls=%s mode=%s backup_wifi=%s\n",
                 g_sessionId.c_str(),
                 g_cfg.serverHost.c_str(),
                 static_cast<unsigned>(g_cfg.serverPort),
+                g_useTls ? "yes" : "no",
                 captureModeName(g_cfg.captureMode),
                 hasBackupWifi() ? "yes" : "no");
 
@@ -1601,7 +2282,9 @@ void setup() {
     }
   }
 
-  if (ensureWiFiConnected()) {
+  if (!hasWifiCreds()) {
+    startCaptivePortal("no_wifi_creds");
+  } else if (ensureWiFiConnected()) {
     registerDevice();
   }
   blinkLed(2, 80, 80);
@@ -1609,12 +2292,12 @@ void setup() {
 
 void loop() {
   pollSerialProvisioning();
-  handleButtonEvent(pollButtonEvent());
-
-  if (!hasWifiCreds()) {
-    delayWithSerial(40);
+  if (g_portalActive) {
+    stepCaptivePortal();
     return;
   }
+
+  handleButtonEvent(pollButtonEvent());
 
   if (!g_captureActive) {
     ensureWiFiConnected();

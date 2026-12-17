@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -19,15 +22,28 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from adapters.watch_folder.watcher import WatchFolderService
-from backend import __version__, asr, exporter, google_drive_sync, models_manager, storage, summarizer, transcriber, video_clip
+from backend import (
+    __version__,
+    asr,
+    diagnostics,
+    event_bus,
+    exporter,
+    google_drive_sync,
+    memory_ai,
+    models_manager,
+    storage,
+    summarizer,
+    transcriber,
+    video_clip,
+)
 from backend.config import (
     SECRET_MASK,
     EchoBeanConfig,
@@ -47,6 +63,61 @@ _WATCH_SERVICE: WatchFolderService | None = None
 
 _HARDWARE_EVENTS_LOCK = threading.RLock()
 _HARDWARE_EVENTS: deque[dict[str, Any]] = deque(maxlen=60)
+
+_TASK_RUN_LOCKS_GUARD = threading.Lock()
+_TASK_RUN_LOCKS: dict[str, threading.Lock] = {}
+
+_LAN_IP_CACHE_TTL_SEC = 30.0
+_LAN_IP_CACHE_LOCK = threading.RLock()
+_LAN_IP_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "ip": "127.0.0.1"}
+
+_TAILSCALE_CACHE_TTL_SEC = 30.0
+_TAILSCALE_CACHE_LOCK = threading.RLock()
+_TAILSCALE_CACHE: dict[str, Any] = {
+    "key": None,
+    "ts": 0.0,
+    "info": {"tailscale_ip": None, "tailscale_dns_name": None, "tailscale_https_url": None},
+}
+
+
+def _get_task_run_lock(task_id: str) -> threading.Lock:
+    with _TASK_RUN_LOCKS_GUARD:
+        lock = _TASK_RUN_LOCKS.get(task_id)
+        if lock is None:
+            if len(_TASK_RUN_LOCKS) > 512:
+                # Prune unlocked entries to keep dict bounded
+                for key in list(_TASK_RUN_LOCKS.keys()):
+                    cand = _TASK_RUN_LOCKS.get(key)
+                    if cand is not None and not cand.locked():
+                        _TASK_RUN_LOCKS.pop(key, None)
+            lock = threading.Lock()
+            _TASK_RUN_LOCKS[task_id] = lock
+        return lock
+
+
+def _get_active_running_task_ids() -> set[str]:
+    """Return task IDs currently executing inside a worker lock so live diagnostics never kill active jobs."""
+    with _TASK_RUN_LOCKS_GUARD:
+        return {key for key, lock in _TASK_RUN_LOCKS.items() if lock.locked()}
+
+
+def clear_tailscale_cache() -> None:
+    with _TAILSCALE_CACHE_LOCK:
+        _TAILSCALE_CACHE["key"] = None
+        _TAILSCALE_CACHE["ts"] = 0.0
+        _TAILSCALE_CACHE["info"] = {
+            "tailscale_ip": None,
+            "tailscale_dns_name": None,
+            "tailscale_https_url": None,
+        }
+
+
+def clear_lan_ip_cache() -> None:
+    with _LAN_IP_CACHE_LOCK:
+        _LAN_IP_CACHE["key"] = None
+        _LAN_IP_CACHE["ts"] = 0.0
+        _LAN_IP_CACHE["ip"] = "127.0.0.1"
+    clear_tailscale_cache()
 
 _AUTO_SUMMARIZE_LOCK = threading.RLock()
 _AUTO_SUMMARIZE_TIMERS: dict[str, threading.Timer] = {}
@@ -298,7 +369,22 @@ def _is_usable_lan_ipv4(ip: str) -> bool:
 
 
 def detect_lan_ip() -> str:
-    """Detect active physical/LAN IPv4 address, avoiding Clash TUN fake-IP interfaces."""
+    """Detect active physical/LAN IPv4 address (30s TTL cached), avoiding Clash TUN fake-IP interfaces."""
+    cache_key = (
+        sys.platform,
+        id(subprocess.run),
+        id(socket.socket),
+        id(socket.getaddrinfo),
+    )
+    now = time.monotonic()
+    with _LAN_IP_CACHE_LOCK:
+        if (
+            _LAN_IP_CACHE["key"] == cache_key
+            and (now - float(_LAN_IP_CACHE["ts"])) < _LAN_IP_CACHE_TTL_SEC
+        ):
+            return str(_LAN_IP_CACHE["ip"])
+
+    detected = "127.0.0.1"
     # 1. Prefer physical macOS LAN interfaces (Wi-Fi en0, Ethernet en1..en3)
     if sys.platform == "darwin":
         for iface in ("en0", "en1", "en2", "en3", "bridge0"):
@@ -312,33 +398,43 @@ def detect_lan_ip() -> str:
                 )
                 candidate = (proc.stdout or "").strip()
                 if _is_usable_lan_ipv4(candidate):
-                    return candidate
+                    detected = candidate
+                    break
             except Exception:
                 continue
 
     # 2. Check UDP routing to private LAN target first, then public DNS (skipping Clash fake-IP)
-    for target in ("192.168.0.1", "10.0.0.1", "8.8.8.8"):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.connect((target, 80))
-            ip = sock.getsockname()[0]
-            if _is_usable_lan_ipv4(ip):
-                return ip
-        except OSError:
-            pass
-        finally:
-            sock.close()
+    if detected == "127.0.0.1":
+        for target in ("192.168.0.1", "10.0.0.1", "8.8.8.8"):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.connect((target, 80))
+                ip = sock.getsockname()[0]
+                if _is_usable_lan_ipv4(ip):
+                    detected = ip
+                    break
+            except OSError:
+                pass
+            finally:
+                sock.close()
 
     # 3. Hostname resolution fallback
-    try:
-        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
-        for info in infos:
-            ip = info[4][0]
-            if _is_usable_lan_ipv4(ip):
-                return ip
-    except OSError:
-        pass
-    return "127.0.0.1"
+    if detected == "127.0.0.1":
+        try:
+            infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+            for info in infos:
+                ip = info[4][0]
+                if _is_usable_lan_ipv4(ip):
+                    detected = ip
+                    break
+        except OSError:
+            pass
+
+    with _LAN_IP_CACHE_LOCK:
+        _LAN_IP_CACHE["key"] = cache_key
+        _LAN_IP_CACHE["ts"] = time.monotonic()
+        _LAN_IP_CACHE["ip"] = detected
+    return detected
 
 
 def get_hostname() -> str:
@@ -350,11 +446,214 @@ def get_short_hostname() -> str:
     return get_hostname().split(".")[0] or "Mac"
 
 
+def _is_tailscale_ipv4(ip: str) -> bool:
+    """Return True for Tailscale CGNAT IPv4 addresses in 100.64.0.0/10."""
+    if not ip:
+        return False
+    parts = ip.strip().split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return False
+    if any(n < 0 or n > 255 for n in nums):
+        return False
+    return nums[0] == 100 and 64 <= nums[1] <= 127
+
+
+def _find_tailscale_cli() -> str | None:
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    for candidate in (
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _detect_tailscale_serve_https(ts_bin: str, dns_name: str, port: int) -> str | None:
+    """Return https://<dns_name> if tailscale serve/funnel proxies our backend port."""
+    if not dns_name:
+        return None
+    try:
+        proc = subprocess.run(
+            [ts_bin, "serve", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        data = json.loads(proc.stdout)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    web = data.get("Web")
+    if not isinstance(web, dict):
+        return None
+    target_tokens = (f":{port}", f"127.0.0.1:{port}", f"localhost:{port}")
+    for host_port_key, site_cfg in web.items():
+        if not isinstance(host_port_key, str) or not isinstance(site_cfg, dict):
+            continue
+        host_part = host_port_key.split(":", 1)[0].rstrip(".").lower()
+        if host_part != dns_name.lower():
+            continue
+        handlers = site_cfg.get("Handlers")
+        if not isinstance(handlers, dict):
+            continue
+        for handler in handlers.values():
+            if not isinstance(handler, dict):
+                continue
+            proxy = str(handler.get("Proxy") or "")
+            if any(tok in proxy for tok in target_tokens):
+                return f"https://{dns_name}"
+    return None
+
+
+def _detect_tailscale_utun_ipv4() -> str | None:
+    """Inspect utun*/tailscale* network interfaces for 100.64.0.0/10 IPv4 as a CLI-free fallback."""
+    if sys.platform == "darwin":
+        cmd = ["ifconfig"]
+    elif sys.platform.startswith("linux"):
+        cmd = ["ip", "-4", "addr", "show"]
+    else:
+        return None
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.0, check=False)
+        output = proc.stdout or ""
+    except Exception:
+        return None
+
+    current_iface = ""
+    for line in output.splitlines():
+        if sys.platform == "darwin":
+            if line and not line[0].isspace() and ":" in line:
+                current_iface = line.split(":", 1)[0].strip().lower()
+                continue
+            if current_iface.startswith(("utun", "tailscale")):
+                m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", line)
+                if m and _is_tailscale_ipv4(m.group(1)):
+                    return m.group(1)
+        else:
+            iface_match = re.match(r"^\d+:\s+([^:@\s]+)", line)
+            if iface_match:
+                current_iface = iface_match.group(1).strip().lower()
+                continue
+            if current_iface.startswith(("tailscale", "utun")):
+                m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)(?:/\d+)?\b", line)
+                if m and _is_tailscale_ipv4(m.group(1)):
+                    return m.group(1)
+    return None
+
+
+def detect_tailscale_info(port: int | None = None) -> dict[str, str | None]:
+    """Detect active Tailscale IPv4, MagicDNS hostname, and optional HTTPS Serve URL (30s TTL cached)."""
+    eff_port = port if (port and port > 0) else get_server_port()
+    cache_key = (
+        sys.platform,
+        eff_port,
+        id(subprocess.run),
+        id(shutil.which),
+        id(_find_tailscale_cli),
+    )
+    now = time.monotonic()
+    with _TAILSCALE_CACHE_LOCK:
+        if (
+            _TAILSCALE_CACHE["key"] == cache_key
+            and (now - float(_TAILSCALE_CACHE["ts"])) < _TAILSCALE_CACHE_TTL_SEC
+        ):
+            return dict(_TAILSCALE_CACHE["info"])
+
+    ts_ip: str | None = None
+    dns_name: str | None = None
+    https_url: str | None = None
+    explicitly_stopped = False
+
+    ts_bin = _find_tailscale_cli()
+    if ts_bin:
+        try:
+            proc = subprocess.run(
+                [ts_bin, "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=1.2,
+                check=False,
+            )
+            if proc.returncode == 0 and (proc.stdout or "").strip():
+                data = json.loads(proc.stdout)
+                if isinstance(data, dict):
+                    backend_state = str(data.get("BackendState") or "")
+                    if backend_state in ("Stopped", "NeedsLogin", "NoState"):
+                        explicitly_stopped = True
+                    elif backend_state in ("Running", ""):
+                        self_node = data.get("Self")
+                        if isinstance(self_node, dict):
+                            for cand in self_node.get("TailscaleIPs") or []:
+                                if isinstance(cand, str) and _is_tailscale_ipv4(cand):
+                                    ts_ip = cand.strip()
+                                    break
+                            raw_dns = str(self_node.get("DNSName") or "").strip().rstrip(".")
+                            if raw_dns and "." in raw_dns:
+                                dns_name = raw_dns
+                        if dns_name and ts_ip:
+                            https_url = _detect_tailscale_serve_https(ts_bin, dns_name, eff_port)
+        except Exception:
+            pass
+
+    if ts_ip is None and not explicitly_stopped:
+        ts_ip = _detect_tailscale_utun_ipv4()
+
+    info: dict[str, str | None] = {
+        "tailscale_ip": ts_ip,
+        "tailscale_dns_name": dns_name,
+        "tailscale_https_url": https_url,
+    }
+    with _TAILSCALE_CACHE_LOCK:
+        _TAILSCALE_CACHE["key"] = cache_key
+        _TAILSCALE_CACHE["ts"] = time.monotonic()
+        _TAILSCALE_CACHE["info"] = dict(info)
+    return info
+
+
+def detect_tailscale_ip() -> str | None:
+    """Return active Tailscale 100.64.0.0/10 IPv4 address if connected, else None."""
+    return detect_tailscale_info().get("tailscale_ip")
+
+
 def build_pairing_url(*, lan_ip: str, port: int, token: str, hostname: str) -> str:
     return (
         f"echobean://pair?host={quote(lan_ip)}&port={port}"
         f"&token={quote(token)}&name={quote(hostname)}"
     )
+
+
+def build_tailscale_pairing_url(
+    *,
+    tailscale_info: dict[str, str | None],
+    port: int,
+    token: str,
+    hostname: str,
+) -> str | None:
+    https_url = (tailscale_info.get("tailscale_https_url") or "").strip()
+    if https_url:
+        return (
+            f"echobean://pair?host={quote(https_url, safe='')}"
+            f"&token={quote(token)}&name={quote(hostname)}"
+        )
+    dns_name = (tailscale_info.get("tailscale_dns_name") or "").strip()
+    if dns_name:
+        return build_pairing_url(lan_ip=dns_name, port=port, token=token, hostname=hostname)
+    ts_ip = (tailscale_info.get("tailscale_ip") or "").strip()
+    if ts_ip:
+        return build_pairing_url(lan_ip=ts_ip, port=port, token=token, hostname=hostname)
+    return None
 
 
 def start_bonjour(port: int, cfg: EchoBeanConfig | None = None) -> subprocess.Popen[bytes] | None:
@@ -463,10 +762,45 @@ def require_token(request: Request) -> None:
 def _refresh_daily_obsidian(date_str: str) -> None:
     cfg = load_config()
     tasks = storage.list_tasks(date_str=date_str, limit=5000)
-    stats = storage.get_daily_stats(date_str)
+    stats = storage.get_daily_stats(date_str, tasks=tasks)
     summary_rec = storage.get_daily_summary(date_str)
     summary_md = summary_rec["summary_markdown"] if summary_rec else ""
     exporter.export_daily_obsidian(date_str, tasks, stats, summary_md, cfg=cfg)
+
+
+def _emit_task_stage(
+    task_id: str,
+    kind: str,
+    stage: str,
+    stage_label: str,
+    progress_pct: int,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    meta_patch: dict[str, Any] = {
+        "stage": stage,
+        "stage_label": stage_label,
+        "progress_pct": max(0, min(100, int(progress_pct))),
+    }
+    if extra:
+        if extra.get("cover_url"):
+            meta_patch["cover_url"] = str(extra["cover_url"])
+    update_fields: dict[str, Any] = {"metadata": meta_patch}
+    if extra and extra.get("title"):
+        update_fields["title"] = str(extra["title"])
+    storage.update_task(task_id, **update_fields)
+    event_bus.publish(
+        "task.stage",
+        {
+            "task_id": task_id,
+            "kind": kind,
+            "status": "done" if stage == "done" else ("error" if stage == "error" else "processing"),
+            "stage": stage,
+            "stage_label": stage_label,
+            "progress_pct": meta_patch["progress_pct"],
+            **(extra or {}),
+        },
+    )
 
 
 def _process_audio_task(
@@ -475,83 +809,236 @@ def _process_audio_task(
     engine_override: str | None = None,
     force_transcribe: bool | None = None,
 ) -> dict[str, Any]:
-    task = storage.get_task(task_id)
-    if task is None:
-        raise RuntimeError(f"Audio task not found: {task_id}")
-    storage.update_task(task_id, status="processing", error=None)
-    try:
-        cfg = load_config()
-        meta = task.get("metadata") or {}
-        eff_force = bool(meta.get("force_transcribe", False)) if force_transcribe is None else bool(force_transcribe)
-        res = asr.transcribe_audio(
-            task["audio_path"],
-            cfg=cfg,
-            duration_sec=float(task.get("duration_sec") or 0.0),
-            engine_override=engine_override,
-            force_transcribe=eff_force,
-        )
-        meta_patch: dict[str, Any] = {
-            "asr_engine": res["engine"],
-            "asr_model": res["model"],
-            "force_transcribe": eff_force,
-            "skipped_reason": res.get("skipped_reason"),
-        }
-        updated = storage.update_task(
+    with _get_task_run_lock(task_id):
+        task = storage.get_task(task_id)
+        if task is None:
+            raise RuntimeError(f"Audio task not found: {task_id}")
+        storage.update_task(
             task_id,
-            status="done",
-            transcript=res["text"],
-            duration_sec=res["duration_sec"],
-            metadata=meta_patch,
+            status="processing",
             error=None,
+            metadata={"stage": "transcribing", "stage_label": "正在本地语音转写…", "progress_pct": 40},
         )
-        assert updated is not None
-        _refresh_daily_obsidian(updated["date_str"])
-        if updated["status"] == "done" and (updated.get("transcript") or "").strip():
-            _schedule_auto_summarize(updated["date_str"])
-        return updated
-    except Exception as exc:
-        failed = storage.update_task(task_id, status="error", error=_sanitize_error_message(exc))
-        return failed or task
+        event_bus.publish(
+            "task.stage",
+            {
+                "task_id": task_id,
+                "kind": "audio",
+                "status": "processing",
+                "stage": "transcribing",
+                "stage_label": "正在本地语音转写…",
+                "progress_pct": 40,
+            },
+        )
+        try:
+            cfg = load_config()
+            meta = task.get("metadata") or {}
+            eff_force = bool(meta.get("force_transcribe", False)) if force_transcribe is None else bool(force_transcribe)
+            res = asr.transcribe_audio(
+                task["audio_path"],
+                cfg=cfg,
+                duration_sec=float(task.get("duration_sec") or 0.0),
+                engine_override=engine_override,
+                force_transcribe=eff_force,
+            )
+            meta_patch: dict[str, Any] = {
+                "asr_engine": res["engine"],
+                "asr_model": res["model"],
+                "force_transcribe": eff_force,
+                "skipped_reason": res.get("skipped_reason"),
+            }
+            transcript_text = (res.get("text") or "").strip()
+            if transcript_text and not summarizer._is_trivial_noise_transcript(transcript_text):
+                _emit_task_stage(task_id, "audio", "generating_insights", "正在提炼语音要点…", 85)
+                try:
+                    draft_task = {**task, "transcript": transcript_text, "metadata": {**meta, **meta_patch}}
+                    meta_patch["insights"] = memory_ai.generate_segment_insights(draft_task, cfg)
+                except Exception:
+                    pass
+
+            _emit_task_stage(task_id, "audio", "exporting", "正在同步写入 Obsidian…", 95)
+            meta_patch.update({"stage": "done", "stage_label": "已完成", "progress_pct": 100})
+            updated = storage.update_task(
+                task_id,
+                status="done",
+                transcript=res["text"],
+                duration_sec=res["duration_sec"],
+                metadata=meta_patch,
+                error=None,
+            )
+            if updated is None:
+                # Task was deleted while transcription was in flight; exit cleanly without ghost error events.
+                return task
+            _refresh_daily_obsidian(updated["date_str"])
+            event_bus.publish(
+                "task.done",
+                {
+                    "task_id": task_id,
+                    "kind": "audio",
+                    "status": "done",
+                    "stage": "done",
+                    "progress_pct": 100,
+                    "title": str(updated.get("title") or ""),
+                    "task": storage.task_to_api_dict(updated),
+                },
+            )
+            if updated["status"] == "done" and (updated.get("transcript") or "").strip():
+                _schedule_auto_summarize(updated["date_str"])
+            return updated
+        except Exception as exc:
+            err_msg = _sanitize_error_message(exc)
+            failed = storage.update_task(
+                task_id,
+                status="error",
+                error=err_msg,
+                metadata={"stage": "error", "stage_label": "处理失败", "progress_pct": 0},
+            )
+            event_bus.publish(
+                "task.error",
+                {
+                    "task_id": task_id,
+                    "kind": "audio",
+                    "status": "error",
+                    "error": err_msg,
+                    "task": storage.task_to_api_dict(failed) if failed is not None else None,
+                },
+            )
+            return failed or task
 
 
 def _process_clip_task(task_id: str) -> dict[str, Any]:
-    task = storage.get_task(task_id)
-    if task is None:
-        raise RuntimeError(f"Clip task not found: {task_id}")
-    storage.update_task(task_id, status="processing", error=None)
-    try:
-        cfg = load_config()
-        meta = task.get("metadata") or {}
-        res = video_clip.clip_url(
-            meta.get("raw_share_text") or task["source_url"] or "",
-            source_app=task.get("source_app") or "",
-            note=task.get("highlight_note") or "",
-            cfg=cfg,
-            caption_title=str(meta.get("caption_title") or ""),
-            caption_author=str(meta.get("caption_author") or ""),
-        )
-        updated = storage.update_task(
+    with _get_task_run_lock(task_id):
+        task = storage.get_task(task_id)
+        if task is None:
+            raise RuntimeError(f"Clip task not found: {task_id}")
+        storage.update_task(
             task_id,
-            status="done",
-            title=res["title"],
-            author=res["author"],
-            platform=res["platform"],
-            source_url=res["source_url"],
-            transcript=res["transcript"],
-            duration_sec=float(res.get("duration_sec") or 0.0),
-            highlight_note=str(res.get("note") if res.get("note") is not None else (task.get("highlight_note") or "")),
-            metadata={"track": res.get("track"), "asr_engine": res.get("asr_engine")},
+            status="processing",
             error=None,
+            metadata={"stage": "resolving_url", "stage_label": "正在解析链接…", "progress_pct": 10},
         )
-        assert updated is not None
-        exporter.export_clip_note(updated, cfg=cfg)
-        _refresh_daily_obsidian(updated["date_str"])
-        if updated["status"] == "done":
-            _schedule_auto_summarize(updated["date_str"])
-        return updated
-    except Exception as exc:
-        failed = storage.update_task(task_id, status="error", error=_sanitize_error_message(exc))
-        return failed or task
+        event_bus.publish(
+            "task.stage",
+            {
+                "task_id": task_id,
+                "kind": "clip",
+                "status": "processing",
+                "stage": "resolving_url",
+                "stage_label": "正在解析链接…",
+                "progress_pct": 10,
+            },
+        )
+        try:
+            cfg = load_config()
+            meta = task.get("metadata") or {}
+
+            def _progress_cb(
+                stage: str,
+                stage_label: str,
+                progress_pct: int,
+                extra: dict[str, Any] | None = None,
+            ) -> None:
+                _emit_task_stage(task_id, "clip", stage, stage_label, progress_pct, extra=extra)
+
+            res = video_clip.clip_url(
+                meta.get("raw_share_text") or task["source_url"] or "",
+                source_app=task.get("source_app") or "",
+                note=task.get("highlight_note") or "",
+                cfg=cfg,
+                caption_title=str(meta.get("caption_title") or ""),
+                caption_author=str(meta.get("caption_author") or ""),
+                progress_cb=_progress_cb,
+            )
+            clip_meta: dict[str, Any] = {
+                "track": res.get("track"),
+                "asr_engine": res.get("asr_engine"),
+                "asr_model": res.get("asr_model"),
+                "cover_url": str(res.get("cover_url") or ""),
+                "publish_date": str(res.get("publish_date") or ""),
+                "description": str(res.get("description") or ""),
+                "tags": res.get("tags") if isinstance(res.get("tags"), list) else [],
+            }
+            if (res.get("transcript") or "").strip():
+                _emit_task_stage(task_id, "clip", "generating_insights", "正在提炼核心要点与闪卡…", 88)
+                try:
+                    draft_task = {
+                        **task,
+                        "title": res["title"],
+                        "author": res["author"],
+                        "platform": res["platform"],
+                        "source_url": res["source_url"],
+                        "transcript": res["transcript"],
+                        "highlight_note": str(
+                            res.get("note") if res.get("note") is not None else (task.get("highlight_note") or "")
+                        ),
+                        "metadata": {**meta, **clip_meta},
+                    }
+                    clip_meta["insights"] = memory_ai.generate_segment_insights(draft_task, cfg)
+                except Exception:
+                    pass
+
+            _emit_task_stage(task_id, "clip", "exporting", "正在写入 Obsidian 剪藏笔记…", 95)
+            clip_meta.update({"stage": "done", "stage_label": "已完成", "progress_pct": 100})
+            updated = storage.update_task(
+                task_id,
+                status="done",
+                title=res["title"],
+                author=res["author"],
+                platform=res["platform"],
+                source_url=res["source_url"],
+                transcript=res["transcript"],
+                duration_sec=float(res.get("duration_sec") or 0.0),
+                highlight_note=str(
+                    res.get("note") if res.get("note") is not None else (task.get("highlight_note") or "")
+                ),
+                metadata=clip_meta,
+                error=None,
+            )
+            if updated is None:
+                # Task was deleted while extraction was in flight; skip orphan Obsidian export & ghost events.
+                return task
+            exported_clip_paths = exporter.export_clip_note(updated, cfg=cfg)
+            if exported_clip_paths:
+                updated = storage.update_task_metadata(
+                    task_id,
+                    {"exported_clip_paths": exported_clip_paths},
+                ) or updated
+            _refresh_daily_obsidian(updated["date_str"])
+            event_bus.publish(
+                "task.done",
+                {
+                    "task_id": task_id,
+                    "kind": "clip",
+                    "status": "done",
+                    "stage": "done",
+                    "progress_pct": 100,
+                    "title": str(updated.get("title") or ""),
+                    "cover_url": str((updated.get("metadata") or {}).get("cover_url") or ""),
+                    "task": storage.task_to_api_dict(updated),
+                },
+            )
+            if updated["status"] == "done":
+                _schedule_auto_summarize(updated["date_str"])
+            return updated
+        except Exception as exc:
+            err_msg = _sanitize_error_message(exc)
+            failed = storage.update_task(
+                task_id,
+                status="error",
+                error=err_msg,
+                metadata={"stage": "error", "stage_label": "提取失败", "progress_pct": 0},
+            )
+            event_bus.publish(
+                "task.error",
+                {
+                    "task_id": task_id,
+                    "kind": "clip",
+                    "status": "error",
+                    "error": err_msg,
+                    "task": storage.task_to_api_dict(failed) if failed is not None else None,
+                },
+            )
+            return failed or task
 
 
 def _sanitize_error_message(err: Any, max_len: int = 240) -> str:
@@ -623,6 +1110,36 @@ class ClipRequest(BaseModel):
     sync: bool = False
 
 
+class ClipPreviewRequest(BaseModel):
+    text: str = ""
+    url: str = ""
+    source_app: str = ""
+
+
+class RepairRequest(BaseModel):
+    action: str = "all"
+
+
+class SegmentInsightsRequest(BaseModel):
+    force: bool = False
+
+
+class SegmentChatRequest(BaseModel):
+    question: str = ""
+    history: list[dict[str, str]] = Field(default_factory=list)
+
+
+class SegmentHighlightRequest(BaseModel):
+    highlighted: bool = True
+    note: str | None = None
+
+
+class DailyTodoPatchRequest(BaseModel):
+    todo_key: str | None = None
+    completed: bool | None = None
+    states: dict[str, bool] | None = None
+
+
 class HighlightRequest(BaseModel):
     timestamp: str = ""
     note: str = ""
@@ -676,6 +1193,7 @@ class ConfigPatchRequest(BaseModel):
     asr_engine: str | None = None
     asr_model: str | None = None
     asr_language: str | None = None
+    recognition_language: str | None = None
     asr_mode: str | None = None
     asr_cloud_preset: str | None = None
     asr_cloud_base_url: str | None = None
@@ -766,6 +1284,8 @@ class AskMemoriesRequest(BaseModel):
     days: int = 90
     limit: int = 8
     include_obsidian: bool = True
+    history: list[dict[str, str]] = Field(default_factory=list)
+    task_id: str | None = None
 
 
 def get_watch_folder_service() -> WatchFolderService:
@@ -817,17 +1337,35 @@ def _reload_watch_folder_service(cfg: EchoBeanConfig) -> WatchFolderService:
     return svc
 
 
+def _requeue_recovered_task(task: dict[str, Any]) -> None:
+    kind = str(task.get("kind") or "")
+    task_id = str(task.get("id") or "")
+    if not task_id:
+        return
+    if kind == "audio":
+        _get_executor().submit(_process_audio_task, task_id)
+    elif kind == "clip":
+        _get_executor().submit(_process_clip_task, task_id)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     cfg = load_config()
     storage.init_db()
+    event_bus.event_bus.startup()
     _reset_auto_summarize_state()
     _get_executor()
+    requeue_clips = os.environ.get("ECHOBEAN_REQUEUE_CLIPS_ON_STARTUP", "") == "1"
+    diagnostics.recover_stuck_tasks(
+        requeue_fn=_requeue_recovered_task,
+        requeue_clips=requeue_clips,
+    )
     start_bonjour(get_server_port(), cfg=cfg)
     _init_watch_folder_service(cfg)
     try:
         yield
     finally:
+        event_bus.event_bus.shutdown()
         _stop_auto_summarize_timers()
         _stop_watch_folder_service()
         stop_bonjour()
@@ -837,13 +1375,28 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="EchoBean Backend", version=__version__, lifespan=lifespan)
 
 
+@app.exception_handler(Exception)
+async def _global_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content={
+            "ok": False,
+            "error": _sanitize_error_message(exc),
+            "code": "ERR_INTERNAL",
+        },
+    )
+
+
 @app.get("/api/health")
 def api_health(request: Request) -> dict[str, Any]:
     cfg = load_config()
     port = get_server_port()
     lan_ip = detect_lan_ip()
+    ts_info = detect_tailscale_info(port=port)
     hostname = get_hostname()
     asr_status = asr.get_asr_status(cfg)
+    yt_mode = video_clip.get_yt_dlp_mode()
+    local_llms = diagnostics.detect_local_llm_candidates()
 
     expected_token = (cfg.pairing_token or "").strip()
     provided_token = _extract_request_token(request)
@@ -859,21 +1412,35 @@ def api_health(request: Request) -> dict[str, Any]:
         token=visible_token,
         hostname=hostname,
     )
+    tailscale_pairing_url = build_tailscale_pairing_url(
+        tailscale_info=ts_info,
+        port=port,
+        token=visible_token,
+        hostname=hostname,
+    )
     return {
         "ok": True,
         "service": "echobean-backend",
         "version": __version__,
         "port": port,
         "lan_ip": lan_ip,
+        "tailscale_ip": ts_info.get("tailscale_ip"),
+        "tailscale_dns_name": ts_info.get("tailscale_dns_name"),
+        "tailscale_https_url": ts_info.get("tailscale_https_url"),
         "hostname": hostname,
         "pairing_url": pairing_url,
+        "tailscale_pairing_url": tailscale_pairing_url,
         "asr_mode": asr_status.get("asr_mode", cfg.asr_mode),
         "asr_engine": asr_status["asr_engine"],
         "asr_ready": asr_status["asr_ready"],
         "asr_model": asr_status["asr_model"],
         "asr_cloud_preset": asr_status.get("asr_cloud_preset", cfg.asr_cloud_preset),
-        "yt_dlp_ready": video_clip.is_yt_dlp_ready(),
+        "yt_dlp_ready": yt_mode in ("cli", "python"),
+        "yt_dlp_mode": yt_mode,
         "ffmpeg_ready": asr_status["ffmpeg_ready"],
+        "stuck_tasks_count": diagnostics.count_stuck_tasks(active_task_ids=_get_active_running_task_ids()),
+        "local_llm_detected": len(local_llms) > 0,
+        "local_llm_provider": (local_llms[0].get("provider") if local_llms else None),
         "obsidian_dir": cfg.obsidian_vault_dir,
         "notebooklm_dir": cfg.notebooklm_dir,
         "cloud_dirs_detected": detect_cloud_dirs(),
@@ -886,8 +1453,90 @@ def api_health(request: Request) -> dict[str, Any]:
     }
 
 
+@app.get("/api/events", dependencies=[Depends(require_token)])
+async def api_events(
+    request: Request,
+    heartbeat_sec: float = Query(15.0, ge=0.05, le=60.0),
+    max_events: int | None = Query(default=None, ge=1, le=1000),
+) -> StreamingResponse:
+    """Real-time Server-Sent Events stream for task stages, summaries, and device heartbeats."""
+    last_event_id = (request.headers.get("Last-Event-ID") or "").strip() or None
+    return StreamingResponse(
+        event_bus.subscribe(
+            heartbeat_sec=heartbeat_sec,
+            max_events=max_events,
+            last_event_id=last_event_id,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/diagnostics", dependencies=[Depends(require_token)])
+def api_diagnostics() -> dict[str, Any]:
+    cfg = load_config()
+    return diagnostics.collect_diagnostics(
+        cfg=cfg,
+        db_path=storage.get_db_path(),
+        active_task_ids=_get_active_running_task_ids(),
+    )
+
+
+@app.post("/api/diagnostics/repair", dependencies=[Depends(require_token)])
+def api_diagnostics_repair(
+    body: RepairRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    req = body or RepairRequest()
+    cfg = load_config()
+    return diagnostics.run_repair(
+        req.action,
+        cfg=cfg,
+        db_path=storage.get_db_path(),
+        active_task_ids=_get_active_running_task_ids(),
+    )
+
+
 _SUPPORTED_CODECS = ("m4a", "wav", "opus", "pcm16", "adpcm", "aac", "mp3", "ogg", "flac", "caf", "aiff")
+_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 _MAX_WEBHOOK_AUDIO_BYTES = 150 * 1024 * 1024
+_MAX_WS_BUFFER_BYTES = 8 * 1024 * 1024
+
+
+async def _read_upload_bounded(
+    file: UploadFile,
+    request: Request | None = None,
+    *,
+    max_bytes: int | None = None,
+) -> bytes:
+    """Read an uploaded file with a hard upper size limit to protect memory."""
+    limit = _MAX_UPLOAD_BYTES if max_bytes is None else max_bytes
+    if request is not None:
+        clen = (request.headers.get("content-length") or "").strip()
+        if clen.isdigit() and int(clen) > limit + 1024 * 1024:
+            await file.close()
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size ({max(1, limit // (1024 * 1024))} MB)",
+            )
+    buf = bytearray()
+    try:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > limit:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded file exceeds maximum allowed size ({max(1, limit // (1024 * 1024))} MB)",
+                )
+    finally:
+        await file.close()
+    return bytes(buf)
 
 
 def _ingest_audio_bytes(
@@ -1020,7 +1669,7 @@ def _ingest_audio_bytes(
     clean_dev_id = device_id.strip()
     if record_device and clean_dev_id:
         eff_vendor = vendor if vendor is not None else device_type
-        storage.record_device_ingest(
+        updated_dev = storage.record_device_ingest(
             clean_dev_id,
             vendor=eff_vendor,
             device_name=device_name.strip() or None,
@@ -1029,6 +1678,16 @@ def _ingest_audio_bytes(
             battery_pct=battery_pct,
             ip_address=ip_address.strip() or None,
             increment_chunks=not duplicate,
+        )
+        event_bus.publish(
+            "device.heartbeat",
+            {
+                "device_id": updated_dev["device_id"],
+                "device_name": updated_dev["device_name"],
+                "vendor": updated_dev["vendor"],
+                "battery_pct": updated_dev.get("battery_pct"),
+                "online": updated_dev.get("online", True),
+            },
         )
 
     if not duplicate:
@@ -1040,10 +1699,29 @@ def _ingest_audio_bytes(
             device_name=effective_device_name,
             status="ok",
         )
+        event_bus.publish(
+            "task.created",
+            {
+                "task_id": task["id"],
+                "kind": "audio",
+                "status": task["status"],
+                "task": storage.task_to_api_dict(task),
+            },
+        )
 
     if duplicate:
-        if sync and task["status"] in ("queued", "processing"):
+        if sync and task["status"] == "queued":
             task = _process_audio_task(task["id"], force_transcribe=force_transcribe)
+        elif sync and task["status"] == "processing":
+            # Wait for the active worker to finish instead of starting a duplicate ASR run
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                latest = storage.get_task(task["id"])
+                if latest is None or latest["status"] != "processing":
+                    if latest is not None:
+                        task = latest
+                    break
+                time.sleep(0.05)
         return {
             "ok": True,
             "chunk_id": clean_chunk_id,
@@ -1105,6 +1783,7 @@ def _ingest_audio_bytes(
 
 @app.post("/api/audio/upload", dependencies=[Depends(require_token)])
 async def api_audio_upload(
+    request: Request,
     file: UploadFile = File(...),
     chunk_id: str = Form(...),
     recorded_at: str = Form(""),
@@ -1112,17 +1791,43 @@ async def api_audio_upload(
     saved_silence_sec: str = Form("0.0"),
     is_highlight: str = Form("false"),
     highlight_note: str = Form(""),
+    device_type: str = Form("ios"),
+    device_id: str = Form(""),
     device_name: str = Form(""),
+    transport: str = Form(""),
+    firmware_version: str = Form(""),
+    battery_pct: str = Form(""),
+    seq: str = Form(""),
     session_id: str = Form(""),
     session_label: str = Form(""),
     force_transcribe: str = Form("false"),
     sync: int = Query(0),
 ) -> dict[str, Any]:
-    try:
-        raw_bytes = await file.read()
-    finally:
-        await file.close()
-    return _ingest_audio_bytes(
+    raw_bytes = await _read_upload_bounded(file, request)
+    clean_type = re.sub(r"[^a-z0-9_-]+", "", device_type.strip().lower()) or "ios"
+    clean_dev = device_id.strip()
+    clean_transport = transport.strip()
+    is_folotoy_passport = "folotoy" in clean_type or "passport" in device_name.strip().lower()
+    if is_folotoy_passport:
+        effective_vendor: str | None = "folotoy"
+        effective_device_id = clean_dev or "folotoy-passport-01"
+        effective_device_name = device_name.strip() or "FoloToy AI Passport"
+        effective_transport = clean_transport or ("ble_relay" if "ble" in clean_type else "wifi")
+    else:
+        effective_vendor = clean_type
+        effective_device_id = clean_dev
+        effective_device_name = device_name
+        effective_transport = clean_transport or ("ble_relay" if "ble" in clean_type else "")
+
+    parsed_seq: int | None = None
+    if seq.strip():
+        try:
+            parsed_seq = int(seq.strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="seq must be an integer")
+
+    return await asyncio.to_thread(
+        _ingest_audio_bytes,
         raw_bytes=raw_bytes,
         chunk_id=chunk_id,
         filename=file.filename or "audio.m4a",
@@ -1131,10 +1836,17 @@ async def api_audio_upload(
         saved_silence_sec=_parse_float(saved_silence_sec),
         is_highlight=_parse_bool(is_highlight),
         highlight_note=highlight_note,
-        device_type="ios",
-        device_name=device_name,
+        device_type=clean_type,
+        vendor=effective_vendor,
+        device_id=effective_device_id,
+        device_name=effective_device_name,
         session_id=session_id.strip(),
         session_label=session_label.strip(),
+        seq=parsed_seq,
+        battery_pct=_parse_opt_int(battery_pct),
+        firmware_version=firmware_version.strip(),
+        transport=effective_transport,
+        ip_address=_client_ip_from_request(request),
         force_transcribe=_parse_bool(force_transcribe),
         sync=(sync == 1),
     )
@@ -1165,10 +1877,7 @@ async def api_ingest_audio(
     force_transcribe: str = Form("false"),
     sync: int = Query(0),
 ) -> dict[str, Any]:
-    try:
-        raw_bytes = await file.read()
-    finally:
-        await file.close()
+    raw_bytes = await _read_upload_bounded(file, request)
     clean_type = re.sub(r"[^a-z0-9_-]+", "", device_type.strip().lower()) or "custom"
     clean_dev = device_id.strip()
     clean_sess = session_id.strip()
@@ -1195,7 +1904,8 @@ async def api_ingest_audio(
     except ValueError:
         ch = 1
 
-    return _ingest_audio_bytes(
+    return await asyncio.to_thread(
+        _ingest_audio_bytes,
         raw_bytes=raw_bytes,
         chunk_id=effective_chunk_id,
         filename=file.filename or f"ingest.{codec.strip().lower() or 'wav'}",
@@ -1240,10 +1950,7 @@ async def api_ingest_file(
     codec: str = Form(""),
     sync: int = Query(0),
 ) -> dict[str, Any]:
-    try:
-        raw_bytes = await file.read()
-    finally:
-        await file.close()
+    raw_bytes = await _read_upload_bounded(file, request)
     clean_vendor = re.sub(r"[^a-z0-9_-]+", "", vendor.strip().lower()) or "plaud"
     clean_dev = device_id.strip()
     clean_hw_id = hardware_file_id.strip()
@@ -1262,7 +1969,8 @@ async def api_ingest_file(
         inferred_codec = _AUDIO_EXT_BY_CONTENT_TYPE.get(ctype, "")
 
     try:
-        res = _ingest_audio_bytes(
+        res = await asyncio.to_thread(
+            _ingest_audio_bytes,
             raw_bytes=raw_bytes,
             chunk_id=effective_chunk_id,
             filename=orig_filename or f"recording.{inferred_codec or 'm4a'}",
@@ -1344,10 +2052,37 @@ def api_ingest_webhook(request: Request, body: WebhookIngestRequest) -> dict[str
         if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
             raise HTTPException(status_code=400, detail="audio_url must be a valid http(s) URL")
         try:
-            resp = httpx.get(clean_audio_url, timeout=30.0, follow_redirects=True)
-            resp.raise_for_status()
+            video_clip.validate_clip_url(clean_audio_url, resolve_dns=True)
+        except video_clip.ClipError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resp = None
+        current_audio_url = clean_audio_url
+        try:
+            for _ in range(9):
+                resp = httpx.get(current_audio_url, timeout=30.0, follow_redirects=False)
+                status = int(getattr(resp, "status_code", 200))
+                resp_headers = getattr(resp, "headers", None) or {}
+                location = str(resp_headers.get("location") or "").strip() if hasattr(resp_headers, "get") else ""
+                if status in (301, 302, 303, 307, 308) and location:
+                    next_url = urljoin(current_audio_url, location)
+                    try:
+                        video_clip.validate_clip_url(next_url, resolve_dns=True)
+                    except video_clip.ClipError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    current_audio_url = next_url
+                    continue
+                resp.raise_for_status()
+                break
+            else:
+                raise HTTPException(status_code=400, detail="audio_url exceeded redirect limit")
+        except HTTPException:
+            raise
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"Failed to download audio_url: {exc}") from exc
+
+        assert resp is not None
+        parsed = urlparse(current_audio_url)
 
         content_len_hdr = (resp.headers.get("content-length") or "").strip()
         if content_len_hdr.isdigit() and int(content_len_hdr) > _MAX_WEBHOOK_AUDIO_BYTES:
@@ -1508,7 +2243,7 @@ async def _handle_ws_ingest(
     pending_highlight = False
     pending_highlight_note = ""
 
-    def _flush_buffer(reason: str) -> dict[str, Any] | None:
+    async def _flush_buffer(reason: str) -> dict[str, Any] | None:
         nonlocal seq, buf, pending_highlight, pending_highlight_note
         if not buf:
             return None
@@ -1521,7 +2256,8 @@ async def _handle_ws_ingest(
         seq += 1
         chunk_id = f"{device_type}_{device_id}_{session_id}_seq{seq}"
         eff_vendor = vendor or (device_type if device_type != "generic" else None)
-        res = _ingest_audio_bytes(
+        res = await asyncio.to_thread(
+            _ingest_audio_bytes,
             raw_bytes=payload,
             chunk_id=chunk_id,
             filename=f"ws_chunk.{codec}",
@@ -1595,7 +2331,8 @@ async def _handle_ws_ingest(
                     sync_mode = bool(ctrl.get("sync", sync_mode))
                     if raw_dev_id:
                         eff_vendor = vendor or (device_type if device_type != "generic" else None)
-                        storage.touch_device_heartbeat(
+                        await asyncio.to_thread(
+                            storage.touch_device_heartbeat,
                             device_id,
                             vendor=eff_vendor,
                             device_name=device_name or None,
@@ -1616,8 +2353,8 @@ async def _handle_ws_ingest(
                                 pending_highlight_note = note
                         await websocket.send_json({"ok": True, "event": "highlight_recorded", "note": note})
                     else:
-                        hl_task = storage.create_highlight_task(timestamp=None, note=note)
-                        _refresh_daily_obsidian(hl_task["date_str"])
+                        hl_task = await asyncio.to_thread(storage.create_highlight_task, timestamp=None, note=note)
+                        await asyncio.to_thread(_refresh_daily_obsidian, hl_task["date_str"])
                         await websocket.send_json(
                             {
                                 "ok": True,
@@ -1629,7 +2366,8 @@ async def _handle_ws_ingest(
                 elif mtype in ("ping", "heartbeat"):
                     if device_id:
                         eff_vendor = vendor or (device_type if device_type != "generic" else None)
-                        storage.touch_device_heartbeat(
+                        await asyncio.to_thread(
+                            storage.touch_device_heartbeat,
                             device_id,
                             vendor=eff_vendor,
                             device_name=device_name or None,
@@ -1640,32 +2378,33 @@ async def _handle_ws_ingest(
                         )
                     await websocket.send_json({"ok": True, "event": "pong"})
                 elif mtype in ("flush", "commit"):
-                    out = _flush_buffer("flush")
+                    out = await _flush_buffer("flush")
                     await websocket.send_json(out or {"ok": True, "event": "empty"})
                 elif mtype == "stop":
-                    out = _flush_buffer("stop")
+                    out = await _flush_buffer("stop")
                     await websocket.send_json(out or {"ok": True, "event": "stopped"})
                     break
             elif "bytes" in msg and msg["bytes"] is not None:
                 buf.extend(msg["bytes"])
                 if codec == "pcm16":
-                    max_bytes = int(chunk_sec * sample_rate * channels * 2)
-                    if len(buf) >= max_bytes:
-                        out = _flush_buffer("chunk_sec")
-                        if out:
-                            await websocket.send_json(out)
+                    max_bytes = min(_MAX_WS_BUFFER_BYTES, int(chunk_sec * sample_rate * channels * 2))
                 elif codec in ("adpcm", "ima_adpcm", "ima-adpcm"):
-                    max_bytes = max(1, int(chunk_sec * sample_rate * channels / 2))
-                    if len(buf) >= max_bytes:
-                        out = _flush_buffer("chunk_sec")
-                        if out:
-                            await websocket.send_json(out)
+                    max_bytes = min(_MAX_WS_BUFFER_BYTES, max(1, int(chunk_sec * sample_rate * channels / 2)))
+                elif codec == "opus":
+                    # Bound Opus buffer size cleanly (~16 KB/s cap, max 8 MB)
+                    max_bytes = min(_MAX_WS_BUFFER_BYTES, max(65536, int(chunk_sec * 16000)))
+                else:
+                    max_bytes = _MAX_WS_BUFFER_BYTES
+                if len(buf) >= max_bytes:
+                    out = await _flush_buffer("chunk_sec")
+                    if out:
+                        await websocket.send_json(out)
     except WebSocketDisconnect:
         pass
     finally:
         if buf:
             try:
-                _flush_buffer("disconnect")
+                await _flush_buffer("disconnect")
             except Exception:
                 pass
 
@@ -1680,6 +2419,14 @@ async def ws_ingest_esp32(websocket: WebSocket) -> None:
 async def ws_ingest_stream(websocket: WebSocket) -> None:
     """Unified hardware streaming WebSocket endpoint (ESP32 / Omi / ADPCM / Opus / PCM16)."""
     await _handle_ws_ingest(websocket, default_device_type="generic", default_device_id="stream-ws")
+
+
+@app.post("/api/clip/preview", dependencies=[Depends(require_token)])
+def api_clip_preview(body: ClipPreviewRequest) -> dict[str, Any]:
+    raw_input = (body.text or body.url or "").strip()
+    if not raw_input:
+        raise HTTPException(status_code=400, detail="text or url is required")
+    return video_clip.preview_url(raw_input, source_app=body.source_app)
 
 
 @app.post("/api/clip", dependencies=[Depends(require_token)])
@@ -1702,12 +2449,25 @@ def api_clip(body: ClipRequest) -> dict[str, Any]:
             "raw_share_text": raw_input,
             "caption_title": share_payload["caption_title"],
             "caption_author": share_payload["caption_author"],
+            "stage": "queued",
+            "stage_label": "已加入剪藏队列…",
+            "progress_pct": 5,
         },
     )
     clip_id = task["metadata"].get("clip_id", task["id"])
+    event_bus.publish(
+        "task.created",
+        {
+            "task_id": task["id"],
+            "kind": "clip",
+            "status": task["status"],
+            "task": storage.task_to_api_dict(task),
+        },
+    )
 
     if body.sync:
         updated = _process_clip_task(task["id"])
+        meta = updated.get("metadata") or {}
         return {
             "ok": updated["status"] == "done",
             "task_id": updated["id"],
@@ -1717,7 +2477,11 @@ def api_clip(body: ClipRequest) -> dict[str, Any]:
             "title": updated.get("title"),
             "author": updated.get("author"),
             "platform": updated.get("platform"),
-            "track": (updated.get("metadata") or {}).get("track"),
+            "cover_url": str(meta.get("cover_url") or ""),
+            "stage": str(meta.get("stage") or updated["status"]),
+            "progress_pct": int(meta.get("progress_pct") or (100 if updated["status"] == "done" else 0)),
+            "insights": meta.get("insights") if isinstance(meta.get("insights"), dict) else None,
+            "track": meta.get("track"),
             "transcript": updated.get("transcript", ""),
             "error": updated.get("error"),
         }
@@ -1759,6 +2523,15 @@ def api_highlight(body: HighlightRequest) -> dict[str, Any]:
         note=body.note,
     )
     _refresh_daily_obsidian(task["date_str"])
+    event_bus.publish(
+        "task.created",
+        {
+            "task_id": task["id"],
+            "kind": "highlight",
+            "status": task["status"],
+            "task": storage.task_to_api_dict(task),
+        },
+    )
     return {"ok": True, "task_id": task["id"]}
 
 
@@ -1841,6 +2614,149 @@ def api_segment_retranscribe(
     }
 
 
+@app.post("/api/segments/{segment_id}/insights", dependencies=[Depends(require_token)])
+def api_segment_insights(
+    segment_id: str,
+    body: SegmentInsightsRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    task = storage.get_task(segment_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    cfg = load_config()
+    req = body or SegmentInsightsRequest()
+    insights = memory_ai.generate_segment_insights(task, cfg, force=bool(req.force))
+    updated = storage.update_task_metadata(segment_id, {"insights": insights}) or task
+    if updated.get("kind") == "clip" and updated.get("status") == "done":
+        exported_paths = exporter.export_clip_note(updated, cfg=cfg)
+        if exported_paths:
+            updated = storage.update_task_metadata(
+                segment_id, {"exported_clip_paths": exported_paths}
+            ) or updated
+    return {
+        "ok": True,
+        "task_id": segment_id,
+        "insights": insights,
+        "task": storage.task_to_api_dict(updated),
+    }
+
+
+@app.post("/api/segments/{segment_id}/chat", dependencies=[Depends(require_token)])
+def api_segment_chat(
+    segment_id: str,
+    body: SegmentChatRequest,
+) -> dict[str, Any]:
+    task = storage.get_task(segment_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    question = (body.question or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="question is required")
+    cfg = load_config()
+    start_str = (datetime.now().astimezone().date() - timedelta(days=180)).strftime("%Y-%m-%d")
+    recent_tasks = storage.list_tasks_since(start_str, limit=800)
+    related = memory_ai.find_related_memories(task, recent_tasks, limit=5)
+    return memory_ai.chat_with_segment(
+        task,
+        question,
+        history=body.history,
+        related_tasks=related,
+        cfg=cfg,
+    )
+
+
+@app.get("/api/segments/{segment_id}/related", dependencies=[Depends(require_token)])
+def api_segment_related(
+    segment_id: str,
+    limit: int = Query(5, ge=1, le=20),
+) -> dict[str, Any]:
+    task = storage.get_task(segment_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    start_str = (datetime.now().astimezone().date() - timedelta(days=365)).strftime("%Y-%m-%d")
+    all_tasks = storage.list_tasks_since(start_str, limit=1500)
+    related = memory_ai.find_related_memories(task, all_tasks, limit=limit)
+    return {
+        "ok": True,
+        "task_id": segment_id,
+        "related": related,
+    }
+
+
+@app.post("/api/segments/{segment_id}/highlight", dependencies=[Depends(require_token)])
+def api_segment_highlight(
+    segment_id: str,
+    body: SegmentHighlightRequest,
+) -> dict[str, Any]:
+    task = storage.get_task(segment_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    fields: dict[str, Any] = {"is_highlight": 1 if body.highlighted else 0}
+    if body.note is not None:
+        fields["highlight_note"] = body.note.strip()
+    updated = storage.update_task(segment_id, **fields)
+    assert updated is not None
+    _refresh_daily_obsidian(updated["date_str"])
+    event_bus.publish(
+        "task.done",
+        {
+            "task_id": segment_id,
+            "kind": updated["kind"],
+            "status": updated["status"],
+            "task": storage.task_to_api_dict(updated),
+        },
+    )
+    return {
+        "ok": True,
+        "task_id": segment_id,
+        "highlighted": bool(updated["is_highlight"]),
+        "is_highlight": bool(updated["is_highlight"]),
+        "task": storage.task_to_api_dict(updated),
+    }
+
+
+def _cleanup_exported_clip_files(task: dict[str, Any], cfg: EchoBeanConfig) -> None:
+    """Safely remove orphan exported clip Markdown notes belonging to a deleted clip task."""
+    if task.get("kind") != "clip":
+        return
+    vault_dir = resolve_path(cfg.obsidian_vault_dir)
+    allowed_roots: list[Path] = []
+    try:
+        allowed_roots.append((vault_dir / "Clips").resolve())
+    except OSError:
+        pass
+    for raw_sync in cfg.sync_dirs:
+        if raw_sync.strip():
+            try:
+                allowed_roots.append((resolve_path(raw_sync) / "EchoBean" / "Clips").resolve())
+            except OSError:
+                continue
+
+    candidates: list[Path] = []
+    meta = task.get("metadata") or {}
+    recorded = meta.get("exported_clip_paths")
+    if isinstance(recorded, list):
+        for p_str in recorded:
+            if isinstance(p_str, str) and p_str.strip():
+                candidates.append(Path(p_str))
+    candidates.append(vault_dir / exporter.clip_relpath(task))
+
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved.suffix.lower() != ".md" or not resolved.is_file():
+            continue
+        if any(
+            resolved == root or root in resolved.parents
+            for root in allowed_roots
+        ):
+            try:
+                resolved.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 @app.delete("/api/segments/{segment_id}", dependencies=[Depends(require_token)])
 def api_segment_delete(segment_id: str) -> dict[str, Any]:
     task = storage.get_task(segment_id)
@@ -1855,6 +2771,8 @@ def api_segment_delete(segment_id: str) -> dict[str, Any]:
             audio_path.unlink(missing_ok=True)
         except OSError:
             pass
+    cfg = load_config()
+    _cleanup_exported_clip_files(deleted, cfg)
     date_str = deleted["date_str"]
     summary_rec = storage.get_daily_summary(date_str)
     if summary_rec is not None:
@@ -1862,7 +2780,7 @@ def api_segment_delete(segment_id: str) -> dict[str, Any]:
         if not remaining:
             storage.delete_daily_summary(date_str)
         elif not summary_rec.get("used_llm"):
-            stats = storage.get_daily_stats(date_str)
+            stats = storage.get_daily_stats(date_str, tasks=remaining)
             new_md = summarizer.offline_structured_summary(date_str, remaining, stats)
             new_struct = summarizer.parse_summary_structured(new_md, remaining, stats)
             storage.save_daily_summary(
@@ -1877,16 +2795,46 @@ def api_segment_delete(segment_id: str) -> dict[str, Any]:
     return {"ok": True, "deleted_id": segment_id}
 
 
+@app.patch("/api/daily/{date}/todos", dependencies=[Depends(require_token)])
+def api_daily_todos_patch(date: str, body: DailyTodoPatchRequest) -> dict[str, Any]:
+    date_str = storage.parse_date_str(date or None)
+    updates: dict[str, bool] = {}
+    if isinstance(body.states, dict):
+        for k, v in body.states.items():
+            clean_k = str(k or "").strip()
+            if clean_k:
+                updates[clean_k] = bool(v)
+    if body.todo_key is not None and body.todo_key.strip():
+        updates[body.todo_key.strip()] = bool(body.completed)
+    if not updates:
+        raise HTTPException(status_code=400, detail="todo_key or states is required")
+    todo_states = storage.set_todo_states(date_str, updates)
+    return {
+        "ok": True,
+        "date": date_str,
+        "todo_states": todo_states,
+    }
+
+
 @app.get("/api/daily", dependencies=[Depends(require_token)])
 def api_daily(date: str = Query("")) -> dict[str, Any]:
     date_str = storage.parse_date_str(date or None)
     cfg = load_config()
     tasks = storage.list_tasks(date_str=date_str, limit=5000)
-    stats = storage.get_daily_stats(date_str)
+    stats = storage.get_daily_stats(date_str, tasks=tasks)
     transcript_md = exporter.build_transcript_markdown(date_str, tasks)
     summary_rec = storage.get_daily_summary(date_str)
     summary_md = summary_rec["summary_markdown"] if summary_rec else ""
     summary_structured = summarizer.parse_summary_structured(summary_md, tasks, stats)
+    todo_states = storage.get_todo_states(date_str)
+    if todo_states and isinstance(summary_structured.get("todos"), list):
+        for idx, todo_item in enumerate(summary_structured["todos"]):
+            if isinstance(todo_item, dict):
+                t_key = str(todo_item.get("text") or "").strip()
+                if t_key in todo_states:
+                    todo_item["done"] = todo_states[t_key]
+                elif f"{idx}:{t_key}" in todo_states:
+                    todo_item["done"] = todo_states[f"{idx}:{t_key}"]
 
     obsidian_daily_path = str(resolve_path(cfg.obsidian_vault_dir) / "Daily" / f"{date_str}.md")
     notebooklm_daily_path = str(resolve_path(cfg.notebooklm_dir) / f"EchoBean_{date_str}.md")
@@ -1897,6 +2845,7 @@ def api_daily(date: str = Query("")) -> dict[str, Any]:
         "transcript_markdown": transcript_md,
         "summary_markdown": summary_md,
         "summary_structured": summary_structured,
+        "todo_states": todo_states,
         "obsidian_daily_path": obsidian_daily_path,
         "notebooklm_daily_path": notebooklm_daily_path,
     }
@@ -1921,7 +2870,7 @@ def _run_daily_summary_pipeline(
     clean_date = storage.parse_date_str(date_str or None)
     cfg = load_config()
     tasks = storage.list_tasks(date_str=clean_date, limit=5000)
-    stats = storage.get_daily_stats(clean_date)
+    stats = storage.get_daily_stats(clean_date, tasks=tasks)
     result = summarizer.summarize_day(
         clean_date,
         tasks,
@@ -1948,6 +2897,15 @@ def _run_daily_summary_pipeline(
         llm_backend=result["llm_backend"],
         written_paths=written_paths,
         summary_structured=summary_structured,
+    )
+    event_bus.publish(
+        "summary.ready",
+        {
+            "date": clean_date,
+            "used_llm": result["used_llm"],
+            "llm_backend": result["llm_backend"],
+            "written_paths_count": len(written_paths),
+        },
     )
     return {
         "ok": True,
@@ -1987,31 +2945,7 @@ def api_activity(days: int = Query(84)) -> dict[str, Any]:
     start_str = start_day.strftime("%Y-%m-%d")
     end_str = today.strftime("%Y-%m-%d")
 
-    storage.init_db()
-    by_date: dict[str, dict[str, Any]] = {}
-    with storage._DB_LOCK:
-        with storage._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT
-                    date_str,
-                    COUNT(*) AS total_count,
-                    COALESCE(SUM(CASE WHEN kind = 'audio' THEN duration_sec ELSE 0.0 END), 0.0) AS speech_sec,
-                    COALESCE(SUM(CASE WHEN is_highlight = 1 OR kind = 'highlight' THEN 1 ELSE 0 END), 0) AS highlights,
-                    COALESCE(SUM(CASE WHEN kind = 'clip' THEN 1 ELSE 0 END), 0) AS clips
-                FROM tasks
-                WHERE date_str >= ? AND date_str <= ?
-                GROUP BY date_str
-                """,
-                (start_str, end_str),
-            ).fetchall()
-            for r in rows:
-                by_date[str(r["date_str"])] = {
-                    "count": int(r["total_count"] or 0),
-                    "speech_sec": round(float(r["speech_sec"] or 0.0), 2),
-                    "highlights": int(r["highlights"] or 0),
-                    "clips": int(r["clips"] or 0),
-                }
+    by_date = storage.get_activity_aggregates(start_str, end_str)
 
     items: list[dict[str, Any]] = []
     total_records = 0
@@ -2359,131 +3293,20 @@ def _scan_obsidian_candidates(
     features: dict[str, Any],
     summary_date_set: set[str],
     existing_snippets: set[str],
+    indexed_clip_paths: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Scan up to 400 recent Obsidian Markdown files and return scored citation candidates."""
-    vault_root, echo_dir = _resolve_obsidian_search_root(cfg)
-    if vault_root is None:
-        return [], 0
-
-    echo_daily_dir: Path | None = None
-    echo_sources_dir: Path | None = None
-    if echo_dir is not None:
-        try:
-            echo_daily_dir = (echo_dir / "Daily").resolve()
-            echo_sources_dir = (echo_dir / "Sources").resolve()
-        except OSError:
-            echo_daily_dir = echo_dir / "Daily"
-            echo_sources_dir = echo_dir / "Sources"
-
-    eligible: list[tuple[float, Path]] = []
-    try:
-        for dirpath, dirnames, filenames in os.walk(vault_root, followlinks=False):
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if not d.startswith(".") and d.lower() != "node_modules"
-            ]
-            current_dir = Path(dirpath)
-            try:
-                resolved_dir = current_dir.resolve()
-            except OSError:
-                resolved_dir = current_dir
-
-            in_echo_daily = echo_daily_dir is not None and resolved_dir == echo_daily_dir
-            in_echo_sources = echo_sources_dir is not None and resolved_dir == echo_sources_dir
-
-            for fname in filenames:
-                if fname.startswith(".") or not fname.lower().endswith(".md"):
-                    continue
-                fpath = current_dir / fname
-                stem = fpath.stem
-                if in_echo_daily and _OBSIDIAN_DAILY_STEM_RE.match(stem) and stem in summary_date_set:
-                    continue
-                if in_echo_sources and stem.endswith("_Sources") and stem[:-8] in summary_date_set:
-                    continue
-                try:
-                    st = os.stat(fpath)
-                except OSError:
-                    continue
-                if st.st_size <= 0 or st.st_size > _OBSIDIAN_MAX_FILE_BYTES:
-                    continue
-                eligible.append((st.st_mtime, fpath))
-    except OSError:
-        return [], 0
-
-    eligible.sort(key=lambda pair: pair[0], reverse=True)
-    selected = eligible[:_OBSIDIAN_MAX_FILES]
-    scanned_count = len(selected)
-
-    obsidian_candidates: list[dict[str, Any]] = []
-    for mtime, fpath in selected:
-        try:
-            raw_text = fpath.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        if not raw_text.strip():
-            continue
-
-        title, note_date, body = _parse_obsidian_markdown(raw_text, fpath, mtime)
-        try:
-            rel_path = fpath.resolve().relative_to(vault_root).with_suffix("").as_posix()
-        except Exception:
-            rel_path = fpath.stem
-
-        chunks = _chunk_obsidian_body(body)
-        best_score = 0.0
-        best_terms: list[str] = []
-        best_chunk = ""
-
-        for chunk_text, has_todo in chunks:
-            extra = rel_path + (" todo" if (has_todo and features["todo_intent"]) else "")
-            score, matched_terms = _score_memory_candidate(
-                title=title,
-                body_text=chunk_text,
-                note_text="",
-                extra_text=extra,
-                is_highlight=False,
-                kind="obsidian",
-                date_str=note_date,
-                today_date=today_date,
-                window_days=window_days,
-                features=features,
-            )
-            if score > best_score:
-                best_score = score
-                best_terms = matched_terms
-                best_chunk = chunk_text
-
-        if best_score <= 0.0:
-            continue
-
-        snippet = _extract_memory_snippet(best_chunk or title, best_terms, max_len=160)
-        norm_key = re.sub(r"\s+", "", snippet)[:80]
-        if norm_key and norm_key in existing_snippets:
-            continue
-
-        try:
-            abs_path = str(fpath.resolve())
-        except OSError:
-            abs_path = str(fpath)
-
-        obsidian_candidates.append(
-            {
-                "date": note_date,
-                "time": "",
-                "task_id": "",
-                "kind": "obsidian",
-                "title": title or rel_path,
-                "snippet": snippet,
-                "score": best_score,
-                "full_text": best_chunk or title,
-                "source_path": abs_path,
-                "obsidian_url": "obsidian://open?path=" + quote(abs_path),
-            }
-        )
-
-    obsidian_candidates.sort(key=lambda item: (item["score"], item["date"], item["title"]), reverse=True)
-    return obsidian_candidates, scanned_count
+    """Delegate to incremental mtime-cached Obsidian Vault scanner in memory_ai."""
+    return memory_ai.scan_obsidian_cached(
+        cfg=cfg,
+        today_date=today_date,
+        window_days=window_days,
+        features=features,
+        summary_date_set=summary_date_set,
+        existing_snippets=existing_snippets,
+        scorer_fn=_score_memory_candidate,
+        snippet_fn=_extract_memory_snippet,
+        indexed_clip_paths=indexed_clip_paths,
+    )
 
 
 def _extract_memory_snippet(text: str, terms: list[str], max_len: int = 150) -> str:
@@ -2665,6 +3488,8 @@ def _call_ask_llm(
     question: str,
     context_items: list[dict[str, Any]],
     cfg: EchoBeanConfig,
+    *,
+    history: list[dict[str, str]] | None = None,
 ) -> str | None:
     provider = (cfg.llm_provider or "auto").strip().lower()
     if provider == "offline":
@@ -2695,20 +3520,31 @@ def _call_ask_llm(
         "本地记录与笔记片段：\n" + "\n\n".join(context_lines)
     )
 
+    clean_history: list[dict[str, str]] = []
+    for turn in (history or [])[-8:]:
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("role") or "").strip().lower()
+        content = str(turn.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            clean_history.append({"role": role, "content": content[:1000]})
+
     api_key = summarizer._resolve_openai_api_key(cfg)
     if provider in ("auto", "openai_compat") and api_key:
         base_url = (cfg.llm_base_url or "https://api.deepseek.com/v1").rstrip("/")
         model = (cfg.llm_model or "deepseek-chat").strip()
         url = f"{base_url}/chat/completions"
+        messages = [
+            {
+                "role": "system",
+                "content": "你是 Echooooo 的本地声纹记忆与 Obsidian 知识库助手。只基于用户提供的本地语音记录与 Obsidian 笔记片段作答，准确附带 [日期 时间 · 语音] 或 [Obsidian · 笔记名] 引用，不编造。",
+            },
+            *clean_history,
+            {"role": "user", "content": user_prompt},
+        ]
         payload = {
             "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "你是 Echooooo 的本地声纹记忆与 Obsidian 知识库助手。只基于用户提供的本地语音记录与 Obsidian 笔记片段作答，准确附带 [日期 时间 · 语音] 或 [Obsidian · 笔记名] 引用，不编造。",
-                },
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": messages,
             "temperature": 0.2,
         }
         headers = {
@@ -2749,42 +3585,30 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
 
     today = datetime.now().astimezone().date()
     start_str = (today - timedelta(days=clamped_days - 1)).strftime("%Y-%m-%d")
-    features = _extract_ask_query_features(question)
 
-    storage.init_db()
-    task_rows: list[dict[str, Any]] = []
-    summary_rows: list[dict[str, Any]] = []
-    with storage._DB_LOCK:
-        with storage._connect() as conn:
-            t_rows = conn.execute(
-                """
-                SELECT * FROM tasks
-                WHERE date_str >= ?
-                ORDER BY date_str DESC, created_at DESC
-                LIMIT 3000
-                """,
-                (start_str,),
-            ).fetchall()
-            task_rows = [storage._row_to_task(r) for r in t_rows]
+    # Combine short follow-up question with last user turn for retrieval continuity
+    retrieval_question = question
+    if body.history and len(question) <= 20:
+        prev_users = [
+            str(m.get("content") or "").strip()
+            for m in body.history[-4:]
+            if isinstance(m, dict) and str(m.get("role") or "").lower() == "user"
+        ]
+        if prev_users:
+            retrieval_question = f"{prev_users[-1]} {question}"
 
-            s_rows = conn.execute(
-                """
-                SELECT date_str, summary_markdown, updated_at
-                FROM daily_summaries
-                WHERE date_str >= ?
-                ORDER BY date_str DESC
-                LIMIT 400
-                """,
-                (start_str,),
-            ).fetchall()
-            for r in s_rows:
-                summary_rows.append(
-                    {
-                        "date_str": str(r["date_str"]),
-                        "summary_markdown": str(r["summary_markdown"] or ""),
-                        "updated_at": str(r["updated_at"] or ""),
-                    }
-                )
+    features = _extract_ask_query_features(retrieval_question)
+
+    task_rows = storage.list_tasks_since(start_str, limit=3000)
+    summary_rows = storage.list_daily_summaries_since(start_str, limit=400)
+    fts_hits = storage.search_tasks_fts(retrieval_question, limit=40, date_from=start_str)
+    fts_hit_ids = {str(t["id"]) for t in fts_hits}
+
+    anchor_task: dict[str, Any] | None = None
+    if body.task_id and body.task_id.strip():
+        anchor_task = storage.get_task(body.task_id.strip())
+        if anchor_task is not None and not any(t["id"] == anchor_task["id"] for t in task_rows):
+            task_rows.insert(0, anchor_task)
 
     candidates: list[dict[str, Any]] = []
     for t in task_rows:
@@ -2815,6 +3639,10 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
             window_days=clamped_days,
             features=features,
         )
+        if str(t.get("id") or "") in fts_hit_ids and score > 0.0:
+            score = round(score + 1.5, 2)
+        if anchor_task is not None and str(t.get("id") or "") == str(anchor_task["id"]):
+            score = round(max(score, 25.0) + 50.0, 2)
         if score <= 0.0:
             continue
         snippet_source = note if (note and (t.get("kind") == "highlight" or not transcript)) else (transcript or note or title)
@@ -2878,7 +3706,25 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
     if body.include_obsidian:
         summary_date_set = {
             s["date_str"] for s in summary_rows if s["summary_markdown"].strip()
+        } | {
+            str(t.get("date_str") or "") for t in task_rows if t.get("date_str")
         }
+        indexed_clip_paths: set[str] = set()
+        vault_base = resolve_path(cfg.obsidian_vault_dir) if (cfg.obsidian_vault_dir or "").strip() else None
+        for t in task_rows:
+            if str(t.get("kind") or "") != "clip":
+                continue
+            t_meta = t.get("metadata") or {}
+            for raw_p in (t_meta.get("exported_clip_paths") or []):
+                try:
+                    indexed_clip_paths.add(str(Path(str(raw_p)).resolve()))
+                except OSError:
+                    pass
+            if vault_base is not None:
+                try:
+                    indexed_clip_paths.add(str((vault_base / exporter.clip_relpath(t)).resolve()))
+                except OSError:
+                    pass
         existing_snippets = {
             re.sub(r"\s+", "", (c.get("snippet") or ""))[:80]
             for c in voice_candidates
@@ -2891,6 +3737,7 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
             features=features,
             summary_date_set=summary_date_set,
             existing_snippets=existing_snippets,
+            indexed_clip_paths=indexed_clip_paths,
         )
 
     combined = sorted(
@@ -2935,7 +3782,7 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
     mode = "local"
     answer = ""
     if top_candidates:
-        llm_answer = _call_ask_llm(question, top_candidates, cfg)
+        llm_answer = _call_ask_llm(question, top_candidates, cfg, history=body.history)
         if llm_answer:
             mode = "llm"
             answer = llm_answer
@@ -2950,6 +3797,7 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
         "answer": answer,
         "mode": mode,
         "citations": citations,
+        "suggested_followups": memory_ai.suggest_followups(question, citations, anchor_task),
         "obsidian_matched": obsidian_matched,
         "obsidian_scanned": obsidian_scanned,
     }
@@ -2991,6 +3839,7 @@ def api_gdrive_status() -> dict[str, Any]:
 
 @app.post("/api/gdrive/sync", dependencies=[Depends(require_token)])
 def api_gdrive_sync(body: GDriveSyncRequest | None = Body(default=None)) -> dict[str, Any]:
+    google_drive_sync.invalidate_rclone_cache()
     cfg = load_config()
     req = body or GDriveSyncRequest()
     date_str = storage.parse_date_str(req.date) if req.date.strip() else None
@@ -3032,6 +3881,10 @@ def api_post_config(body: ConfigPatchRequest) -> dict[str, Any]:
         start_bonjour(get_server_port(), cfg=updated)
     if any(k in patch for k in ("watch_folder_enabled", "watch_folders", "watch_folder_poll_sec")):
         _reload_watch_folder_service(updated)
+    if any(k.startswith("gdrive_") for k in patch):
+        google_drive_sync.invalidate_rclone_cache()
+    if any(k.startswith("llm_") for k in patch):
+        diagnostics.invalidate_local_llm_cache()
     if not updated.auto_summarize_enabled:
         _cancel_pending_auto_summarize_timers()
     payload = updated.to_public_dict()
@@ -3061,6 +3914,16 @@ def api_devices_register(request: Request, body: DeviceRegisterRequest) -> dict[
         device_id=device["device_id"],
         device_name=device["device_name"],
         status="ok",
+    )
+    event_bus.publish(
+        "device.heartbeat",
+        {
+            "device_id": device["device_id"],
+            "device_name": device["device_name"],
+            "vendor": device["vendor"],
+            "battery_pct": device.get("battery_pct"),
+            "online": device.get("online", True),
+        },
     )
     return {"ok": True, "device": device}
 
@@ -3093,6 +3956,16 @@ def api_device_heartbeat(
         device_id=device["device_id"],
         device_name=device["device_name"],
         status="ok",
+    )
+    event_bus.publish(
+        "device.heartbeat",
+        {
+            "device_id": device["device_id"],
+            "device_name": device["device_name"],
+            "vendor": device["vendor"],
+            "battery_pct": device.get("battery_pct"),
+            "online": device.get("online", True),
+        },
     )
     return {"ok": True, "device": device}
 

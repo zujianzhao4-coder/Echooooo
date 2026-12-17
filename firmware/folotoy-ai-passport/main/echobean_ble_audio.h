@@ -52,6 +52,18 @@ extern "C" {
 #define ECHOBEAN_BLE_AUDIO_ADPCM_BYTES      160U
 #define ECHOBEAN_BLE_AUDIO_PKT_BYTES        (ECHOBEAN_BLE_PKT_HEADER_BYTES + ECHOBEAN_BLE_ADPCM_HEADER_BYTES + ECHOBEAN_BLE_AUDIO_ADPCM_BYTES)
 #define ECHOBEAN_BLE_MAX_PKT_BYTES          244U
+#define ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES 768U
+#define ECHOBEAN_BLE_CTRL_REASM_TIMEOUT_MS  5000U
+
+typedef struct {
+    char buf[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
+    size_t len;
+    int64_t last_chunk_ms;
+    int brace_depth;
+    bool in_string;
+    bool escape_next;
+    bool started_object;
+} echobean_ble_ctrl_reasm_t;
 
 typedef enum {
     ECHOBEAN_BLE_CMD_UNKNOWN = 0,
@@ -59,6 +71,9 @@ typedef enum {
     ECHOBEAN_BLE_CMD_STOP = 2,
     ECHOBEAN_BLE_CMD_HIGHLIGHT = 3,
     ECHOBEAN_BLE_CMD_STATUS = 4,
+    ECHOBEAN_BLE_CMD_WIFI_MODE = 5,
+    ECHOBEAN_BLE_CMD_DRAIN = 6,
+    ECHOBEAN_BLE_CMD_SET_CONFIG = 7,
 } echobean_ble_ctrl_cmd_t;
 
 typedef enum {
@@ -142,14 +157,32 @@ size_t echobean_ble_pack_control_pkt(
  */
 echobean_ble_ctrl_cmd_t echobean_ble_parse_control_cmd(const char *data, size_t len);
 
+/* Reset / feed multi-packet BLE Control JSON reassembly (up to 768 B, timeout/overflow reset) */
+void echobean_ble_ctrl_reasm_reset(echobean_ble_ctrl_reasm_t *r);
+int echobean_ble_ctrl_reasm_feed(
+    echobean_ble_ctrl_reasm_t *r,
+    const char *chunk,
+    size_t chunk_len,
+    int64_t now_ms,
+    char *out_json,
+    size_t out_cap,
+    size_t *out_len);
+
 /* JSON payload helpers matching the shared iPhone contract */
 int echobean_ble_build_session_start_json(char *buf, size_t buf_size, const char *fw_ver);
+int echobean_ble_build_offline_start_json(
+    char *buf,
+    size_t buf_size,
+    const char *fw_ver,
+    uint32_t seq,
+    uint32_t crc32);
 int echobean_ble_build_session_end_json(
     char *buf,
     size_t buf_size,
     bool is_highlight,
     uint32_t bytes_sent,
     uint32_t dur_ms);
+int echobean_ble_build_session_end_aborted_json(char *buf, size_t buf_size);
 int echobean_ble_build_telemetry_json(
     char *buf,
     size_t buf_size,
@@ -179,6 +212,9 @@ int echobean_ble_audio_send_packet(const uint8_t *pkt, size_t len, int max_retri
 
 /* Update cached telemetry JSON and notify iPhone if subscribed to Telemetry char */
 int echobean_ble_audio_update_telemetry(int battery_pct, bool is_recording, size_t offline_pending);
+
+/* Consume a pending {"cmd":"set_config",...} payload received over BLE Control */
+bool echobean_ble_audio_consume_pending_config_json(char *out_buf, size_t out_size);
 
 #ifdef __cplusplus
 }

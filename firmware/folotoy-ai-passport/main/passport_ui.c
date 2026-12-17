@@ -921,7 +921,7 @@ static void apply_status_visuals_locked(
     default:
         if (s_ui.ble_mode) {
             bool phone_ready = s_ui.ble_audio_subscribed || s_ui.ble_phone_connected;
-            badge = phone_ready ? "手机已连" : "蓝牙待机";
+            badge = phone_ready ? "蓝牙已连" : "蓝牙待机";
             prompt = s_ui.ble_audio_subscribed ? "按 OK 蓝牙录音" : "按 OK 离线录音";
             pill_bg = phone_ready ? COLOR_BLUE : COLOR_INDIGO;
             pill_fg = COLOR_TEXT_PRIMARY;
@@ -1140,13 +1140,13 @@ void passport_ui_set_offline_pending(size_t pending_count)
             snprintf(
                 s_ui.saved_seg_line,
                 sizeof(s_ui.saved_seg_line),
-                s_ui.ble_mode ? "离线待传 %u 段 · 连手机自动传" : "离线待传 %u 段 · 连网自动传",
+                s_ui.ble_mode ? "离线待传 %u 段 · 蓝牙自动传" : "离线待传 %u 段 · 连网自动传",
                 (unsigned)pending_count);
         } else {
             snprintf(
                 s_ui.saved_seg_line,
                 sizeof(s_ui.saved_seg_line),
-                s_ui.ble_mode ? "长按 UP 切 Wi-Fi · DN 配网" : "长按 UP 蓝牙手机 · DN 配网");
+                s_ui.ble_mode ? "长按 UP 切 Wi-Fi · DN 配网" : "长按 UP 蓝牙同步 · DN 配网");
         }
     }
 

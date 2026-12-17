@@ -7,6 +7,7 @@ PKG_DIR="$SCRIPT_DIR/EchoBeanMac"
 
 STANDALONE_FLAG=""
 RUNTIME_DIR="${ECHOBEAN_RUNTIME_DIR:-$REPO_ROOT/dist/backend-runtime}"
+SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-}"
 POSITIONAL_OUTPUT=""
 
 while [[ $# -gt 0 ]]; do
@@ -27,9 +28,17 @@ while [[ $# -gt 0 ]]; do
       RUNTIME_DIR="$2"
       shift 2
       ;;
+    --sign-identity)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --sign-identity requires a signing identity argument" >&2
+        exit 1
+      fi
+      SIGN_IDENTITY="$2"
+      shift 2
+      ;;
     -h|--help)
       cat <<USAGE
-Usage: bash mac-app/build_app.sh [--standalone|--no-standalone] [--runtime-dir <dir>] [output_app_path]
+Usage: bash mac-app/build_app.sh [--standalone|--no-standalone] [--runtime-dir <dir>] [--sign-identity "<Developer ID Application: ...>"] [output_app_path]
 USAGE
       exit 0
       ;;
@@ -42,6 +51,25 @@ done
 
 OUTPUT_APP="${POSITIONAL_OUTPUT:-${ECHOBEAN_APP_OUTPUT:-$REPO_ROOT/dist/Echooooo.app}}"
 OUTPUT_DIR="$(dirname "$OUTPUT_APP")"
+
+# Read single version truth from root VERSION (fallback 1.6.0)
+APP_VERSION="1.6.0"
+if [[ -f "$REPO_ROOT/VERSION" ]]; then
+  RAW_VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
+  if [[ -n "$RAW_VERSION" ]]; then
+    APP_VERSION="$RAW_VERSION"
+  fi
+fi
+
+IFS='.' read -r V_MAJOR V_MINOR V_PATCH <<< "$APP_VERSION"
+V_MAJOR="${V_MAJOR:-1}"
+V_MINOR="${V_MINOR:-6}"
+V_PATCH="${V_PATCH:-0}"
+if [[ "$V_MINOR" -lt 10 && "$V_PATCH" -lt 10 ]]; then
+  APP_BUILD="$((10#$V_MAJOR * 100 + 10#$V_MINOR * 10 + 10#$V_PATCH))"
+else
+  APP_BUILD="$(printf '%d%02d%02d' "$((10#$V_MAJOR))" "$((10#$V_MINOR))" "$((10#$V_PATCH))")"
+fi
 
 EMBED_RUNTIME=0
 if [[ "$STANDALONE_FLAG" == "yes" ]]; then
@@ -63,12 +91,21 @@ elif [[ -x "$RUNTIME_DIR/echobean-backend" ]]; then
   EMBED_RUNTIME=1
 fi
 
-PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
-if [[ ! -x "$PYTHON_BIN" ]]; then
-  PYTHON_BIN="$HOME/miniforge3/bin/python"
+PYTHON_BIN="${ECHOBEAN_PYTHON:-}"
+if [[ -z "$PYTHON_BIN" ]]; then
+  if [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
+    PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
+  elif [[ -x "$HOME/miniforge3/bin/python" ]]; then
+    PYTHON_BIN="$HOME/miniforge3/bin/python"
+  elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v python3)"
+  else
+    echo "Error: Python 3 interpreter not found." >&2
+    exit 1
+  fi
 fi
 
-echo "==> [1/4] Building SwiftPM release binary..."
+echo "==> [1/4] Building SwiftPM release binary (v${APP_VERSION}, build ${APP_BUILD})..."
 cd "$PKG_DIR"
 swift build -c release
 BIN_PATH="$(swift build -c release --show-bin-path)/EchoBeanMac"
@@ -96,6 +133,13 @@ cp "$BIN_PATH" "$OUTPUT_APP/Contents/MacOS/EchoBeanMac"
 chmod +x "$OUTPUT_APP/Contents/MacOS/EchoBeanMac"
 cp "$ICNS_PATH" "$OUTPUT_APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$OUTPUT_APP/Contents/PkgInfo"
+
+PRIVACY_MANIFEST="$PKG_DIR/Resources/PrivacyInfo.xcprivacy"
+if [[ -f "$PRIVACY_MANIFEST" ]]; then
+  cp "$PRIVACY_MANIFEST" "$OUTPUT_APP/Contents/Resources/PrivacyInfo.xcprivacy"
+else
+  echo "Warning: PrivacyInfo.xcprivacy not found at $PRIVACY_MANIFEST" >&2
+fi
 
 if [[ "$EMBED_RUNTIME" -eq 1 ]]; then
   echo "    Embedding self-contained backend runtime from $RUNTIME_DIR..."
@@ -136,10 +180,14 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.5.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>150</string>
+    <string>${APP_BUILD}</string>
 ${REPO_PLIST_BLOCK}
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSAppTransportSecurity</key>
@@ -147,30 +195,89 @@ ${REPO_PLIST_BLOCK}
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_echobean._tcp</string>
+    </array>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Echooooo Contributors. MIT License.</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Echooooo 需要访问局域网以发现 iPhone 端设备并连接本地转录服务。</string>
+    <string>Echooooo 需要访问局域网以发现 iPhone 端设备并连接本地转录服务。 / Echooooo uses the local network to discover companion iPhone devices and sync with the local transcription service.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Echooooo 需要使用蓝牙以直接发现并同步 Echooooo AI 工牌的实时与离线录音。 / Echooooo uses Bluetooth to discover and sync live or offline recordings from Echooooo AI Passport hardware.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Echooooo 需要使用您的麦克风来录制本地语音并自动转为文字笔记。</string>
+    <string>Echooooo 需要使用您的麦克风来录制本地语音并自动转为文字笔记。 / Echooooo uses your microphone to record local voice memos and transcribe them automatically into notes.</string>
 </dict>
 </plist>
 PLIST
 
-echo "==> [4/4] Ad-hoc codesigning $OUTPUT_APP..."
-if [[ "$EMBED_RUNTIME" -eq 1 ]]; then
-  RUNTIME_DEST="$OUTPUT_APP/Contents/Resources/backend-runtime"
-  # Sign nested shared libraries & standalone binaries before sealing the outer app bundle
-  find "$RUNTIME_DEST" -type f \( -name "*.dylib" -o -name "*.so" \) -print0 | while IFS= read -r -d '' lib_file; do
-    codesign --force --sign - "$lib_file" >/dev/null
+MAC_ENTITLEMENTS="$SCRIPT_DIR/entitlements/EchoBeanMac.entitlements"
+BACKEND_ENTITLEMENTS="$SCRIPT_DIR/entitlements/BackendRuntime.entitlements"
+
+sign_nested_runtime_macho() {
+  local runtime_dest="$1"
+  local identity="$2"
+  local hardened="$3"
+
+  find "$runtime_dest" -type f ! -path "$runtime_dest/echobean-backend" -print0 | while IFS= read -r -d '' candidate; do
+    case "$candidate" in
+      *.dylib|*.so)
+        if [[ "$hardened" -eq 1 ]]; then
+          codesign --force --options runtime --timestamp --sign "$identity" "$candidate" >/dev/null
+        else
+          codesign --force --sign - "$candidate" >/dev/null
+        fi
+        ;;
+      *)
+        if [[ -x "$candidate" ]] && file -b "$candidate" 2>/dev/null | grep -q "Mach-O"; then
+          if [[ "$hardened" -eq 1 ]]; then
+            codesign --force --options runtime --timestamp --sign "$identity" "$candidate" >/dev/null
+          else
+            codesign --force --sign - "$candidate" >/dev/null
+          fi
+        fi
+        ;;
+    esac
   done
-  if [[ -f "$RUNTIME_DEST/bin/ffmpeg" ]]; then
-    codesign --force --sign - "$RUNTIME_DEST/bin/ffmpeg" >/dev/null
+}
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "==> [4/4] Inside-out Hardened Runtime codesigning $OUTPUT_APP with '$SIGN_IDENTITY'..."
+  if [[ ! -f "$MAC_ENTITLEMENTS" || ! -f "$BACKEND_ENTITLEMENTS" ]]; then
+    echo "Error: macOS entitlement files missing under $SCRIPT_DIR/entitlements/" >&2
+    exit 1
   fi
-  codesign --force --sign - "$RUNTIME_DEST/echobean-backend" >/dev/null
+  if [[ "$EMBED_RUNTIME" -eq 1 ]]; then
+    RUNTIME_DEST="$OUTPUT_APP/Contents/Resources/backend-runtime"
+    sign_nested_runtime_macho "$RUNTIME_DEST" "$SIGN_IDENTITY" 1
+    codesign --force --options runtime --timestamp \
+      --entitlements "$BACKEND_ENTITLEMENTS" \
+      --sign "$SIGN_IDENTITY" \
+      "$RUNTIME_DEST/echobean-backend"
+  fi
+  codesign --force --options runtime --timestamp \
+    --entitlements "$MAC_ENTITLEMENTS" \
+    --sign "$SIGN_IDENTITY" \
+    "$OUTPUT_APP/Contents/MacOS/EchoBeanMac"
+  codesign --force --options runtime --timestamp \
+    --entitlements "$MAC_ENTITLEMENTS" \
+    --sign "$SIGN_IDENTITY" \
+    "$OUTPUT_APP"
+  codesign --verify --deep --strict --verbose=2 "$OUTPUT_APP"
+else
+  echo "==> [4/4] Inside-out ad-hoc codesigning $OUTPUT_APP ($0 local build)..."
+  if [[ "$EMBED_RUNTIME" -eq 1 ]]; then
+    RUNTIME_DEST="$OUTPUT_APP/Contents/Resources/backend-runtime"
+    sign_nested_runtime_macho "$RUNTIME_DEST" "-" 0
+    codesign --force --sign - "$RUNTIME_DEST/echobean-backend" >/dev/null
+  fi
+  codesign --force --sign - "$OUTPUT_APP/Contents/MacOS/EchoBeanMac" >/dev/null
+  codesign --force --sign - "$OUTPUT_APP"
+  codesign --verify --deep --strict "$OUTPUT_APP"
 fi
 
-codesign --force --deep --sign - "$OUTPUT_APP"
-codesign --verify --deep --strict "$OUTPUT_APP"
-
-echo "Done! Built and signed: $OUTPUT_APP"
+echo "Done! Built and signed: $OUTPUT_APP (v${APP_VERSION}, build ${APP_BUILD})"

@@ -14,9 +14,11 @@ struct HardwareEcosystemView: View {
     @ObservedObject var appState: AppState
     @ObservedObject private var discovery: HardwareDiscoveryService
     @ObservedObject private var bonjour: BonjourMonitor
+    @ObservedObject private var passportBLE: PassportBLEMacManager
 
     @State private var showDeveloperDrawer = false
     @State private var showSerialProvisionSheet = false
+    @State private var showBLEWirelessConfigSheet = false
     @State private var selectedSerialPortForSheet: String? = nil
     @State private var activeQuickModal: QuickConnectModal? = nil
     @State private var plaudClientIdInput: String = ""
@@ -25,11 +27,25 @@ struct HardwareEcosystemView: View {
     @State private var showPlaudSDKConfig: Bool = false
     @State private var showPlaudCLIBridge: Bool = false
     @State private var expandConnectedDevices: Bool = true
+    @AppStorage("echobean.pairingRouteMode") private var pairingRouteModeRaw: String = PairingQRRouteMode.lan.rawValue
+    @AppStorage("echobean.customRemoteHost") private var customRemoteHost: String = ""
+
+    private var pairingRouteModeBinding: Binding<PairingQRRouteMode> {
+        Binding(
+            get: { PairingQRRouteMode(rawValue: pairingRouteModeRaw) ?? .lan },
+            set: { pairingRouteModeRaw = $0.rawValue }
+        )
+    }
+
+    private var activePairingRouteMode: PairingQRRouteMode {
+        PairingQRRouteMode(rawValue: pairingRouteModeRaw) ?? .lan
+    }
 
     init(appState: AppState) {
         self.appState = appState
         _discovery = ObservedObject(wrappedValue: appState.hardwareDiscovery)
         _bonjour = ObservedObject(wrappedValue: appState.bonjourMonitor)
+        _passportBLE = ObservedObject(wrappedValue: appState.passportBLE)
     }
 
     private var externalDevices: [HardwareDeviceItem] {
@@ -58,7 +74,7 @@ struct HardwareEcosystemView: View {
     }
 
     private var hasPluggedInHardware: Bool {
-        !discovery.detectedSerialDevices.isEmpty || !discovery.detectedUSBVolumes.isEmpty
+        !discovery.detectedSerialDevices.isEmpty || !discovery.detectedUSBVolumes.isEmpty || passportBLE.isPassportConnected
     }
 
     private var obsidianFolderDisplay: String {
@@ -101,6 +117,13 @@ struct HardwareEcosystemView: View {
                 appState: appState,
                 discovery: discovery,
                 initialPortPath: selectedSerialPortForSheet
+            )
+        }
+        .sheet(isPresented: $showBLEWirelessConfigSheet) {
+            PassportBLEWirelessConfigSheet(
+                appState: appState,
+                discovery: discovery,
+                passportBLE: passportBLE
             )
         }
         .sheet(item: $activeQuickModal) { modal in
@@ -393,10 +416,87 @@ struct HardwareEcosystemView: View {
                 detectedSerialCard(serial)
             }
 
+            if passportBLE.isPassportConnected {
+                detectedBLEPassportCard
+            }
+
             ForEach(discovery.detectedUSBVolumes) { volume in
                 detectedUSBVolumeCard(volume)
             }
         }
+    }
+
+    private var detectedBLEPassportCard: some View {
+        let batPct = passportBLE.telemetry?.batteryPercent
+        let offlinePending = passportBLE.telemetry?.offlinePendingCount ?? 0
+        return HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(DesignTokens.Colors.indigo.opacity(0.14))
+                    .frame(width: 44, height: 44)
+                Image(systemName: "wave.3.right.circle.fill")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(DesignTokens.Colors.indigo)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(passportBLE.peripheralName.isEmpty ? "Echooooo-Passport" : passportBLE.peripheralName)
+                        .font(.headline)
+                    StatusPill(text: "Mac 蓝牙直连", color: DesignTokens.Colors.indigo)
+                    if let batPct {
+                        StatusPill(text: "电量 \(batPct)%", color: batPct <= 20 ? .orange : .green)
+                    }
+                    if offlinePending > 0 {
+                        StatusPill(text: "待传 \(offlinePending) 段", color: DesignTokens.Colors.amber)
+                    }
+                }
+
+                Text(passportBLE.statusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                if offlinePending > 0 {
+                    Button {
+                        passportBLE.triggerOfflineDrain()
+                    } label: {
+                        Label("拉取离线", systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(DesignTokens.Colors.indigo)
+                }
+
+                Button {
+                    if passportBLE.isDeviceRecording {
+                        passportBLE.stopRecording()
+                    } else {
+                        passportBLE.startRecording()
+                    }
+                } label: {
+                    Label(passportBLE.isDeviceRecording ? "停止" : "蓝牙录音", systemImage: passportBLE.isDeviceRecording ? "stop.fill" : "mic.fill")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showBLEWirelessConfigSheet = true
+                } label: {
+                    Label("蓝牙配网 / 切 Wi-Fi", systemImage: "wifi")
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(14)
+        .background(DesignTokens.Colors.indigo.opacity(0.055))
+        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.indigo.opacity(0.28), lineWidth: 1)
+        )
     }
 
     private func detectedSerialCard(_ serial: DetectedSerialHardware) -> some View {
@@ -736,9 +836,9 @@ struct HardwareEcosystemView: View {
                 QuickConnectDeviceCard(
                     icon: "creditcard.fill",
                     tint: DesignTokens.Colors.amber,
-                    badge: watchStatus.folders.isEmpty ? "SDK + 目录 + 桥接" : "已监听 \(watchStatus.folders.count) 个目录",
-                    title: "Plaud 录音卡 / 官方 SDK",
-                    subtitle: "内置 Plaud 目录监听、Partner SDK Token 测试与 OpenPlod/Omi 开源桥接，免月费本地转写。"
+                    badge: watchStatus.folders.isEmpty ? "零门槛自动同步" : "已监听 \(watchStatus.folders.count) 个目录",
+                    title: "Plaud 录音卡 / 音频文件夹",
+                    subtitle: "绑定导出目录后自动发现新录音并免费本地转写，免月费直接写入 Obsidian 知识库。"
                 ) {
                     discovery.scanSuggestedExportFolders()
                     plaudClientIdInput = appState.config.plaudClientId ?? ""
@@ -794,8 +894,16 @@ struct HardwareEcosystemView: View {
     // MARK: - Quick Modal 1: iPhone QR Pairing Sheet
 
     private var iphonePairingSheet: some View {
-        let pairingURL = appState.health?.pairingURL ?? ""
-        return VStack(alignment: .leading, spacing: 16) {
+        let qrPayload = PairingQRHelper.resolve(
+            mode: activePairingRouteMode,
+            health: appState.health,
+            fallbackPort: appState.processManager.port,
+            token: appState.localPairingToken,
+            customRemoteHost: customRemoteHost
+        )
+        let pairingURL = qrPayload.pairingURL
+
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Label("配对 iPhone 随身录", systemImage: "iphone.gen3")
                     .font(.headline)
@@ -808,11 +916,19 @@ struct HardwareEcosystemView: View {
                 .controlSize(.small)
             }
 
+            Picker("连接网络模式", selection: pairingRouteModeBinding) {
+                ForEach(PairingQRRouteMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
             Divider()
 
             HStack(alignment: .top, spacing: 20) {
                 VStack(spacing: 10) {
-                    if let qrImage = QRCodeRenderer.render(string: pairingURL, size: 176) {
+                    if !pairingURL.isEmpty, let qrImage = QRCodeRenderer.render(string: pairingURL, size: 176) {
                         Image(nsImage: qrImage)
                             .interpolation(.none)
                             .resizable()
@@ -831,30 +947,90 @@ struct HardwareEcosystemView: View {
                             .frame(width: 196, height: 196)
                             .overlay {
                                 VStack(spacing: 8) {
-                                    ProgressView()
-                                    Text("正在准备配对码...")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    if activePairingRouteMode == .remote {
+                                        Image(systemName: "globe")
+                                            .font(.title2)
+                                            .foregroundStyle(.secondary)
+                                        Text("暂无 Tailscale / 远程地址")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .multilineTextAlignment(.center)
+                                            .padding(.horizontal, 12)
+                                    } else {
+                                        ProgressView()
+                                        Text("正在准备配对码...")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                     }
 
-                    StatusPill(
-                        text: bonjour.isBroadcasting ? "同 Wi-Fi 自动发现已开启" : "扫码即可建立连接",
-                        color: bonjour.isBroadcasting ? .green : .blue,
-                        icon: "dot.radiowaves.left.and.right"
-                    )
+                    if activePairingRouteMode == .remote {
+                        StatusPill(
+                            text: qrPayload.isDetectedTailscale
+                                ? (qrPayload.isHTTPS ? "Tailscale HTTPS 就绪" : "Tailscale IP 已就绪")
+                                : (qrPayload.isCustomRemote ? "已使用自定义远程地址" : "需开启 Tailscale 或填隧道"),
+                            color: qrPayload.isDetectedTailscale || qrPayload.isCustomRemote ? .green : .orange,
+                            icon: "network"
+                        )
+                    } else {
+                        StatusPill(
+                            text: bonjour.isBroadcasting ? "同 Wi-Fi 自动发现已开启" : "扫码即可建立连接",
+                            color: bonjour.isBroadcasting ? .green : .blue,
+                            icon: "dot.radiowaves.left.and.right"
+                        )
+                    }
+
+                    if !pairingURL.isEmpty {
+                        Button {
+                            appState.copyToClipboard(pairingURL, label: activePairingRouteMode == .remote ? "异地配对链接" : "配对链接")
+                        } label: {
+                            Label("复制配对链接", systemImage: "link")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 12) {
-                    quickStepRow(number: "1", title: "确保在同一 Wi-Fi 下", detail: "将 iPhone 与这台 Mac 连入同一个无线网络。")
-                    quickStepRow(number: "2", title: "扫码配对 1 次即可", detail: "打开 Echooooo iOS 扫描左侧二维码（或直接从「附近设备」点击发现的 Mac）。")
-                    quickStepRow(number: "3", title: "出门录，回家自动出笔记", detail: "以后外出离线录音无需连线，回到家同一局域网自动回传、转写、总结并写入 Obsidian。")
+                    if activePairingRouteMode == .remote {
+                        quickStepRow(
+                            number: "1",
+                            title: "开启 Tailscale 或 HTTPS 隧道",
+                            detail: qrPayload.isDetectedTailscale
+                                ? "已检测到 \(qrPayload.displayEndpoint)，iPhone 与 Mac 同在 Tailscale 网内即可直连。"
+                                : "在 Mac 安装并登录 Tailscale（可选运行 tailscale serve --bg \(appState.health?.port ?? appState.processManager.port) 启用 HTTPS）。"
+                        )
+                        quickStepRow(number: "2", title: "扫描左侧异地配对码", detail: "Echooooo iOS 会自动识别 HTTPS / Tailscale 地址与配对密钥，无需手动拼接端口。")
+                        quickStepRow(number: "3", title: "在外也能随时同步回 Mac", detail: "咖啡馆或出差途中录完即传，后台转写并自动写入 Obsidian 每日笔记。")
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("可选：自定义远程隧道地址")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                TextField("https://your-mac.ts.net 或 100.x.y.z", text: $customRemoteHost)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                if !customRemoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button("清除") { customRemoteHost = "" }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                }
+                            }
+                        }
+                    } else {
+                        quickStepRow(number: "1", title: "确保在同一 Wi-Fi 下", detail: "将 iPhone 与这台 Mac 连入同一个无线网络。")
+                        quickStepRow(number: "2", title: "扫码配对 1 次即可", detail: "打开 Echooooo iOS 扫描左侧二维码（或直接从「附近设备」点击发现的 Mac）。")
+                        quickStepRow(number: "3", title: "出门录，回家自动出笔记", detail: "以后外出离线录音无需连线，回到家同一局域网自动回传、转写、总结并写入 Obsidian。")
+                    }
                 }
             }
         }
         .padding(20)
-        .frame(width: 540)
+        .frame(width: 560)
     }
 
     // MARK: - Quick Modal 1B: Apple Watch Companion Setup Sheet
@@ -911,8 +1087,8 @@ struct HardwareEcosystemView: View {
             VStack(alignment: .leading, spacing: 12) {
                 quickStepRow(
                     number: "1",
-                    title: "安装含手表端的 Echooooo iPhone App",
-                    detail: "用 Xcode 打开项目 ios/EchoBean.xcodeproj（选择个人 Apple ID 点 Run），或下载 GitHub Release v1.5.0 中的 Echooooo-iOS-unsigned.ipa，手表端 EchoBeanWatch 会自动同步装入已配对的 Apple Watch。"
+                    title: "安装含手表端的 Echooooo iPhone App（v\(Self.appShortVersion)）",
+                    detail: "通过 TestFlight 安装，或使用免费 Apple ID 通过 Xcode 运行一次 iPhone 工程，系统会自动将 EchoBeanWatch 同步安装到已配对的 Apple Watch（注：第三方侧载未签名 IPA 暂不支持自动安装 Watch 伴侣端）。"
                 )
                 quickStepRow(
                     number: "2",
@@ -922,7 +1098,7 @@ struct HardwareEcosystemView: View {
                 quickStepRow(
                     number: "3",
                     title: "脱离手机抬腕开录 & 震动标重点",
-                    detail: "在手表上轻点中央大圆钮开始/停止录音，点击 ★ 标重点带震动反馈；靠近 iPhone 时经 WatchConnectivity 自动回传，回家后零操作转写进 Obsidian。"
+                    detail: "在手表上轻点中央大圆钮开始/停止录音，点击 ★ 标重点带震动反馈；靠近 iPhone 时自动回传，回家后零操作转写进 Obsidian。"
                 )
             }
             .padding(14)
@@ -1252,13 +1428,167 @@ struct HardwareEcosystemView: View {
         }
     }
 
+    private static var appShortVersion: String {
+        let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return v.isEmpty ? "1.6.0" : v
+    }
+
     private func friendlyTransportLabel(_ transport: String) -> String {
         switch transport.lowercased() {
         case "wifi", "ws", "websocket": return "Wi-Fi 无线"
+        case "ble", "ble_relay": return "蓝牙直连/中继"
         case "usb", "serial": return "USB 连线"
+        case "usb_serial": return "USB 串口"
+        case "offline_flash": return "离线闪存"
         case "watch_folder": return "目录同步"
         case "http", "lan": return "局域网"
         default: return transport
+        }
+    }
+}
+
+private struct PassportBLEWirelessConfigSheet: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var discovery: HardwareDiscoveryService
+    @ObservedObject var passportBLE: PassportBLEMacManager
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var wifiSSID: String = ""
+    @State private var wifiPassword: String = ""
+    @State private var useAutoDiscovery: Bool = true
+    @State private var customHost: String = ""
+    @State private var rebootToWiFi: Bool = true
+    @State private var feedbackText: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Image(systemName: "wave.3.right.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(DesignTokens.Colors.indigo)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("蓝牙无线配置 AI 工牌 Wi-Fi 与 Mac 地址")
+                        .font(.headline)
+                    Text("无需插线，通过蓝牙直接推送当前 Wi-Fi 与本机接收端口（设备 ID：\(passportBLE.resolvedDeviceId)）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("关闭") { dismiss() }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("2.4GHz Wi-Fi 名称 (SSID)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    TextField("输入或选择 2.4GHz Wi-Fi", text: $wifiSSID)
+                        .textFieldStyle(.roundedBorder)
+                    if !discovery.knownWiFiSSIDs.isEmpty {
+                        Menu("选择网络") {
+                            ForEach(discovery.knownWiFiSSIDs, id: \.self) { ssid in
+                                Button(HardwareDiscoveryService.looksLike5GHzSSID(ssid) ? "\(ssid)（可能为 5G）" : ssid) {
+                                    wifiSSID = ssid
+                                }
+                            }
+                        }
+                    }
+                }
+                if HardwareDiscoveryService.looksLike5GHzSSID(wifiSSID)
+                    || (discovery.isCurrentWiFi5GHz && wifiSSID == discovery.currentWiFiSSID) {
+                    Text("提示：ESP32-C3 仅支持 2.4GHz Wi-Fi，请确认不是 5GHz 专属频段。")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else if discovery.wifiSSIDSource == .unavailable && wifiSSID.isEmpty {
+                    Text("macOS 未开放实时 Wi-Fi 名称，请点击「选择网络」或手动输入 2.4GHz Wi-Fi。")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+
+                Text("Wi-Fi 密码（若不改当前 Wi-Fi 可留空）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                SecureField("Wi-Fi 密码", text: $wifiPassword)
+                    .textFieldStyle(.roundedBorder)
+
+                Toggle("使用局域网 Bonjour/mDNS 自动发现 Mac", isOn: $useAutoDiscovery)
+                    .toggleStyle(.switch)
+
+                if !useAutoDiscovery {
+                    Text("Mac 局域网 / 远程地址（当前端口 \(appState.processManager.port)）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        TextField("例如 \(appState.health?.lanIP ?? "10.0.0.2")", text: $customHost)
+                            .textFieldStyle(.roundedBorder)
+                        if let tsIP = appState.health?.tailscaleIP, !tsIP.isEmpty {
+                            Button("用 Tailscale") { customHost = tsIP }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                    }
+                }
+
+                Toggle("写入后立即让工牌切回 Wi-Fi 模式尝试局域网同步", isOn: $rebootToWiFi)
+                    .toggleStyle(.switch)
+            }
+
+            if let feedbackText {
+                Text(feedbackText)
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Colors.accent)
+            } else if let pushMsg = passportBLE.lastConfigPushMessage {
+                Text(pushMsg)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Button("仅切回 Wi-Fi 模式") {
+                    passportBLE.switchToWiFiMode()
+                    feedbackText = "已指令 AI 工牌切回 Wi-Fi 模式…"
+                }
+                .buttonStyle(.bordered)
+                .disabled(!passportBLE.isPassportConnected)
+
+                Spacer()
+
+                Button("通过蓝牙推送配置") {
+                    let targetHost = useAutoDiscovery
+                        ? "auto"
+                        : customHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let ok = passportBLE.pushWirelessConfig(
+                        ssid: wifiSSID.isEmpty ? nil : wifiSSID,
+                        password: wifiSSID.isEmpty ? nil : wifiPassword,
+                        host: targetHost.isEmpty ? "auto" : targetHost,
+                        port: UInt16(appState.processManager.port),
+                        token: appState.localPairingToken.isEmpty ? nil : appState.localPairingToken,
+                        rebootWiFi: rebootToWiFi
+                    )
+                    if ok {
+                        feedbackText = rebootToWiFi
+                            ? "已蓝牙写入配置并指令工牌切回 Wi-Fi，约 5 秒内完成重连"
+                            : "已通过蓝牙保存无线配置"
+                    } else {
+                        feedbackText = passportBLE.lastError ?? "推送失败"
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.Colors.indigo)
+                .disabled(!passportBLE.isPassportConnected)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .onAppear {
+            discovery.refreshCurrentWiFiSSID()
+            if wifiSSID.isEmpty {
+                wifiSSID = discovery.currentWiFiSSID
+            }
+            if customHost.isEmpty {
+                customHost = appState.health?.lanIP ?? ""
+            }
         }
     }
 }

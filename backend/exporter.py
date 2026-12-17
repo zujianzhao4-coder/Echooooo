@@ -135,16 +135,32 @@ def export_clip_note(task: dict[str, Any], cfg: EchoBeanConfig | None = None) ->
     source_url = task.get("source_url") or ""
     note = task.get("highlight_note") or ""
     transcript = (task.get("transcript") or "").strip()
+    meta = task.get("metadata") or {}
+    cover_url = str(meta.get("cover_url") or "").strip()
+    publish_date = str(meta.get("publish_date") or "").strip()
+    insights = meta.get("insights") if isinstance(meta.get("insights"), dict) else None
 
-    body = [
+    frontmatter = [
         "---",
         f"date: {date_str}",
         f"title: {_yaml_escape(title)}",
         f"source_url: {_yaml_escape(source_url)}",
         f"author: {_yaml_escape(author)}",
         f"platform: {_yaml_escape(platform)}",
-        f"tags: [echobean, clip, {safe_slug(platform, 20)}]",
-        "---",
+    ]
+    if cover_url:
+        frontmatter.append(f"cover_url: {_yaml_escape(cover_url)}")
+    if publish_date:
+        frontmatter.append(f"publish_date: {_yaml_escape(publish_date)}")
+    frontmatter.extend(
+        [
+            f"tags: [echobean, clip, {safe_slug(platform, 20)}]",
+            "---",
+        ]
+    )
+
+    body = [
+        *frontmatter,
         "",
         f"# {title}",
         "",
@@ -152,8 +168,39 @@ def export_clip_note(task: dict[str, Any], cfg: EchoBeanConfig | None = None) ->
         f"- **作者 / 来源**：{author or '未知'} ({platform})",
         f"- **剪藏时间**：{storage._normalize_local_iso(task.get('created_at')) if task.get('created_at') else ''}",
     ]
+    if publish_date:
+        body.append(f"- **发布日期**：{publish_date}")
+    if cover_url:
+        body.append(f"- **封面图**：{cover_url}")
     if note:
         body.append(f"- **个人备注**：{note}")
+
+    if insights:
+        one_liner = str(insights.get("one_liner") or "").strip()
+        key_points = [str(p).strip() for p in (insights.get("key_points") or []) if str(p).strip()]
+        golden_quotes = [str(q).strip() for q in (insights.get("golden_quotes") or []) if str(q).strip()]
+        action_items = [str(a).strip() for a in (insights.get("action_items") or []) if str(a).strip()]
+        if one_liner or key_points or golden_quotes or action_items:
+            body.extend(["", "## AI 提炼要点", ""])
+            if one_liner:
+                body.append(f"> **一句话总结**：{one_liner}")
+                body.append("")
+            if key_points:
+                body.append("### 核心要点")
+                for pt in key_points:
+                    body.append(f"- {pt}")
+                body.append("")
+            if golden_quotes:
+                body.append("### 金句摘录")
+                for quote_line in golden_quotes:
+                    body.append(f"> {quote_line}")
+                body.append("")
+            if action_items:
+                body.append("### 行动建议")
+                for act in action_items:
+                    body.append(f"- [ ] {act}")
+                body.append("")
+
     body.extend(["", "## 字幕 / 转写正文", "", transcript or "_暂无内容_", ""])
 
     content = _enforce_size_limit("\n".join(body))
@@ -305,7 +352,7 @@ def export_notebooklm(
 
     # 1. Daily file: EchoBean_YYYY-MM-DD.md
     tasks = storage.list_tasks(date_str=date_str, limit=5000)
-    stats = storage.get_daily_stats(date_str)
+    stats = storage.get_daily_stats(date_str, tasks=tasks)
     summary_rec = storage.get_daily_summary(date_str)
     summary_md = summary_rec["summary_markdown"] if summary_rec else ""
 
@@ -335,7 +382,7 @@ def export_notebooklm(
         d_summary_rec = storage.get_daily_summary(d_str)
         if not d_tasks and not d_summary_rec:
             continue
-        d_stats = storage.get_daily_stats(d_str)
+        d_stats = storage.get_daily_stats(d_str, tasks=d_tasks)
         d_summary = d_summary_rec["summary_markdown"] if d_summary_rec else ""
         day_sections.append(_format_notebooklm_day_section(d_str, d_tasks, d_stats, d_summary))
         day_sections.append("---")

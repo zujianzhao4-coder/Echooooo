@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,21 @@ from backend.config import (
 )
 
 _OBSIDIAN_SUBDIRS = ("Daily", "Clips", "Sources")
+_RCLONE_CACHE_TTL_SEC = 30.0
+_RCLONE_CACHE_LOCK = threading.RLock()
+_RCLONE_CACHE: dict[str, Any] = {
+    "key": None,
+    "ts": 0.0,
+    "value": (False, []),
+}
+
+
+def invalidate_rclone_cache() -> None:
+    """Clear cached rclone status probe so the next check refreshes immediately."""
+    with _RCLONE_CACHE_LOCK:
+        _RCLONE_CACHE["key"] = None
+        _RCLONE_CACHE["ts"] = 0.0
+        _RCLONE_CACHE["value"] = (False, [])
 
 
 def detect_desktop_drive_dirs() -> list[str]:
@@ -71,11 +88,27 @@ def _parse_rclone_drive_types(rclone_bin: str) -> set[str]:
     return drive_remotes
 
 
-def detect_rclone_remotes() -> tuple[bool, list[str]]:
-    """Locate rclone and return (rclone_available, remotes) prioritizing Google Drive remotes."""
+def detect_rclone_remotes(*, force: bool = False) -> tuple[bool, list[str]]:
+    """Locate rclone and return (rclone_available, remotes) with 30s TTL caching."""
     rclone_bin = _find_rclone_binary()
     if not rclone_bin:
         return False, []
+
+    cache_key = (
+        os.environ.get("ECHOBEAN_DISABLE_RCLONE", ""),
+        rclone_bin,
+        id(subprocess.run),
+    )
+    now = time.monotonic()
+    if not force:
+        with _RCLONE_CACHE_LOCK:
+            if (
+                _RCLONE_CACHE["key"] == cache_key
+                and (now - float(_RCLONE_CACHE["ts"])) < _RCLONE_CACHE_TTL_SEC
+            ):
+                avail, cached_remotes = _RCLONE_CACHE["value"]
+                return bool(avail), list(cached_remotes)
+
     try:
         proc = subprocess.run(
             [rclone_bin, "listremotes"],
@@ -93,7 +126,12 @@ def detect_rclone_remotes() -> tuple[bool, list[str]]:
 
     remotes = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not remotes:
-        return True, []
+        result = (True, [])
+        with _RCLONE_CACHE_LOCK:
+            _RCLONE_CACHE["key"] = cache_key
+            _RCLONE_CACHE["ts"] = time.monotonic()
+            _RCLONE_CACHE["value"] = (True, [])
+        return result
 
     drive_types = _parse_rclone_drive_types(rclone_bin)
     remotes.sort(
@@ -102,6 +140,10 @@ def detect_rclone_remotes() -> tuple[bool, list[str]]:
             r.lower(),
         )
     )
+    with _RCLONE_CACHE_LOCK:
+        _RCLONE_CACHE["key"] = cache_key
+        _RCLONE_CACHE["ts"] = time.monotonic()
+        _RCLONE_CACHE["value"] = (True, list(remotes))
     return True, remotes
 
 
