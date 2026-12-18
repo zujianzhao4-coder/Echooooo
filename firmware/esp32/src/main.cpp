@@ -16,12 +16,13 @@
 
 #include "board_presets.h"
 
-#if __has_include("config.h")
-  #include "config.h"
-#else
-  #warning "include/config.h not found — using include/config.example.h placeholders"
-  #include "config.example.h"
+/* Use relative paths so Xtensa ESP-IDF's own system config.h is never shadowed in. */
+#if __has_include("../include/config.h")
+  #include "../include/config.h"
+#elif __has_include("./config.h")
+  #include "./config.h"
 #endif
+#include "config.example.h"
 
 #ifndef WIFI_BACKUP_SSID
   #define WIFI_BACKUP_SSID ""
