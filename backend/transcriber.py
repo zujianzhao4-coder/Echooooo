@@ -10,7 +10,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import wave
@@ -23,7 +22,14 @@ from urllib.parse import urlparse
 import httpx
 import numpy as np
 
-from backend.config import EchoBeanConfig, SECRET_MASK, get_data_dir, load_config, resolve_path
+from backend.config import (
+    EchoBeanConfig,
+    SECRET_MASK,
+    get_data_dir,
+    load_config,
+    resolve_path,
+    temporary_directory,
+)
 
 CHINESE_PROMPT = "以下是普通话简体中文对话记录。"
 DEFAULT_MLX_WHISPER_REPO = "mlx-community/whisper-large-v3-turbo-q4"
@@ -844,7 +850,7 @@ def convert_adpcm_to_wav16k(
             wf.writeframes(pcm_bytes)
         return
 
-    with tempfile.TemporaryDirectory(prefix="echobean_adpcm_") as tmpdir:
+    with temporary_directory(prefix="echobean_adpcm_") as tmpdir:
         pcm_tmp = Path(tmpdir) / "decoded.pcm"
         pcm_tmp.write_bytes(pcm_bytes)
         convert_pcm16_to_wav16k(
@@ -994,7 +1000,7 @@ def transcribe_audio(
             "No ASR provider available (checked sensevoice, mlx-whisper, whisper-cli, faster-whisper, cloud)."
         )
 
-    with tempfile.TemporaryDirectory(prefix="echobean_asr_") as tmpdir:
+    with temporary_directory(prefix="echobean_asr_") as tmpdir:
         raw_wav = Path(tmpdir) / "raw_16k.wav"
         convert_to_wav16k(src, raw_wav)
         energy = inspect_wav_energy(raw_wav)
@@ -1103,7 +1109,7 @@ def test_asr_connection(
                 "error": "未配置云端 ASR API Key",
             }
         try:
-            with tempfile.TemporaryDirectory(prefix="echobean_asr_test_") as tmpdir:
+            with temporary_directory(prefix="echobean_asr_test_") as tmpdir:
                 test_wav = Path(tmpdir) / "probe.wav"
                 sr = 16000
                 t_arr = np.linspace(0, 0.5, int(sr * 0.5), endpoint=False)

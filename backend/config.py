@@ -6,12 +6,14 @@ import json
 import math
 import os
 import shutil
+import tempfile
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 _CONFIG_LOCK = threading.RLock()
+_TMPDIR_LOCK = threading.RLock()
 SECRET_MASK = "***"
 
 
@@ -52,6 +54,75 @@ def get_config_path() -> Path:
 def resolve_path(raw: str | Path) -> Path:
     """Expand ~ and environment variables cleanly."""
     return Path(os.path.expandvars(str(raw))).expanduser()
+
+
+_EPHEMERAL_TMP_MARKERS = ("/tmp/oacp-", "/private/tmp/oacp-")
+
+
+def _is_ephemeral_runner_tmpdir(raw: str) -> bool:
+    norm = raw.replace("\\", "/")
+    return any(marker in norm for marker in _EPHEMERAL_TMP_MARKERS)
+
+
+def _is_writable_dir(path: Path) -> bool:
+    try:
+        return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def ensure_writable_tempdir() -> Path:
+    """Return a verified writable temp directory, healing missing or ephemeral TMPDIR at runtime."""
+    with _TMPDIR_LOCK:
+        env_tmp = (os.environ.get("TMPDIR") or "").strip()
+        if env_tmp:
+            if not _is_ephemeral_runner_tmpdir(env_tmp):
+                cand = Path(env_tmp)
+                if _is_writable_dir(cand):
+                    if tempfile.tempdir and (
+                        _is_ephemeral_runner_tmpdir(tempfile.tempdir)
+                        or not _is_writable_dir(Path(tempfile.tempdir))
+                    ):
+                        tempfile.tempdir = str(cand)
+                    return cand
+        else:
+            if tempfile.tempdir:
+                cached = Path(tempfile.tempdir)
+                if not _is_ephemeral_runner_tmpdir(tempfile.tempdir) and _is_writable_dir(cached):
+                    return cached
+                tempfile.tempdir = None
+            try:
+                default_tmp = Path(tempfile.gettempdir())
+                if not _is_ephemeral_runner_tmpdir(str(default_tmp)) and _is_writable_dir(default_tmp):
+                    return default_tmp
+            except OSError:
+                pass
+
+        for fallback in (get_data_dir() / "tmp", Path("/tmp")):
+            try:
+                fallback.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                continue
+            if _is_writable_dir(fallback):
+                resolved = str(fallback)
+                os.environ["TMPDIR"] = resolved
+                for stale_key in ("TEMP", "TMP"):
+                    stale_val = (os.environ.get(stale_key) or "").strip()
+                    if stale_val and (
+                        _is_ephemeral_runner_tmpdir(stale_val)
+                        or not _is_writable_dir(Path(stale_val))
+                    ):
+                        os.environ[stale_key] = resolved
+                tempfile.tempdir = resolved
+                return fallback
+
+        tempfile.tempdir = None
+        return Path(tempfile.gettempdir())
+
+
+def temporary_directory(prefix: str = "echobean_") -> tempfile.TemporaryDirectory[str]:
+    """Create a TemporaryDirectory under a verified writable temp root (auto-heals stale TMPDIR)."""
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=str(ensure_writable_tempdir()))
 
 
 _GDRIVE_SUBFOLDERS = ("我的云端硬盘", "My Drive")

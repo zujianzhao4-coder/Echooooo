@@ -206,7 +206,11 @@ echo "    Installed: $CANONICAL_APP (v${INSTALLED_VER}, build ${INSTALLED_BUILD}
 
 if [[ "$LAUNCH" -eq 1 ]]; then
   echo "==> [6/6] Launching $CANONICAL_APP and verifying backend health..."
-  open "$CANONICAL_APP"
+  DURABLE_TMPDIR="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo /tmp)"
+  if [[ -z "$DURABLE_TMPDIR" || ! -d "$DURABLE_TMPDIR" ]]; then
+    DURABLE_TMPDIR="/tmp"
+  fi
+  env -u TEMP -u TMP TMPDIR="$DURABLE_TMPDIR" open "$CANONICAL_APP"
   HEALTH_OK=0
   for _ in $(seq 1 30); do
     for port in 8765 8766 8767 8768 8769; do

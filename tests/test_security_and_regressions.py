@@ -6,8 +6,10 @@ import json
 import os
 import stat
 import sys
+import tempfile
 import threading
 import time
+import wave
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from backend import (  # noqa: E402
     config,
+    diagnostics,
     environment,
     feishu_integration,
     plaud_integration,
@@ -52,6 +55,14 @@ def reg_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     monkeypatch.setenv("ECHOBEAN_DISABLE_LOCAL_LLM_PROBE", "1")
     monkeypatch.setenv("ECHOBEAN_DISABLE_AUTO_SUMMARIZE", "1")
     storage.reset_init_cache()
+    config.save_config(
+        config.EchoBeanConfig(
+            obsidian_vault_dir=str(obsidian_dir),
+            notebooklm_dir=str(notebooklm_dir),
+            sync_dirs=[],
+            gdrive_enabled=False,
+        )
+    )
     return {"tmp": tmp_path, "data": data_dir, "obsidian": obsidian_dir, "notebooklm": notebooklm_dir}
 
 
@@ -375,3 +386,131 @@ def test_release_mac_update_changelog_highlights_and_preextract_symlink_guard(tm
             public_key_base64=pub_b64,
             skip_codesign=True,
         )
+
+
+def test_runtime_tmpdir_self_healing_and_cleanup(
+    reg_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Deleted TMPDIR mid-run must auto-heal to durable data_dir/tmp
+    vanished = tmp_path / "vanished_run_dir"
+    monkeypatch.setenv("TMPDIR", str(vanished))
+    monkeypatch.setattr(tempfile, "tempdir", str(vanished))
+
+    healed = config.ensure_writable_tempdir()
+    expected_fallback = reg_env["data"] / "tmp"
+    assert healed == expected_fallback
+    assert healed.is_dir()
+    assert os.environ["TMPDIR"] == str(expected_fallback)
+
+    with config.temporary_directory(prefix="echobean_heal_") as td:
+        td_path = Path(td)
+        assert td_path.is_dir()
+        assert td_path.parent == expected_fallback
+
+    # 2. Ephemeral agent runner TMPDIR (/tmp/oacp-...) must be rejected even if it exists on disk
+    fake_oacp = tmp_path / "tmp" / "oacp-501" / "run-abc"
+    fake_oacp.mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(fake_oacp))
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_oacp))
+    assert config.ensure_writable_tempdir() == expected_fallback
+
+    # 3. transcriber.transcribe_audio must survive a vanished TMPDIR without raising FileNotFoundError
+    src_wav = tmp_path / "silence.wav"
+    with wave.open(str(src_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000)
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "deleted_again"))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "deleted_again"))
+    monkeypatch.setattr(
+        transcriber,
+        "select_asr_engine",
+        lambda _cfg, engine_override=None: ("sensevoice", "sensevoice-small"),
+    )
+    monkeypatch.setattr(transcriber, "convert_to_wav16k", lambda src, dst: dst.write_bytes(src.read_bytes()))
+    res = transcriber.transcribe_audio(src_wav, cfg=config.load_config(), duration_sec=1.0, force_transcribe=False)
+    assert res["skipped_reason"] == "low_energy_silence"
+
+    # 4. diagnostics.clean_temp_files cleans stale echobean_* artifacts under fallback data_dir/tmp
+    stale = expected_fallback / "echobean_asr_stale_test"
+    stale.mkdir(parents=True, exist_ok=True)
+    old_mtime = time.time() - 3600
+    os.utime(stale, (old_mtime, old_mtime))
+    cleaned = diagnostics.clean_temp_files(cfg=config.load_config())
+    assert cleaned["removed_dirs"] >= 1
+    assert not stale.exists()
+
+
+def test_webhook_cgnat_ipv4_mapped_ssrf_and_exporter_date_sanitization(
+    reg_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ECHOBEAN_ALLOW_LOCALHOST_WEBHOOK", raising=False)
+
+    # CGNAT (100.64.0.0/10) and IPv4-mapped IPv6 loopback must be rejected by webhook SSRF guard
+    for bad_url in (
+        "https://100.64.0.1/hook",
+        "https://100.127.255.254/hook",
+        "https://[::ffff:127.0.0.1]/hook",
+        "https://[::ffff:100.64.0.1]/hook",
+    ):
+        with pytest.raises(ValueError):
+            feishu_integration.validate_webhook_url(bad_url)
+
+    # Exporter must sanitize traversal date_str into a valid YYYY-MM-DD filename inside vault/nlm dir
+    from backend import exporter
+
+    cfg = config.load_config()
+    daily_path, _ = exporter.export_daily_obsidian(
+        "../../escape",
+        [],
+        {"speech_sec": 0.0, "saved_silence_sec": 0.0, "clips_count": 0, "highlights_count": 0},
+        "",
+        cfg=cfg,
+    )
+    assert Path(daily_path).resolve().parent == (reg_env["obsidian"] / "Daily").resolve()
+
+    nlm_dir, nlm_files = exporter.export_notebooklm("../../escape", days=1, cfg=cfg)
+    assert Path(nlm_dir).resolve() == reg_env["notebooklm"].resolve()
+    for fp in nlm_files:
+        assert Path(fp).resolve().parent == reg_env["notebooklm"].resolve()
+
+
+def test_websocket_sync_string_false_and_corrupt_flush_returns_error_json(
+    reg_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_sync: list[Any] = []
+
+    def _boom(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        seen_sync.append(kwargs.get("sync"))
+        raise RuntimeError("corrupt frame payload")
+
+    monkeypatch.setattr(server, "_ingest_audio_bytes", _boom)
+
+    with TestClient(server.app) as client:
+        with client.websocket_connect("/ws/ingest/stream") as ws:
+            # String "false" for sync must parse as False (not bool("false") == True)
+            ws.send_json({"type": "start", "codec": "pcm16", "sync": "false"})
+            ready = ws.receive_json()
+            assert ready["ok"] is True
+            assert ready["event"] == "ready"
+
+            ws.send_bytes(b"\x00\x01" * 64)
+            ws.send_json({"type": "flush"})
+            err_frame = ws.receive_json()
+            assert err_frame["ok"] is False
+            assert err_frame["event"] == "error"
+            assert "corrupt frame payload" in err_frame["error"]
+            assert seen_sync == [False]
+
+            # Connection remains usable after handled error frame
+            ws.send_json({"type": "ping"})
+            pong = ws.receive_json()
+            assert pong["ok"] is True
+            assert pong["event"] == "pong"
+

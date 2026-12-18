@@ -151,8 +151,21 @@ jobs:
           ):
               assert cfg.get(secret_key, "") == "", f"{secret_key} must be empty in config.example.json"
           print("config.example.json OK")
+
+          env_example = pathlib.Path(".env.example")
+          assert env_example.is_file(), ".env.example is missing"
+          for lineno, raw_line in enumerate(env_example.read_text(encoding="utf-8").splitlines(), 1):
+              line = raw_line.strip()
+              if not line or line.startswith("#") or "=" not in line:
+                  continue
+              key, val = line.split("=", 1)
+              key_upper = key.strip().upper()
+              if any(s in key_upper for s in ("API_KEY", "SECRET", "TOKEN", "PASSWORD")):
+                  assert val.strip() == "", f".env.example:{lineno} {key} must be empty"
+          print(".env.example OK")
           PY
           python -m compileall -q backend adapters scripts tests
+          for sh_file in scripts/*.sh mac-app/*.sh; do bash -n "$sh_file"; done
 
       - name: Verify version parity across all platforms
         run: python3 scripts/sync_version.py --check
@@ -203,9 +216,10 @@ jobs:
               pydantic python-multipart websockets yt-dlp pytest cryptography
           fi
 
-      - name: Import sanity check
+      - name: Import sanity & doctor check
         run: |
           python -c "import backend.server, backend.transcriber, backend.models_manager, adapters.plaud.plaud_bridge, adapters.watch_folder.watcher, scripts.simulate_hardware; print('Imports OK')"
+          python scripts/doctor.py --json
 
       - name: Run portable backend & bridge tests
         env:

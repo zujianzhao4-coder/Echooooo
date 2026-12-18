@@ -645,19 +645,39 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     }
 
     @Published var configuredHost: String {
-        didSet { UserDefaults.standard.set(configuredHost, forKey: Self.hostKey) }
+        didSet {
+            if !isUITestSeedMode {
+                UserDefaults.standard.set(configuredHost, forKey: Self.hostKey)
+            }
+        }
     }
     @Published var configuredPort: Int {
-        didSet { UserDefaults.standard.set(configuredPort, forKey: Self.portKey) }
+        didSet {
+            if !isUITestSeedMode {
+                UserDefaults.standard.set(configuredPort, forKey: Self.portKey)
+            }
+        }
     }
     @Published var configuredExplicitPort: Bool {
-        didSet { UserDefaults.standard.set(configuredExplicitPort, forKey: Self.explicitPortKey) }
+        didSet {
+            if !isUITestSeedMode {
+                UserDefaults.standard.set(configuredExplicitPort, forKey: Self.explicitPortKey)
+            }
+        }
     }
     @Published var configuredToken: String {
-        didSet { UserDefaults.standard.set(configuredToken, forKey: Self.tokenKey) }
+        didSet {
+            if !isUITestSeedMode {
+                UserDefaults.standard.set(configuredToken, forKey: Self.tokenKey)
+            }
+        }
     }
     @Published var configuredName: String {
-        didSet { UserDefaults.standard.set(configuredName, forKey: Self.nameKey) }
+        didSet {
+            if !isUITestSeedMode {
+                UserDefaults.standard.set(configuredName, forKey: Self.nameKey)
+            }
+        }
     }
 
     var totalPendingCount: Int {
@@ -713,6 +733,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     private let queueStore: SyncQueueStore
     private let session: URLSession
+    private let isUITestSeedMode: Bool
     private var browser: NWBrowser?
     private var pathMonitor: NWPathMonitor?
     private let pathMonitorQueue = DispatchQueue(label: "com.echobean.network.monitor", qos: .utility)
@@ -752,23 +773,40 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
 
-        self.configuredHost = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
-        let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
-        self.configuredPort = savedPort > 0 ? savedPort : URLSchemeParser.defaultPort
-        if UserDefaults.standard.object(forKey: Self.explicitPortKey) != nil {
-            self.configuredExplicitPort = UserDefaults.standard.bool(forKey: Self.explicitPortKey)
+        let uiTestSeed: Bool
+        #if DEBUG
+        uiTestSeed = ProcessInfo.processInfo.arguments.contains("-UITestSeed")
+        #else
+        uiTestSeed = false
+        #endif
+        self.isUITestSeedMode = uiTestSeed
+
+        if uiTestSeed {
+            // Isolate UI test previews completely from persisted Mac endpoints and LAN sync.
+            self.configuredHost = ""
+            self.configuredPort = URLSchemeParser.defaultPort
+            self.configuredExplicitPort = false
+            self.configuredToken = ""
+            self.configuredName = ""
         } else {
-            self.configuredExplicitPort = savedPort > 0 && savedPort != URLSchemeParser.defaultPort && savedPort != 443
+            self.configuredHost = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
+            let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
+            self.configuredPort = savedPort > 0 ? savedPort : URLSchemeParser.defaultPort
+            if UserDefaults.standard.object(forKey: Self.explicitPortKey) != nil {
+                self.configuredExplicitPort = UserDefaults.standard.bool(forKey: Self.explicitPortKey)
+            } else {
+                self.configuredExplicitPort = savedPort > 0 && savedPort != URLSchemeParser.defaultPort && savedPort != 443
+            }
+            self.configuredToken = UserDefaults.standard.string(forKey: Self.tokenKey) ?? ""
+            self.configuredName = UserDefaults.standard.string(forKey: Self.nameKey) ?? ""
         }
-        self.configuredToken = UserDefaults.standard.string(forKey: Self.tokenKey) ?? ""
-        self.configuredName = UserDefaults.standard.string(forKey: Self.nameKey) ?? ""
 
         super.init()
 
         reloadQueueState()
 
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-UITestSeed") {
+        if isUITestSeedMode {
             applyUITestSeed()
             return
         }
@@ -801,6 +839,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     /// Called when the app returns to foreground so zero-friction discovery & sync resumes silently.
     func handleAppBecameActive() {
         reloadQueueState()
+        guard !isUITestSeedMode else { return }
         if browser == nil {
             startBonjourBrowsing()
         }
@@ -814,6 +853,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     }
 
     private func startNetworkPathMonitoring() {
+        guard !isUITestSeedMode else { return }
         pathMonitor?.cancel()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -1020,6 +1060,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     // MARK: - Pairing & Configuration
 
     func applyPairing(_ payload: PairURLPayload) {
+        guard !isUITestSeedMode else { return }
         configuredHost = payload.host
         configuredPort = payload.port
         configuredExplicitPort = payload.hasExplicitPort
@@ -1035,6 +1076,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         name: String,
         explicitPort: Bool? = nil
     ) {
+        guard !isUITestSeedMode else { return }
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedExplicit = explicitPort ?? (port != nil && port != URLSchemeParser.defaultPort)
         if let resolved = EndpointURLResolver.resolve(host: trimmedHost, port: port, explicitPort: resolvedExplicit) {
@@ -1066,6 +1108,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     }
 
     func selectDiscoveredService(_ service: DiscoveredMacService) {
+        guard !isUITestSeedMode else { return }
         Task {
             connectionState = .connecting
             if let resolved = await resolveEndpoint(service, forceRefresh: true) {
@@ -1088,6 +1131,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     // MARK: - Bonjour Discovery
 
     func startBonjourBrowsing() {
+        guard !isUITestSeedMode else { return }
         browser?.cancel()
         discoveredServices.removeAll()
 
@@ -1338,6 +1382,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     // MARK: - Health & Sync Engine
 
     func triggerSync() {
+        guard !isUITestSeedMode else { return }
         consecutiveSyncFailures = 0
         nextAutoRetryAt = .distantPast
         if syncTask != nil {
@@ -1356,6 +1401,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     @discardableResult
     func checkHealthAndSyncIfReady() async -> Bool {
+        guard !isUITestSeedMode else { return false }
         guard !configuredHost.isEmpty else {
             connectionState = discoveredServices.isEmpty ? .unconfigured : .discovering
             return false
@@ -1443,6 +1489,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     }
 
     func syncPendingQueue() async {
+        guard !isUITestSeedMode else { return }
         guard connectionState.isConnected, !isSyncing else { return }
         isSyncing = true
         var bgTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -1510,6 +1557,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     @discardableResult
     private func uploadAudioChunk(_ chunk: ChunkQueueItem) async -> Bool {
+        guard !isUITestSeedMode else { return false }
         // Use `sync=0` for immediate non-blocking persistence ACK on Mac (<50ms) so live long recordings
         // never hit HTTP timeouts waiting on ASR inference.
         guard let url = buildURL(path: "/api/audio/upload?sync=0") else { return false }
@@ -1635,6 +1683,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     @discardableResult
     private func uploadClip(_ clip: ClipQueueItem) async -> Bool {
+        guard !isUITestSeedMode else { return false }
         guard let url = buildURL(path: "/api/clip") else { return false }
         try? queueStore.markClipUploading(clipId: clip.clipId)
 
@@ -1680,6 +1729,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     @discardableResult
     private func uploadHighlight(_ highlight: HighlightQueueItem) async -> Bool {
+        guard !isUITestSeedMode else { return false }
         guard let url = buildURL(path: "/api/highlight") else { return false }
         try? queueStore.markHighlightUploading(id: highlight.id)
 
@@ -1721,6 +1771,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     }
 
     func fetchRemoteDaily(for dateKey: String) async -> RemoteDailyResponse? {
+        guard !isUITestSeedMode else { return nil }
         guard connectionState.isConnected, let url = buildURL(path: "/api/daily?date=\(dateKey)") else {
             return nil
         }
@@ -1749,6 +1800,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     }
 
     func fetchRemoteDailyAndTasks(includePastDays: Bool = false) async {
+        guard !isUITestSeedMode else { return }
         guard connectionState.isConnected, !isFetchingDaily else { return }
         let today = localDateKey()
         guard let url = buildURL(path: "/api/daily?date=\(today)") else { return }
@@ -2020,6 +2072,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     @discardableResult
     func retranscribeSegment(_ segmentId: String) async -> Bool {
+        guard !isUITestSeedMode else { return false }
         guard connectionState.isConnected else { return false }
         guard let url = buildURL(path: "/api/segments/\(segmentId)/retranscribe") else { return false }
 
@@ -2407,6 +2460,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     }
 
     private func startPeriodicSyncLoop() {
+        guard !isUITestSeedMode else { return }
         periodicSyncTimer?.invalidate()
         periodicSyncTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -2423,6 +2477,9 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     }
 
     func triggerRemoteEnvironmentDeploy(target: String) async -> (ok: Bool, message: String) {
+        guard !isUITestSeedMode else {
+            return (false, "UI 测试预览模式已禁用远程同步")
+        }
         guard let url = buildURL(path: "/api/environment/deploy") else {
             return (false, "尚未配置 Mac 工作台地址")
         }

@@ -330,7 +330,7 @@ struct PassportBLECodecTests {
             PassportBLEConstants.setConfigJSONData(
                 ssid: "LabWiFi",
                 password: "pass",
-                host: "10.128.100.27",
+                host: "192.168.1.42",
                 port: 8766,
                 rebootWiFi: true
             )
@@ -339,7 +339,7 @@ struct PassportBLECodecTests {
         #expect(obj["cmd"] as? String == "set_config")
         #expect(obj["ssid"] as? String == "LabWiFi")
         #expect(obj["pass"] as? String == "pass")
-        #expect(obj["host"] as? String == "10.128.100.27")
+        #expect(obj["host"] as? String == "192.168.1.42")
         #expect(obj["port"] as? Int == 8766)
         #expect(obj["reboot_wifi"] as? Bool == true)
     }

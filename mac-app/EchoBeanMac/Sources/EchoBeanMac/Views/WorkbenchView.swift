@@ -1012,6 +1012,7 @@ struct WorkbenchView: View {
                                     isSelected: isSessSelected,
                                     isSummarizing: appState.summarizingSessionIds.contains(group.id),
                                     isPolishing: appState.polishingSessionIds.contains(group.id),
+                                    isRetryingErrors: appState.retranscribingSessionIds.contains(group.id),
                                     preferPolished: appState.preferPolishedTranscript,
                                     searchMatches: matchesBySessionId[group.id] ?? [],
                                     mergeCandidates: mergeCands,
@@ -1045,6 +1046,12 @@ struct WorkbenchView: View {
                                     },
                                     onPolishSegment: { tid in
                                         Task { await appState.polishSegment(tid) }
+                                    },
+                                    onRetryFailed: {
+                                        Task { await appState.retranscribeFailedInSession(group) }
+                                    },
+                                    onRetranscribeSegment: { tid in
+                                        Task { await appState.retranscribeSegment(tid) }
                                     },
                                     onRename: { newTitle in
                                         Task { await appState.renameSession(group.id, title: newTitle) }

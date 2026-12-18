@@ -6,6 +6,7 @@ struct SessionGroupCardView: View {
     let isSelected: Bool
     let isSummarizing: Bool
     let isPolishing: Bool
+    var isRetryingErrors: Bool = false
     let preferPolished: Bool
     let searchMatches: [GroupedSearchMatch]
     let mergeCandidates: [SessionGroup]
@@ -16,6 +17,8 @@ struct SessionGroupCardView: View {
     let onSummarize: () -> Void
     let onPolishSession: () -> Void
     let onPolishSegment: (String) -> Void
+    var onRetryFailed: (() -> Void)? = nil
+    var onRetranscribeSegment: ((String) -> Void)? = nil
     let onRename: (String) -> Void
     let onSplitAt: (String) -> Void
     let onMergeWith: (SessionGroup) -> Void
@@ -147,6 +150,29 @@ struct SessionGroupCardView: View {
                 pillBadge("已完善", fg: DesignTokens.Colors.accent, bg: DesignTokens.Colors.accent.opacity(0.08))
             }
 
+            if group.errorCount > 0 {
+                if isRetryingErrors {
+                    HStack(spacing: 3) {
+                        ProgressView().controlSize(.mini).scaleEffect(0.65)
+                        Text("重试中")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundStyle(DesignTokens.Colors.coral)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(DesignTokens.Colors.coral.opacity(0.11))
+                    .clipShape(Capsule())
+                } else {
+                    pillBadge(
+                        "\(group.errorCount) 片失败",
+                        fg: DesignTokens.Colors.coral,
+                        bg: DesignTokens.Colors.coral.opacity(0.12),
+                        bold: true
+                    )
+                    .help("有 \(group.errorCount) 个切片转写失败，点右侧菜单或进入详情可重试")
+                }
+            }
+
             if group.hasActiveProcessing {
                 HStack(spacing: 3) {
                     ProgressView().controlSize(.mini).scaleEffect(0.65)
@@ -185,6 +211,10 @@ struct SessionGroupCardView: View {
             Menu {
                 Button("生成 / 刷新 AI 纪要") { onSummarize() }
                 Button("AI 完善本场转写") { onPolishSession() }
+                if group.errorCount > 0, let onRetryFailed {
+                    Button("重试失败的 \(group.errorCount) 个切片") { onRetryFailed() }
+                        .disabled(isRetryingErrors)
+                }
                 Divider()
                 Button("重命名场次…") {
                     renameDraft = group.displayTitle
@@ -426,10 +456,21 @@ struct SessionGroupCardView: View {
                             .foregroundStyle(DesignTokens.Colors.amber)
                     }
 
-                    Text(preview.isEmpty ? "（无文本）" : preview)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(preview.isEmpty ? .secondary : .primary)
-                        .lineLimit(1)
+                    if task.isError {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9.5))
+                            Text(task.cleanedError.map { "转写失败：\($0)" } ?? "转写失败")
+                                .font(.system(size: 11.5))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(DesignTokens.Colors.coral)
+                    } else {
+                        Text(preview.isEmpty ? "（无文本）" : preview)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(preview.isEmpty ? .secondary : .primary)
+                            .lineLimit(1)
+                    }
 
                     Spacer(minLength: 4)
 
@@ -456,6 +497,9 @@ struct SessionGroupCardView: View {
                         onPlayFrom(task.id)
                     }
                     Button("AI 完善此切片") { onPolishSegment(task.id) }
+                    if (task.hasAudio || task.isError), let onRetranscribeSegment {
+                        Button("重新转写此切片") { onRetranscribeSegment(task.id) }
+                    }
                     if idx > 0 {
                         Divider()
                         Button("从这里拆分成新场次") { onSplitAt(task.id) }

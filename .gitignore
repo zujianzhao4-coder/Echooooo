@@ -77,6 +77,7 @@ mac-app/.build-runtime/
 # Secrets & local configs
 .env
 .env.*
+!.env.example
 config.local.json
 config.json
 

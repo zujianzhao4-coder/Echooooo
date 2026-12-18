@@ -13,7 +13,7 @@
 [![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20iOS%20%7C%20watchOS%20%7C%20ESP32-334155.svg)](#capture-sources--hardware)
 [![CI](https://github.com/zujianzhao4-coder/Echooooo/actions/workflows/ci.yml/badge.svg)](https://github.com/zujianzhao4-coder/Echooooo/actions/workflows/ci.yml)
 
-[Preview](#preview) · [Capture & Hardware](#capture-sources--hardware) · [ASR & Sync](#transcription-summaries--sync) · [Quickstart](#installation--quickstart) · [Architecture](#architecture) · [Build from Source](#build-from-source)
+[Preview](#preview) · [Capture & Hardware](#capture-sources--hardware) · [ASR & Sync](#transcription-summaries--sync) · [Quickstart](#installation--quickstart) · [Architecture](#architecture) · [Build from Source](#build-from-source) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -81,9 +81,10 @@ Release builds are ad-hoc signed. If macOS warns that the developer cannot be ve
 3. **Test & Pair Hardware**: Run a quick mic test or plug in an ESP32 / AI Passport over USB to provision Wi-Fi credentials from the desktop prompt.
 
 <details>
-<summary>Default Config, Data Paths & Legacy Compatibility</summary>
+<summary>Default Config, Environment Variables & Legacy Paths</summary>
 
-- **Config**: `~/.config/echooooo/config.json` (see [`config.example.json`](config.example.json))
+- **Config**: `~/.config/echooooo/config.json` (template: [`config.example.json`](config.example.json))
+- **Env overrides**: Copy [`.env.example`](.env.example) to `.env` or export `ECHOBEAN_HOST`, `ECHOBEAN_PORT`, `ECHOBEAN_DATA_DIR`, `ECHOBEAN_MODELS_DIR`, `DEEPSEEK_API_KEY`, etc.
 - **SQLite & Audio Cache**: `~/.local/share/echooooo/`
 - **Local ASR Models**: `~/.cache/echooooo/models/`
 - **Backward Compatibility**: Automatically reads legacy `~/.config/echobean/`, `~/.local/share/echobean/`, `~/.cache/echobean/models/`, `echobean://` URL schemes, and `_echobean._tcp` Bonjour discovery.
@@ -137,20 +138,32 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/API_CONTRACT.md`](doc
 
 ## Build from Source
 
-### Backend & macOS App
+### Prerequisites
+- **macOS 14+** (Apple Silicon recommended; Xcode Command Line Tools / Swift 5.10+ for the desktop app). The Python backend also runs on Linux.
+- **Python 3.10+** (3.12 recommended) and **`ffmpeg`** (`brew install ffmpeg` or `apt-get install ffmpeg`).
+- Optional firmware toolchains: **ESP-IDF v5.5.3** (FoloToy AI Passport) or **PlatformIO** (DIY ESP32).
+
+### 10-Second Backend Quickstart
 
 ```bash
-# 1. Create a virtual environment and install backend dependencies
-python3 -m venv .venv
-./.venv/bin/pip install -r backend/requirements.txt
+git clone https://github.com/zujianzhao4-coder/Echooooo.git echo-bean && cd echo-bean
+python3 -m venv .venv && ./.venv/bin/pip install -r backend/requirements.txt
+make doctor                                 # Check Python deps, ffmpeg, temp dir, and port
+./.venv/bin/python -m backend               # Listens on 0.0.0.0:8765 (use ECHOBEAN_HOST=127.0.0.1 for local-only)
+```
 
-# 2. Start the local FastAPI backend (default 127.0.0.1:8765 with Bonjour discovery)
-./.venv/bin/python -m backend
+Verify the server is up:
+```bash
+curl -s http://127.0.0.1:8765/api/health
+```
 
-# 3. Build and install a single canonical /Applications/Echooooo.app copy
+### Package the macOS App
+
+```bash
+# Build and install a single canonical /Applications/Echooooo.app copy
 make install
 
-# 4. Package a standalone DMG (embeds PyInstaller runtime + ffmpeg)
+# Package a standalone DMG (embeds PyInstaller runtime + ffmpeg)
 bash mac-app/build_dmg.sh
 ```
 
@@ -174,7 +187,8 @@ cd firmware/esp32 && pio run -e esp32c3_supermini_inmp441 -t upload
 ### Tests, Release Checks & Hardware Simulator
 
 ```bash
-# Full Python test suite and cross-platform readiness checks
+# Environment check, full Python test suite, and cross-platform readiness checks
+make doctor
 make test
 make release-check
 
@@ -193,6 +207,16 @@ cc -std=c11 -Wall -Wextra -Werror -Ifirmware/folotoy-ai-passport/main \
 python3 scripts/simulate_hardware.py --mode all
 python3 scripts/simulate_hardware.py --mode folotoy
 ```
+
+---
+
+## Troubleshooting
+
+- **Port `8765` already in use**: The backend automatically scans ports `8765–8785`, or you can pick one with `ECHOBEAN_PORT=8770 python -m backend`. Run `make doctor` to inspect port status and dependencies.
+- **Missing `ffmpeg` or local ASR model**: Install `ffmpeg` (`brew install ffmpeg` / `apt-get install ffmpeg`), then download `SenseVoiceSmall` from the onboarding wizard or via `POST /api/models/download`.
+- **iPhone or ESP32 cannot discover Mac**: Confirm both devices are on the same LAN and port `8765` is allowed by the firewall. If your router blocks mDNS multicast, enter the Mac LAN IP or Tailscale address directly.
+- **Local-only mode**: Export `ECHOBEAN_HOST=127.0.0.1` and `ECHOBEAN_DISABLE_BONJOUR=1` before starting the backend. For LAN access with authentication, set `pairing_token` in `config.json` or desktop Settings.
+- **Duplicate `Echooooo.app` entries in Spotlight**: Run `make check-dupes` to list copies, or `make install` to keep only `/Applications/Echooooo.app`.
 
 ---
 

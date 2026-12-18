@@ -86,15 +86,8 @@ final class SSEEventClient: ObservableObject {
                 let stillActive = await MainActor.run { self?.isActive ?? false }
                 guard stillActive else { break }
 
-                var components = URLComponents(
-                    url: baseURL.appendingPathComponent("api").appendingPathComponent("events"),
-                    resolvingAgainstBaseURL: false
-                )
+                let url = baseURL.appendingPathComponent("api").appendingPathComponent("events")
                 let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleanToken.isEmpty {
-                    components?.queryItems = [URLQueryItem(name: "token", value: cleanToken)]
-                }
-                guard let url = components?.url else { break }
 
                 var req = URLRequest(url: url)
                 req.httpMethod = "GET"

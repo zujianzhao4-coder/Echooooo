@@ -23,9 +23,10 @@ python -m pip install --upgrade pip
 pip install -r backend/requirements.txt cryptography
 ```
 
-Start the local FastAPI backend (listens on `127.0.0.1:8765` with Bonjour `_echobean._tcp` discovery):
+Start the local FastAPI backend (listens on `0.0.0.0:8765` with Bonjour `_echobean._tcp` discovery; set `ECHOBEAN_HOST=127.0.0.1` for local-only mode — see [`.env.example`](.env.example)):
 
 ```bash
+make doctor
 python -m backend
 ```
 
@@ -63,7 +64,8 @@ python3 scripts/simulate_hardware.py --mode folotoy
 Run the automated test suite and syntax checks locally before pushing:
 
 ```bash
-# Full Python test suite & cross-platform release checks
+# Environment check, full Python test suite & cross-platform release checks
+make doctor
 make test
 make release-check
 

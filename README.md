@@ -15,7 +15,7 @@
 [![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20iOS%20%7C%20watchOS%20%7C%20ESP32-334155.svg)](#支持端与硬件接入)
 [![CI](https://github.com/zujianzhao4-coder/Echooooo/actions/workflows/ci.yml/badge.svg)](https://github.com/zujianzhao4-coder/Echooooo/actions/workflows/ci.yml)
 
-[界面预览](#界面预览) · [支持端与硬件](#支持端与硬件接入) · [转写与同步](#转写总结与知识库同步) · [安装上手](#安装与使用) · [系统架构](#系统架构) · [从源码构建](#从源码构建)
+[界面预览](#界面预览) · [支持端与硬件](#支持端与硬件接入) · [转写与同步](#转写总结与知识库同步) · [安装上手](#安装与使用) · [系统架构](#系统架构) · [从源码构建](#从源码构建) · [常见问题](#常见问题排查)
 
 </div>
 
@@ -88,9 +88,10 @@
 3. **试录与连接**：点击试录验证麦克风，或在连接 USB 串口时根据顶部弹窗一键写入 Wi-Fi 凭据配对 ESP32 / FoloToy 硬件。
 
 <details>
-<summary>默认配置、数据目录与旧版路径兼容</summary>
+<summary>默认配置、环境变量与旧版路径兼容</summary>
 
-- **配置文件**：`~/.config/echooooo/config.json`（模板见 [`config.example.json`](config.example.json)）
+- **配置文件**：`~/.config/echooooo/config.json`（完整模板见 [`config.example.json`](config.example.json)）
+- **环境变量覆盖**：可选复制 [`.env.example`](.env.example) 为 `.env` 或在 shell 中设置 `ECHOBEAN_HOST`、`ECHOBEAN_PORT`、`ECHOBEAN_DATA_DIR`、`ECHOBEAN_MODELS_DIR`、`DEEPSEEK_API_KEY` 等
 - **运行数据与音频缓存**：`~/.local/share/echooooo/`
 - **语音模型目录**：`~/.cache/echooooo/models/`
 - **Obsidian / NotebookLM 默认输出**：`~/Documents/Obsidian Vault/Echooooo`、`~/Documents/Echooooo/NotebookLM`
@@ -145,20 +146,32 @@ flowchart LR
 
 ## 从源码构建
 
-### 运行本地后端与打包 Mac 客户端
+### 环境前提
+- **macOS 14+**（Apple Silicon 推荐，编译桌面端需要 Xcode Command Line Tools / Swift 5.10+）；纯 Python 后端同样可在 Linux 上运行。
+- **Python 3.10+**（推荐 3.12）与 **`ffmpeg`**（`brew install ffmpeg` 或 `apt-get install ffmpeg`）。
+- 硬件固件（可选）：**ESP-IDF v5.5.3**（FoloToy AI Passport）或 **PlatformIO**（DIY ESP32）。
+
+### 10 秒快速启动本地后端
 
 ```bash
-# 1. 创建虚拟环境并安装后端依赖
-python3 -m venv .venv
-./.venv/bin/pip install -r backend/requirements.txt
+git clone https://github.com/zujianzhao4-coder/Echooooo.git echo-bean && cd echo-bean
+python3 -m venv .venv && ./.venv/bin/pip install -r backend/requirements.txt
+make doctor                                 # 自检 Python 依赖、ffmpeg、临时目录与端口
+./.venv/bin/python -m backend               # 默认监听 0.0.0.0:8765（仅本机可用 ECHOBEAN_HOST=127.0.0.1）
+```
 
-# 2. 启动本地 FastAPI 后端（默认监听 127.0.0.1:8765 并开启 Bonjour 发现）
-./.venv/bin/python -m backend
+验证服务已启动：
+```bash
+curl -s http://127.0.0.1:8765/api/health
+```
 
-# 3. 编译并安装唯一本地副本到 /Applications/Echooooo.app（自动清理重复副本）
+### 打包 Mac 客户端
+
+```bash
+# 编译并安装唯一本地副本到 /Applications/Echooooo.app（自动清理重复副本）
 make install
 
-# 4. 打包自包含分发版 DMG（内嵌 PyInstaller 运行时与独立 ffmpeg）
+# 打包自包含分发版 DMG（内嵌 PyInstaller 运行时与独立 ffmpeg）
 bash mac-app/build_dmg.sh
 ```
 
@@ -182,7 +195,8 @@ cd firmware/esp32 && pio run -e esp32c3_supermini_inmp441 -t upload
 ### 测试、发布自检与硬件模拟
 
 ```bash
-# 运行全部 Python 测试 & 跨平台版本/合规检查
+# 运行环境自检、全部 Python 测试 & 跨平台版本/合规检查
+make doctor
 make test
 make release-check
 
@@ -201,6 +215,16 @@ cc -std=c11 -Wall -Wextra -Werror -Ifirmware/folotoy-ai-passport/main \
 python3 scripts/simulate_hardware.py --mode all
 python3 scripts/simulate_hardware.py --mode folotoy
 ```
+
+---
+
+## 常见问题排查
+
+- **端口 `8765` 被占用**：后端会自动向后顺延寻找可用端口（`8765–8785`），也可以通过 `ECHOBEAN_PORT=8770 python -m backend` 手动指定端口。运行 `make doctor` 可查看当前端口占用与进程健康状态。
+- **转写提示缺少 `ffmpeg` 或离线模型**：执行 `brew install ffmpeg`（Linux 用 `apt-get install ffmpeg`），启动后端后在桌面端向导下载 `SenseVoiceSmall` 模型，或调用 `POST /api/models/download`。
+- **iPhone / ESP32 找不到 Mac 后端**：确认 Mac 与硬件在同一局域网且防火墙未拦截 `8765` 端口；若路由器屏蔽 mDNS 组播，可在硬件配网页或 iOS 设置里直接填写 Mac 局域网 IP 或 Tailscale 地址。
+- **仅允许本机访问（不暴露到局域网）**：启动前设置 `ECHOBEAN_HOST=127.0.0.1` 与 `ECHOBEAN_DISABLE_BONJOUR=1`；如需局域网访问并加鉴权，在 `config.json` 或桌面端设置中配置 `pairing_token`。
+- **Spotlight 出现多个 `Echooooo.app`**：执行 `make check-dupes` 查看重复副本，或运行 `make install` 保留 `/Applications/Echooooo.app` 唯一副本。
 
 ---
 

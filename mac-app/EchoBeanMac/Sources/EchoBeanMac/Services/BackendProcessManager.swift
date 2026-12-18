@@ -349,6 +349,40 @@ final class BackendProcessManager: ObservableObject {
         }
     }
 
+    static func resolveDurableTempDirectory(
+        from env: [String: String],
+        fileManager: FileManager = .default
+    ) -> String {
+        let raw = (env["TMPDIR"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty {
+            let normalized = raw.replacingOccurrences(of: "\\", with: "/")
+            let isEphemeralRunnerDir = normalized.contains("/tmp/oacp-") || normalized.contains("/private/tmp/oacp-")
+            var isDir: ObjCBool = false
+            if !isEphemeralRunnerDir,
+               fileManager.fileExists(atPath: raw, isDirectory: &isDir),
+               isDir.boolValue,
+               fileManager.isWritableFile(atPath: raw) {
+                return raw
+            }
+        }
+
+        if let cachesDir = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let durableDir = cachesDir
+                .appendingPathComponent("com.echobean.mac", isDirectory: true)
+                .appendingPathComponent("tmp", isDirectory: true)
+            do {
+                try fileManager.createDirectory(at: durableDir, withIntermediateDirectories: true)
+                if fileManager.isWritableFile(atPath: durableDir.path) {
+                    return durableDir.path
+                }
+            } catch {
+                // Fall through to /tmp
+            }
+        }
+
+        return "/tmp"
+    }
+
     func ensureStartedOnLaunch() async {
         let fixedPort = preferredPort
         let probe = await probeBackendCompatibility(at: fixedPort)
@@ -414,6 +448,9 @@ final class BackendProcessManager: ObservableObject {
         env["ECHOBEAN_PORT"] = String(port)
         env["LANG"] = "en_US.UTF-8"
         env["LC_ALL"] = "en_US.UTF-8"
+        env["TMPDIR"] = Self.resolveDurableTempDirectory(from: env)
+        env.removeValue(forKey: "TEMP")
+        env.removeValue(forKey: "TMP")
 
         let homeBin = ("~/miniforge3/bin" as NSString).expandingTildeInPath
         let localBin = ("~/.local/bin" as NSString).expandingTildeInPath

@@ -9,7 +9,6 @@ import re
 import shutil
 import sqlite3
 import struct
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -19,7 +18,7 @@ from typing import Any, Callable
 from urllib.parse import quote as url_quote
 
 from backend import storage
-from backend.config import EchoBeanConfig, load_config, resolve_path
+from backend.config import EchoBeanConfig, load_config, resolve_path, temporary_directory
 
 _MAX_VOICE_MEMO_BYTES = 200 * 1024 * 1024
 
@@ -334,7 +333,7 @@ def _read_cloud_recordings_db(db_path: Path) -> dict[str, dict[str, Any]]:
     meta_by_rel: dict[str, dict[str, Any]] = {}
     if not db_path.is_file():
         return meta_by_rel
-    with tempfile.TemporaryDirectory(prefix="echobean_vm_db_") as tmpdir:
+    with temporary_directory(prefix="echobean_vm_db_") as tmpdir:
         tmp_db = Path(tmpdir) / "CloudRecordings.db"
         shutil.copy2(db_path, tmp_db)
         for suffix in ("-wal", "-shm"):

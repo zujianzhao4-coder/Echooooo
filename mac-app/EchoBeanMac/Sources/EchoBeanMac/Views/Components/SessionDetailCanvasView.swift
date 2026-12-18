@@ -102,6 +102,11 @@ struct SessionDetailCanvasView: View {
             actionToolbar
             Divider()
 
+            if group.errorCount > 0 {
+                failedSlicesBanner
+                Divider()
+            }
+
             if appState.pendingGlossaryCount > 0 {
                 pendingGlossaryBanner
                 Divider()
@@ -301,6 +306,38 @@ struct SessionDetailCanvasView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(DesignTokens.Colors.windowBackground.opacity(0.7))
+    }
+
+    private var failedSlicesBanner: some View {
+        let isRetrying = appState.retranscribingSessionIds.contains(group.id)
+        return HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(DesignTokens.Colors.coral)
+            Text("本场有 \(group.errorCount) 个切片转写失败，恢复环境后可批量重试转写。")
+                .font(.caption)
+                .foregroundStyle(.primary.opacity(0.88))
+                .lineLimit(1)
+            Spacer()
+            if isRetrying {
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini).scaleEffect(0.75)
+                    Text("重试中…")
+                        .font(.caption)
+                        .foregroundStyle(DesignTokens.Colors.coral)
+                }
+            } else {
+                Button("重试失败切片") {
+                    Task { await appState.retranscribeFailedInSession(group) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.Colors.coral)
+                .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(DesignTokens.Colors.coral.opacity(0.10))
     }
 
     private var pendingGlossaryBanner: some View {
@@ -644,12 +681,35 @@ struct SessionDetailCanvasView: View {
                         .buttonStyle(.plain)
 
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(highlightedText(displayText.isEmpty ? "（无转写文本）" : displayText, term: effectiveFindTerm))
-                                .font(.system(size: 13.5))
-                                .lineSpacing(5)
-                                .foregroundStyle(displayText.isEmpty ? .secondary : .primary)
-                                .textSelection(.enabled)
+                            if task.isError && displayText.isEmpty {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(DesignTokens.Colors.coral)
+                                    Text(task.cleanedError.map { "转写失败：\($0)" } ?? "该切片转写失败")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(DesignTokens.Colors.coral)
+                                        .lineLimit(2)
+                                    Spacer(minLength: 4)
+                                    if appState.retranscribingIds.contains(task.id) {
+                                        ProgressView().controlSize(.mini).scaleEffect(0.7)
+                                    } else if task.hasAudio {
+                                        Button("重试转写") {
+                                            Task { await appState.retranscribeSegment(task.id) }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                }
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                Text(highlightedText(displayText.isEmpty ? "（无转写文本）" : displayText, term: effectiveFindTerm))
+                                    .font(.system(size: 13.5))
+                                    .lineSpacing(5)
+                                    .foregroundStyle(displayText.isEmpty ? .secondary : .primary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
 
                             if let note = task.highlightNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
                                 Text("备注：\(note)")
@@ -682,6 +742,11 @@ struct SessionDetailCanvasView: View {
                         }
                         Button("AI 完善此段") {
                             Task { await appState.polishSegment(task.id) }
+                        }
+                        if task.hasAudio || task.isError {
+                            Button("重新转写此段") {
+                                Task { await appState.retranscribeSegment(task.id) }
+                            }
                         }
                         Button("编辑文本并教给词库…") {
                             editDraftText = displayText

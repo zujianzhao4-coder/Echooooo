@@ -281,6 +281,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     private var sessionNeedsCountIncrement = true
     private var wasRecordingBeforeInterruption = false
     private var pendingAutoResumeOnConflict = false
+    private var isUITestSimulatedRecording = false
+    private var hasAppliedUITestPreview = false
     private var conflictRetryAttempt = 0
     nonisolated(unsafe) private var conflictRetryTask: Task<Void, Never>?
     nonisolated(unsafe) private var reconfigureTask: Task<Void, Never>?
@@ -414,6 +416,11 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     func startRecording() {
+        if isUITestSimulatedRecording {
+            state = .recording
+            hasActiveSession = true
+            return
+        }
         clearAudioConflictAndErrorState()
         wasRecordingBeforeInterruption = false
 
@@ -469,6 +476,10 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     func pauseRecording(byUser: Bool = true) {
+        if isUITestSimulatedRecording {
+            state = byUser ? .pausedByUser : .pausedByInterruption
+            return
+        }
         guard state == .recording || sessionMachine.phase == .preparing else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if case .preparing = sessionMachine.phase {
@@ -515,6 +526,16 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     /// Stops recording, atomically commits any captured audio (>= 0.4s) in the background with
     /// UIApplication background-task protection, and ends the active session without blocking MainActor.
     func stopAndFinishSession() {
+        if isUITestSimulatedRecording {
+            isUITestSimulatedRecording = false
+            state = .idle
+            hasActiveSession = false
+            currentChunkHighlighted = false
+            currentHighlightNote = ""
+            sessionHighlightCount = 0
+            liveMeter.resetSessionVisuals()
+            return
+        }
         guard state != .idle || hasActiveSession || sessionMachine.phase.isBusy else { return }
         clearAudioConflictAndErrorState()
         wasRecordingBeforeInterruption = false
@@ -543,7 +564,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     /// without stopping recording, then seamlessly continues capturing the next slice in the same session.
     @discardableResult
     func splitAndSendCurrentSegment(note: String = "") -> Bool {
-        guard state == .recording else { return false }
+        guard !isUITestSimulatedRecording, state == .recording else { return false }
         let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
         let likelyHasAudio = liveMeter.currentSegmentElapsed >= Self.minimumManualSegmentSeconds
 
@@ -1570,6 +1591,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     private func attemptAutoResume() {
+        guard !isUITestSimulatedRecording else { return }
         guard state != .recording else {
             clearAudioConflictAndErrorState()
             return
@@ -1666,7 +1688,11 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             let senderId = notification.object.map { ObjectIdentifier($0 as AnyObject) }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                guard !self.isUITestSimulatedRecording else { return }
                 if let senderId, senderId != ObjectIdentifier(self.audioEngine) {
+                    return
+                }
+                guard self.sessionMachine.phase.isRecording || self.wasRecordingBeforeInterruption else {
                     return
                 }
                 self.scheduleSafeEngineReconfiguration(rebuildEngine: false, context: .routeChange)
@@ -1679,7 +1705,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.state == .recording else { return }
+                guard let self, !self.isUITestSimulatedRecording, self.state == .recording, self.sessionMachine.phase.isRecording else { return }
                 self.wasRecordingBeforeInterruption = true
                 self.pauseRecording(byUser: false)
                 self.audioStatusMessage = "系统音频服务重置中，稍后自动续录"
@@ -1712,7 +1738,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.state == .recording || self.hasActiveSession else { return }
+                guard let self, !self.isUITestSimulatedRecording, self.state == .recording || self.hasActiveSession else { return }
                 self.flushSynchronouslyForTermination()
             }
         }
@@ -1729,7 +1755,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     private func handleWillEnterForeground() {
-        if state == .recording && !audioEngine.isRunning {
+        guard !isUITestSimulatedRecording else { return }
+        if state == .recording && sessionMachine.phase.isRecording && !audioEngine.isRunning {
             scheduleSafeEngineReconfiguration(rebuildEngine: false, context: .routeChange)
             return
         }
@@ -1740,7 +1767,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     private func handleMediaServicesReset() {
-        let shouldResume = (state == .recording || wasRecordingBeforeInterruption || pendingAutoResumeOnConflict)
+        guard !isUITestSimulatedRecording else { return }
+        let shouldResume = ((state == .recording && sessionMachine.phase.isRecording) || wasRecordingBeforeInterruption || pendingAutoResumeOnConflict)
         // Old AVAudioEngine is invalidated after mediaServicesWereReset; clear tap ownership without touching dead node.
         sessionMachine.markTapRemoved()
         teardownEngineAndFinalizeAsync(
@@ -1759,6 +1787,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     private func handleInterruption(typeRaw: UInt?, optionsRaw: UInt) {
+        guard !isUITestSimulatedRecording else { return }
         guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
             return
         }
@@ -1790,7 +1819,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     private func handleRouteChange(reasonRaw: UInt?) {
-        guard state == .recording, let reasonRaw else { return }
+        guard !isUITestSimulatedRecording, state == .recording, sessionMachine.phase.isRecording, let reasonRaw else { return }
 
         guard !AudioSessionRecoveryHelper.isHarmlessRouteChange(reasonRawValue: reasonRaw) else {
             return
@@ -1815,12 +1844,12 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     /// Debounced, non-blocking engine reconfiguration that seamlessly recovers from Bluetooth/AirPods
     /// route changes, hardware sample-rate switches, or `AVAudioEngineConfigurationChange`.
     private func scheduleSafeEngineReconfiguration(rebuildEngine: Bool, context: AudioFailureContext) {
-        guard state == .recording || wasRecordingBeforeInterruption else { return }
+        guard !isUITestSimulatedRecording, (state == .recording && sessionMachine.phase.isRecording) || wasRecordingBeforeInterruption else { return }
         reconfigureTask?.cancel()
         reconfigureTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 150_000_000)
             guard let self, !Task.isCancelled else { return }
-            guard self.state == .recording || self.wasRecordingBeforeInterruption else { return }
+            guard !self.isUITestSimulatedRecording, (self.state == .recording && self.sessionMachine.phase.isRecording) || self.wasRecordingBeforeInterruption else { return }
 
             let generation = self.tapBridgeLock.withLock { state -> UInt64 in
                 state.isAcceptingBuffers = false
@@ -1871,7 +1900,10 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
     #if DEBUG
     func applyUITestActiveRecordingIfNeeded() {
-        guard ProcessInfo.processInfo.arguments.contains("-UITestActiveRecording") else { return }
+        guard !hasAppliedUITestPreview,
+              ProcessInfo.processInfo.arguments.contains("-UITestActiveRecording") else { return }
+        hasAppliedUITestPreview = true
+        isUITestSimulatedRecording = true
         state = .recording
         hasActiveSession = true
         sessionHighlightCount = 2

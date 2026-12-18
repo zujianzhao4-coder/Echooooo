@@ -60,8 +60,11 @@ def _find_lark_cli_binary() -> str | None:
 
 
 def _is_disallowed_webhook_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return _is_disallowed_webhook_ip(ip_obj.ipv4_mapped)
     return bool(
-        ip_obj.is_private
+        (not ip_obj.is_global)
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast

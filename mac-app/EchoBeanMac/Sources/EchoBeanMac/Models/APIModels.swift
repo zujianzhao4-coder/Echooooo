@@ -398,6 +398,11 @@ struct TaskItem: Codable, Identifiable, Equatable {
         return s == "queued" || s == "processing" || s == "pending" || s == "running"
     }
 
+    var isError: Bool {
+        let s = status.lowercased()
+        return s == "error" || s == "failed"
+    }
+
     var displayStageLabel: String {
         if let label = stageLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
             return label

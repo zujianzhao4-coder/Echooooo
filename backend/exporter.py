@@ -232,6 +232,7 @@ def export_daily_obsidian(
     cfg = cfg or load_config()
     if not cfg.obsidian_enabled:
         return "", []
+    date_str = storage.parse_date_str(date_str)
     vault_dir = resolve_path(cfg.obsidian_vault_dir)
     rel = f"Daily/{date_str}.md"
     dest = vault_dir / rel
@@ -355,6 +356,7 @@ def export_notebooklm(
 ) -> tuple[str, list[str]]:
     """Export clean single-file daily and weekly Markdown sources for NotebookLM."""
     cfg = cfg or load_config()
+    date_str = storage.parse_date_str(date_str)
     nlm_dir = resolve_path(cfg.notebooklm_dir)
     nlm_dir.mkdir(parents=True, exist_ok=True)
 
