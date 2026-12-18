@@ -170,11 +170,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f backend/requirements.txt ]; then
-            pip install --no-cache-dir -r backend/requirements.txt pytest
+            pip install --no-cache-dir -r backend/requirements.txt pytest cryptography
           else
             pip install --no-cache-dir \
               fastapi uvicorn httpx numpy sherpa-onnx onnxruntime \
-              pydantic python-multipart websockets yt-dlp pytest
+              pydantic python-multipart websockets yt-dlp pytest cryptography
           fi
 
       - name: Import sanity check
@@ -212,11 +212,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f backend/requirements.txt ]; then
-            pip install --no-cache-dir -r backend/requirements.txt pytest
+            pip install --no-cache-dir -r backend/requirements.txt pytest cryptography
           else
             pip install --no-cache-dir \
               fastapi uvicorn httpx numpy sherpa-onnx onnxruntime \
-              pydantic python-multipart websockets yt-dlp pytest
+              pydantic python-multipart websockets yt-dlp pytest cryptography
           fi
 
       - name: Run iOS Core SwiftPM unit tests

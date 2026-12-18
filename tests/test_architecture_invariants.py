@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +15,11 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import (
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from backend import (  # noqa: E402
     __main__ as backend_main,
     diagnostics,
     event_bus,
