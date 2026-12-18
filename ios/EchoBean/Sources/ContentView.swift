@@ -10,18 +10,28 @@ struct ContentView: View {
         case settings
     }
 
+    enum ExternalNavigationRequest: Equatable {
+        case switchToRecord
+        case openClipComposer
+        case openAsk(query: String)
+        case openTodaySummary
+    }
+
     @ObservedObject var recorder: AudioRecorderManager
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
     @ObservedObject var watchRelay: WatchRelayManager
     @ObservedObject var passportBLE: PassportBLERelayManager
     @Binding var toastMessage: String?
+    @Binding var externalAction: ExternalNavigationRequest?
 
     @State private var selectedTab: RootTab = .record
     @State private var showAddClipSheet = false
     @State private var showWearableHubSheet = false
     @State private var showAskEchoesSheet = false
+    @State private var pendingAskQuery: String = ""
     @State private var showQRScannerFromHome = false
+    @State private var localToastTask: Task<Void, Never>?
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -123,10 +133,13 @@ struct ContentView: View {
                 }
             )
         }
-        .sheet(isPresented: $showAskEchoesSheet) {
+        .sheet(isPresented: $showAskEchoesSheet, onDismiss: {
+            pendingAskQuery = ""
+        }) {
             AskEchoesMobileView(
                 syncManager: syncManager,
                 playbackController: playbackController,
+                initialQuery: pendingAskQuery,
                 onShowToast: { message in
                     showToast(message)
                 }
@@ -159,14 +172,43 @@ struct ContentView: View {
                 showToast(summary)
             }
         }
+        .onChange(of: externalAction) { _, action in
+            consumeExternalAction(action)
+        }
         .onAppear {
             watchRelay.pushCompanionStatusToWatch(
                 macConnected: syncManager.connectionState.isConnected,
                 pendingCount: syncManager.totalPendingCount
             )
+            consumeExternalAction(externalAction)
             #if DEBUG
             applyUITestInitialTabIfNeeded()
             #endif
+        }
+    }
+
+    private func consumeExternalAction(_ action: ExternalNavigationRequest?) {
+        guard let action else { return }
+        externalAction = nil
+        switch action {
+        case .switchToRecord:
+            selectedTab = .record
+        case .openClipComposer:
+            showAskEchoesSheet = false
+            showWearableHubSheet = false
+            showAddClipSheet = true
+        case .openAsk(let query):
+            showAddClipSheet = false
+            showWearableHubSheet = false
+            pendingAskQuery = query
+            showAskEchoesSheet = true
+        case .openTodaySummary:
+            showAddClipSheet = false
+            showAskEchoesSheet = false
+            selectedTab = .records
+            Task {
+                await syncManager.fetchRemoteDailyAndTasks()
+            }
         }
     }
 
@@ -195,11 +237,13 @@ struct ContentView: View {
     }
 
     private func showToast(_ text: String) {
+        localToastTask?.cancel()
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
             toastMessage = text
         }
-        Task {
+        localToastTask = Task {
             try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.25)) {
                 if toastMessage == text {
                     toastMessage = nil

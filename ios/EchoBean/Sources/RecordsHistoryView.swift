@@ -144,9 +144,9 @@ struct RecordsHistoryView: View {
 
                         if groupedEntries.isEmpty {
                             noMatchCard
-                        } else if selectedCalendarDate != nil {
+                        } else if let selectedDate = selectedCalendarDate {
                             dateSectionView(
-                                title: Self.chineseDateFormatter.string(from: selectedCalendarDate!),
+                                title: Self.chineseDateFormatter.string(from: selectedDate),
                                 items: filteredEntries
                             )
                         } else {

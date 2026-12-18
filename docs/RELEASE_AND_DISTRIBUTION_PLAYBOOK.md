@@ -16,10 +16,14 @@ Echooooo 发布目标
 │   │       • 零 7 天续签限制、无 3 App ID 上限、支持 App Groups / Share Extension / 后台蓝牙恢复
 │   └── [$0 零付费账号即时体验]
 │       ├── 仅 iPhone（推荐 SideStore / AltStore / Sideloadly）
-│       │   └── 使用 CI 生成的 `Echooooo-iOS-SideStore-unsigned.ipa`（已剥离 Watch 扩展，仅占 1 个免费 App ID）
-│       └── iPhone + Apple Watch 同时体验
+│       │   └── 使用 CI 生成的 `Echooooo-iOS-SideStore-unsigned.ipa`（已剥离 Watch 与 PlugIns 扩展，仅占 1 个免费 App ID）
+│       └── iPhone + Apple Watch + iOS 小组件完整三端体验
 │           └── 使用 Xcode USB 直连编译签名（或 TrollStore 安装 `Echooooo-iOS-Watch-unsigned.ipa`）
-│               ⚠ 注意：免费 Apple ID 仅有 3 个 App ID 额度且 SideStore 改写 Bundle ID 会破坏 Watch 伴随绑定，切勿给普通 $0 用户推含 Watch 的 SideStore IPA
+│               ⚠ 注意：免费 Apple ID 每 7 天硬性上限为 **3 个活跃 App ID** 且不支持付费 `App Groups` Capability：
+│                 • App ID #1：`EchoBean`（iOS 主 App）
+│                 • App ID #2：`EchoBeanWatch`（watchOS 独立 App，含 Ultra 2 操作按钮 `AppIntents`，占 0 个额外 App ID）
+│                 • App ID #3：`EchoBeanWidget`（iOS 桌面小/中号 + 锁屏 + iOS 18+ 控制中心小组件，通过 `echobean://` 与 `AppIntents` 无感运行，零付费 Entitlements）
+│                 • 恰好 `3 / 3` 满额达标；切勿在免费签名中强行加入第 4 个独立 watchOS WidgetKit 扩展，否则会触发 Apple 3-App-ID 上限导致真机签装失败！
 └── macOS (`Echooooo.app`)
     ├── [路线 A：官网 / GitHub Direct Distribution（强烈推荐）]
     │   └── Developer ID Application 内向外签名 + Hardened Runtime + `notarytool` 苹果公证 + Stapling
@@ -54,8 +58,9 @@ python3 scripts/verify_release_readiness.py
 
 1. **开通 Apple Developer Program**（个人或公司账号，$99/年）。
 2. **注册 Bundle IDs**（Apple Developer Portal → Certificates, Identifiers & Profiles）：
-   - iOS App：`com.echobean.ios`（启用能力：Access Wi-Fi Information 可选，如需原生 Share Extension 再勾选 App Groups `group.com.echobean.shared`）
-   - watchOS App：`com.echobean.ios.watchkitapp`
+   - iOS App：`com.echobean.ios`（付费账号可勾选 App Groups `group.com.echobean.shared`，实时激活 `SharedWidgetSnapshotStore` 今日统计同步；免费账号保持空 Entitlements 即可优雅降级）
+   - watchOS App：`com.echobean.ios.watchkitapp`（如付费账号希望增加独立表盘复杂功能，可再新增第 4 个 App ID `com.echobean.ios.watchkitapp.widget`）
+   - iOS WidgetKit Extension：`com.echobean.ios.widget`（含主屏小/中号 + 锁屏 + iOS 18+ 控制中心控件；付费账号可与主 App 共用 App Groups `group.com.echobean.shared`）
    - macOS Direct Distribution：`com.echobean.mac`
 3. **申请证书**：
    - iOS / Watch：**Apple Distribution** 证书 + 对应 App Store Provisioning Profiles（iOS 与 Watch 各一份）
@@ -159,11 +164,13 @@ spctl -a -vv -t open --context context:primary-signature dist/Echooooo-macOS-arm
 
 1. **iPhone（SideStore / AltStore 推荐）**：
    - GitHub Actions `build-ios-ipa.yml` 自动产出两份独立包：
-     - **`Echooooo-iOS-SideStore-unsigned.ipa`**（iPhone 精简版，已移除 `Watch/`，仅消耗 **1 个免费 App ID**，SideStore / AltStore / Sideloadly 安装成功率 100%）。
-     - **`Echooooo-iOS-Watch-unsigned.ipa`**（完整版含 Apple Watch，供 TrollStore 或有付费证书的用户重签使用）。
+     - **`Echooooo-iOS-SideStore-unsigned.ipa`**（iPhone 精简版，已移除 `Watch/` 与 `PlugIns/`，仅消耗 **1 个免费 App ID**，SideStore / AltStore / Sideloadly 安装成功率 100%）。
+     - **`Echooooo-iOS-Watch-unsigned.ipa`**（完整版含 Apple Watch + iPhone 小组件，供 TrollStore 或有付费证书的用户重签使用）。
    - 配套 [`docs/sidestore-source.json`](./sidestore-source.json) 仓库源清单，用户添加进 SideStore 即可自动获取更新。
-2. **Apple Watch（$0 实机安装）**：
-   - 使用个人免费 Apple ID 在 Xcode 中打开 `ios/EchoBean.xcodeproj`，将 `EchoBean` 与 `EchoBeanWatch` 的 Signing Team 选为个人账号，USB 连真机点击 Run，即可同时安装 iPhone + Apple Watch 端（每 7 天点一次 Run 续签）。
+2. **iPhone + Apple Watch Ultra 2 + iOS 原生小组件（$0 实机 3/3 App ID 边界）**：
+   - 免费个人 Apple ID 的 7 天上限严格为 **3 个 App ID**，不支持付费 `App Groups`：
+     - 复制 `ios/Config/Signing.xcconfig.example` 为临时或本地 `Signing.xcconfig`（gitignored），设置 `DEVELOPMENT_TEAM` 与一行 `ECHO_IOS_BUNDLE_ID = com.yourname.echobean`，Xcode 自动派生全部 3 个目标（`EchoBean` + `.watchkitapp` + `.widget`），绝不污染仓库默认 `com.echobean.ios`。
+     - Apple Watch Ultra 2 的橙色操作按钮（Action Button）与 Siri 快捷录音/标高光通过 `EchoBeanWatch` 内置 `WatchAppIntents.swift` 实现，**消耗 0 个额外 App ID**；若日后升级为 $99 付费账号，可在 `ios/project.yml` 开启 App Groups（`group.com.echobean.shared`，代码层 `SharedWidgetSnapshotStore` 已内置无感自动探测）并按需增设第 4 个独立 watchOS 表盘 WidgetKit 扩展。
 3. **macOS（$0 本地/直发）**：
    - 运行 `bash mac-app/build_dmg.sh` 生成单一最新版 `dist/Echooooo-macOS-arm64.dmg`（Ad-Hoc 签名），用户首次打开时在系统设置「隐私与安全性」点「仍要打开」即可。
 4. **iOS 快捷指令一键分享视频链接**：

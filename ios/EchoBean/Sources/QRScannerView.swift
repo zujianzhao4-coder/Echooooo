@@ -203,9 +203,13 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
 
         func setTorch(enabled: Bool) {
             guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
-            try? device.lockForConfiguration()
-            device.torchMode = enabled ? .on : .off
-            device.unlockForConfiguration()
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                device.torchMode = enabled ? .on : .off
+            } catch {
+                // Ignore if camera torch is temporarily locked by the system.
+            }
         }
 
         private func configureSession() {

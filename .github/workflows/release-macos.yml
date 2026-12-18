@@ -42,11 +42,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Prepare build virtualenv with Pillow for icon generation
+      - name: Prepare build virtualenv with Pillow & Cryptography
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install --no-cache-dir pillow
+          .venv/bin/python -m pip install --no-cache-dir pillow cryptography
 
       - name: Configure optional Developer ID signing & Apple notarization
         id: signing
@@ -59,18 +59,21 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           set -euo pipefail
+          umask 077
           if [[ -n "${MACOS_SIGN_IDENTITY:-}" && -n "${MACOS_CERT_P12_BASE64:-}" ]]; then
             echo "Developer ID signing secrets detected; enabling Hardened Runtime signing."
             KEYCHAIN_PATH="${RUNNER_TEMP}/macos-signing.keychain-db"
             KEYCHAIN_PASS="$(uuidgen)"
+            CERT_FILE="${RUNNER_TEMP}/macos_dev_id.p12"
             echo "KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+            echo "CERT_FILE=${CERT_FILE}" >> "$GITHUB_ENV"
 
             security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
             security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
 
-            CERT_FILE="${RUNNER_TEMP}/macos_dev_id.p12"
             echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_FILE"
+            chmod 600 "$CERT_FILE"
             security import "$CERT_FILE" -P "${MACOS_CERT_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
@@ -111,29 +114,51 @@ jobs:
           fi
           bash mac-app/build_dmg.sh "${DMG_ARGS[@]}"
 
-      - name: Verify app signature and generate SHA-256 checksum
+      - name: Verify app signature, build signed OTA package & generate checksums
+        id: ota
+        env:
+          ECHO_UPDATE_ED25519_PRIVATE_KEY: ${{ secrets.ECHO_UPDATE_ED25519_PRIVATE_KEY }}
+          ECHO_UPDATE_MIRROR_BASE_URL: ${{ vars.ECHO_UPDATE_MIRROR_BASE_URL }}
         run: |
           set -euo pipefail
+          umask 077
           codesign --verify --deep --strict dist/Echooooo.app
           if [[ "${{ steps.signing.outputs.notarized }}" == "true" ]]; then
             spctl -a -vv -t open --context context:primary-signature dist/Echooooo-macOS-arm64.dmg
           fi
-          cd dist
-          shasum -a 256 Echooooo-macOS-arm64.dmg > Echooooo-macOS-arm64.dmg.sha256
-          shasum -a 256 -c Echooooo-macOS-arm64.dmg.sha256
-          cat Echooooo-macOS-arm64.dmg.sha256
-          ls -lh Echooooo-macOS-arm64.dmg Echooooo-macOS-arm64.dmg.sha256
+          (
+            cd dist
+            shasum -a 256 Echooooo-macOS-arm64.dmg > Echooooo-macOS-arm64.dmg.sha256
+            shasum -a 256 -c Echooooo-macOS-arm64.dmg.sha256
+            cat Echooooo-macOS-arm64.dmg.sha256
+          )
+          if [[ -n "${ECHO_UPDATE_ED25519_PRIVATE_KEY:-}" ]]; then
+            echo "Ed25519 release secret detected; generating & verifying signed macOS OTA assets..."
+            .venv/bin/python scripts/release_mac_update.py \
+              --build --skip-app-build --skip-dmg --verify \
+              --out-dir dist
+            echo "signed_ota=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ECHO_UPDATE_ED25519_PRIVATE_KEY secret not set; skipping signed OTA manifest generation."
+            echo "signed_ota=false" >> "$GITHUB_OUTPUT"
+          fi
+          ls -lh dist/Echooooo-macOS-arm64.* dist/updates/* 2>/dev/null || true
 
-      - name: Upload DMG and checksum workflow artifact
+      - name: Upload DMG, signed OTA assets and checksums workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: Echooooo-macOS-arm64-${{ inputs.release_tag || github.ref_name }}
           path: |
             dist/Echooooo-macOS-arm64.dmg
             dist/Echooooo-macOS-arm64.dmg.sha256
-          if-no-files-found: error
+            dist/Echooooo-macOS-arm64.zip
+            dist/updates/latest-mac.json
+            dist/updates/latest-mac.json.sig
+            dist/updates/appcast.xml
+            dist/updates/SHA256SUMS.txt
+          if-no-files-found: warn
 
-      - name: Publish or attach DMG safely to GitHub Release
+      - name: Publish or attach DMG & signed OTA assets safely to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
@@ -143,14 +168,28 @@ jobs:
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --generate-notes || true
           fi
-          gh release upload "$RELEASE_TAG" \
-            dist/Echooooo-macOS-arm64.dmg \
-            dist/Echooooo-macOS-arm64.dmg.sha256 \
-            --clobber
+          UPLOAD_FILES=(
+            dist/Echooooo-macOS-arm64.dmg
+            dist/Echooooo-macOS-arm64.dmg.sha256
+          )
+          if [[ "${{ steps.ota.outputs.signed_ota }}" == "true" ]]; then
+            UPLOAD_FILES+=(
+              dist/Echooooo-macOS-arm64.zip
+              dist/updates/latest-mac.json
+              dist/updates/latest-mac.json.sig
+              dist/updates/appcast.xml
+              dist/updates/SHA256SUMS.txt
+            )
+          fi
+          gh release upload "$RELEASE_TAG" "${UPLOAD_FILES[@]}" --clobber
 
-      - name: Clean up temporary signing keychain
+      - name: Clean up temporary signing keychain and key material
         if: always()
         run: |
+          if [[ -n "${CERT_FILE:-}" && -f "${CERT_FILE}" ]]; then
+            rm -f "${CERT_FILE}" 2>/dev/null || true
+          fi
+          rm -f "${RUNNER_TEMP}/macos_dev_id.p12" "${RUNNER_TEMP}/release_ed25519.key" 2>/dev/null || true
           if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
             security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
           fi

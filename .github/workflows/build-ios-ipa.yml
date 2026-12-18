@@ -90,12 +90,12 @@ jobs:
             exit 1
           fi
 
-          # 1. $0 SideStore / AltStore / Sideloadly IPA (Watch stripped -> consumes only 1 free App ID)
+          # 1. $0 SideStore / AltStore / Sideloadly IPA (Watch + PlugIns stripped -> consumes only 1 free App ID)
           cp -R "$APP_SRC" dist/Payload-SideStore/Payload/EchoBean.app
-          rm -rf dist/Payload-SideStore/Payload/EchoBean.app/Watch
+          rm -rf dist/Payload-SideStore/Payload/EchoBean.app/Watch dist/Payload-SideStore/Payload/EchoBean.app/PlugIns
           (cd dist/Payload-SideStore && zip -qry ../Echooooo-iOS-SideStore-unsigned.ipa Payload)
 
-          # 2. Full iPhone + Apple Watch IPA (for TrollStore or paid-cert re-signing)
+          # 2. Full iPhone + Apple Watch + Widget IPA (for TrollStore or Xcode/paid-cert re-signing)
           cp -R "$APP_SRC" dist/Payload-Watch/Payload/EchoBean.app
           (cd dist/Payload-Watch && zip -qry ../Echooooo-iOS-Watch-unsigned.ipa Payload)
 
@@ -114,11 +114,12 @@ jobs:
             shasum -a 256 -c "${ipa}.sha256"
           done
 
-          if unzip -l Echooooo-iOS-SideStore-unsigned.ipa | grep -q "Payload/EchoBean.app/Watch/"; then
-            echo "Error: SideStore IPA must not contain embedded Watch bundle!" >&2
+          if unzip -l Echooooo-iOS-SideStore-unsigned.ipa | grep -qE "Payload/EchoBean.app/(Watch|PlugIns)/"; then
+            echo "Error: SideStore IPA must not contain embedded Watch or PlugIns bundles!" >&2
             exit 1
           fi
           unzip -l Echooooo-iOS-Watch-unsigned.ipa | grep -q "Payload/EchoBean.app/Watch/EchoBeanWatch.app"
+          unzip -l Echooooo-iOS-Watch-unsigned.ipa | grep -q "Payload/EchoBean.app/PlugIns/EchoBeanWidget.appex"
 
           ls -lh Echooooo-iOS-*.ipa Echooooo-iOS-*.sha256
 

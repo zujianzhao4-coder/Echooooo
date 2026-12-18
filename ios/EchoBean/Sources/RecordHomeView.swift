@@ -807,9 +807,11 @@ struct RecordHomeView: View {
         let generator = UINotificationFeedbackGenerator()
         generator.notificationOccurred(.success)
         if recorder.state == .recording || recorder.hasActiveSession {
+            // Mark the active recording chunk ONLY (never double-enqueue a separate standalone highlight).
             recorder.markCurrentChunkHighlight(note: note)
+        } else {
+            syncManager.enqueueHighlight(note: note)
         }
-        syncManager.enqueueHighlight(note: note)
         onShowToast(note.isEmpty ? "已标重点" : "已标重点：\(note)")
     }
 

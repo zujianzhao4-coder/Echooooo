@@ -5,6 +5,8 @@ struct MainWindowView: View {
     @ObservedObject var appState: AppState
     @ObservedObject private var discovery: HardwareDiscoveryService
     @ObservedObject private var audioRecorder: MacAudioRecorder
+    @ObservedObject private var updateManager: UpdateManager
+    @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
     @State private var hoveredTab: MainTab? = nil
@@ -13,6 +15,7 @@ struct MainWindowView: View {
         self.appState = appState
         _discovery = ObservedObject(wrappedValue: appState.hardwareDiscovery)
         _audioRecorder = ObservedObject(wrappedValue: appState.audioRecorder)
+        _updateManager = ObservedObject(wrappedValue: appState.updateManager)
     }
 
     private var shouldShowBackendWarningBar: Bool {
@@ -69,8 +72,16 @@ struct MainWindowView: View {
                     globalAudioDropOverlay
                 }
 
-                if appState.isUploadingAudioFile || appState.isUploadingRecording || appState.banner != nil {
+                if appState.isUploadingAudioFile || appState.isUploadingRecording || appState.banner != nil || updateManager.postUpdateReceipt != nil {
                     VStack(alignment: .trailing, spacing: 8) {
+                        if let receipt = updateManager.postUpdateReceipt {
+                            PostUpdateWhatsNewToast(
+                                receipt: receipt,
+                                showPopover: $updateManager.showWhatsNewPopover,
+                                onDismiss: { updateManager.dismissPostUpdateReceipt() }
+                            )
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        }
                         if appState.isUploadingRecording {
                             uploadingToast("正在整理刚才的录音并转为文字...")
                                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
@@ -88,6 +99,7 @@ struct MainWindowView: View {
                 }
             }
             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.banner)
+            .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: updateManager.postUpdateReceipt)
             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.isUploadingAudioFile)
             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.isUploadingRecording)
             .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $isDropTargeted) { providers in
@@ -125,8 +137,16 @@ struct MainWindowView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 980, minHeight: 660)
+        .onAppear {
+            appState.registerMainWindowOpener {
+                openWindow(id: "main")
+            }
+        }
         .sheet(isPresented: $appState.showOnboardingSheet) {
             OnboardingSheet(appState: appState)
+        }
+        .sheet(isPresented: $updateManager.isUpdateSheetPresented) {
+            UpdateSheetView(updateManager: updateManager)
         }
         .sheet(item: $discovery.autoPromptDevice) { device in
             SerialProvisioningSheet(
@@ -182,11 +202,77 @@ struct MainWindowView: View {
 
             Spacer(minLength: 16)
 
+            // Floating Mini Capsule HUD Toggle Pill
+            floatingHUDTogglePill
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+
             // Live Studio Pulse Dock
             studioPulseDock
                 .padding(.horizontal, 12)
                 .padding(.bottom, 14)
         }
+    }
+
+    private var floatingHUDTogglePill: some View {
+        Button {
+            appState.toggleFloatingHUD()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: appState.isFloatingHUDVisible ? "pip.exit" : "pip.enter")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(appState.isFloatingHUDVisible ? DesignTokens.Colors.accent : .secondary)
+
+                Text("桌面悬浮胶囊")
+                    .font(.system(size: 12, weight: appState.isFloatingHUDVisible ? .semibold : .medium))
+                    .foregroundStyle(appState.isFloatingHUDVisible ? .primary : .secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if appState.isFloatingHUDVisible {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(DesignTokens.Colors.accent)
+                            .frame(width: 5.5, height: 5.5)
+                        Text("已开启")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(DesignTokens.Colors.accent)
+                    }
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(DesignTokens.Colors.accent.opacity(0.12))
+                    .clipShape(Capsule())
+                } else {
+                    Text("⌘⇧E")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .background(DesignTokens.Colors.subtleSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7.5)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(DesignTokens.Colors.cardBackground)
+                    .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 5, y: 1.5)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        appState.isFloatingHUDVisible
+                            ? DesignTokens.Colors.accent.opacity(0.32)
+                            : DesignTokens.Colors.hairlineBorder,
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help("切换全局置顶的桌面悬浮小组件 (⌘⇧E)")
     }
 
     private func sidebarNavButton(_ tab: MainTab) -> some View {
@@ -254,6 +340,11 @@ struct MainWindowView: View {
                         .background(DesignTokens.Colors.accent.opacity(0.12))
                         .clipShape(Capsule())
                     }
+                } else if tab == .settings && updateManager.shouldShowChromeBadge {
+                    Circle()
+                        .fill(DesignTokens.Colors.accent)
+                        .frame(width: 7, height: 7)
+                        .help(updateManager.chromeBadgeTitle)
                 }
             }
             .padding(.horizontal, 8)

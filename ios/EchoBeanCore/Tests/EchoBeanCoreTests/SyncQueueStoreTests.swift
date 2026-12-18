@@ -206,4 +206,61 @@ struct SyncQueueStoreTests {
         #expect(decodedLegacy.audioChunks[0].sessionLabel == nil)
         #expect(decodedLegacy.audioChunks[0].forceTranscribe == nil)
     }
+
+    @Test("Prune and recover never delete live temporary recording files, and permanent missing-file failures stop retrying")
+    func liveTempFileProtectionAndPermanentFailureIsolation() throws {
+        let paths = makeTempPaths()
+        defer { try? FileManager.default.removeItem(at: paths.tempDir) }
+
+        let now = Date()
+        let store = try SyncQueueStore(storeFileURL: paths.storeURL, audioDirectoryURL: paths.audioDir, now: now)
+
+        let liveTmp = AtomicAudioFileNaming.temporaryURL(in: paths.audioDir, finalFileName: "live-recording.m4a")
+        let staleTmp = AtomicAudioFileNaming.temporaryURL(in: paths.audioDir, finalFileName: "stale-crash.m4a")
+        try Data("active-recording".utf8).write(to: liveTmp)
+        try Data("stale".utf8).write(to: staleTmp)
+
+        // Prune must NEVER touch `.tmp.m4a` files!
+        let pruned = try store.pruneUploadedAndOrphanFiles()
+        #expect(pruned == 0)
+        #expect(FileManager.default.fileExists(atPath: liveTmp.path))
+
+        // Startup recovery with excluded active temp file purges only stale temp file!
+        let recovery = store.recoverOrphanedAudioFiles(
+            deviceName: "Leo",
+            excludingTempFileNames: [liveTmp.lastPathComponent],
+            now: now
+        )
+        #expect(recovery.purgedTempCount == 1)
+        #expect(FileManager.default.fileExists(atPath: liveTmp.path))
+        #expect(!FileManager.default.fileExists(atPath: staleTmp.path))
+
+        // Permanent failure stops infinite retry loop and excludes from pendingCount.
+        let missingId = UUID()
+        #expect(!store.hasAudioChunk(chunkId: missingId))
+        try store.enqueueAudio(ChunkQueueItem(
+            chunkId: missingId,
+            fileName: "\(missingId.uuidString).m4a",
+            recordedAt: now,
+            durationSec: 6.0,
+            savedSilenceSec: 0
+        ), now: now)
+        #expect(store.hasAudioChunk(chunkId: missingId))
+        #expect(store.pendingCount == 1)
+
+        try store.markAudioPermanentlyFailed(chunkId: missingId, error: "本地音频文件缺失")
+        #expect(store.pendingAudioChunks().isEmpty)
+        #expect(store.pendingCount == 0)
+
+        // Highlight uploading transition & recent clip dedup query
+        let hl = HighlightQueueItem(timestamp: now, note: "关键结论")
+        try store.enqueueHighlight(hl, now: now)
+        try store.markHighlightUploading(id: hl.id)
+        #expect(store.currentSnapshot(now: now).highlights.first?.status == .uploading)
+
+        let clip = ClipQueueItem(url: "https://youtu.be/dup123", sourceApp: "youtube", clippedAt: now)
+        try store.enqueueClip(clip, now: now)
+        #expect(store.hasRecentClip(url: "https://youtu.be/dup123", within: 5.0, now: now.addingTimeInterval(2)))
+        #expect(!store.hasRecentClip(url: "https://youtu.be/dup123", within: 5.0, now: now.addingTimeInterval(10)))
+    }
 }

@@ -222,6 +222,9 @@ jobs:
       - name: Run iOS Core SwiftPM unit tests
         run: swift test --package-path ios/EchoBeanCore
 
+      - name: Run macOS EchoUpdater SwiftPM unit tests
+        run: swift test --package-path mac-app/EchoBeanMac
+
       - name: Build macOS Echooooo SwiftPM target (release)
         run: swift build --package-path mac-app/EchoBeanMac -c release
 

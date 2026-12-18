@@ -291,6 +291,24 @@ public enum EndpointURLResolver {
     }
 }
 
+/// Parsed payload for `echobean://record?source=...`
+public struct RecordURLPayload: Equatable, Sendable {
+    public let source: String
+
+    public init(source: String = "") {
+        self.source = source
+    }
+}
+
+/// Parsed payload for `echobean://ask?q=...`
+public struct AskURLPayload: Equatable, Sendable {
+    public let query: String
+
+    public init(query: String = "") {
+        self.query = query
+    }
+}
+
 /// Parsed payload for `echobean://highlight?note=...`
 public struct HighlightURLPayload: Equatable, Sendable {
     public let note: String
@@ -300,11 +318,198 @@ public struct HighlightURLPayload: Equatable, Sendable {
     }
 }
 
-/// Routes supported by the `echobean://` URL scheme.
+/// Routes supported by the `echobean://` URL scheme across iOS, Watch, Widgets, AppIntents, and macOS.
 public enum EchoBeanRoute: Equatable, Sendable {
-    case clip(ClipURLPayload)
-    case pair(PairURLPayload)
+    case record(RecordURLPayload)
+    case stop
     case highlight(HighlightURLPayload)
+    case clip(ClipURLPayload)
+    case openClipComposer
+    case ask(AskURLPayload)
+    case today
+    case pair(PairURLPayload)
+
+    /// Deterministic deduplication key used by `IdempotentRouteGate`.
+    public var idempotencyKey: String {
+        switch self {
+        case .record(let payload):
+            return "record:\(payload.source)"
+        case .stop:
+            return "stop"
+        case .highlight(let payload):
+            return "highlight:\(payload.note)"
+        case .clip(let payload):
+            return "clip:\(payload.url)|\(payload.note)"
+        case .openClipComposer:
+            return "openClipComposer"
+        case .ask(let payload):
+            return "ask:\(payload.query)"
+        case .today:
+            return "today"
+        case .pair(let payload):
+            return "pair:\(payload.host):\(payload.port)"
+        }
+    }
+}
+
+/// Unified action route alias shared across iOS, WidgetKit, AppIntents, and macOS.
+public typealias EchoActionRoute = EchoBeanRoute
+
+/// Canonical builder & parser namespace for `echobean://` deep links.
+public enum EchoDeepLink {
+    public static let scheme = URLSchemeParser.scheme
+
+    public static var recordURL: URL {
+        recordURL(source: nil)
+    }
+
+    public static func recordURL(source: String?) -> URL {
+        buildURL(action: "record", queryItems: source.flatMap { trimmed($0) }.map { [URLQueryItem(name: "source", value: $0)] } ?? [])
+    }
+
+    public static var stopURL: URL {
+        buildURL(action: "stop")
+    }
+
+    public static func highlightURL(note: String? = nil) -> URL {
+        buildURL(action: "highlight", queryItems: note.flatMap { trimmed($0) }.map { [URLQueryItem(name: "note", value: $0)] } ?? [])
+    }
+
+    public static func clipURL(url: String? = nil, note: String? = nil, source: String? = nil) -> URL {
+        var items: [URLQueryItem] = []
+        if let u = url.flatMap({ trimmed($0) }) {
+            items.append(URLQueryItem(name: "url", value: u))
+        }
+        if let n = note.flatMap({ trimmed($0) }) {
+            items.append(URLQueryItem(name: "note", value: n))
+        }
+        if let s = source.flatMap({ trimmed($0) }) {
+            items.append(URLQueryItem(name: "source", value: s))
+        }
+        return buildURL(action: "clip", queryItems: items)
+    }
+
+    public static func askURL(query: String? = nil) -> URL {
+        buildURL(action: "ask", queryItems: query.flatMap { trimmed($0) }.map { [URLQueryItem(name: "q", value: $0)] } ?? [])
+    }
+
+    public static var todayURL: URL {
+        buildURL(action: "today")
+    }
+
+    public static func parse(_ url: URL) throws -> EchoActionRoute {
+        try URLSchemeParser.parse(url)
+    }
+
+    public static func parse(_ urlString: String) throws -> EchoActionRoute {
+        try URLSchemeParser.parse(urlString)
+    }
+
+    private static func trimmed(_ value: String) -> String? {
+        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? nil : clean
+    }
+
+    private static func buildURL(action: String, queryItems: [URLQueryItem] = []) -> URL {
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = action
+        if !queryItems.isEmpty {
+            comps.queryItems = queryItems
+        }
+        if let url = comps.url {
+            return url
+        }
+        return URL(string: "\(scheme)://\(action)") ?? URL(fileURLWithPath: "/")
+    }
+}
+
+/// Cooldown-based idempotency gate preventing duplicate execution when iOS/macOS redelivers
+/// a deep link, widget tap, or AppIntent invocation in rapid succession.
+public struct IdempotentRouteGate: Equatable, Sendable {
+    public let cooldownSeconds: TimeInterval
+    private var lastKey: String?
+    private var lastTimestamp: TimeInterval = -.greatestFiniteMagnitude
+
+    public init(cooldownSeconds: TimeInterval = 1.5) {
+        self.cooldownSeconds = max(0, cooldownSeconds)
+    }
+
+    public mutating func shouldAccept(_ route: EchoActionRoute, at uptime: TimeInterval) -> Bool {
+        let key = route.idempotencyKey
+        if key == lastKey, (uptime - lastTimestamp) < cooldownSeconds {
+            return false
+        }
+        lastKey = key
+        lastTimestamp = uptime
+        return true
+    }
+
+    public mutating func reset() {
+        lastKey = nil
+        lastTimestamp = -.greatestFiniteMagnitude
+    }
+}
+
+/// Single-source-of-truth action dispatcher unifying `onOpenURL` (`echobean://...`),
+/// WidgetKit links, Control Center controls, iPhone Action Button, and Siri `AppIntents`.
+/// Enforces idempotency via `IdempotentRouteGate` while preserving cold-launch intents
+/// queued before the root SwiftUI scene attaches its handler.
+@MainActor
+public final class EchoAppActionDispatcher {
+    public static let shared = EchoAppActionDispatcher()
+
+    private var routeGate: IdempotentRouteGate
+    private var handler: (@MainActor (EchoActionRoute) -> Void)?
+    private var pendingRoute: EchoActionRoute?
+
+    public init(cooldownSeconds: TimeInterval = 1.5) {
+        self.routeGate = IdempotentRouteGate(cooldownSeconds: cooldownSeconds)
+    }
+
+    public func attachHandler(_ handler: @escaping @MainActor (EchoActionRoute) -> Void) {
+        self.handler = handler
+        if let queued = pendingRoute {
+            pendingRoute = nil
+            // `queued` already passed `routeGate` when dispatched during cold launch;
+            // invoke `handler` directly so cooldown gating never drops cold-start intents.
+            handler(queued)
+        }
+    }
+
+    public func detachHandler() {
+        self.handler = nil
+    }
+
+    @discardableResult
+    public func dispatchURL(_ url: URL, at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        do {
+            let route = try EchoDeepLink.parse(url)
+            return dispatch(route, at: uptime)
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    public func dispatch(_ route: EchoActionRoute, at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard routeGate.shouldAccept(route, at: uptime) else {
+            return false
+        }
+        if let handler {
+            handler(route)
+        } else {
+            // Cold-start race protection: hold route until root SwiftUI scene attaches.
+            pendingRoute = route
+        }
+        return true
+    }
+
+    public func resetForTesting() {
+        routeGate.reset()
+        pendingRoute = nil
+        handler = nil
+    }
 }
 
 /// Link extracted from arbitrary share text or clipboard content (e.g., Douyin copy-paste).
@@ -409,10 +614,24 @@ public enum URLSchemeParser {
         )
 
         switch action {
+        case "record", "start":
+            let source = (queryMap["source"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return .record(RecordURLPayload(source: source))
+
+        case "stop":
+            return .stop
+
+        case "ask":
+            let query = (queryMap["q"] ?? queryMap["query"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return .ask(AskURLPayload(query: query))
+
+        case "today", "summary":
+            return .today
+
         case "clip":
             let rawURL = (queryMap["url"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawURL.isEmpty else {
-                throw URLParseError.missingParameter("url")
+            if rawURL.isEmpty {
+                return .openClipComposer
             }
             let extracted = extractVideoLink(from: rawURL)
             let resolvedURL = extracted?.url ?? rawURL

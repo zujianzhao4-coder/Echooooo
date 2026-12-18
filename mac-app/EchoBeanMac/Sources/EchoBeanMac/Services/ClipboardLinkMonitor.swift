@@ -90,6 +90,11 @@ final class ClipboardLinkMonitor: ObservableObject {
         }
     }
 
+    /// Lazily checks pasteboard changes on demand (e.g., MenuBar popover appear).
+    func refreshIfNeeded() {
+        checkPasteboard(force: false)
+    }
+
     /// Explicitly inspects the current pasteboard for any valid web/media URL (used by ⌘⇧V and Menu Bar).
     func inspectCurrentClipboardAnyURL() -> DetectedClipboardLink? {
         let pb = NSPasteboard.general

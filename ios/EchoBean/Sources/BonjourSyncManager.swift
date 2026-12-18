@@ -4,6 +4,9 @@ import EchoBeanCore
 import Foundation
 import Network
 import UIKit
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 
 /// Discovered Mac backend on the local network via `_echobean._tcp`.
 struct DiscoveredMacService: Identifiable, Equatable {
@@ -685,6 +688,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     private var isCheckingHealth: Bool = false
     private var bonjourRefreshTask: Task<Void, Never>?
     private var periodicSyncTimer: Timer?
+    private var lastKnownIsRecording: Bool = false
 
     private let isoFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
@@ -743,6 +747,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         browser?.cancel()
         pathMonitor?.cancel()
         bonjourRefreshTask?.cancel()
+        syncTask?.cancel()
         periodicSyncTimer?.invalidate()
         netServiceResolver?.stop()
         if let gate = netServiceGate, gate.claim() {
@@ -800,9 +805,38 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         recentAudioChunks = snap.audioChunks.sorted { $0.recordedAt > $1.recordedAt }
         recentClips = snap.clips.sorted { $0.clippedAt > $1.clippedAt }
         recentHighlights = snap.highlights.sorted { $0.timestamp > $1.timestamp }
-        pendingAudioCount = snap.audioChunks.filter { $0.status != .uploaded }.count
+        pendingAudioCount = snap.audioChunks.filter { $0.status != .uploaded && $0.isPermanentFailure != true }.count
         pendingClipCount = snap.clips.filter { $0.status != .uploaded }.count
         pendingHighlightCount = snap.highlights.filter { $0.status != .uploaded }.count
+        publishSharedWidgetSnapshotIfEntitled(snapshot: snap)
+    }
+
+    /// Writes lightweight daily metrics to App Group storage ONLY when entitled (paid team).
+    /// On $0 Free Personal Team builds, this cleanly no-ops with zero console warnings.
+    func publishSharedWidgetSnapshotIfEntitled(
+        snapshot: SyncQueueSnapshot? = nil,
+        isRecording: Bool? = nil
+    ) {
+        if let isRecording {
+            lastKnownIsRecording = isRecording
+        }
+        let snap = snapshot ?? queueStore.currentSnapshot()
+        let stats = snap.dailyStats
+        let widgetSnapshot = WidgetQuickSnapshot(
+            dateKey: stats.dateKey,
+            todaySpeechSec: max(stats.recordedSpeechSec, remoteDailyStats?.speechSec ?? 0),
+            todayChunksCount: max(stats.chunksCount, remoteDailyStats?.audioChunks ?? 0),
+            todayClipsCount: max(stats.clipsCount, remoteDailyStats?.clipsCount ?? 0),
+            todayHighlightsCount: max(stats.highlightsCount, remoteDailyStats?.highlightsCount ?? 0),
+            pendingSyncCount: totalPendingCount,
+            isRecording: lastKnownIsRecording,
+            lastSummaryTitle: remoteSummaryStructured?.overview ?? ""
+        )
+        if SharedWidgetSnapshotStore.save(widgetSnapshot) {
+            #if canImport(WidgetKit)
+            WidgetCenter.shared.reloadTimelines(ofKind: "EchoQuickLaunchWidget")
+            #endif
+        }
     }
 
     func enqueueClip(url: String, sourceApp: String = "", note: String = "") {
@@ -810,6 +844,10 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         let resolvedURL = extracted?.url ?? url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !resolvedURL.isEmpty else {
             lastSyncMessage = "未检测到有效的视频或网页链接"
+            return
+        }
+        // Prevent duplicate clip enqueue when Shortcuts / deep links redeliver rapidly.
+        if queueStore.hasRecentClip(url: resolvedURL, within: 3.0) {
             return
         }
 
@@ -948,9 +986,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         configuredExplicitPort = payload.hasExplicitPort
         configuredToken = payload.token
         configuredName = payload.name
-        Task {
-            await checkHealthAndSyncIfReady()
-        }
+        triggerSync()
     }
 
     func updateManualEndpoint(
@@ -982,9 +1018,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         configuredToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         configuredName = trimmedName.isEmpty ? configuredHost : trimmedName
-        Task {
-            await checkHealthAndSyncIfReady()
-        }
+        triggerSync()
     }
 
     func pairDiscoveredService(_ service: DiscoveredMacService, token: String) {
@@ -1000,7 +1034,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
                 configuredPort = resolved.port
                 configuredExplicitPort = true
                 configuredName = service.displayName
-                await checkHealthAndSyncIfReady()
+                triggerSync()
             } else {
                 connectionState = .offline(
                     macName: service.displayName,
@@ -1134,7 +1168,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
                 if self.configuredName.isEmpty {
                     self.configuredName = service.displayName
                 }
-                await self.checkHealthAndSyncIfReady()
+                self.triggerSync()
             }
         }
     }
@@ -1165,42 +1199,52 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     }
 
     private func resolveViaNWConnection(_ service: DiscoveredMacService) async -> (host: String, port: Int)? {
-        await withCheckedContinuation { continuation in
-            let connection = NWConnection(to: service.endpoint, using: .tcp)
-            let key = service.id
-            let gate = SingleShotContinuationGate()
+        let connection = NWConnection(to: service.endpoint, using: .tcp)
+        let key = service.id
+        let gate = SingleShotContinuationGate()
 
-            let finish: @Sendable ((host: String, port: Int)?) -> Void = { [weak self] result in
-                guard gate.claim() else { return }
-                connection.stateUpdateHandler = nil
-                connection.cancel()
-                Task { @MainActor [weak self] in
-                    self?.activeResolutions.removeValue(forKey: key)
-                }
-                continuation.resume(returning: result)
-            }
-
-            activeResolutions[key] = connection
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if case .hostPort(let host, let port) = connection.currentPath?.remoteEndpoint {
-                        let rawHost = Self.cleanHostString(host)
-                        finish((rawHost, Int(port.rawValue)))
-                    } else {
-                        finish(nil)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let finish: @Sendable ((host: String, port: Int)?) -> Void = { [weak self] result in
+                    guard gate.claim() else { return }
+                    connection.stateUpdateHandler = nil
+                    connection.cancel()
+                    Task { @MainActor [weak self] in
+                        if let self, self.activeResolutions[key] === connection {
+                            self.activeResolutions.removeValue(forKey: key)
+                        }
                     }
-                case .failed, .cancelled:
+                    continuation.resume(returning: result)
+                }
+
+                if let existing = activeResolutions[key], existing !== connection {
+                    existing.stateUpdateHandler = nil
+                    existing.cancel()
+                }
+                activeResolutions[key] = connection
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if case .hostPort(let host, let port) = connection.currentPath?.remoteEndpoint {
+                            let rawHost = Self.cleanHostString(host)
+                            finish((rawHost, Int(port.rawValue)))
+                        } else {
+                            finish(nil)
+                        }
+                    case .failed, .cancelled:
+                        finish(nil)
+                    default:
+                        break
+                    }
+                }
+                connection.start(queue: .global(qos: .userInitiated))
+
+                DispatchQueue.global().asyncAfter(deadline: .now() + 3.0) {
                     finish(nil)
-                default:
-                    break
                 }
             }
-            connection.start(queue: .global(qos: .userInitiated))
-
-            DispatchQueue.global().asyncAfter(deadline: .now() + 3.0) {
-                finish(nil)
-            }
+        } onCancel: {
+            connection.cancel()
         }
     }
 
@@ -1468,21 +1512,23 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             var body = Data()
             body.reserveCapacity(audioData.count + 1024)
             for (name, value) in fields {
-                body.append("--\(boundary)\r\n".data(using: .utf8)!)
-                body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
-                body.append("\(value)\r\n".data(using: .utf8)!)
+                body.append(Data("--\(boundary)\r\n".utf8))
+                body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+                body.append(Data("\(value)\r\n".utf8))
             }
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(chunk.fileName)\"\r\n".data(using: .utf8)!)
-            body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(chunk.fileName)\"\r\n".utf8))
+            body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
             body.append(audioData)
-            body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+            body.append(Data("\r\n--\(boundary)--\r\n".utf8))
             return body
         }.value
 
         guard let body = assembledBody else {
-            try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "本地音频文件不存在")
-            lastError = "部分本地音频文件已丢失，无法上传"
+            // Missing local audio file cannot self-heal via retries; quarantine permanently so 10s sync loop never spins forever.
+            try? queueStore.markAudioPermanentlyFailed(chunkId: chunk.chunkId, error: "本地音频文件不存在")
+            reloadQueueState()
+            lastError = "部分本地音频文件已丢失，已停止重复重试"
             return false
         }
 
@@ -1503,14 +1549,21 @@ final class BonjourSyncManager: NSObject, ObservableObject {
                 return false
             }
             if httpResponse.statusCode == 200 {
-                // Only delete local .m4a file after confirmed HTTP 200.
+                // Verify JSON server ACK BEFORE deleting the local `.m4a` file so captive-portal
+                // HTML 200 responses or malformed payloads can NEVER destroy un-transcribed recordings.
+                guard let decoded = try? JSONDecoder().decode(UploadSyncResponse.self, from: data),
+                      decoded.ok != false else {
+                    try? queueStore.markAudioFailed(chunkId: chunk.chunkId, error: "服务器确认报文无效，已保留本地录音")
+                    reloadQueueState()
+                    lastError = "未收到电脑端有效确认，已安全保留本地录音"
+                    return false
+                }
                 _ = try? queueStore.markAudioUploaded(chunkId: chunk.chunkId)
                 reloadQueueState()
                 lastError = nil
-                let decoded = try? JSONDecoder().decode(UploadSyncResponse.self, from: data)
-                if let err = decoded?.error, !err.isEmpty {
+                if let err = decoded.error, !err.isEmpty {
                     lastSyncMessage = "已上传，但转写异常：\(err)"
-                } else if let text = decoded?.transcript?.trimmingCharacters(in: .whitespacesAndNewlines),
+                } else if let text = decoded.transcript?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !text.isEmpty {
                     let preview = text.count > 24 ? "\(text.prefix(24))…" : text
                     lastSyncMessage = "已转写：\(preview)"
@@ -1578,6 +1631,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     @discardableResult
     private func uploadHighlight(_ highlight: HighlightQueueItem) async -> Bool {
         guard let url = buildURL(path: "/api/highlight") else { return false }
+        try? queueStore.markHighlightUploading(id: highlight.id)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -1749,9 +1803,8 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         guard connectionState.isConnected, !isGeneratingSummary else { return }
         guard let url = buildURL(path: "/api/summarize") else { return }
 
-        let targetDate = (date?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? date!.trimmingCharacters(in: .whitespacesAndNewlines)
-            : localDateKey()
+        let trimmedDate = date?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetDate = trimmedDate.isEmpty ? localDateKey() : trimmedDate
 
         isGeneratingSummary = true
         defer { isGeneratingSummary = false }
@@ -2272,7 +2325,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
                 guard !self.configuredHost.isEmpty else { return }
                 if self.totalPendingCount > 0 || !self.connectionState.isConnected {
                     guard Date() >= self.nextAutoRetryAt else { return }
-                    await self.checkHealthAndSyncIfReady()
+                    self.triggerSync()
                 } else {
                     await self.fetchRemoteDailyAndTasks()
                 }
@@ -2425,8 +2478,13 @@ extension BonjourSyncManager: NetServiceDelegate {
     nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
         let hostName = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: "."))
         let port = sender.port
+        let senderId = ObjectIdentifier(sender)
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self,
+                  let activeResolver = self.netServiceResolver,
+                  ObjectIdentifier(activeResolver) == senderId else {
+                return
+            }
             guard let gate = self.netServiceGate, gate.claim() else { return }
             let cont = self.netServiceContinuation
             self.netServiceContinuation = nil
@@ -2441,8 +2499,13 @@ extension BonjourSyncManager: NetServiceDelegate {
     }
 
     nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        let senderId = ObjectIdentifier(sender)
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self,
+                  let activeResolver = self.netServiceResolver,
+                  ObjectIdentifier(activeResolver) == senderId else {
+                return
+            }
             guard let gate = self.netServiceGate, gate.claim() else { return }
             let cont = self.netServiceContinuation
             self.netServiceContinuation = nil

@@ -257,13 +257,32 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         1_800_000_000  // 1.8s
     ]
 
+    // Authoritative finite state machine enforcing lifecycle & tap ownership invariants.
+    private var sessionMachine = RecordingSessionStateMachine()
+
+    // Thread-safe tracking of live `.tmp.m4a` filenames so orphan/prune jobs NEVER delete active recordings.
+    private let activeTempFilesLock = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+    nonisolated func activeTemporaryFileNames() -> Set<String> {
+        activeTempFilesLock.withLock { $0 }
+    }
+
+    nonisolated private func registerActiveTempFile(_ url: URL) {
+        let name = url.lastPathComponent
+        activeTempFilesLock.withLock { $0.insert(name) }
+    }
+
+    nonisolated private func unregisterActiveTempFile(_ url: URL?) {
+        guard let name = url?.lastPathComponent else { return }
+        activeTempFilesLock.withLock { $0.remove(name) }
+    }
+
     private var sessionNeedsCountIncrement = true
     private var wasRecordingBeforeInterruption = false
     private var pendingAutoResumeOnConflict = false
     private var conflictRetryAttempt = 0
     nonisolated(unsafe) private var conflictRetryTask: Task<Void, Never>?
     nonisolated(unsafe) private var reconfigureTask: Task<Void, Never>?
-    private var isTapInstalled = false
     private var installedInputSampleRate: Double = 0
     private var installedInputChannelCount: AVAudioChannelCount = 0
     private var notificationTokens: [NSObjectProtocol] = []
@@ -315,7 +334,8 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             sampleRate: 16_000,
             channels: 1,
             interleaved: false
-        )!
+        ) ?? AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)
+            ?? AVAudioFormat()
 
         super.init()
 
@@ -394,15 +414,41 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     func startRecording() {
         clearAudioConflictAndErrorState()
         wasRecordingBeforeInterruption = false
+
+        let now = ProcessInfo.processInfo.systemUptime
         let isResumingExisting = hasActiveSession && (state == .pausedByUser || state == .pausedByInterruption)
+
+        let expectedGeneration: UInt64
+        if isResumingExisting {
+            if case .preparing = sessionMachine.phase { return }
+            if case .recording = sessionMachine.phase { return }
+            expectedGeneration = sessionMachine.generation
+        } else {
+            let prep = sessionMachine.transition(.beginPrepare(sessionId: currentSessionId, now: now))
+            guard prep.accepted else { return }
+            expectedGeneration = prep.generation
+        }
 
         requestMicrophonePermissionIfNeeded { [weak self] granted in
             guard let self else { return }
+            // Guard against user stopping/cancelling while the OS permission dialog was visible.
+            guard self.sessionMachine.isCurrentGeneration(expectedGeneration) else { return }
+            if !isResumingExisting, case .preparing = self.sessionMachine.phase {
+                // OK to continue
+            } else if isResumingExisting, self.sessionMachine.phase.isPaused {
+                // OK to resume
+            } else {
+                return
+            }
+
             guard granted else {
-                self.lastErrorMessage = Self.friendlyAudioErrorMessage(
+                let errMsg = Self.friendlyAudioErrorMessage(
                     for: NSError(domain: "EchoBean.Audio.Permission", code: -1),
                     context: .permissionDenied
                 )
+                self.sessionMachine.transition(.fail(message: errMsg, now: ProcessInfo.processInfo.systemUptime))
+                self.state = .idle
+                self.lastErrorMessage = errMsg
                 return
             }
             if !self.hasActiveSession {
@@ -421,11 +467,32 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     func pauseRecording(byUser: Bool = true) {
+        guard state == .recording || sessionMachine.phase == .preparing else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if case .preparing = sessionMachine.phase {
+            clearAudioConflictAndErrorState()
+            wasRecordingBeforeInterruption = false
+            sessionMachine.transition(.beginFinalize(now: now))
+            sessionMachine.transition(.finalizeCompleted(now: now))
+            teardownEngineAndFinalizeAsync(
+                resetSessionAfterFlush: true,
+                nextSessionId: nil,
+                nextSessionLabel: nil
+            )
+            state = .idle
+            hasActiveSession = false
+            currentChunkHighlighted = false
+            currentHighlightNote = ""
+            liveMeter.resetSessionVisuals()
+            return
+        }
         if byUser {
             clearAudioConflictAndErrorState()
             wasRecordingBeforeInterruption = false
+            sessionMachine.transition(.pause(reason: .user, now: now))
         } else {
             cancelConflictRetryTask()
+            sessionMachine.transition(.pause(reason: .interruption, now: now))
         }
         teardownEngineAndFinalizeAsync(
             resetSessionAfterFlush: false,
@@ -445,8 +512,11 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     /// Stops recording, atomically commits any captured audio (>= 0.4s) in the background with
     /// UIApplication background-task protection, and ends the active session without blocking MainActor.
     func stopAndFinishSession() {
+        guard state != .idle || hasActiveSession || sessionMachine.phase.isBusy else { return }
         clearAudioConflictAndErrorState()
         wasRecordingBeforeInterruption = false
+        let now = ProcessInfo.processInfo.systemUptime
+        sessionMachine.transition(.beginFinalize(now: now))
         let nextId = Self.makeSessionId()
 
         teardownEngineAndFinalizeAsync(
@@ -455,6 +525,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             nextSessionLabel: ""
         )
 
+        sessionMachine.transition(.finalizeCompleted(now: now))
         state = .idle
         hasActiveSession = false
         sessionNeedsCountIncrement = true
@@ -627,6 +698,16 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                 }
             }
 
+            let now = ProcessInfo.processInfo.systemUptime
+            if case .preparing = sessionMachine.phase {
+                sessionMachine.transition(.engineStarted(now: now))
+            } else if sessionMachine.phase.isPaused {
+                sessionMachine.transition(.resume(now: now))
+            } else if sessionMachine.phase.canStart {
+                sessionMachine.transition(.beginPrepare(sessionId: sessId, now: now))
+                sessionMachine.transition(.engineStarted(now: now))
+            }
+
             state = .recording
             wasRecordingBeforeInterruption = false
             clearAudioConflictAndErrorState()
@@ -637,34 +718,35 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
     private func installInputTapSafely(generation: UInt64) throws {
         let inputNode = audioEngine.inputNode
-        if isTapInstalled {
+        if sessionMachine.isTapInstalled {
             inputNode.removeTap(onBus: 0)
-            isTapInstalled = false
+            sessionMachine.markTapRemoved()
         }
 
-        // Validate live hardware format; passing `nil` lets AVAudioEngine bind safely to hardware format
-        // without throwing an uncatchable ObjC NSException if sample rate changed mid-route switch.
+        // Validate live hardware format first, then pass `format: nil` to `installTap` so AVAudioEngine
+        // binds natively to the live hardware format without throwing an uncatchable ObjC NSException
+        // if Bluetooth/AirPods sample rate switches mid-call (convertTo16kMonoLocked handles any format dynamically).
         let outputFormat = inputNode.outputFormat(forBus: 0)
         let hwInputFormat = inputNode.inputFormat(forBus: 0)
-        let validFormat: AVAudioFormat
+        let observedFormat: AVAudioFormat
         if outputFormat.sampleRate > 0 && outputFormat.channelCount > 0 {
-            validFormat = outputFormat
+            observedFormat = outputFormat
         } else if hwInputFormat.sampleRate > 0 && hwInputFormat.channelCount > 0 {
-            validFormat = hwInputFormat
+            observedFormat = hwInputFormat
         } else {
             throw NSError(domain: "EchoBean.Audio", code: -1)
         }
 
-        installedInputSampleRate = validFormat.sampleRate
-        installedInputChannelCount = validFormat.channelCount
+        installedInputSampleRate = observedFormat.sampleRate
+        installedInputChannelCount = observedFormat.channelCount
 
+        guard sessionMachine.markTapInstalled() else { return }
         // 4096 frames @ 48kHz ≈ 85ms (~11.7 callbacks/sec) — eliminates high-frequency interrupt storms.
         let tapBufferSize: AVAudioFrameCount = 4096
-        inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: validFormat) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: nil) { [weak self] buffer, _ in
             guard let self else { return }
             self.enqueueTapBufferRealtime(buffer, generation: generation)
         }
-        isTapInstalled = true
     }
 
     /// Real-time CoreAudio tap callback: ZERO I/O, ZERO heavy locks, bounded backpressure, immediate deep copy.
@@ -763,14 +845,15 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         reconfigureTask?.cancel()
         reconfigureTask = nil
 
-        tapBridgeLock.withLock { state in
+        let generation = tapBridgeLock.withLock { state -> UInt64 in
             state.isAcceptingBuffers = false
             state.sessionGeneration &+= 1
+            return state.sessionGeneration
         }
 
-        if isTapInstalled {
+        if sessionMachine.isTapInstalled {
             audioEngine.inputNode.removeTap(onBus: 0)
-            isTapInstalled = false
+            sessionMachine.markTapRemoved()
         }
         installedInputSampleRate = 0
         installedInputChannelCount = 0
@@ -779,17 +862,13 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             audioEngine.stop()
         }
 
-        let bgTaskId = beginShortBackgroundTask(name: "EchoBeanAudioFinalize")
+        let bgTask = OneShotBackgroundTask(name: "EchoBeanAudioFinalize")
         audioQueue.async { [weak self] in
-            defer {
-                Task { @MainActor in
-                    Self.endShortBackgroundTask(bgTaskId)
-                }
-            }
+            defer { bgTask.end() }
             guard let self else { return }
             autoreleasepool {
                 self.resetConverterLocked()
-                _ = self.finalizeCurrentRecordingLocked(note: "")
+                _ = self.finalizeCurrentRecordingLocked(note: "", expectedGeneration: generation)
                 if resetSessionAfterFlush {
                     if let nextSessionId {
                         self.pipelineSessionId = nextSessionId
@@ -809,16 +888,13 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         nextSessionLabel: String?,
         resetSessionClock: Bool
     ) {
-        let bgTaskId = beginShortBackgroundTask(name: "EchoBeanAudioSplit")
+        let generation = tapBridgeLock.withLock { $0.sessionGeneration }
+        let bgTask = OneShotBackgroundTask(name: "EchoBeanAudioSplit")
         audioQueue.async { [weak self] in
-            defer {
-                Task { @MainActor in
-                    Self.endShortBackgroundTask(bgTaskId)
-                }
-            }
+            defer { bgTask.end() }
             guard let self else { return }
             autoreleasepool {
-                _ = self.finalizeCurrentRecordingLocked(note: note)
+                _ = self.finalizeCurrentRecordingLocked(note: note, expectedGeneration: generation)
                 if let nextSessionId {
                     self.pipelineSessionId = nextSessionId
                 }
@@ -832,20 +908,33 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         }
     }
 
-    private func beginShortBackgroundTask(name: String) -> UIBackgroundTaskIdentifier {
-        var taskId: UIBackgroundTaskIdentifier = .invalid
-        taskId = UIApplication.shared.beginBackgroundTask(withName: name) {
-            if taskId != .invalid {
-                UIApplication.shared.endBackgroundTask(taskId)
-                taskId = .invalid
+    /// Synchronous flush reserved exclusively for `UIApplication.willTerminateNotification` so sealed
+    /// `.tmp.m4a` audio is committed before the OS reaps the process.
+    private func flushSynchronouslyForTermination() {
+        reconfigureTask?.cancel()
+        reconfigureTask = nil
+        let generation = tapBridgeLock.withLock { state -> UInt64 in
+            state.isAcceptingBuffers = false
+            state.sessionGeneration &+= 1
+            return state.sessionGeneration
+        }
+        if sessionMachine.isTapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            sessionMachine.markTapRemoved()
+        }
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        audioQueue.sync {
+            autoreleasepool {
+                self.resetConverterLocked()
+                _ = self.finalizeCurrentRecordingLocked(note: "", expectedGeneration: generation)
+                self.pipeline.resetForNewSession()
             }
         }
-        return taskId
-    }
-
-    private static func endShortBackgroundTask(_ taskId: UIBackgroundTaskIdentifier) {
-        guard taskId != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(taskId)
+        sessionMachine.transition(.reset)
+        state = .idle
+        hasActiveSession = false
     }
 
     // MARK: - Audio Processing Pipeline (`audioQueue` only)
@@ -898,14 +987,28 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             }
             writeBufferToActiveFileLocked(convertedBuffer, duration: duration)
 
-        case .splitActiveChunk(let completed):
+        case .splitActiveChunk(let completed, let isHighlight, let highlightNote):
             writeBufferToActiveFileLocked(convertedBuffer, duration: duration)
-            _ = finalizeActiveFileLocked(completed: completed, forceTranscribe: false)
+            let gen = tapBridgeLock.withLock { $0.sessionGeneration }
+            _ = finalizeActiveFileLocked(
+                completed: completed,
+                isHighlight: isHighlight,
+                highlightNote: highlightNote,
+                forceTranscribe: false,
+                expectedGeneration: gen
+            )
             openNewActiveFileLocked(preRollDuration: 0, inheritHighlight: false, inheritNote: "")
 
-        case .finishActiveSpeech(let completed):
+        case .finishActiveSpeech(let completed, let isHighlight, let highlightNote):
             writeBufferToActiveFileLocked(convertedBuffer, duration: duration)
-            _ = finalizeActiveFileLocked(completed: completed, forceTranscribe: false)
+            let gen = tapBridgeLock.withLock { $0.sessionGeneration }
+            _ = finalizeActiveFileLocked(
+                completed: completed,
+                isHighlight: isHighlight,
+                highlightNote: highlightNote,
+                forceTranscribe: false,
+                expectedGeneration: gen
+            )
         }
 
         if step.shouldEmitTelemetry {
@@ -1029,13 +1132,21 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     // MARK: - Single-Encoder Atomic File Operations (`audioQueue` only)
 
     @discardableResult
-    nonisolated private func finalizeCurrentRecordingLocked(note: String) -> Bool {
+    nonisolated private func finalizeCurrentRecordingLocked(
+        note: String,
+        expectedGeneration: UInt64
+    ) -> Bool {
         let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             pipeline.markHighlight(note: trimmed)
         }
 
-        let flushed = pipeline.flushForManualSplitOrStop()
+        let capturedHighlight = pipeline.activeHighlightFlag
+        let capturedNote = pipeline.activeHighlightNote
+        let flushedTuple = pipeline.flushForManualSplitOrStopWithHighlight()
+        let flushed = flushedTuple?.chunk
+        let effectiveHighlight = flushedTuple?.isHighlight ?? capturedHighlight
+        let effectiveNote = flushedTuple?.highlightNote ?? capturedNote
         var committed = false
 
         if activeAudioFile != nil && activeChunkWrittenDuration >= Self.minimumManualSegmentSeconds {
@@ -1046,12 +1157,21 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                 reason: .manualFlush,
                 meetsMinimumDuration: true
             )
-            committed = finalizeActiveFileLocked(completed: flushed ?? fallbackChunk, forceTranscribe: true)
+            committed = finalizeActiveFileLocked(
+                completed: flushed ?? fallbackChunk,
+                isHighlight: effectiveHighlight,
+                highlightNote: effectiveNote,
+                forceTranscribe: true,
+                expectedGeneration: expectedGeneration
+            )
             discardFallbackFileLocked()
         } else {
             discardActiveFileLocked()
             if fallbackAudioFile != nil && fallbackWrittenDuration >= Self.minimumManualSegmentSeconds {
-                committed = finalizeFallbackFileLocked(forceTranscribe: true)
+                committed = finalizeFallbackFileLocked(
+                    forceTranscribe: true,
+                    expectedGeneration: expectedGeneration
+                )
             } else {
                 flushPendingSilenceLocked()
                 discardFallbackFileLocked()
@@ -1080,6 +1200,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             activeChunkId = chunkId
             activeChunkFinalFileName = finalFileName
             activeChunkTempURL = tempURL
+            registerActiveTempFile(tempURL)
             activeChunkPreRollDuration = max(0, preRollDuration)
             activeChunkWrittenDuration = 0
             activeChunkStartDate = Date().addingTimeInterval(-max(0, preRollDuration))
@@ -1117,7 +1238,10 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     @discardableResult
     nonisolated private func finalizeActiveFileLocked(
         completed: VADCompletedChunk,
-        forceTranscribe: Bool
+        isHighlight: Bool,
+        highlightNote: String,
+        forceTranscribe: Bool,
+        expectedGeneration: UInt64
     ) -> Bool {
         let chunkId = activeChunkId
         let finalFileName = activeChunkFinalFileName
@@ -1125,8 +1249,6 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         let recordedAt = activeChunkStartDate ?? Date()
         let preRollSec = activeChunkPreRollDuration
         let writtenSec = activeChunkWrittenDuration
-        let isHighlight = pipeline.activeHighlightFlag
-        let highlightNote = pipeline.activeHighlightNote
 
         // Release AVAudioFile FIRST so CoreAudio flushes the AAC frames and MP4 `moov` atom cleanly.
         activeAudioFile = nil
@@ -1138,6 +1260,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         activeChunkWrittenDuration = 0
         pipeline.activeHighlightFlag = false
         pipeline.activeHighlightNote = ""
+        defer { unregisterActiveTempFile(tempURL) }
 
         guard let chunkId, let finalFileName, let tempURL else {
             if completed.savedSilenceSec > 0 {
@@ -1190,8 +1313,11 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             let updatedStats = cachedDailyStats
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.currentChunkHighlighted = false
-                self.currentHighlightNote = ""
+                let liveGen = self.tapBridgeLock.withLock { $0.sessionGeneration }
+                if liveGen == expectedGeneration {
+                    self.currentChunkHighlighted = false
+                    self.currentHighlightNote = ""
+                }
                 self.liveMeter.applyDailyStats(updatedStats)
                 self.onChunkEnqueued()
             }
@@ -1207,9 +1333,11 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
     nonisolated private func discardActiveFileLocked() {
         activeAudioFile = nil
-        if let tempURL = activeChunkTempURL {
+        let tempURL = activeChunkTempURL
+        if let tempURL {
             try? FileManager.default.removeItem(at: tempURL)
         }
+        unregisterActiveTempFile(tempURL)
         activeChunkId = nil
         activeChunkFinalFileName = nil
         activeChunkTempURL = nil
@@ -1238,6 +1366,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             fallbackChunkId = chunkId
             fallbackFinalFileName = finalFileName
             fallbackTempURL = tempURL
+            registerActiveTempFile(tempURL)
             fallbackStartDate = Date()
             fallbackWrittenDuration = 0
         } catch {
@@ -1256,7 +1385,10 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     }
 
     @discardableResult
-    nonisolated private func finalizeFallbackFileLocked(forceTranscribe: Bool) -> Bool {
+    nonisolated private func finalizeFallbackFileLocked(
+        forceTranscribe: Bool,
+        expectedGeneration: UInt64
+    ) -> Bool {
         let chunkId = fallbackChunkId
         let finalFileName = fallbackFinalFileName
         let tempURL = fallbackTempURL
@@ -1273,6 +1405,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         fallbackWrittenDuration = 0
         pipeline.fallbackHighlightFlag = false
         pipeline.fallbackHighlightNote = ""
+        defer { unregisterActiveTempFile(tempURL) }
 
         guard let chunkId, let finalFileName, let tempURL else { return false }
         guard durationSec >= Self.minimumManualSegmentSeconds else {
@@ -1307,8 +1440,11 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             let updatedStats = cachedDailyStats
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.currentChunkHighlighted = false
-                self.currentHighlightNote = ""
+                let liveGen = self.tapBridgeLock.withLock { $0.sessionGeneration }
+                if liveGen == expectedGeneration {
+                    self.currentChunkHighlighted = false
+                    self.currentHighlightNote = ""
+                }
                 self.liveMeter.applyDailyStats(updatedStats)
                 self.onChunkEnqueued()
             }
@@ -1324,9 +1460,11 @@ final class AudioRecorderManager: NSObject, ObservableObject {
 
     nonisolated private func discardFallbackFileLocked() {
         fallbackAudioFile = nil
-        if let tempURL = fallbackTempURL {
+        let tempURL = fallbackTempURL
+        if let tempURL {
             try? FileManager.default.removeItem(at: tempURL)
         }
+        unregisterActiveTempFile(tempURL)
         fallbackChunkId = nil
         fallbackFinalFileName = nil
         fallbackTempURL = nil
@@ -1373,12 +1511,32 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         conflictRetryTask = nil
     }
 
+    private func syncSessionMachinePausedForInterruption() {
+        let now = ProcessInfo.processInfo.systemUptime
+        switch sessionMachine.phase {
+        case .recording:
+            sessionMachine.transition(.pause(reason: .interruption, now: now))
+        case .preparing:
+            sessionMachine.transition(.engineStarted(now: now))
+            sessionMachine.transition(.pause(reason: .interruption, now: now))
+        case .paused(let reason) where reason != .interruption:
+            sessionMachine.transition(.pause(reason: .interruption, now: now))
+        case .idle, .failed:
+            sessionMachine.transition(.beginPrepare(sessionId: currentSessionId, now: now))
+            sessionMachine.transition(.engineStarted(now: now))
+            sessionMachine.transition(.pause(reason: .interruption, now: now))
+        case .paused, .finalizing:
+            break
+        }
+    }
+
     private func enterAudioConflictPendingResume() {
         teardownEngineAndFinalizeAsync(
             resetSessionAfterFlush: false,
             nextSessionId: nil,
             nextSessionLabel: nil
         )
+        syncSessionMachinePausedForInterruption()
         state = .pausedByInterruption
         currentChunkHighlighted = false
         currentHighlightNote = ""
@@ -1414,13 +1572,16 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         requestMicrophonePermissionIfNeeded { [weak self] granted in
             guard let self else { return }
             guard granted else {
-                self.clearAudioConflictAndErrorState()
-                self.wasRecordingBeforeInterruption = false
-                self.state = .idle
-                self.lastErrorMessage = AudioSessionRecoveryHelper.friendlyAudioErrorMessage(
+                let errMsg = AudioSessionRecoveryHelper.friendlyAudioErrorMessage(
                     for: .permissionDenied,
                     context: .permissionDenied
                 )
+                self.clearAudioConflictAndErrorState()
+                self.wasRecordingBeforeInterruption = false
+                self.sessionMachine.transition(.fail(message: errMsg, now: ProcessInfo.processInfo.systemUptime))
+                self.state = .idle
+                self.hasActiveSession = false
+                self.lastErrorMessage = errMsg
                 return
             }
             if !self.hasActiveSession {
@@ -1453,13 +1614,16 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         currentHighlightNote = ""
         liveMeter.resetLiveSegmentOnly()
 
+        let errMsg = Self.friendlyAudioErrorMessage(for: error, context: context)
         if hadSessionProgress {
+            syncSessionMachinePausedForInterruption()
             state = .pausedByInterruption
         } else {
+            sessionMachine.transition(.fail(message: errMsg, now: ProcessInfo.processInfo.systemUptime))
             state = .idle
             hasActiveSession = false
         }
-        lastErrorMessage = Self.friendlyAudioErrorMessage(for: error, context: context)
+        lastErrorMessage = errMsg
     }
 
     private func observeSystemAndAudioNotifications() {
@@ -1542,9 +1706,9 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.state == .recording else { return }
-                self.stopAndFinishSession()
+            MainActor.assumeIsolated {
+                guard let self, self.state == .recording || self.hasActiveSession else { return }
+                self.flushSynchronouslyForTermination()
             }
         }
 
@@ -1567,22 +1731,25 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         guard state != .recording else { return }
         guard pendingAutoResumeOnConflict || wasRecordingBeforeInterruption else { return }
         conflictRetryAttempt = 0
-        wasRecordingBeforeInterruption = false
         attemptAutoResume()
     }
 
     private func handleMediaServicesReset() {
         let shouldResume = (state == .recording || wasRecordingBeforeInterruption || pendingAutoResumeOnConflict)
+        // Old AVAudioEngine is invalidated after mediaServicesWereReset; clear tap ownership without touching dead node.
+        sessionMachine.markTapRemoved()
         teardownEngineAndFinalizeAsync(
             resetSessionAfterFlush: false,
             nextSessionId: nil,
             nextSessionLabel: nil
         )
-        // Apple requirement: discard old AVAudioEngine after mediaServicesWereReset.
-        audioEngine = AVAudioEngine()
         if shouldResume {
             wasRecordingBeforeInterruption = true
+            state = .pausedByInterruption
+            sessionMachine.transition(.pause(reason: .routeReconfiguring, now: ProcessInfo.processInfo.systemUptime))
             scheduleSafeEngineReconfiguration(rebuildEngine: true, context: .startRecording)
+        } else {
+            audioEngine = AVAudioEngine()
         }
     }
 
@@ -1607,11 +1774,9 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
             if pendingAutoResumeOnConflict {
                 conflictRetryAttempt = 0
-                wasRecordingBeforeInterruption = false
                 attemptAutoResume()
             } else if wasRecordingBeforeInterruption && (options.contains(.shouldResume) || UIApplication.shared.applicationState == .active) {
                 conflictRetryAttempt = 0
-                wasRecordingBeforeInterruption = false
                 attemptAutoResume()
             }
         @unknown default:
@@ -1629,7 +1794,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         let currentFormat = audioEngine.inputNode.outputFormat(forBus: 0)
         guard AudioSessionRecoveryHelper.needsAudioEngineReconfiguration(
             isEngineRunning: audioEngine.isRunning,
-            isTapInstalled: isTapInstalled,
+            isTapInstalled: sessionMachine.isTapInstalled,
             currentSampleRate: currentFormat.sampleRate,
             currentChannelCount: currentFormat.channelCount,
             converterSampleRate: installedInputSampleRate > 0 ? installedInputSampleRate : nil,
@@ -1658,9 +1823,9 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                 return state.sessionGeneration
             }
 
-            if self.isTapInstalled {
+            if self.sessionMachine.isTapInstalled {
                 self.audioEngine.inputNode.removeTap(onBus: 0)
-                self.isTapInstalled = false
+                self.sessionMachine.markTapRemoved()
             }
             if self.audioEngine.isRunning {
                 self.audioEngine.stop()
@@ -1686,6 +1851,9 @@ final class AudioRecorderManager: NSObject, ObservableObject {
                     if state.sessionGeneration == generation {
                         state.isAcceptingBuffers = true
                     }
+                }
+                if self.sessionMachine.phase.isPaused {
+                    self.sessionMachine.transition(.resume(now: ProcessInfo.processInfo.systemUptime))
                 }
                 self.state = .recording
                 self.wasRecordingBeforeInterruption = false

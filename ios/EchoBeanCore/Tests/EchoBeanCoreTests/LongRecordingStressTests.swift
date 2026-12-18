@@ -78,7 +78,7 @@ struct LongRecordingStressTests {
                 telemetryEmitCount += 1
             }
 
-            if case .splitActiveChunk(let completed) = step.encoderAction {
+            if case .splitActiveChunk(let completed, _, _) = step.encoderAction {
                 splitCount += 1
                 let chunkId = UUID()
                 let finalName = "\(chunkId.uuidString).m4a"
@@ -199,7 +199,7 @@ struct LongRecordingStressTests {
                     if rotated { fallbackRotations += 1 }
                 case .startActiveSpeech(_, let inheritHL, _):
                     if inheritHL { inheritedHighlightSeen = true }
-                case .splitActiveChunk(let c), .finishActiveSpeech(let c):
+                case .splitActiveChunk(let c, _, _), .finishActiveSpeech(let c, _, _):
                     completedChunks.append(c)
                 case .writeActiveSpeech:
                     break

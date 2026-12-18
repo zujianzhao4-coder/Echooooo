@@ -12,8 +12,8 @@ from typing import Any, Callable
 
 import httpx
 
-from backend import __version__, asr, models_manager, storage, summarizer, video_clip
-from backend.config import EchoBeanConfig, get_data_dir, load_config
+from backend import __version__, asr, event_bus, models_manager, storage, summarizer, video_clip
+from backend.config import EchoBeanConfig, get_data_dir, load_config, resolve_path
 
 _LOCAL_LLM_CACHE_TTL_SEC = 30.0
 _LOCAL_LLM_CACHE_LOCK = threading.RLock()
@@ -181,11 +181,12 @@ def recover_stuck_tasks(
                 except Exception:
                     pass
 
-        storage.update_task(
+        err_msg = "上次运行异常中断，已自动解锁为可重试状态，可点击重新转写或重试。"
+        updated_err = storage.update_task(
             task_id,
             db_path=db_path,
             status="error",
-            error="上次运行异常中断，已自动解锁为可重试状态，可点击重新转写或重试。",
+            error=err_msg,
             metadata={
                 "recovery_attempts": attempts + 1,
                 "stage": "error",
@@ -195,6 +196,20 @@ def recover_stuck_tasks(
             },
         )
         recovered_ids.append(task_id)
+        if updated_err is not None:
+            try:
+                event_bus.publish(
+                    "task.error",
+                    {
+                        "task_id": task_id,
+                        "kind": str(updated_err.get("kind") or kind),
+                        "status": "error",
+                        "error": err_msg,
+                        "task": storage.task_to_api_dict(updated_err),
+                    },
+                )
+            except Exception:
+                pass
 
     return {
         "recovered_count": len(requeued_ids) + len(recovered_ids),
@@ -203,7 +218,7 @@ def recover_stuck_tasks(
     }
 
 
-def clean_temp_files() -> dict[str, Any]:
+def clean_temp_files(cfg: EchoBeanConfig | None = None) -> dict[str, Any]:
     """Remove stale Echooooo temporary directories and leftover .tmp artifacts safely."""
     removed_dirs = 0
     removed_files = 0
@@ -231,15 +246,67 @@ def clean_temp_files() -> dict[str, Any]:
     audio_dir = get_data_dir() / "audio"
     if audio_dir.is_dir():
         try:
-            for entry in audio_dir.glob("*.tmp*"):
+            for entry in audio_dir.iterdir():
+                if not entry.is_file():
+                    continue
+                name = entry.name
+                if name.startswith(".") and name.endswith(".tmp"):
+                    min_age = 120
+                elif ".tmp" in name and not name.startswith("."):
+                    min_age = 60
+                else:
+                    continue
                 try:
-                    if entry.is_file() and (now - entry.stat().st_mtime) >= 60:
+                    if (now - entry.stat().st_mtime) >= min_age:
                         entry.unlink(missing_ok=True)
                         removed_files += 1
                 except OSError:
                     continue
         except OSError:
             pass
+
+    try:
+        eff_cfg = cfg or load_config()
+    except Exception:
+        eff_cfg = None
+
+    if eff_cfg is not None:
+        export_dirs: list[Path] = []
+        seen_dirs: set[Path] = set()
+        candidate_roots: list[Path] = []
+        if (eff_cfg.obsidian_vault_dir or "").strip():
+            vault_dir = resolve_path(eff_cfg.obsidian_vault_dir)
+            candidate_roots.extend(
+                [
+                    vault_dir,
+                    vault_dir / "Daily",
+                    vault_dir / "Clips",
+                    vault_dir / "Sources",
+                ]
+            )
+        if (eff_cfg.notebooklm_dir or "").strip():
+            candidate_roots.append(resolve_path(eff_cfg.notebooklm_dir))
+        for cand in candidate_roots:
+            try:
+                resolved = cand.resolve()
+            except OSError:
+                continue
+            if resolved in seen_dirs or not resolved.is_dir():
+                continue
+            seen_dirs.add(resolved)
+            export_dirs.append(resolved)
+
+        for exp_dir in export_dirs:
+            try:
+                for entry in exp_dir.glob(".*.tmp"):
+                    try:
+                        if entry.is_file() and (now - entry.stat().st_mtime) >= 120:
+                            entry.unlink(missing_ok=True)
+                            removed_files += 1
+                    except OSError:
+                        continue
+            except OSError:
+                continue
 
     return {
         "removed_dirs": removed_dirs,
@@ -520,7 +587,7 @@ def run_repair(
         )
 
     if clean_action in ("all", "clean_temp"):
-        results["clean_temp"] = clean_temp_files()
+        results["clean_temp"] = clean_temp_files(cfg=cfg)
 
     if clean_action in ("all", "vacuum_db"):
         storage.vacuum_db(db_path)

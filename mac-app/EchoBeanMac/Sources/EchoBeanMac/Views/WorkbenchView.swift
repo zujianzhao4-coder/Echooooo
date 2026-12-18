@@ -236,7 +236,9 @@ struct WorkbenchView: View {
                 .accessibilityHidden(true)
             }
         )
-        .sheet(isPresented: $showClipSheet) {
+        .sheet(isPresented: $showClipSheet, onDismiss: {
+            appState.showClipComposerSheet = false
+        }) {
             clipLinkSheet
         }
         .sheet(isPresented: $showAskEchoesSheet, onDismiss: {
@@ -264,9 +266,20 @@ struct WorkbenchView: View {
                 showAskEchoesSheet = true
             }
         }
+        .onChange(of: appState.showClipComposerSheet) { _, shouldShow in
+            if shouldShow {
+                openClipComposerSheetWithClipboardPrefill()
+            }
+        }
         .onAppear {
             applyAutoCanvasModeIfNeeded()
             installPasteKeyMonitor()
+            if appState.showAskSheetFromOmnibox {
+                askSheetInitialQuestion = appState.pendingAskQuestion
+                showAskEchoesSheet = true
+            } else if appState.showClipComposerSheet {
+                openClipComposerSheetWithClipboardPrefill()
+            }
         }
         .onDisappear {
             removePasteKeyMonitor()
@@ -325,6 +338,7 @@ struct WorkbenchView: View {
             Spacer(minLength: 10)
 
             HStack(spacing: 8) {
+                ToolbarUpdatePill(updateManager: appState.updateManager)
                 primaryPasteLinkButton
                 primaryRecordButton
                 addImportMenuButton
@@ -2257,15 +2271,29 @@ struct WorkbenchView: View {
         }
     }
 
+    private func openClipComposerSheetWithClipboardPrefill() {
+        if let detected = appState.clipboardMonitor.inspectCurrentClipboardAnyURL() {
+            clipSheetInput = detected.rawText
+            clipSheetNote = detected.suggestedNote
+        } else {
+            clipSheetInput = ""
+            clipSheetNote = ""
+        }
+        showClipSheet = true
+    }
+
     private func installPasteKeyMonitor() {
         removePasteKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [self] event in
+            if event.window is NSPanel || NSApp.keyWindow is NSPanel {
+                return event
+            }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             guard flags == .command,
                   event.charactersIgnoringModifiers?.lowercased() == "v" else {
                 return event
             }
-            guard appState.selectedTab == .records, !showClipSheet else {
+            guard appState.selectedTab == .records, !showClipSheet, !showAskEchoesSheet else {
                 return event
             }
             if NSApp.keyWindow?.firstResponder is NSTextView {

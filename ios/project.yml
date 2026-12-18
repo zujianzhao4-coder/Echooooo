@@ -7,6 +7,10 @@ options:
     watchOS: "10.0"
   xcodeVersion: "15.0"
 
+settings:
+  base:
+    ECHO_IOS_BUNDLE_ID: com.echobean.ios
+
 packages:
   EchoBeanCore:
     path: EchoBeanCore
@@ -18,12 +22,14 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: EchoBean/Sources
-        # Includes PassportBLERelayManager.swift & AskEchoesMobileView.swift
+        # Includes AudioRecorderManager, WatchRelayManager, PassportBLERelayManager,
+        # AskEchoesMobileView, OneShotBackgroundTask, and EchoAppIntents
+      - path: EchoBeanWidget/Sources/EchoControlIntents.swift
       - path: EchoBean/Assets.xcassets
       - path: EchoBean/PrivacyInfo.xcprivacy
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.echobean.ios
+        PRODUCT_BUNDLE_IDENTIFIER: $(ECHO_IOS_BUNDLE_ID)
         PRODUCT_NAME: EchoBean
         MARKETING_VERSION: "1.6.0"
         CURRENT_PROJECT_VERSION: "160"
@@ -42,6 +48,8 @@ targets:
         product: EchoBeanCore
       - target: EchoBeanWatch
         embed: true
+      - target: EchoBeanWidget
+        embed: true
     entitlements:
       path: EchoBean/EchoBean.entitlements
       properties: {}
@@ -56,8 +64,8 @@ targets:
       - path: EchoBeanWatch/PrivacyInfo.xcprivacy
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.echobean.ios.watchkitapp
-        ECHO_COMPANION_BUNDLE_ID: com.echobean.ios
+        PRODUCT_BUNDLE_IDENTIFIER: $(ECHO_IOS_BUNDLE_ID).watchkitapp
+        ECHO_COMPANION_BUNDLE_ID: $(ECHO_IOS_BUNDLE_ID)
         PRODUCT_NAME: EchoBeanWatch
         MARKETING_VERSION: "1.6.0"
         CURRENT_PROJECT_VERSION: "160"
@@ -71,6 +79,40 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
         SUPPORTS_MACCATALYST: NO
+    dependencies:
+      - package: EchoBeanCore
+        product: EchoBeanCore
+
+  EchoBeanWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: EchoBeanWidget/Sources
+      - path: EchoBeanWidget/Assets.xcassets
+      - path: EchoBeanWidget/PrivacyInfo.xcprivacy
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ECHO_IOS_BUNDLE_ID).widget
+        PRODUCT_NAME: EchoBeanWidget
+        MARKETING_VERSION: "1.6.0"
+        CURRENT_PROJECT_VERSION: "160"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+        INFOPLIST_FILE: EchoBeanWidget/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME: WidgetBackground
+        APPLICATION_EXTENSION_API_ONLY: YES
+        ENABLE_PREVIEWS: YES
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        SUPPORTS_MACCATALYST: NO
+    dependencies:
+      - package: EchoBeanCore
+        product: EchoBeanCore
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
 
 schemes:
   EchoBean:
@@ -86,6 +128,15 @@ schemes:
     build:
       targets:
         EchoBeanWatch: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+
+  EchoBeanWidget:
+    build:
+      targets:
+        EchoBeanWidget: all
     run:
       config: Debug
     archive:

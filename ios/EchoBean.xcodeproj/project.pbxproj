@@ -29,12 +29,25 @@
 		EB0100150000000000000001 /* PassportBLERelayManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200160000000000000001 /* PassportBLERelayManager.swift */; };
 		EB0100160000000000000001 /* AskEchoesMobileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200170000000000000001 /* AskEchoesMobileView.swift */; };
 		EB0100170000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = EB0200180000000000000001 /* PrivacyInfo.xcprivacy */; };
+		EB0100180000000000000001 /* OneShotBackgroundTask.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200190000000000000001 /* OneShotBackgroundTask.swift */; };
+		EB0100190000000000000001 /* EchoAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB02001A0000000000000001 /* EchoAppIntents.swift */; };
+		EB01001B0000000000000001 /* EchoControlIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200370000000000000001 /* EchoControlIntents.swift */; };
 		EB0100140000000000000001 /* EchoBeanWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = EB0200200000000000000001 /* EchoBeanWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		EB01001A0000000000000001 /* EchoBeanWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = EB0200300000000000000001 /* EchoBeanWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		EB0100210000000000000001 /* EchoBeanWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200210000000000000001 /* EchoBeanWatchApp.swift */; };
 		EB0100220000000000000001 /* WatchRecorderManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200220000000000000001 /* WatchRecorderManager.swift */; };
 		EB0100230000000000000001 /* WatchHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200230000000000000001 /* WatchHomeView.swift */; };
 		EB0100240000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = EB0200240000000000000001 /* Assets.xcassets */; };
 		EB0100250000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = EB0200260000000000000001 /* PrivacyInfo.xcprivacy */; };
+		EB0100260000000000000001 /* WatchAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200270000000000000001 /* WatchAppIntents.swift */; };
+		EB0100270000000000000001 /* EchoBeanCore in Frameworks */ = {isa = PBXBuildFile; productRef = EB0800020000000000000001 /* EchoBeanCore */; };
+		EB0100310000000000000001 /* EchoBeanWidgetBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200310000000000000001 /* EchoBeanWidgetBundle.swift */; };
+		EB0100320000000000000001 /* EchoQuickLaunchWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200320000000000000001 /* EchoQuickLaunchWidget.swift */; };
+		EB0100330000000000000001 /* EchoControlWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200330000000000000001 /* EchoControlWidgets.swift */; };
+		EB0100370000000000000001 /* EchoControlIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200370000000000000001 /* EchoControlIntents.swift */; };
+		EB0100340000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = EB0200340000000000000001 /* Assets.xcassets */; };
+		EB0100350000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = EB0200360000000000000001 /* PrivacyInfo.xcprivacy */; };
+		EB0100360000000000000001 /* EchoBeanCore in Frameworks */ = {isa = PBXBuildFile; productRef = EB0800030000000000000001 /* EchoBeanCore */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -44,6 +57,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = EB0500020000000000000001;
 			remoteInfo = EchoBeanWatch;
+		};
+		EB0B00020000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = EB0600010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = EB0500030000000000000001;
+			remoteInfo = EchoBeanWidget;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -57,6 +77,17 @@
 				EB0100140000000000000001 /* EchoBeanWatch.app in Embed Watch Content */,
 			);
 			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EB0300050000000000000001 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				EB01001A0000000000000001 /* EchoBeanWidget.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXCopyFilesBuildPhase section */
@@ -87,6 +118,8 @@
 		EB0200160000000000000001 /* PassportBLERelayManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PassportBLERelayManager.swift; sourceTree = "<group>"; };
 		EB0200170000000000000001 /* AskEchoesMobileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskEchoesMobileView.swift; sourceTree = "<group>"; };
 		EB0200180000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		EB0200190000000000000001 /* OneShotBackgroundTask.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OneShotBackgroundTask.swift; sourceTree = "<group>"; };
+		EB02001A0000000000000001 /* EchoAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoAppIntents.swift; sourceTree = "<group>"; };
 		EB0200200000000000000001 /* EchoBeanWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EchoBeanWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		EB0200210000000000000001 /* EchoBeanWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoBeanWatchApp.swift; sourceTree = "<group>"; };
 		EB0200220000000000000001 /* WatchRecorderManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRecorderManager.swift; sourceTree = "<group>"; };
@@ -94,6 +127,15 @@
 		EB0200240000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		EB0200250000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		EB0200260000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		EB0200270000000000000001 /* WatchAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchAppIntents.swift; sourceTree = "<group>"; };
+		EB0200300000000000000001 /* EchoBeanWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = EchoBeanWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		EB0200310000000000000001 /* EchoBeanWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoBeanWidgetBundle.swift; sourceTree = "<group>"; };
+		EB0200320000000000000001 /* EchoQuickLaunchWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoQuickLaunchWidget.swift; sourceTree = "<group>"; };
+		EB0200330000000000000001 /* EchoControlWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoControlWidgets.swift; sourceTree = "<group>"; };
+		EB0200370000000000000001 /* EchoControlIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoControlIntents.swift; sourceTree = "<group>"; };
+		EB0200340000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		EB0200350000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		EB0200360000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -109,6 +151,15 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				EB0100270000000000000001 /* EchoBeanCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EB0300310000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EB0100360000000000000001 /* EchoBeanCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -120,6 +171,7 @@
 			children = (
 				EB0400010000000000000001 /* EchoBean */,
 				EB0400040000000000000001 /* EchoBeanWatch */,
+				EB0400060000000000000001 /* EchoBeanWidget */,
 				EB02000E0000000000000001 /* project.yml */,
 				EB0400030000000000000001 /* Products */,
 			);
@@ -159,6 +211,8 @@
 				EB0200150000000000000001 /* WearableHubView.swift */,
 				EB0200160000000000000001 /* PassportBLERelayManager.swift */,
 				EB0200170000000000000001 /* AskEchoesMobileView.swift */,
+				EB0200190000000000000001 /* OneShotBackgroundTask.swift */,
+				EB02001A0000000000000001 /* EchoAppIntents.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -168,6 +222,7 @@
 			children = (
 				EB0200000000000000000001 /* EchoBean.app */,
 				EB0200200000000000000001 /* EchoBeanWatch.app */,
+				EB0200300000000000000001 /* EchoBeanWidget.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -189,6 +244,29 @@
 				EB0200210000000000000001 /* EchoBeanWatchApp.swift */,
 				EB0200220000000000000001 /* WatchRecorderManager.swift */,
 				EB0200230000000000000001 /* WatchHomeView.swift */,
+				EB0200270000000000000001 /* WatchAppIntents.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		EB0400060000000000000001 /* EchoBeanWidget */ = {
+			isa = PBXGroup;
+			children = (
+				EB0400070000000000000001 /* Sources */,
+				EB0200340000000000000001 /* Assets.xcassets */,
+				EB0200350000000000000001 /* Info.plist */,
+				EB0200360000000000000001 /* PrivacyInfo.xcprivacy */,
+			);
+			path = EchoBeanWidget;
+			sourceTree = "<group>";
+		};
+		EB0400070000000000000001 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				EB0200310000000000000001 /* EchoBeanWidgetBundle.swift */,
+				EB0200320000000000000001 /* EchoQuickLaunchWidget.swift */,
+				EB0200330000000000000001 /* EchoControlWidgets.swift */,
+				EB0200370000000000000001 /* EchoControlIntents.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -204,11 +282,13 @@
 				EB0300010000000000000001 /* Frameworks */,
 				EB0300030000000000000001 /* Resources */,
 				EB0300040000000000000001 /* Embed Watch Content */,
+				EB0300050000000000000001 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
 				EB0C00010000000000000001 /* PBXTargetDependency */,
+				EB0C00020000000000000001 /* PBXTargetDependency */,
 			);
 			name = EchoBean;
 			packageProductDependencies = (
@@ -231,9 +311,32 @@
 			dependencies = (
 			);
 			name = EchoBeanWatch;
+			packageProductDependencies = (
+				EB0800020000000000000001 /* EchoBeanCore */,
+			);
 			productName = EchoBeanWatch;
 			productReference = EB0200200000000000000001 /* EchoBeanWatch.app */;
 			productType = "com.apple.product-type.application";
+		};
+		EB0500030000000000000001 /* EchoBeanWidget */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = EB0700040000000000000001 /* Build configuration list for PBXNativeTarget "EchoBeanWidget" */;
+			buildPhases = (
+				EB0300320000000000000001 /* Sources */,
+				EB0300310000000000000001 /* Frameworks */,
+				EB0300330000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = EchoBeanWidget;
+			packageProductDependencies = (
+				EB0800030000000000000001 /* EchoBeanCore */,
+			);
+			productName = EchoBeanWidget;
+			productReference = EB0200300000000000000001 /* EchoBeanWidget.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -250,6 +353,10 @@
 						ProvisioningStyle = Automatic;
 					};
 					EB0500020000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+						ProvisioningStyle = Automatic;
+					};
+					EB0500030000000000000001 = {
 						CreatedOnToolsVersion = 16.0;
 						ProvisioningStyle = Automatic;
 					};
@@ -274,6 +381,7 @@
 			targets = (
 				EB0500010000000000000001 /* EchoBean */,
 				EB0500020000000000000001 /* EchoBeanWatch */,
+				EB0500030000000000000001 /* EchoBeanWidget */,
 			);
 		};
 /* End PBXProject section */
@@ -294,6 +402,15 @@
 			files = (
 				EB0100240000000000000001 /* Assets.xcassets in Resources */,
 				EB0100250000000000000001 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EB0300330000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EB0100340000000000000001 /* Assets.xcassets in Resources */,
+				EB0100350000000000000001 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -323,6 +440,9 @@
 				EB0100130000000000000001 /* WearableHubView.swift in Sources */,
 				EB0100150000000000000001 /* PassportBLERelayManager.swift in Sources */,
 				EB0100160000000000000001 /* AskEchoesMobileView.swift in Sources */,
+				EB0100180000000000000001 /* OneShotBackgroundTask.swift in Sources */,
+				EB0100190000000000000001 /* EchoAppIntents.swift in Sources */,
+				EB01001B0000000000000001 /* EchoControlIntents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -333,6 +453,18 @@
 				EB0100210000000000000001 /* EchoBeanWatchApp.swift in Sources */,
 				EB0100220000000000000001 /* WatchRecorderManager.swift in Sources */,
 				EB0100230000000000000001 /* WatchHomeView.swift in Sources */,
+				EB0100260000000000000001 /* WatchAppIntents.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EB0300320000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EB0100310000000000000001 /* EchoBeanWidgetBundle.swift in Sources */,
+				EB0100320000000000000001 /* EchoQuickLaunchWidget.swift in Sources */,
+				EB0100330000000000000001 /* EchoControlWidgets.swift in Sources */,
+				EB0100370000000000000001 /* EchoControlIntents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -343,6 +475,11 @@
 			isa = PBXTargetDependency;
 			target = EB0500020000000000000001 /* EchoBeanWatch */;
 			targetProxy = EB0B00010000000000000001 /* PBXContainerItemProxy */;
+		};
+		EB0C00020000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = EB0500030000000000000001 /* EchoBeanWidget */;
+			targetProxy = EB0B00020000000000000001 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -377,6 +514,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_ARGS = YES;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = dwarf;
+				ECHO_IOS_BUNDLE_ID = com.echobean.ios;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
@@ -427,6 +565,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_ARGS = YES;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ECHO_IOS_BUNDLE_ID = com.echobean.ios;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
@@ -464,7 +603,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.6.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.echobean.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -493,7 +632,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.6.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.echobean.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -511,7 +650,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 160;
-				ECHO_COMPANION_BUNDLE_ID = com.echobean.ios;
+				ECHO_COMPANION_BUNDLE_ID = "$(ECHO_IOS_BUNDLE_ID)";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = EchoBeanWatch/Info.plist;
@@ -520,7 +659,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.6.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.echobean.ios.watchkitapp;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID).watchkitapp";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
 				SKIP_INSTALL = YES;
@@ -540,7 +679,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 160;
-				ECHO_COMPANION_BUNDLE_ID = com.echobean.ios;
+				ECHO_COMPANION_BUNDLE_ID = "$(ECHO_IOS_BUNDLE_ID)";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = EchoBeanWatch/Info.plist;
@@ -549,7 +688,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.6.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.echobean.ios.watchkitapp;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID).watchkitapp";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
 				SKIP_INSTALL = YES;
@@ -559,6 +698,66 @@
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 4;
 				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+		EB0A00070000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 160;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = EchoBeanWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.6.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID).widget";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		EB0A00080000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 160;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = EchoBeanWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.6.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID).widget";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
 		};
@@ -592,6 +791,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		EB0700040000000000000001 /* Build configuration list for PBXNativeTarget "EchoBeanWidget" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				EB0A00070000000000000001 /* Debug */,
+				EB0A00080000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -603,6 +811,16 @@
 
 /* Begin XCSwiftPackageProductDependency section */
 		EB0800010000000000000001 /* EchoBeanCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = EB0900010000000000000001 /* XCLocalSwiftPackageReference "EchoBeanCore" */;
+			productName = EchoBeanCore;
+		};
+		EB0800020000000000000001 /* EchoBeanCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = EB0900010000000000000001 /* XCLocalSwiftPackageReference "EchoBeanCore" */;
+			productName = EchoBeanCore;
+		};
+		EB0800030000000000000001 /* EchoBeanCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = EB0900010000000000000001 /* XCLocalSwiftPackageReference "EchoBeanCore" */;
 			productName = EchoBeanCore;

@@ -61,7 +61,8 @@ if [[ -f "$REPO_ROOT/VERSION" ]]; then
   fi
 fi
 
-IFS='.' read -r V_MAJOR V_MINOR V_PATCH <<< "$APP_VERSION"
+APP_VERSION_CORE="${APP_VERSION%%-*}"
+IFS='.' read -r V_MAJOR V_MINOR V_PATCH <<< "$APP_VERSION_CORE"
 V_MAJOR="${V_MAJOR:-1}"
 V_MINOR="${V_MINOR:-6}"
 V_PATCH="${V_PATCH:-0}"
@@ -158,6 +159,14 @@ else
     <string>$REPO_ROOT</string>"
 fi
 
+# Read pinned Ed25519 OTA public key from UpdateTrustAnchor.swift (single source of truth)
+OTA_PUBLIC_KEY=""
+TRUST_ANCHOR_SWIFT="$PKG_DIR/Sources/EchoUpdater/UpdateTrustAnchor.swift"
+if [[ -f "$TRUST_ANCHOR_SWIFT" ]]; then
+  OTA_PUBLIC_KEY="$(sed -n 's/.*pinnedPublicKeyBase64 = "\([^"]*\)".*/\1/p' "$TRUST_ANCHOR_SWIFT" | head -n 1)"
+fi
+OTA_FEED_URL="${ECHOBEAN_UPDATE_FEED_URL:-https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/latest-mac.json}"
+
 cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -183,6 +192,25 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
     <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${APP_BUILD}</string>
+    <key>EchoUpdatePublicKey</key>
+    <string>${OTA_PUBLIC_KEY}</string>
+    <key>EchoUpdateFeedURLs</key>
+    <array>
+        <string>${OTA_FEED_URL}</string>
+    </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.echobean.mac.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>echobean</string>
+            </array>
+        </dict>
+    </array>
 ${REPO_PLIST_BLOCK}
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
