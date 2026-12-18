@@ -29,8 +29,8 @@
 
 ## 4. Core Health & Configuration Endpoints (`http://<host>:<port>`)
 
-### `GET /api/health`
-Returns server & engine readiness:
+### `GET /api/health` (and `OPTIONS /api/health` browser preflight)
+Returns server & engine readiness (exposes `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Private-Network: true` so the local Web Flasher can detect a running desktop workbench on `127.0.0.1:8765`):
 ```json
 {
   "ok": true,
@@ -48,6 +48,7 @@ Returns server & engine readiness:
   "yt_dlp_ready": true,
   "yt_dlp_mode": "cli",
   "ffmpeg_ready": true,
+  "runtime_mode": "bundled",
   "stuck_tasks_count": 0,
   "local_llm_detected": false,
   "obsidian_dir": "~/Documents/Obsidian Vault/Echooooo",
@@ -79,11 +80,14 @@ Real-time SSE stream (`text/event-stream`, `Cache-Control: no-cache`, `X-Accel-B
 - `task.error`: sanitized failure payload (`task_id`, `error`, `task`)
 - `summary.ready`: daily summary generated & exported (`date`, `used_llm`, `llm_backend`)
 - `device.heartbeat`: hardware registration, heartbeat, or audio sync event
+- `environment.deploy.progress`: live local environment deployment/download progress (`target`, `method`, `status`, `progress_pct`, `message`)
+- `environment.deploy.done`: component deployment finished (`target`, `method`, `status`, `progress_pct`, `message`)
+- `environment.deploy.error`: component deployment failed (`target`, `method`, `status`, `error`)
 
 ### `GET /api/diagnostics` & `POST /api/diagnostics/repair`
 Zero-friction self-diagnostics and one-click maintenance:
 - `GET /api/diagnostics`: returns `status` (`"ok"` | `"degraded"` | `"action_needed"`), `version`, `yt_dlp_mode` (`"cli"` | `"python"` | `"none"`), `stuck_tasks_count`, `local_llm_candidates` (Ollama `11434` / LM Studio `1234`), `local_llm_detected`, and structured `checks: [{code, severity, title, detail, repair_action}]` covering `yt_dlp_mode`, `ffmpeg`, `asr_model`, `llm`, `local_llm`, `stuck_tasks`, and `disk`.
-- `POST /api/diagnostics/repair`: body `{"action": "all|recover_stuck_tasks|vacuum_db|clean_temp|detect_local_llm|download_asr_model"}` executes repair action(s) and returns updated `diagnostics`.
+- `POST /api/diagnostics/repair`: body `{"action": "all|recover_stuck_tasks|vacuum_db|clean_temp|detect_local_llm|download_asr_model|deploy_ffmpeg|deploy_yt_dlp"}` executes repair action(s) and returns updated `diagnostics`.
 
 ### `GET /api/config` & `POST /api/config`
 Config file path: `~/.config/echooooo/config.json` (runtime data `~/.local/share/echooooo/`, model cache `~/.cache/echooooo/models/`; legacy `~/.config/echobean`, `~/.local/share/echobean`, `~/.cache/echobean/models` paths remain backward-compatible).
@@ -172,6 +176,61 @@ Response (`200`):
   }
 }
 ```
+
+### `GET /api/environment/preflight` (alias: `GET /api/environment/status`)
+Returns unified local environment dependency detection, host package-manager probes (`brew`, `uv`, `pip`), and deployable action specs (`EnvironmentProvider` / `register_environment_deployer` registry in `backend/environment.py`) covering `python_runtime`, `sensevoice_model`, `ffmpeg`, `yt_dlp`, `local_llm`, `rclone`, `obsidian_vault`, plus any registered custom hooks:
+```json
+{
+  "ok": true,
+  "version": "1.6.0",
+  "runtime_mode": "bundled",
+  "platform": "darwin-arm64",
+  "overall_status": "ready",
+  "missing_required_count": 0,
+  "package_managers": {"brew": true, "uv": false, "pip": false, "runtime_mode": "bundled", "platform": "darwin-arm64"},
+  "items": [
+    {
+      "id": "sensevoice_model",
+      "name": "SenseVoiceSmall 离线语音模型",
+      "category": "asr",
+      "required": true,
+      "status": "ready",
+      "detail": "...",
+      "path": "~/.cache/echooooo/models/sensevoice-small",
+      "version": "int8-2024-07-17",
+      "deploy_methods": [
+        {
+          "method": "mirror_download",
+          "label": "一键镜像下载 (~228.5 MB)",
+          "description": "...",
+          "automated": true,
+          "action_type": "in_app_download",
+          "command": "",
+          "download_url": "https://hf-mirror.com/...",
+          "mirror_urls": ["https://hf-mirror.com/...", "https://huggingface.co/..."],
+          "size_mb": 228.5
+        }
+      ],
+      "recommended_method": "mirror_download",
+      "deploy_state": {"deploying": false, "progress_pct": 100.0, "method": "", "message": "", "error": ""}
+    }
+  ],
+  "checked_at": "2026-12-18T15:30:00+08:00"
+}
+```
+Supported `action_type` values on `DeployMethodSpec` (`DeployActionSpec`): `in_app_download` | `auto_deploy` | `create_dir` | `open_external` | `custom_hook`.
+
+### `POST /api/environment/deploy/{component_id}` (aliases: `POST /api/environment/deploy`, `POST /api/environment/providers/{component_id}/deploy`)
+Triggers in-app deployment for a registered `EnvironmentProvider` (`python_runtime`, `sensevoice_model`, `ffmpeg`, `yt_dlp`, `local_llm`, `rclone`, `obsidian_vault`, or custom registered providers via `register_environment_provider()` / `register_environment_deployer()` / `CallableEnvironmentProvider`):
+- Request body: `{"method": "auto", "force": false, "sync": false}` (for `POST /api/environment/deploy`, also include `"target": "<component_id>"`).
+- Response (`200`): `{"ok": true, "target": "ffmpeg", "method": "auto", "started": true, "environment": { ... }}`.
+- Live progress streams over `GET /api/events` (`environment.deploy.progress`, `environment.deploy.done`, `environment.deploy.error`) and can also be queried via `GET /api/environment/jobs` or `GET /api/environment/jobs/{component_id}`.
+
+### `POST /api/environment/deploy-missing`
+One-click batch deployment for all missing automated dependencies (required by default; pass `include_optional: true` or explicit `targets: [...]` to expand scope):
+- Request body: `{"include_optional": false, "targets": null, "force": false, "sync": false}` (optional `?sync=1`).
+- Response (`200`): `{"ok": true, "started": true, "targets": ["sensevoice_model", "ffmpeg"], "skipped": [], "results": {}, "environment": { ... }}`.
+- On macOS, pre-boot & native OS checks (`backend_runtime`, `microphone_permission`, and pre-boot `ffmpeg`) are additionally handled via the Swift `EnvironmentDeploymentProviding` protocol (`EnvironmentPreflightService.registerProvider(...)`) before the Python backend boots.
 
 ---
 

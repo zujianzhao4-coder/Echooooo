@@ -15,11 +15,57 @@ enum EchoBeanTheme {
             : UIColor(red: 20.0 / 255.0, green: 31.0 / 255.0, blue: 61.0 / 255.0, alpha: 1.0)
     })
 
-    /// Signature Echooooo Acoustic Teal (#0E8A7E light / #2DD4BF dark)
+    /// Signature Echooooo Acoustic Emerald (#0D9488 light / #2DD4BF dark)
     static let teal = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(red: 45.0 / 255.0, green: 212.0 / 255.0, blue: 191.0 / 255.0, alpha: 1.0)
-            : UIColor(red: 14.0 / 255.0, green: 138.0 / 255.0, blue: 126.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 13.0 / 255.0, green: 148.0 / 255.0, blue: 136.0 / 255.0, alpha: 1.0)
+    })
+
+    /// Crisp ink primary text (#111827 light / pure crisp white dark)
+    static let inkPrimary = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 248.0 / 255.0, green: 250.0 / 255.0, blue: 252.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 17.0 / 255.0, green: 24.0 / 255.0, blue: 39.0 / 255.0, alpha: 1.0)
+    })
+
+    /// Refined secondary graphite text (#4B5563 light / muted cool slate dark)
+    static let inkSecondary = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 148.0 / 255.0, green: 163.0 / 255.0, blue: 184.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 75.0 / 255.0, green: 85.0 / 255.0, blue: 99.0 / 255.0, alpha: 1.0)
+    })
+
+    /// Soft ceramic pill tints for bright Apple daylight status badges
+    static let emeraldSoftTint = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 45.0 / 255.0, green: 212.0 / 255.0, blue: 191.0 / 255.0, alpha: 0.16)
+            : UIColor(red: 204.0 / 255.0, green: 251.0 / 255.0, blue: 241.0 / 255.0, alpha: 0.78)
+    })
+
+    static let coralSoftTint = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 251.0 / 255.0, green: 113.0 / 255.0, blue: 133.0 / 255.0, alpha: 0.16)
+            : UIColor(red: 255.0 / 255.0, green: 228.0 / 255.0, blue: 230.0 / 255.0, alpha: 0.84)
+    })
+
+    static let amberSoftTint = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 251.0 / 255.0, green: 191.0 / 255.0, blue: 36.0 / 255.0, alpha: 0.16)
+            : UIColor(red: 254.0 / 255.0, green: 243.0 / 255.0, blue: 199.0 / 255.0, alpha: 0.90)
+    })
+
+    /// Frosted ceramic glass surface for pills & elevated cards
+    static let glassSurface = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 26.0 / 255.0, green: 34.0 / 255.0, blue: 52.0 / 255.0, alpha: 0.88)
+            : UIColor(white: 1.0, alpha: 0.88)
+    })
+
+    static let glassShadow = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(white: 0.0, alpha: 0.28)
+            : UIColor(red: 17.0 / 255.0, green: 24.0 / 255.0, blue: 39.0 / 255.0, alpha: 0.06)
     })
 
     /// Luminous Acoustic Teal for live waveforms (#14B8A6 light / #5EEAD4 dark)
@@ -45,11 +91,11 @@ enum EchoBeanTheme {
 
     static let recordRed = coral
 
-    /// Studio Hero Gradient (Midnight Indigo -> Signature Acoustic Teal)
+    /// Bright Ceramic Emerald Hero Gradient
     static let studioHeroGradient = LinearGradient(
         colors: [
-            Color(red: 20.0 / 255.0, green: 31.0 / 255.0, blue: 61.0 / 255.0),
-            Color(red: 14.0 / 255.0, green: 116.0 / 255.0, blue: 112.0 / 255.0)
+            Color(red: 13.0 / 255.0, green: 148.0 / 255.0, blue: 136.0 / 255.0),
+            Color(red: 20.0 / 255.0, green: 184.0 / 255.0, blue: 166.0 / 255.0)
         ],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
@@ -59,37 +105,37 @@ enum EchoBeanTheme {
     static let recordActiveGradient = LinearGradient(
         colors: [
             Color(red: 229.0 / 255.0, green: 72.0 / 255.0, blue: 77.0 / 255.0),
-            Color(red: 244.0 / 255.0, green: 98.0 / 255.0, blue: 112.0 / 255.0)
+            Color(red: 242.0 / 255.0, green: 92.0 / 255.0, blue: 102.0 / 255.0)
         ],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
 
-    /// Warm Alabaster Paper (light) / Deep Obsidian Ink (dark)
+    /// Warm Ceramic Alabaster (#F6F6F3 light) / Elevated Slate (dark)
     static let canvasBackground = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(red: 14.0 / 255.0, green: 18.0 / 255.0, blue: 27.0 / 255.0, alpha: 1.0)
-            : UIColor(red: 246.0 / 255.0, green: 245.0 / 255.0, blue: 241.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 246.0 / 255.0, green: 246.0 / 255.0, blue: 243.0 / 255.0, alpha: 1.0)
     })
 
-    /// Pure Paper White Card (light) / Elevated Midnight Slate (dark)
+    /// Crisp Frosted White Card (light) / Elevated Midnight Slate (dark)
     static let cardBackground = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(red: 23.0 / 255.0, green: 30.0 / 255.0, blue: 46.0 / 255.0, alpha: 1.0)
-            : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            : UIColor(white: 1.0, alpha: 0.94)
     })
 
-    /// Recessed Warm Mist (light) / Deep Well (dark)
+    /// Recessed Warm Ceramic Well (#EEEEE9 light) / Deep Well (dark)
     static let subtleSurface = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(red: 17.0 / 255.0, green: 23.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0)
-            : UIColor(red: 242.0 / 255.0, green: 240.0 / 255.0, blue: 235.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 238.0 / 255.0, green: 238.0 / 255.0, blue: 233.0 / 255.0, alpha: 1.0)
     })
 
     static let cardBorder = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(white: 1.0, alpha: 0.085)
-            : UIColor(red: 20.0 / 255.0, green: 28.0 / 255.0, blue: 38.0 / 255.0, alpha: 0.08)
+            : UIColor(red: 17.0 / 255.0, green: 24.0 / 255.0, blue: 39.0 / 255.0, alpha: 0.075)
     })
 
     static let hairline = Color(UIColor { traits in

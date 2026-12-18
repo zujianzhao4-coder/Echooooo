@@ -145,9 +145,33 @@ class EchoBeanConfig:
     watch_folder_poll_sec: int = 5
     plaud_client_id: str = ""
     plaud_api_key: str = ""
-    plaud_api_base: str = "https://platform.plaud.cn/api"
+    plaud_api_base: str = "https://platform.plaud.ai/developer/api"
+    plaud_user_id: str = "echobean-user"
+    plaud_mcp_url: str = "https://mcp.plaud.ai/mcp"
+    plaud_auto_sync_enabled: bool = False
+    plaud_prefer_local_asr: bool = False
+    voice_memos_enabled: bool = False
+    voice_memos_dir: str = ""
+    voice_memos_since_ts: float = 0.0
+    voice_memos_prefer_apple_transcript: bool = True
+    voice_memos_poll_sec: int = 15
+    feishu_enabled: bool = False
+    feishu_webhook_url: str = ""
+    feishu_webhook_secret: str = ""
+    feishu_auto_push_daily: bool = False
+    feishu_app_id: str = ""
+    feishu_app_secret: str = ""
+    feishu_domain: str = "https://open.feishu.cn"
+    feishu_bitable_app_token: str = ""
+    feishu_bitable_table_id: str = ""
+    feishu_doc_folder_token: str = ""
+    feishu_use_lark_cli: bool = True
+    generic_webhook_url: str = ""
     auto_summarize_enabled: bool = True
     auto_summarize_debounce_sec: int = 45
+    auto_polish_after_transcribe: bool = False
+    session_gap_minutes: int = 15
+    glossary_enabled: bool = True
 
     def to_public_dict(self) -> dict[str, Any]:
         """Return config dict with secrets masked for GET /api/config."""
@@ -155,6 +179,8 @@ class EchoBeanConfig:
         data["llm_api_key"] = SECRET_MASK if self.llm_api_key else ""
         data["asr_cloud_api_key"] = SECRET_MASK if self.asr_cloud_api_key else ""
         data["plaud_api_key"] = SECRET_MASK if self.plaud_api_key else ""
+        data["feishu_app_secret"] = SECRET_MASK if self.feishu_app_secret else ""
+        data["feishu_webhook_secret"] = SECRET_MASK if self.feishu_webhook_secret else ""
         return data
 
 
@@ -207,6 +233,18 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         auto_sum_sec = max(1, min(1800, int(auto_sum_raw)))
     except (TypeError, ValueError):
         auto_sum_sec = defaults.auto_summarize_debounce_sec
+
+    vm_poll_raw = raw.get("voice_memos_poll_sec", defaults.voice_memos_poll_sec)
+    try:
+        vm_poll_sec = max(5, min(600, int(vm_poll_raw)))
+    except (TypeError, ValueError):
+        vm_poll_sec = defaults.voice_memos_poll_sec
+
+    vm_since_raw = raw.get("voice_memos_since_ts", defaults.voice_memos_since_ts)
+    try:
+        vm_since_ts = max(0.0, float(vm_since_raw or 0.0))
+    except (TypeError, ValueError):
+        vm_since_ts = 0.0
 
     return EchoBeanConfig(
         obsidian_enabled=_coerce_bool(raw.get("obsidian_enabled"), defaults.obsidian_enabled),
@@ -261,10 +299,103 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         .strip()
         .rstrip("/")
         or defaults.plaud_api_base,
+        plaud_user_id=str(
+            raw.get("plaud_user_id") if raw.get("plaud_user_id") is not None else defaults.plaud_user_id
+        ).strip()
+        or defaults.plaud_user_id,
+        plaud_mcp_url=str(
+            raw.get("plaud_mcp_url") if raw.get("plaud_mcp_url") is not None else defaults.plaud_mcp_url
+        )
+        .strip()
+        .rstrip("/")
+        or defaults.plaud_mcp_url,
+        plaud_auto_sync_enabled=_coerce_bool(
+            raw.get("plaud_auto_sync_enabled"), defaults.plaud_auto_sync_enabled
+        ),
+        plaud_prefer_local_asr=_coerce_bool(
+            raw.get("plaud_prefer_local_asr"), defaults.plaud_prefer_local_asr
+        ),
+        voice_memos_enabled=_coerce_bool(raw.get("voice_memos_enabled"), defaults.voice_memos_enabled),
+        voice_memos_dir=str(
+            raw.get("voice_memos_dir") if raw.get("voice_memos_dir") is not None else defaults.voice_memos_dir
+        ).strip(),
+        voice_memos_since_ts=vm_since_ts,
+        voice_memos_prefer_apple_transcript=_coerce_bool(
+            raw.get("voice_memos_prefer_apple_transcript"),
+            defaults.voice_memos_prefer_apple_transcript,
+        ),
+        voice_memos_poll_sec=vm_poll_sec,
+        feishu_enabled=_coerce_bool(raw.get("feishu_enabled"), defaults.feishu_enabled),
+        feishu_webhook_url=str(
+            raw.get("feishu_webhook_url") if raw.get("feishu_webhook_url") is not None else defaults.feishu_webhook_url
+        ).strip(),
+        feishu_webhook_secret=str(
+            raw.get("feishu_webhook_secret")
+            if raw.get("feishu_webhook_secret") is not None
+            else defaults.feishu_webhook_secret
+        ).strip(),
+        feishu_auto_push_daily=_coerce_bool(
+            raw.get("feishu_auto_push_daily"), defaults.feishu_auto_push_daily
+        ),
+        feishu_app_id=str(
+            raw.get("feishu_app_id") if raw.get("feishu_app_id") is not None else defaults.feishu_app_id
+        ).strip(),
+        feishu_app_secret=str(
+            raw.get("feishu_app_secret")
+            if raw.get("feishu_app_secret") is not None
+            else defaults.feishu_app_secret
+        ).strip(),
+        feishu_domain=str(
+            raw.get("feishu_domain") if raw.get("feishu_domain") is not None else defaults.feishu_domain
+        )
+        .strip()
+        .rstrip("/")
+        or defaults.feishu_domain,
+        feishu_bitable_app_token=str(
+            raw.get("feishu_bitable_app_token")
+            if raw.get("feishu_bitable_app_token") is not None
+            else defaults.feishu_bitable_app_token
+        ).strip(),
+        feishu_bitable_table_id=str(
+            raw.get("feishu_bitable_table_id")
+            if raw.get("feishu_bitable_table_id") is not None
+            else defaults.feishu_bitable_table_id
+        ).strip(),
+        feishu_doc_folder_token=str(
+            raw.get("feishu_doc_folder_token")
+            if raw.get("feishu_doc_folder_token") is not None
+            else defaults.feishu_doc_folder_token
+        ).strip(),
+        feishu_use_lark_cli=_coerce_bool(raw.get("feishu_use_lark_cli"), defaults.feishu_use_lark_cli),
+        generic_webhook_url=str(
+            raw.get("generic_webhook_url")
+            if raw.get("generic_webhook_url") is not None
+            else defaults.generic_webhook_url
+        ).strip(),
         auto_summarize_enabled=_coerce_bool(
             raw.get("auto_summarize_enabled"), defaults.auto_summarize_enabled
         ),
         auto_summarize_debounce_sec=auto_sum_sec,
+        auto_polish_after_transcribe=_coerce_bool(
+            raw.get("auto_polish_after_transcribe"), defaults.auto_polish_after_transcribe
+        ),
+        session_gap_minutes=max(
+            2,
+            min(
+                180,
+                int(raw.get("session_gap_minutes"))
+                if isinstance(raw.get("session_gap_minutes"), (int, float))
+                and not isinstance(raw.get("session_gap_minutes"), bool)
+                else (
+                    int(str(raw.get("session_gap_minutes")).strip())
+                    if str(raw.get("session_gap_minutes") or "").strip().isdigit()
+                    else defaults.session_gap_minutes
+                ),
+            ),
+        ),
+        glossary_enabled=_coerce_bool(
+            raw.get("glossary_enabled"), defaults.glossary_enabled
+        ),
     )
 
 
@@ -490,7 +621,13 @@ def update_config(patch: dict[str, Any]) -> EchoBeanConfig:
         for key, value in patch.items():
             if key not in allowed_fields or value is None:
                 continue
-            if key in ("llm_api_key", "asr_cloud_api_key", "plaud_api_key") and value == SECRET_MASK:
+            if key in (
+                "llm_api_key",
+                "asr_cloud_api_key",
+                "plaud_api_key",
+                "feishu_app_secret",
+                "feishu_webhook_secret",
+            ) and value == SECRET_MASK:
                 # Preserve existing secret when client submits masked placeholder
                 continue
             merged[key] = value

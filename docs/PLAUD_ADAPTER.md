@@ -4,6 +4,17 @@ Echooooo 为 **Plaud Note / NotePin**、开源 BLE 拉取工具（`OpenPlod` / `
 
 ---
 
+## 路线 0：Mac 端一键 Plaud 官方账号直连 + 蓝牙近场感知（最简首选）
+
+无需自己创建 Developer 应用，也无需手动配置目录：
+
+1. 在 Mac 端「**录音设备 → Plaud 录音卡 / 官方直连**」卡片点击 **「一键连接 Plaud」**，浏览器打开 Plaud 官方登录页完成 OAuth 2.0 PKCE 授权即可自动回传令牌（全本地加密存储，不经任何第三方中转）。
+2. 打开即可浏览最近 Plaud 云端录音列表并 **一键导入**（支持直接复用云端转写或保留本地 SenseVoice 重转写）；也可直接在工作台剪藏框粘贴 `https://web.plaud.ai/s/...` 分享链接。
+3. 在「蓝牙与导出目录」分页点击 **「扫描附近 Plaud」**，通过 Mac CoreBluetooth 感知周边开启状态的 Plaud Note / NotePin（Service UUID `0x504C` / `0x1910`）。注：新版 Plaud 固件对 BLE 音频流采用与云端配对的会话加密，Mac 端因此统一走 **官方 OAuth 云端拉取 / 本地导出目录（支持 `.qta/.m4a/.mp3`）** 获取无损内容，免去逆向或闭源二进制依赖。
+4. 开发者如已申请 Plaud Developer Portal Partner 凭证，可在「Partner SDK」分页或 `POST /api/integrations/plaud/partner-token` 执行官方两步交换（`/developer/api/oauth/partner/access-token` → `/developer/api/open/partner/users/access-token`）。
+
+---
+
 ## 路线 1：零代码 Mac Watch Folder（Plaud / Sony / 讯飞 / 任意录音笔首选）
 
 无需任何开发者资质或命令行，Echooooo 后端内置了 [`WatchFolderService`](../adapters/watch_folder/watcher.py)，只要硬件或客户端能导出音频文件到任意文件夹，即可秒变全自动本地转写工作流：

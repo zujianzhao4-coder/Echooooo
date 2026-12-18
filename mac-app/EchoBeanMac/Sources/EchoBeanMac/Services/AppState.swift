@@ -24,9 +24,111 @@ enum MainTab: String, CaseIterable, Identifiable {
     }
 }
 
+enum FloatingHUDDockAlignment: Equatable {
+    case topCenter
+    case topLeading
+    case topTrailing
+    case bottomLeading
+    case bottomTrailing
+
+    var swiftUIAlignment: Alignment {
+        switch self {
+        case .topCenter: return .top
+        case .topLeading: return .topLeading
+        case .topTrailing: return .topTrailing
+        case .bottomLeading: return .bottomLeading
+        case .bottomTrailing: return .bottomTrailing
+        }
+    }
+}
+
 struct BannerNotice: Equatable {
     let message: String
     let isError: Bool
+}
+
+struct IslandClipActivity: Equatable, Identifiable {
+    enum Phase: Equatable {
+        case submitting
+        case processing(stageLabel: String, progressPct: Int?)
+        case completed(destination: String)
+        case failed(message: String)
+    }
+
+    let id: String
+    var taskId: String?
+    let sourceApp: String
+    let platformLabel: String
+    var title: String
+    var phase: Phase
+
+    var platformVisual: ClipPlatformVisual {
+        ClipPlatformVisual.forSourceApp(sourceApp, fallbackLabel: platformLabel)
+    }
+
+    var isInProgress: Bool {
+        switch phase {
+        case .submitting, .processing: return true
+        case .completed, .failed: return false
+        }
+    }
+
+    var isCompleted: Bool {
+        if case .completed = phase { return true }
+        return false
+    }
+
+    var isFailed: Bool {
+        if case .failed = phase { return true }
+        return false
+    }
+
+    var statusHeadline: String {
+        switch phase {
+        case .submitting:
+            return "正在解析链接…"
+        case .processing(let stageLabel, _):
+            return stageLabel
+        case .completed(let destination):
+            return "已写入 \(destination) ✓"
+        case .failed(let message):
+            return message.isEmpty ? "收录异常 · 点击查看" : message
+        }
+    }
+
+    var progressPct: Int? {
+        if case .processing(_, let pct) = phase {
+            return pct
+        }
+        return nil
+    }
+}
+
+struct IslandHardwareSyncToast: Equatable, Identifiable {
+    let id: UUID
+    let deviceIcon: String
+    let deviceName: String
+    let transportLabel: String
+    var segmentCount: Int
+    let destinationLabel: String
+    var isSyncing: Bool
+    let updatedAt: Date
+
+    var headline: String {
+        if isSyncing {
+            return "\(deviceName) 正在同步录音…"
+        }
+        return "\(deviceName) 已归档 \(max(1, segmentCount)) 段 → \(destinationLabel)"
+    }
+}
+
+struct OnlineDevicePill: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let icon: String
+    let detail: String?
+    let isOnline: Bool
+    let isPrimaryMac: Bool
 }
 
 @MainActor
@@ -40,6 +142,7 @@ final class AppState: ObservableObject {
     @Published var livePollingEnabled: Bool = true
     @Published var expandPairingInSettings: Bool = false
     @Published var showOnboardingSheet: Bool = false
+    @Published var showEnvironmentSetupSheet: Bool = false
     @Published private(set) var hasCheckedInitialData: Bool = false
 
     @Published var health: HealthResponse?
@@ -53,12 +156,28 @@ final class AppState: ObservableObject {
     @Published var devices: [HardwareDeviceItem] = []
     @Published var devicesOnlineCount: Int = 0
     @Published var watchFolderStatus: WatchFolderStatus?
+    @Published var plaudOAuthStatus: PlaudOAuthStatusResponse?
+    @Published var plaudRecordings: [PlaudRecordingItem] = []
+    @Published var voiceMemosStatus: VoiceMemosStatusResponse?
+    @Published var voiceMemosList: [VoiceMemoItem] = []
+    @Published var feishuStatus: FeishuStatusResponse?
+    @Published var feishuMinutes: [FeishuMinuteItem] = []
     @Published var modelStatus: ModelStatusResponse?
     @Published var hardwareEvents: [HardwareEventItem] = []
     @Published var autoSummarizeEnabled: Bool = true
     @Published var autoSummarizeDebounceSec: Int = 45
     @Published var segmentInsightsCache: [String: SegmentInsights] = [:]
     @Published var generatingInsightsIds: Set<String> = []
+    @Published var sessionsById: [String: SessionRecord] = [:]
+    @Published var summarizingSessionIds: Set<String> = []
+    @Published var polishingSessionIds: Set<String> = []
+    @Published var polishingSegmentIds: Set<String> = []
+    @Published var glossaryTerms: [GlossaryTerm] = []
+    @Published var isLoadingGlossary: Bool = false
+    @Published var showGlossarySheet: Bool = false
+    @Published var preferPolishedTranscript: Bool = true
+    @Published var groupedSearchResponse: GroupedSearchResponse?
+    @Published var isSearchingGrouped: Bool = false
     @Published private(set) var pendingLocalUploadsCount: Int = 0
     @Published private(set) var isRetryingPendingUploads: Bool = false
     @Published var isRunningDiagnosticsRepair: Bool = false
@@ -71,6 +190,11 @@ final class AppState: ObservableObject {
             UserDefaults.standard.set(isFloatingHUDVisible, forKey: Self.floatingHUDVisibleKey)
         }
     }
+    @Published var isFloatingHUDDockedTopCenter: Bool = true
+    @Published var floatingHUDDockAlignment: FloatingHUDDockAlignment = .topCenter
+    @Published var islandClipActivity: IslandClipActivity?
+    @Published var islandHardwareToast: IslandHardwareSyncToast?
+    @Published private(set) var recordingSessionHighlightCount: Int = 0
 
     @Published var lastSummarizeInfo: SummarizeResponse?
     @Published var lastExportInfo: NotebookLMExportResponse?
@@ -92,6 +216,18 @@ final class AppState: ObservableObject {
     @Published var isTestingASR: Bool = false
     @Published var isTestingLLM: Bool = false
     @Published var isTestingPlaud: Bool = false
+    @Published var isStartingPlaudOAuth: Bool = false
+    @Published var isLoadingPlaudRecordings: Bool = false
+    @Published var isSyncingPlaud: Bool = false
+    @Published var isLoadingVoiceMemos: Bool = false
+    @Published var isSyncingVoiceMemos: Bool = false
+    @Published var isUpdatingVoiceMemos: Bool = false
+    @Published var isTestingFeishu: Bool = false
+    @Published var isPushingFeishu: Bool = false
+    @Published var isSyncingFeishuMinute: Bool = false
+    @Published var isExportingFeishuDoc: Bool = false
+    @Published var isExportingFeishuBitable: Bool = false
+    @Published var lastFeishuActionMessage: String?
     @Published var isRefreshingGDrive: Bool = false
     @Published var isSyncingGDrive: Bool = false
     @Published var isRefreshingHardware: Bool = false
@@ -140,6 +276,7 @@ final class AppState: ObservableObject {
     }
 
     let processManager: BackendProcessManager
+    let environmentPreflight: EnvironmentPreflightService
     let bonjourMonitor: BonjourMonitor
     let hardwareDiscovery: HardwareDiscoveryService
     let passportBLE: PassportBLEMacManager
@@ -167,7 +304,11 @@ final class AppState: ObservableObject {
     private var pollingTask: Task<Void, Never>?
     private var modelPollingTask: Task<Void, Never>?
     private var bannerClearTask: Task<Void, Never>?
+    private var islandClipClearTask: Task<Void, Never>?
+    private var islandHardwareToastClearTask: Task<Void, Never>?
     private var sseRefreshDebounceTask: Task<Void, Never>?
+    private var knownExternalCompletedTaskIds: Set<String> = []
+    private var hasSeededExternalTaskIds: Bool = false
     private var hasLoadedInitialConfig = false
     private var didEvaluateAutoOnboarding = false
     private var isSyncingSerialOffline = false
@@ -195,6 +336,7 @@ final class AppState: ObservableObject {
 
     init() {
         let pm = BackendProcessManager()
+        let envPreflight = EnvironmentPreflightService()
         let client = EchoBeanAPIClient(port: pm.port)
         let sse = SSEEventClient()
         let clipboard = ClipboardLinkMonitor()
@@ -205,6 +347,7 @@ final class AppState: ObservableObject {
         let hotkeys = GlobalHotkeyManager()
         let updater = UpdateManager()
         self.processManager = pm
+        self.environmentPreflight = envPreflight
         self.bonjourMonitor = bonjour
         self.hardwareDiscovery = discovery
         self.passportBLE = ble
@@ -238,6 +381,7 @@ final class AppState: ObservableObject {
             self?.objectWillChange.send()
         }
         pm.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        envPreflight.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
         recorder.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
         sse.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
         clipboard.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
@@ -431,6 +575,301 @@ final class AppState: ObservableObject {
         setFloatingHUDVisible(!isFloatingHUDVisible)
     }
 
+    func recenterFloatingHUD() {
+        if !isFloatingHUDVisible {
+            setFloatingHUDVisible(true)
+        }
+        floatingHUDController?.recenterToTopCenter(animated: true)
+    }
+
+    func toggleRecordingPause() {
+        audioRecorder.togglePause()
+    }
+
+    func dismissIslandClipActivity() {
+        islandClipClearTask?.cancel()
+        islandClipClearTask = nil
+        islandClipActivity = nil
+    }
+
+    func dismissIslandHardwareToast() {
+        islandHardwareToastClearTask?.cancel()
+        islandHardwareToastClearTask = nil
+        islandHardwareToast = nil
+    }
+
+    func openIslandTaskInWorkbench(taskId: String?) {
+        bringMainWindowToFront()
+        selectedTab = .records
+        if !isSelectedDateToday {
+            selectedDate = EchoTheme.todayString()
+        }
+        if let tid = taskId, !tid.isEmpty {
+            selectedTaskId = tid
+            requestedSingleReadTaskId = tid
+        }
+        Task { await refreshAll() }
+    }
+
+    var asrIslandBadgeText: String {
+        let mode = (health?.asrMode ?? config.asrMode).lowercased()
+        if mode == "local" {
+            if modelStatus?.sensevoiceReady == false {
+                return "SenseVoice 待就绪"
+            }
+            return "SenseVoice 本地 · ¥0"
+        }
+        return "云端增强"
+    }
+
+    var primaryDestinationLabel: String {
+        obsidianEnabled ? "Obsidian" : "工作台"
+    }
+
+    /// Concise snippet of the latest completed capture today for the hover-expanded recording island preview.
+    var latestCapturePreviewSnippet: String? {
+        for item in workbenchTasks {
+            let statusLower = item.status.lowercased()
+            guard statusLower == "done" || statusLower == "completed" else { continue }
+            if let text = item.transcript?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+            }
+            if let note = item.highlightNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                return note
+            }
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty && title != "未命名任务" {
+                return title
+            }
+        }
+        return nil
+    }
+
+    /// Deduplicated online/known device pills shown in the MenuBar workbench & Island hover shelf.
+    var connectedDevicePills: [OnlineDevicePill] {
+        var pills: [OnlineDevicePill] = [
+            OnlineDevicePill(
+                id: "mac-local",
+                name: "Mac",
+                icon: "laptopcomputer",
+                detail: audioRecorder.isRecording ? (audioRecorder.isPaused ? "暂停" : "录音中") : "在线",
+                isOnline: true,
+                isPrimaryMac: true
+            )
+        ]
+
+        var seenNames = Set<String>(["mac"])
+
+        // 1. USB Serial AI Passport / ESP32
+        for serial in hardwareDiscovery.detectedSerialDevices {
+            let name = serial.displayName.contains("Passport") ? "AI Passport" : serial.displayName
+            let key = name.lowercased()
+            guard !seenNames.contains(key) else { continue }
+            seenNames.insert(key)
+            pills.append(
+                OnlineDevicePill(
+                    id: "serial-\(serial.devicePath)",
+                    name: name,
+                    icon: "wave.3.right.circle.fill",
+                    detail: "USB",
+                    isOnline: true,
+                    isPrimaryMac: false
+                )
+            )
+        }
+
+        // 2. Direct Mac CoreBluetooth AI Passport
+        if passportBLE.isPassportConnected {
+            let key = "ai passport"
+            if !seenNames.contains(key) {
+                seenNames.insert(key)
+                let bat = passportBLE.telemetry?.batteryPercent.map { "\($0)%" } ?? "蓝牙"
+                pills.append(
+                    OnlineDevicePill(
+                        id: "ble-\(passportBLE.resolvedDeviceId)",
+                        name: "AI Passport",
+                        icon: "wave.3.right.circle.fill",
+                        detail: bat,
+                        isOnline: true,
+                        isPrimaryMac: false
+                    )
+                )
+            }
+        }
+
+        // 3. Registered wireless companions (iPhone, Apple Watch, AI Passport Wi-Fi, Plaud, Omi)
+        let sortedExternal = externalDevices.sorted { lhs, rhs in
+            if lhs.online != rhs.online { return lhs.online && !rhs.online }
+            return lhs.chunksIngested > rhs.chunksIngested
+        }
+        for device in sortedExternal where device.online {
+            let v = device.vendor.lowercased()
+            let (displayName, icon): (String, String) = {
+                if v.contains("watch") || device.deviceName.lowercased().contains("watch") {
+                    return ("Watch", "applewatch")
+                }
+                if v == "ios" || v == "iphone" || device.deviceName.lowercased().contains("iphone") {
+                    return ("iPhone", "iphone")
+                }
+                if v.contains("passport") || v.contains("folotoy") || v.contains("esp32") {
+                    return ("AI Passport", "wave.3.right.circle.fill")
+                }
+                if v == "plaud" {
+                    return ("Plaud", "creditcard.fill")
+                }
+                return (device.displayDeviceName, device.vendorIcon)
+            }()
+            let key = displayName.lowercased()
+            guard !seenNames.contains(key) else { continue }
+            seenNames.insert(key)
+            let detail = device.batteryPct.map { "\($0)%" } ?? "在线"
+            pills.append(
+                OnlineDevicePill(
+                    id: "dev-\(device.deviceId)",
+                    name: displayName,
+                    icon: icon,
+                    detail: detail,
+                    isOnline: true,
+                    isPrimaryMac: false
+                )
+            )
+        }
+
+        // 4. Mounted USB Recorders or Active Plaud / Watch Folders
+        if !hardwareDiscovery.detectedUSBVolumes.isEmpty && !seenNames.contains("plaud") {
+            let first = hardwareDiscovery.detectedUSBVolumes[0]
+            let label = first.volumeName.lowercased().contains("plaud") ? "Plaud" : first.volumeName
+            seenNames.insert(label.lowercased())
+            pills.append(
+                OnlineDevicePill(
+                    id: "usbvol-\(first.volumePath)",
+                    name: label,
+                    icon: "externaldrive.fill",
+                    detail: first.audioCount > 0 ? "\(first.audioCount)段" : "USB",
+                    isOnline: true,
+                    isPrimaryMac: false
+                )
+            )
+        } else if watchFolderStatus?.enabled == true,
+                  let folders = watchFolderStatus?.folders,
+                  !folders.isEmpty,
+                  !seenNames.contains("plaud") {
+            let isPlaud = folders.contains { $0.lowercased().contains("plaud") }
+            pills.append(
+                OnlineDevicePill(
+                    id: "watch-folder",
+                    name: isPlaud ? "Plaud" : "自动目录",
+                    icon: isPlaud ? "creditcard.fill" : "folder.badge.gearshape",
+                    detail: "监听",
+                    isOnline: true,
+                    isPrimaryMac: false
+                )
+            )
+        }
+
+        if plaudOAuthStatus?.connected == true {
+            pills.append(
+                OnlineDevicePill(
+                    id: "plaud-oauth",
+                    name: "Plaud",
+                    icon: "creditcard.fill",
+                    detail: "云端同步",
+                    isOnline: true,
+                    isPrimaryMac: false
+                )
+            )
+        }
+
+        if voiceMemosStatus?.enabled == true {
+            pills.append(
+                OnlineDevicePill(
+                    id: "apple-voicememos",
+                    name: "语音备忘录",
+                    icon: "waveform",
+                    detail: "iCloud",
+                    isOnline: voiceMemosStatus?.running == true,
+                    isPrimaryMac: false
+                )
+            )
+        }
+
+        return pills
+    }
+
+    func showIslandHardwareSync(
+        deviceIcon: String,
+        deviceName: String,
+        transportLabel: String,
+        segmentCount: Int,
+        isSyncing: Bool
+    ) {
+        islandHardwareToastClearTask?.cancel()
+        islandHardwareToastClearTask = nil
+
+        let now = Date()
+        var resolvedCount = max(1, segmentCount)
+        if !isSyncing,
+           let existing = islandHardwareToast,
+           !existing.isSyncing,
+           existing.deviceName == deviceName,
+           now.timeIntervalSince(existing.updatedAt) < 6.0 {
+            resolvedCount = existing.segmentCount + max(1, segmentCount)
+        }
+
+        islandHardwareToast = IslandHardwareSyncToast(
+            id: UUID(),
+            deviceIcon: deviceIcon,
+            deviceName: deviceName,
+            transportLabel: transportLabel,
+            segmentCount: resolvedCount,
+            destinationLabel: primaryDestinationLabel,
+            isSyncing: isSyncing,
+            updatedAt: now
+        )
+
+        if !isSyncing {
+            let currentId = islandHardwareToast?.id
+            islandHardwareToastClearTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 4_600_000_000)
+                guard let self, !Task.isCancelled else { return }
+                if self.islandHardwareToast?.id == currentId {
+                    self.islandHardwareToast = nil
+                }
+            }
+        }
+    }
+
+    private func scheduleIslandClipAutoClear(activityId: String, delaySeconds: Double) {
+        islandClipClearTask?.cancel()
+        islandClipClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            if self.islandClipActivity?.id == activityId {
+                self.islandClipActivity = nil
+            }
+        }
+    }
+
+    private static func islandClipStageLabel(stage: String?, fallbackLabel: String?) -> String {
+        switch (stage ?? "").lowercased() {
+        case "queued", "resolving_url", "fetching_metadata":
+            return "解析视频信息中…"
+        case "extracting_audio", "transcribing":
+            return "抽音转写中…"
+        case "generating_insights", "exporting":
+            return "AI 提炼写入中…"
+        case "done":
+            return "已归档 ✓"
+        case "error":
+            return "收录异常"
+        default:
+            if let label = fallbackLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                return label
+            }
+            return "抽音转写中…"
+        }
+    }
+
     func openAskSheet(with question: String) {
         let clean = question.trimmingCharacters(in: .whitespacesAndNewlines)
         pendingAskQuestion = clean.isEmpty ? nil : clean
@@ -466,6 +905,8 @@ final class AppState: ObservableObject {
         switch route {
         case .record:
             Task { await startRecordingIfIdle() }
+        case .togglePause:
+            toggleRecordingPause()
         case .stop:
             Task { await stopRecordingIfActive() }
         case .highlight(let payload):
@@ -536,7 +977,8 @@ final class AppState: ObservableObject {
         history: [ChatHistoryMessage] = [],
         days: Int = 90,
         limit: Int = 8,
-        includeObsidian: Bool = true
+        includeObsidian: Bool = true,
+        sessionId: String? = nil
     ) async throws -> AskMemoryResponse {
         try await apiClient.askMemories(
             question: question,
@@ -544,6 +986,7 @@ final class AppState: ObservableObject {
             days: days,
             limit: limit,
             includeObsidian: includeObsidian,
+            sessionId: sessionId,
             token: localPairingToken
         )
     }
@@ -717,6 +1160,10 @@ final class AppState: ObservableObject {
             let res = try await apiClient.repairDiagnostics(action: action, token: localPairingToken)
             await refreshDiagnostics(force: true)
             await refreshAll()
+            await environmentPreflight.refreshBackendEnvironment(apiClient: apiClient, token: localPairingToken)
+            if action == "deploy_ffmpeg" || action == "deploy_yt_dlp" || action == "download_asr_model" {
+                environmentPreflight.startPollingBackendEnvironment(apiClient: apiClient, token: localPairingToken)
+            }
             let msg = res.message.trimmingCharacters(in: .whitespacesAndNewlines)
             if res.ok {
                 showBanner(msg.isEmpty ? "已完成一键体检修复（恢复 \(res.recoveredTasks) 条任务）" : msg, isError: false)
@@ -751,6 +1198,7 @@ final class AppState: ObservableObject {
             resolvedNote = trimmed
         } else if audioRecorder.isRecording {
             resolvedNote = "录音高光 (\(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds)))"
+            recordingSessionHighlightCount += 1
         } else {
             resolvedNote = "快捷高光标记"
         }
@@ -766,6 +1214,7 @@ final class AppState: ObservableObject {
                     inFlightUploadURLs.remove(trackedUploadURL)
                 }
                 isUploadingRecording = false
+                recordingSessionHighlightCount = 0
                 refreshPendingLocalUploadsCount()
             }
             var savedFileURL: URL?
@@ -821,6 +1270,7 @@ final class AppState: ObservableObject {
             if !isSelectedDateToday {
                 selectedDate = EchoTheme.todayString()
             }
+            recordingSessionHighlightCount = 0
             try await audioRecorder.startRecording(preferredDeviceID: selectedMicrophoneId)
         } catch MacRecorderError.permissionDenied {
             micAlertNeedsSystemSettings = true
@@ -964,11 +1414,22 @@ final class AppState: ObservableObject {
         }
 
         Task {
+            await environmentPreflight.refreshNativePreflight(
+                processManager: processManager,
+                customMirrorURL: updateManager.customFeedURLString
+            )
             await processManager.ensureStartedOnLaunch()
-            sseClient.start(baseURL: apiClient.baseURL, token: localPairingToken)
-            await refreshAll(loadConfig: true)
-            await refreshDiagnostics(force: true)
-            await syncPendingSerialDevicesIfNeeded()
+            if !processManager.runState.isRunning && health == nil && !environmentPreflight.isBackendRuntimeReady {
+                if !CommandLine.arguments.contains("--uitest-tab") {
+                    showEnvironmentSetupSheet = true
+                }
+            } else {
+                sseClient.start(baseURL: apiClient.baseURL, token: localPairingToken)
+                await refreshAll(loadConfig: true)
+                await refreshDiagnostics(force: true)
+                await environmentPreflight.refreshBackendEnvironment(apiClient: apiClient, token: localPairingToken)
+                await syncPendingSerialDevicesIfNeeded()
+            }
             startPollingLoop()
         }
 
@@ -1023,6 +1484,10 @@ final class AppState: ObservableObject {
         sseRefreshDebounceTask = nil
         bannerClearTask?.cancel()
         bannerClearTask = nil
+        islandClipClearTask?.cancel()
+        islandClipClearTask = nil
+        islandHardwareToastClearTask?.cancel()
+        islandHardwareToastClearTask = nil
         sseClient.stop()
         clipboardMonitor.stop()
         audioRecorder.cancelRecording()
@@ -1065,17 +1530,34 @@ final class AppState: ObservableObject {
 
         switch evType {
         case "task.done":
+            if let tid = p.taskId, !tid.isEmpty, var activeClip = islandClipActivity, activeClip.taskId == tid {
+                if let title = p.title, !title.isEmpty {
+                    activeClip.title = title
+                }
+                activeClip.phase = .completed(destination: primaryDestinationLabel)
+                islandClipActivity = activeClip
+                scheduleIslandClipAutoClear(activityId: activeClip.id, delaySeconds: 4.2)
+            }
             if let title = p.title, !title.isEmpty {
                 showBanner("已整理完成：\(title)", isError: false)
             }
             scheduleSSERefresh(delayMs: 250)
         case "task.error":
+            if let tid = p.taskId, !tid.isEmpty, var activeClip = islandClipActivity, activeClip.taskId == tid {
+                let err = ErrorMessageCleaner.clean(p.error) ?? "收录异常"
+                activeClip.phase = .failed(message: err)
+                islandClipActivity = activeClip
+                scheduleIslandClipAutoClear(activityId: activeClip.id, delaySeconds: 4.5)
+            }
             if let err = ErrorMessageCleaner.clean(p.error), !err.isEmpty {
                 showBanner("任务处理异常：\(err)", isError: true)
             }
             scheduleSSERefresh(delayMs: 300)
         case "task.created", "summary.ready":
             scheduleSSERefresh(delayMs: 350)
+        case "voice_memos.synced":
+            showBanner("已自动同步 Apple 语音备忘录", isError: false)
+            scheduleSSERefresh(delayMs: 250)
         case "task.deleted":
             if let tid = p.taskId, !tid.isEmpty {
                 tasks.removeAll { $0.id == tid }
@@ -1083,11 +1565,47 @@ final class AppState: ObservableObject {
                 if selectedTaskId == tid {
                     selectedTaskId = nil
                 }
+                if islandClipActivity?.taskId == tid {
+                    dismissIslandClipActivity()
+                }
             }
             scheduleSSERefresh(delayMs: 250)
         case "task.stage":
+            if let tid = p.taskId, !tid.isEmpty, var activeClip = islandClipActivity, activeClip.taskId == tid {
+                if let title = p.title, !title.isEmpty {
+                    activeClip.title = title
+                }
+                let stageText = Self.islandClipStageLabel(stage: p.stage, fallbackLabel: p.stageLabel)
+                activeClip.phase = .processing(stageLabel: stageText, progressPct: p.progressPct)
+                islandClipActivity = activeClip
+            }
             if let tid = p.taskId, !tasks.contains(where: { $0.id == tid }) && !(daily?.tasks.contains(where: { $0.id == tid }) ?? false) {
                 scheduleSSERefresh(delayMs: 400)
+            }
+        case "environment.deploy.progress", "environment.deploy.done", "environment.deploy.error":
+            if let target = p.target, !target.isEmpty {
+                environmentPreflight.handleSSEEnvironmentEvent(
+                    eventName: evType,
+                    target: target,
+                    method: p.method ?? "",
+                    progressPct: p.progressPct,
+                    message: p.message,
+                    error: p.error
+                )
+                if evType == "environment.deploy.done" {
+                    Task { [weak self] in
+                        guard let self else { return }
+                        await self.refreshEnvironmentPreflight()
+                        await self.refreshDiagnostics(force: true)
+                        if target == "sensevoice_model" {
+                            if let mStatus = try? await self.apiClient.fetchModelStatus(token: self.localPairingToken) {
+                                self.modelStatus = mStatus
+                            }
+                        }
+                    }
+                } else if evType == "environment.deploy.error", let err = p.error, !err.isEmpty {
+                    showBanner("环境部署失败（\(target)）：\(err)", isError: true)
+                }
             }
         default:
             break
@@ -1175,11 +1693,19 @@ final class AppState: ObservableObject {
             async let devicesCall = try? apiClient.fetchDevices(token: localPairingToken)
             async let watchCall = try? apiClient.fetchWatchFolderStatus(token: localPairingToken)
             async let modelCall = try? apiClient.fetchModelStatus(token: localPairingToken)
+            async let plaudOAuthCall = try? apiClient.fetchPlaudOAuthStatus(token: localPairingToken)
+            async let voiceMemosCall = try? apiClient.fetchVoiceMemosStatus(token: localPairingToken)
+            async let feishuCall = try? apiClient.fetchFeishuStatus(verifyLarkCLI: false, token: localPairingToken)
 
             let (tRes, dRes) = try await (tasksCall, dailyCall)
             if requestedDate == self.selectedDate {
                 tasks = tRes.tasks
                 daily = dRes
+                if let sessionList = dRes.sessions {
+                    for s in sessionList {
+                        sessionsById[s.sessionId] = s
+                    }
+                }
                 if let states = dRes.todoStates {
                     dailyTodoStates = states
                 } else {
@@ -1190,6 +1716,7 @@ final class AppState: ObservableObject {
                         segmentInsightsCache[item.id] = ins
                     }
                 }
+                reconcileIslandStatesAfterRefresh(tasks: dRes.tasks.isEmpty ? tRes.tasks : dRes.tasks)
             } else {
                 pendingSSERefresh = true
             }
@@ -1209,6 +1736,15 @@ final class AppState: ObservableObject {
             }
             if let wfRes = await watchCall {
                 watchFolderStatus = wfRes
+            }
+            if let poRes = await plaudOAuthCall {
+                plaudOAuthStatus = poRes
+            }
+            if let vmRes = await voiceMemosCall {
+                voiceMemosStatus = vmRes
+            }
+            if let fsRes = await feishuCall {
+                feishuStatus = fsRes
             }
             if let mStatus = await modelCall {
                 modelStatus = mStatus
@@ -1250,6 +1786,138 @@ final class AppState: ObservableObject {
             }
             if consecutiveRefreshFailures >= 2 || !processManager.runState.isRunning {
                 self.health = nil
+            }
+        }
+    }
+
+    private func reconcileIslandStatesAfterRefresh(tasks currentTasks: [TaskItem]) {
+        // 1. Keep in-flight clip pipeline pill synchronized even if SSE dropped a packet
+        if var activeClip = islandClipActivity, let tid = activeClip.taskId,
+           let matched = currentTasks.first(where: { $0.id == tid }) {
+            let statusLower = matched.status.lowercased()
+            if !matched.title.isEmpty && matched.title != "未命名任务" {
+                activeClip.title = matched.title
+            }
+            if statusLower == "done" || statusLower == "completed" {
+                if !activeClip.isCompleted {
+                    activeClip.phase = .completed(destination: primaryDestinationLabel)
+                    islandClipActivity = activeClip
+                    scheduleIslandClipAutoClear(activityId: activeClip.id, delaySeconds: 4.2)
+                }
+            } else if statusLower == "error" || statusLower == "failed" {
+                if !activeClip.isFailed {
+                    activeClip.phase = .failed(message: matched.cleanedError ?? "收录异常")
+                    islandClipActivity = activeClip
+                    scheduleIslandClipAutoClear(activityId: activeClip.id, delaySeconds: 4.5)
+                }
+            } else if matched.isProcessingActive {
+                let stageText = Self.islandClipStageLabel(stage: matched.stage, fallbackLabel: matched.stageLabel)
+                activeClip.phase = .processing(stageLabel: stageText, progressPct: matched.progressPct)
+                islandClipActivity = activeClip
+            }
+        }
+
+        // 2. Detect newly archived external-device segments (iPhone / Apple Watch / AI Passport Wi-Fi / Plaud)
+        guard isSelectedDateToday else { return }
+        let completedExternal = currentTasks.filter { item in
+            let st = item.status.lowercased()
+            guard st == "done" || st == "completed" else { return false }
+            guard let raw = item.deviceType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !raw.isEmpty else {
+                return false
+            }
+            return raw != "mac_mic" && raw != "mac-mic" && raw != "mac_drop" && raw != "mac_app" && raw != "mac" && raw != "macos"
+        }
+
+        if !hasSeededExternalTaskIds {
+            knownExternalCompletedTaskIds = Set(completedExternal.map(\.id))
+            hasSeededExternalTaskIds = true
+            return
+        }
+
+        let newlyCompleted = completedExternal.filter { !knownExternalCompletedTaskIds.contains($0.id) }
+        for item in newlyCompleted {
+            knownExternalCompletedTaskIds.insert(item.id)
+        }
+        guard !newlyCompleted.isEmpty else { return }
+
+        if let first = newlyCompleted.first {
+            let raw = (first.deviceType ?? "").lowercased()
+            let (devName, devIcon, transport): (String, String, String) = {
+                if raw.contains("watch") {
+                    return ("Apple Watch", "applewatch", "Wi-Fi")
+                }
+                if raw == "ios" || raw == "iphone" || raw.contains(".local") {
+                    return ("iPhone", "iphone", "Wi-Fi")
+                }
+                if raw.contains("passport") || raw.contains("folotoy") || raw.contains("esp32") {
+                    return ("AI Passport", "wave.3.right.circle.fill", "Wi-Fi")
+                }
+                if raw == "plaud" || raw == "watch_folder" {
+                    return ("Plaud", "creditcard.fill", "自动同步")
+                }
+                if raw == "omi" {
+                    return ("Omi", "dot.radiowaves.left.and.right", "蓝牙")
+                }
+                let badge = first.sourceBadge
+                return (badge?.label ?? "外部设备", badge?.icon ?? "waveform.and.mic", "Wi-Fi")
+            }()
+            showIslandHardwareSync(
+                deviceIcon: devIcon,
+                deviceName: devName,
+                transportLabel: transport,
+                segmentCount: newlyCompleted.count,
+                isSyncing: false
+            )
+        }
+    }
+
+    func refreshEnvironmentPreflight() async {
+        await environmentPreflight.refreshAll(
+            processManager: processManager,
+            apiClient: apiClient,
+            token: localPairingToken,
+            customMirrorURL: updateManager.customFeedURLString
+        )
+    }
+
+    func deployEnvironmentComponent(componentId: String, method: String = "auto") async {
+        await environmentPreflight.deploy(
+            componentId: componentId,
+            method: method,
+            processManager: processManager,
+            apiClient: apiClient,
+            token: localPairingToken,
+            customMirrorURL: updateManager.customFeedURLString
+        )
+        if componentId == "microphone_permission" {
+            audioRecorder.refreshInputDevices()
+        }
+        if processManager.runState.isRunning {
+            sseClient.start(baseURL: apiClient.baseURL, token: localPairingToken)
+            await refreshAll(loadConfig: true)
+            await refreshDiagnostics(force: true)
+        }
+    }
+
+    func deployAllMissingEnvironment(includeOptional: Bool = false) async {
+        await environmentPreflight.deployAllMissing(
+            includeOptional: includeOptional,
+            processManager: processManager,
+            apiClient: apiClient,
+            token: localPairingToken,
+            customMirrorURL: updateManager.customFeedURLString
+        )
+        audioRecorder.refreshInputDevices()
+        if processManager.runState.isRunning {
+            sseClient.start(baseURL: apiClient.baseURL, token: localPairingToken)
+            await refreshAll(loadConfig: true)
+            await refreshDiagnostics(force: true)
+            if let mStatus = try? await apiClient.fetchModelStatus(token: localPairingToken) {
+                modelStatus = mStatus
+                if mStatus.downloading && modelPollingTask == nil {
+                    startModelDownloadPolling()
+                }
             }
         }
     }
@@ -1356,6 +2024,17 @@ final class AppState: ObservableObject {
         }()
 
         isSubmittingClip = true
+        let clipActivityId = UUID().uuidString
+        let clipPreviewTitle = finalNote.isEmpty ? DetectedClipboardLink.compactDisplayURL(extracted.url) : finalNote
+        islandClipClearTask?.cancel()
+        islandClipActivity = IslandClipActivity(
+            id: clipActivityId,
+            taskId: nil,
+            sourceApp: resolvedSourceApp,
+            platformLabel: extracted.platform,
+            title: clipPreviewTitle,
+            phase: .submitting
+        )
         defer { isSubmittingClip = false }
 
         do {
@@ -1372,6 +2051,15 @@ final class AppState: ObservableObject {
                 if let newId = res.taskID, !newId.isEmpty {
                     selectedTaskId = newId
                     requestedSingleReadTaskId = newId
+                    if var active = islandClipActivity, active.id == clipActivityId {
+                        active.taskId = newId
+                        active.phase = .processing(stageLabel: "抽音转写中…", progressPct: nil)
+                        islandClipActivity = active
+                    }
+                } else if var active = islandClipActivity, active.id == clipActivityId {
+                    active.phase = .completed(destination: primaryDestinationLabel)
+                    islandClipActivity = active
+                    scheduleIslandClipAutoClear(activityId: clipActivityId, delaySeconds: 3.8)
                 }
                 showBanner("已加入整理队列（\(extracted.platform)），正在实时提炼", isError: false)
                 await refreshAll()
@@ -1381,10 +2069,20 @@ final class AppState: ObservableObject {
                 return true
             } else {
                 let msg = ErrorMessageCleaner.clean(res.error) ?? "收藏未能提交，请稍后重试"
+                if var active = islandClipActivity, active.id == clipActivityId {
+                    active.phase = .failed(message: msg)
+                    islandClipActivity = active
+                    scheduleIslandClipAutoClear(activityId: clipActivityId, delaySeconds: 4.2)
+                }
                 showBanner(msg, isError: true)
                 return false
             }
         } catch {
+            if var active = islandClipActivity, active.id == clipActivityId {
+                active.phase = .failed(message: ErrorMessageCleaner.clean(error.localizedDescription) ?? "提交失败")
+                islandClipActivity = active
+                scheduleIslandClipAutoClear(activityId: clipActivityId, delaySeconds: 4.2)
+            }
             showBanner(error.localizedDescription, isError: true)
             return false
         }
@@ -1754,6 +2452,9 @@ final class AppState: ObservableObject {
         asrEngine: String? = nil,
         autoSummarizeEnabled: Bool? = nil,
         autoSummarizeDebounceSec: Int? = nil,
+        autoPolishAfterTranscribe: Bool? = nil,
+        sessionGapMinutes: Int? = nil,
+        glossaryEnabled: Bool? = nil,
         recognitionLanguage: String? = nil
     ) async -> Bool {
         if let obsidianVaultDir {
@@ -1782,6 +2483,15 @@ final class AppState: ObservableObject {
             self.autoSummarizeDebounceSec = autoSummarizeDebounceSec
             config.autoSummarizeDebounceSec = autoSummarizeDebounceSec
         }
+        if let autoPolishAfterTranscribe {
+            config.autoPolishAfterTranscribe = autoPolishAfterTranscribe
+        }
+        if let sessionGapMinutes {
+            config.sessionGapMinutes = sessionGapMinutes
+        }
+        if let glossaryEnabled {
+            config.glossaryEnabled = glossaryEnabled
+        }
         if let recognitionLanguage {
             let normalized = Self.normalizedRecognitionLanguage(recognitionLanguage)
             self.recognitionLanguage = normalized
@@ -1797,6 +2507,9 @@ final class AppState: ObservableObject {
             asrEngine: asrEngine,
             autoSummarizeEnabled: autoSummarizeEnabled,
             autoSummarizeDebounceSec: autoSummarizeDebounceSec,
+            autoPolishAfterTranscribe: autoPolishAfterTranscribe,
+            sessionGapMinutes: sessionGapMinutes,
+            glossaryEnabled: glossaryEnabled,
             recognitionLanguage: recognitionLanguage.map(Self.normalizedRecognitionLanguage)
         )
 
@@ -1836,7 +2549,15 @@ final class AppState: ObservableObject {
         async let devicesCall = apiClient.fetchDevices(token: localPairingToken)
         async let watchCall = apiClient.fetchWatchFolderStatus(token: localPairingToken)
         async let eventsCall = try? apiClient.fetchHardwareEvents(limit: 30, token: localPairingToken)
+        async let plaudOAuthCall = try? apiClient.fetchPlaudOAuthStatus(token: localPairingToken)
+        async let voiceMemosCall = try? apiClient.fetchVoiceMemosStatus(token: localPairingToken)
         await hardwareDiscovery.refreshAllNow()
+        if let po = await plaudOAuthCall {
+            plaudOAuthStatus = po
+        }
+        if let vm = await voiceMemosCall {
+            voiceMemosStatus = vm
+        }
 
         if let h = await healthCall {
             health = h
@@ -1907,6 +2628,15 @@ final class AppState: ObservableObject {
             ?? device.resolvedDeviceId
         let firmwareVersion = probedInfo?.firmware ?? "1.5.0"
 
+        let deviceLabel = device.displayName.contains("Passport") ? "AI Passport" : device.displayName
+        showIslandHardwareSync(
+            deviceIcon: "wave.3.right.circle.fill",
+            deviceName: deviceLabel,
+            transportLabel: "USB",
+            segmentCount: 1,
+            isSyncing: true
+        )
+
         var syncedCount = 0
         syncLoop: for _ in 0..<16 {
             let outcome = await hardwareDiscovery.pullNextOfflineSlot(portPath: device.devicePath)
@@ -1938,6 +2668,9 @@ final class AppState: ObservableObject {
                         showBanner("USB 上传离线录音失败：\(res.error ?? "服务端未接收")", isError: true)
                         return
                     }
+                    if let tid = res.taskId, !tid.isEmpty {
+                        knownExternalCompletedTaskIds.insert(tid)
+                    }
                     let popRes = await hardwareDiscovery.popOfflineSlot(portPath: device.devicePath, seq: slot.seq)
                     if let remaining = popRes.remainingPending {
                         lastKnownPending = remaining
@@ -1951,9 +2684,18 @@ final class AppState: ObservableObject {
         }
 
         if syncedCount > 0 {
+            showIslandHardwareSync(
+                deviceIcon: "wave.3.right.circle.fill",
+                deviceName: deviceLabel,
+                transportLabel: "USB",
+                segmentCount: syncedCount,
+                isSyncing: false
+            )
             showBanner("已通过 USB 同步并清理 \(syncedCount) 段离线录音，正在转写…", isError: false)
             await refreshAll()
             await refreshHardwareEcosystem()
+        } else if islandHardwareToast?.isSyncing == true {
+            dismissIslandHardwareToast()
         }
     }
 
@@ -2010,6 +2752,16 @@ final class AppState: ObservableObject {
                 token: localPairingToken
             )
             if res.ok {
+                if let tid = res.taskId, !tid.isEmpty {
+                    knownExternalCompletedTaskIds.insert(tid)
+                }
+                showIslandHardwareSync(
+                    deviceIcon: "wave.3.right.circle.fill",
+                    deviceName: "AI Passport",
+                    transportLabel: "蓝牙",
+                    segmentCount: 1,
+                    isSyncing: false
+                )
                 showBanner(
                     isOffline ? "已通过 Mac 蓝牙同步工牌离线录音，正在转写…" : "已收到 AI 工牌蓝牙录音，正在转写…",
                     isError: false
@@ -2071,7 +2823,23 @@ final class AppState: ObservableObject {
             showBanner("「\(volume.volumeName)」中暂未发现可导入的录音文件", isError: false)
             return
         }
+        let deviceName = volume.volumeName.lowercased().contains("plaud") ? "Plaud" : volume.volumeName
+        let icon = volume.volumeName.lowercased().contains("plaud") ? "creditcard.fill" : "externaldrive.fill"
+        showIslandHardwareSync(
+            deviceIcon: icon,
+            deviceName: deviceName,
+            transportLabel: "USB",
+            segmentCount: volume.audioFileURLs.count,
+            isSyncing: true
+        )
         await uploadDroppedAudioFiles(volume.audioFileURLs)
+        showIslandHardwareSync(
+            deviceIcon: icon,
+            deviceName: deviceName,
+            transportLabel: "USB",
+            segmentCount: volume.audioFileURLs.count,
+            isSyncing: false
+        )
         await refreshHardwareEcosystem()
     }
 
@@ -2181,6 +2949,17 @@ final class AppState: ObservableObject {
                 watchFolderStatus = status
             }
             if res.ok {
+                if res.ingestedCount > 0 {
+                    let folders = watchFolderStatus?.folders ?? config.watchFolders ?? []
+                    let isPlaud = folders.contains { $0.lowercased().contains("plaud") }
+                    showIslandHardwareSync(
+                        deviceIcon: isPlaud ? "creditcard.fill" : "folder.badge.gearshape",
+                        deviceName: isPlaud ? "Plaud" : "自动目录",
+                        transportLabel: "目录同步",
+                        segmentCount: res.ingestedCount,
+                        isSyncing: false
+                    )
+                }
                 showBanner("扫描完成：检查 \(res.scannedFiles) 个文件，新导入 \(res.ingestedCount) 个，跳过 \(res.skippedCount) 个", isError: false)
             } else {
                 showBanner("扫描未能完成，请检查目录权限", isError: true)
@@ -2191,6 +2970,258 @@ final class AppState: ObservableObject {
             }
         } catch {
             showBanner("立即扫描失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    // MARK: - Plaud OAuth & Cloud Sync
+
+    func refreshPlaudOAuthStatus() async {
+        if let res = try? await apiClient.fetchPlaudOAuthStatus(token: localPairingToken) {
+            plaudOAuthStatus = res
+        }
+    }
+
+    func startPlaudOAuthLogin() async {
+        isStartingPlaudOAuth = true
+        defer { isStartingPlaudOAuth = false }
+        do {
+            let startRes = try await apiClient.startPlaudOAuth(openBrowser: true, token: localPairingToken)
+            await refreshPlaudOAuthStatus()
+            if !startRes.authUrl.isEmpty {
+                showBanner("已在浏览器打开 Plaud 官方授权页，完成确认后将自动接通", isError: false)
+            }
+            for _ in 0..<60 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await refreshPlaudOAuthStatus()
+                if plaudOAuthStatus?.connected == true {
+                    showBanner("Plaud 官方账号已连接：\(plaudOAuthStatus?.userLabel ?? "")", isError: false)
+                    await loadPlaudRecordings()
+                    return
+                }
+                if plaudOAuthStatus?.flowStatus == "error" {
+                    let msg = plaudOAuthStatus?.flowError ?? "授权未完成"
+                    showBanner(msg, isError: true)
+                    return
+                }
+            }
+        } catch {
+            showBanner("启动 Plaud 官方授权失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func disconnectPlaudOAuth() async {
+        do {
+            _ = try await apiClient.disconnectPlaudOAuth(token: localPairingToken)
+            plaudRecordings = []
+            await refreshPlaudOAuthStatus()
+            showBanner("已断开 Plaud 官方账号连接", isError: false)
+        } catch {
+            showBanner("断开 Plaud 失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func loadPlaudRecordings(limit: Int = 25) async {
+        isLoadingPlaudRecordings = true
+        defer { isLoadingPlaudRecordings = false }
+        do {
+            let res = try await apiClient.fetchPlaudRecordings(limit: limit, token: localPairingToken)
+            plaudRecordings = res.items
+        } catch {
+            showBanner("拉取 Plaud 录音列表失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func syncPlaudRecordings(fileIds: [String] = [], limit: Int = 10) async {
+        isSyncingPlaud = true
+        defer { isSyncingPlaud = false }
+        do {
+            let res = try await apiClient.syncPlaudRecordings(fileIds: fileIds, limit: limit, token: localPairingToken)
+            if res.ingestedCount > 0 {
+                showBanner("已同步 \(res.ingestedCount) 条 Plaud 录音并开始本地处理", isError: false)
+                await refreshAll()
+                await loadPlaudRecordings()
+            } else if res.skippedCount > 0 {
+                showBanner("所选 Plaud 录音均已在工作台里（跳过 \(res.skippedCount) 条）", isError: false)
+            } else {
+                showBanner("暂无新的 Plaud 录音需要导入", isError: false)
+            }
+        } catch {
+            showBanner("同步 Plaud 录音失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    // MARK: - Apple Voice Memos (iPhone / Watch Zero-App-Store Pipeline)
+
+    func refreshVoiceMemosStatusAndList() async {
+        isLoadingVoiceMemos = true
+        defer { isLoadingVoiceMemos = false }
+        async let st = try? apiClient.fetchVoiceMemosStatus(token: localPairingToken)
+        async let ls = try? apiClient.fetchVoiceMemosList(limit: 40, sinceEpoch: 0, includeTranscripts: false, token: localPairingToken)
+        if let s = await st { voiceMemosStatus = s }
+        if let l = await ls { voiceMemosList = l.items }
+    }
+
+    func updateVoiceMemosSettings(
+        enabled: Bool? = nil,
+        preferAppleTranscript: Bool? = nil,
+        sinceEpoch: Double? = nil,
+        pollSec: Int? = nil
+    ) async {
+        isUpdatingVoiceMemos = true
+        defer { isUpdatingVoiceMemos = false }
+        var patch = ConfigPatchPayload()
+        patch.voiceMemosEnabled = enabled
+        patch.voiceMemosPreferAppleTranscript = preferAppleTranscript
+        patch.voiceMemosSinceTs = sinceEpoch
+        patch.voiceMemosPollSec = pollSec
+        do {
+            let saved = try await apiClient.patchConfig(patch, token: localPairingToken)
+            config = saved
+            await refreshVoiceMemosStatusAndList()
+        } catch {
+            showBanner("更新语音备忘录设置失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func syncVoiceMemos(uniqueIds: [String] = [], limit: Int = 15) async {
+        isSyncingVoiceMemos = true
+        defer { isSyncingVoiceMemos = false }
+        do {
+            let res = try await apiClient.syncVoiceMemos(uniqueIds: uniqueIds, limit: limit, token: localPairingToken)
+            if !res.ok {
+                showBanner(res.error.isEmpty ? "同步语音备忘录失败" : res.error, isError: true)
+                return
+            }
+            if res.ingestedCount > 0 {
+                showBanner("已导入 \(res.ingestedCount) 条 Apple 语音备忘录（免传直享内置转写）", isError: false)
+                await refreshAll()
+                await refreshVoiceMemosStatusAndList()
+            } else {
+                showBanner("所选语音备忘录均已导入工作台", isError: false)
+            }
+        } catch {
+            showBanner("导入语音备忘录失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func enableICloudShortcutInboxWatcher() async {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let inboxURL = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/Echooooo Inbox")
+        do {
+            try FileManager.default.createDirectory(at: inboxURL, withIntermediateDirectories: true)
+            await addWatchFolder(inboxURL.path, forceEnable: true)
+            showBanner("已创建并监听 iCloud「Echooooo Inbox」目录", isError: false)
+        } catch {
+            showBanner("无法创建 iCloud 目录，请确认 Mac 已登录 iCloud Drive", isError: true)
+        }
+    }
+
+    func openVoiceMemosInboxShortcutFile() {
+        let fm = FileManager.default
+        let candidates: [URL] = [
+            Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"),
+        ]
+        if let found = candidates.first(where: { fm.fileExists(atPath: $0.path) }) {
+            NSWorkspace.shared.open(found)
+        } else if let homeInbox = URL(string: "shortcuts://create-shortcut") {
+            NSWorkspace.shared.open(homeInbox)
+        }
+    }
+
+    // MARK: - Feishu / Lark Ecosystem
+
+    func refreshFeishuStatus(verifyLarkCLI: Bool = true) async {
+        if let res = try? await apiClient.fetchFeishuStatus(verifyLarkCLI: verifyLarkCLI, token: localPairingToken) {
+            feishuStatus = res
+        }
+    }
+
+    func testFeishuWebhookConnection(webhookURL: String, secret: String) async {
+        isTestingFeishu = true
+        defer { isTestingFeishu = false }
+        do {
+            _ = try await apiClient.testFeishuWebhook(
+                webhookURL: webhookURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                secret: secret.trimmingCharacters(in: .whitespacesAndNewlines),
+                token: localPairingToken
+            )
+            lastFeishuActionMessage = "已发送测试卡片到飞书群"
+            showBanner("飞书机器人测试消息发送成功", isError: false)
+        } catch {
+            lastFeishuActionMessage = error.localizedDescription
+            showBanner("飞书测试失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func pushDailySummaryToFeishu(date: String? = nil) async {
+        isPushingFeishu = true
+        defer { isPushingFeishu = false }
+        do {
+            let res = try await apiClient.pushDailyToFeishu(date: date ?? selectedDate, token: localPairingToken)
+            let count = res.taskCount ?? 0
+            lastFeishuActionMessage = "已推送 \(res.date ?? selectedDate) 简报（\(count) 条）"
+            showBanner("已将今日简报推送至飞书群", isError: false)
+        } catch {
+            lastFeishuActionMessage = error.localizedDescription
+            showBanner("推送飞书失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func loadFeishuMinutes(query: String = "") async {
+        do {
+            let res = try await apiClient.fetchFeishuMinutes(query: query, count: 12, token: localPairingToken)
+            feishuMinutes = res.items
+        } catch {
+            showBanner("获取飞书妙记列表失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func syncFeishuMinute(urlOrToken: String) async {
+        let clean = urlOrToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        isSyncingFeishuMinute = true
+        defer { isSyncingFeishuMinute = false }
+        do {
+            let res = try await apiClient.syncFeishuMinute(urlOrToken: clean, token: localPairingToken)
+            if res.duplicate == true {
+                showBanner("该飞书妙记已存在于工作台", isError: false)
+            } else {
+                showBanner("已导入飞书妙记并生成要点闪卡", isError: false)
+                await refreshAll()
+                await loadFeishuMinutes()
+            }
+        } catch {
+            showBanner("导入飞书妙记失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func exportDailyToFeishuDoc() async {
+        isExportingFeishuDoc = true
+        defer { isExportingFeishuDoc = false }
+        do {
+            let res = try await apiClient.exportDailyToFeishuDoc(date: selectedDate, token: localPairingToken)
+            if let docUrl = res.url, let u = URL(string: docUrl) {
+                lastFeishuActionMessage = "已生成飞书文档：《\(res.title ?? selectedDate)》"
+                NSWorkspace.shared.open(u)
+            }
+            showBanner("已导出为飞书云文档", isError: false)
+        } catch {
+            lastFeishuActionMessage = error.localizedDescription
+            showBanner("导出飞书云文档失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func exportDailyToFeishuBitable() async {
+        isExportingFeishuBitable = true
+        defer { isExportingFeishuBitable = false }
+        do {
+            let _ = try await apiClient.exportDailyToFeishuBitable(date: selectedDate, token: localPairingToken)
+            lastFeishuActionMessage = "已追加今日记录至飞书多维表格"
+            showBanner("已写入飞书多维表格", isError: false)
+        } catch {
+            lastFeishuActionMessage = error.localizedDescription
+            showBanner("写入多维表格失败：\(error.localizedDescription)", isError: true)
         }
     }
 
@@ -2378,6 +3409,265 @@ final class AppState: ObservableObject {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
             self?.banner = nil
+        }
+    }
+
+    // MARK: - Sessions, Polishing, Glossary & Grouped Search
+
+    var pendingGlossaryCount: Int {
+        glossaryTerms.filter { !$0.approved }.count
+    }
+
+    func replaceTaskInMemory(_ updated: TaskItem) {
+        if let idx = tasks.firstIndex(where: { $0.id == updated.id }) {
+            tasks[idx] = updated
+        }
+        if let dIdx = daily?.tasks.firstIndex(where: { $0.id == updated.id }) {
+            daily?.tasks[dIdx] = updated
+        }
+    }
+
+    func playSessionQueue(group: SessionGroup, startingAt taskId: String? = nil) {
+        let playable = group.tasks.filter { $0.hasAudio }
+        guard !playable.isEmpty else {
+            showBanner("该场次暂无可播放音频", isError: false)
+            return
+        }
+        audioPlayer.playQueue(
+            items: playable.map { ($0.id, $0.audioURL) },
+            startingAt: taskId ?? playable.first?.id,
+            sessionId: group.id,
+            apiClient: apiClient,
+            token: localPairingToken
+        )
+    }
+
+    func summarizeSession(_ sessionId: String, force: Bool = false) async {
+        guard !summarizingSessionIds.contains(sessionId) else { return }
+        summarizingSessionIds.insert(sessionId)
+        defer { summarizingSessionIds.remove(sessionId) }
+        do {
+            let res = try await apiClient.summarizeSession(
+                sessionId: sessionId,
+                force: force,
+                date: selectedDate,
+                token: localPairingToken
+            )
+            if let rec = res.session {
+                sessionsById[rec.sessionId] = rec
+                showBanner(rec.usedLLM ? "已生成本场 AI 纪要与章节" : "已生成离线章节大纲", isError: false)
+            }
+            if let learned = res.learnedTerms, !learned.isEmpty {
+                await loadGlossary()
+            }
+        } catch {
+            showBanner("生成本场纪要失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func polishSession(_ sessionId: String, force: Bool = false) async {
+        guard !polishingSessionIds.contains(sessionId) else { return }
+        polishingSessionIds.insert(sessionId)
+        defer { polishingSessionIds.remove(sessionId) }
+        do {
+            let res = try await apiClient.polishSession(
+                sessionId: sessionId,
+                force: force,
+                date: selectedDate,
+                token: localPairingToken
+            )
+            for t in res.tasks {
+                replaceTaskInMemory(t)
+            }
+            let termHint = res.learnedTerms.isEmpty ? "" : "，新发现 \(res.learnedTerms.count) 个候选词条"
+            if res.usedLLM {
+                showBanner("已用 AI 完善 \(res.polishedCount) 个切片\(termHint)", isError: false)
+            } else {
+                showBanner("已应用词库与基础整理（\(res.polishedCount) 片，未配置 LLM）", isError: false)
+            }
+            preferPolishedTranscript = true
+            await loadGlossary()
+        } catch {
+            showBanner("AI 完善本场失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func polishSegment(_ segmentId: String) async {
+        guard !polishingSegmentIds.contains(segmentId) else { return }
+        polishingSegmentIds.insert(segmentId)
+        defer { polishingSegmentIds.remove(segmentId) }
+        do {
+            let res = try await apiClient.polishSegment(segmentId: segmentId, token: localPairingToken)
+            replaceTaskInMemory(res.task)
+            let termHint = res.learnedTerms.isEmpty ? "" : "，发现 \(res.learnedTerms.count) 个候选词条"
+            showBanner(res.usedLLM ? "已用 AI 完善该片段\(termHint)" : "已应用词库整理该片段", isError: false)
+            preferPolishedTranscript = true
+            if !res.learnedTerms.isEmpty {
+                await loadGlossary()
+            }
+        } catch {
+            showBanner("完善片段失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func renameSession(_ sessionId: String, title: String) async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            if let rec = try await apiClient.updateSession(
+                sessionId: sessionId,
+                title: trimmed,
+                dateStr: selectedDate,
+                token: localPairingToken
+            ) {
+                sessionsById[rec.sessionId] = rec
+            }
+        } catch {
+            showBanner("重命名失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func toggleSessionTodo(_ sessionId: String, todoText: String, done: Bool) async {
+        var states = sessionsById[sessionId]?.todoStates ?? [:]
+        states[todoText] = done
+        sessionsById[sessionId]?.todoStates = states
+        do {
+            if let rec = try await apiClient.updateSession(
+                sessionId: sessionId,
+                todoStates: [todoText: done],
+                dateStr: selectedDate,
+                token: localPairingToken
+            ) {
+                sessionsById[rec.sessionId] = rec
+            }
+        } catch {
+            showBanner("更新待办状态失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func splitSession(_ sessionId: String, atTaskId taskId: String) async {
+        do {
+            let res = try await apiClient.splitSession(
+                sessionId: sessionId,
+                splitTaskId: taskId,
+                date: selectedDate,
+                token: localPairingToken
+            )
+            sessionsById.removeValue(forKey: sessionId)
+            showBanner("已拆分为 2 个场次（\(res.firstCount) 片 / \(res.secondCount) 片）", isError: false)
+            await refreshAll()
+        } catch {
+            showBanner("拆分场次失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func mergeSessions(_ sessionIds: [String], title: String = "") async {
+        do {
+            let res = try await apiClient.mergeSessions(
+                sessionIds: sessionIds,
+                title: title,
+                date: selectedDate,
+                token: localPairingToken
+            )
+            for sid in sessionIds { sessionsById.removeValue(forKey: sid) }
+            showBanner("已合并为 1 个场次（共 \(res.mergedCount) 片）", isError: false)
+            await refreshAll()
+        } catch {
+            showBanner("合并场次失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func saveEditedTranscript(
+        segmentId: String,
+        polishedText: String,
+        learnAlias: String? = nil,
+        learnCanonical: String? = nil
+    ) async {
+        do {
+            let res = try await apiClient.patchSegmentTranscript(
+                segmentId: segmentId,
+                polishedTranscript: polishedText,
+                learnAlias: learnAlias,
+                learnCanonical: learnCanonical,
+                token: localPairingToken
+            )
+            replaceTaskInMemory(res.task)
+            if let term = res.learnedTerm {
+                showBanner("已保存修订，并记住词条「\(term.canonical)」", isError: false)
+                await loadGlossary()
+            } else {
+                showBanner("已保存修订文本", isError: false)
+            }
+        } catch {
+            showBanner("保存修订失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func loadGlossary() async {
+        isLoadingGlossary = true
+        defer { isLoadingGlossary = false }
+        if let res = try? await apiClient.fetchGlossary(approvedOnly: false, includePending: true, token: localPairingToken) {
+            glossaryTerms = res.terms
+        }
+    }
+
+    func addGlossaryTerm(canonical: String, aliases: [String], category: String = "", note: String = "") async {
+        let clean = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        do {
+            _ = try await apiClient.createGlossaryTerm(
+                canonical: clean,
+                aliases: aliases,
+                category: category,
+                note: note,
+                approved: true,
+                token: localPairingToken
+            )
+            await loadGlossary()
+            showBanner("已加入个人词库：\(clean)", isError: false)
+        } catch {
+            showBanner("添加词条失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func approveGlossaryTerm(_ term: GlossaryTerm) async {
+        do {
+            _ = try await apiClient.updateGlossaryTerm(termId: term.id, approved: true, token: localPairingToken)
+            await loadGlossary()
+            showBanner("已采纳词条：\(term.canonical)", isError: false)
+        } catch {
+            showBanner("采纳词条失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func deleteGlossaryTerm(_ termId: String) async {
+        do {
+            try await apiClient.deleteGlossaryTerm(termId: termId, token: localPairingToken)
+            glossaryTerms.removeAll { $0.id == termId }
+        } catch {
+            showBanner("删除词条失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func searchGrouped(query: String, scope: String = "day", sessionId: String? = nil) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            groupedSearchResponse = nil
+            isSearchingGrouped = false
+            return
+        }
+        isSearchingGrouped = true
+        defer { isSearchingGrouped = false }
+        do {
+            groupedSearchResponse = try await apiClient.searchGrouped(
+                query: trimmed,
+                scope: scope,
+                date: selectedDate,
+                sessionId: sessionId,
+                token: localPairingToken
+            )
+        } catch {
+            groupedSearchResponse = nil
         }
     }
 }

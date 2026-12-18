@@ -10,12 +10,24 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     @Published private(set) var currentTime: TimeInterval = 0
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var lastError: String?
+    @Published private(set) var queueSegmentIds: [String] = []
+    @Published private(set) var queueSessionId: String?
 
     var onError: ((String) -> Void)?
+    var onQueueAdvance: ((String) -> Void)?
+
+    private struct QueueEntry {
+        let segmentId: String
+        let audioPath: String?
+    }
 
     private var player: AVAudioPlayer?
     private var progressTask: Task<Void, Never>?
     private var fetchTask: Task<Void, Never>?
+    private var prefetchTask: Task<Void, Never>?
+    private var queue: [QueueEntry] = []
+    private weak var lastAPIClient: EchoBeanAPIClient?
+    private var lastToken: String = ""
     private var audioCache: [String: Data] = [:]
     private var cacheOrder: [String] = []
     private var tempFileURL: URL?
@@ -100,9 +112,65 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         currentTime = clamped
     }
 
+    func playQueue(
+        items: [(segmentId: String, audioPath: String?)],
+        startingAt segmentId: String? = nil,
+        sessionId: String? = nil,
+        apiClient: EchoBeanAPIClient,
+        token: String
+    ) {
+        let entries = items.map { QueueEntry(segmentId: $0.segmentId, audioPath: $0.audioPath) }
+        guard !entries.isEmpty else { return }
+        self.queue = entries
+        self.queueSegmentIds = entries.map(\.segmentId)
+        self.queueSessionId = sessionId
+        self.lastAPIClient = apiClient
+        self.lastToken = token
+
+        let startEntry = segmentId.flatMap { id in entries.first(where: { $0.segmentId == id }) } ?? entries[0]
+        if playingSegmentId == startEntry.segmentId, player != nil {
+            togglePlayPause(segmentId: startEntry.segmentId, audioPath: startEntry.audioPath, apiClient: apiClient, token: token)
+        } else {
+            play(segmentId: startEntry.segmentId, audioPath: startEntry.audioPath, apiClient: apiClient, token: token)
+        }
+        prefetchNextIfAvailable(after: startEntry.segmentId)
+    }
+
+    func clearQueue() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        queue = []
+        queueSegmentIds = []
+        queueSessionId = nil
+    }
+
+    private func prefetchNextIfAvailable(after segmentId: String) {
+        prefetchTask?.cancel()
+        guard let idx = queue.firstIndex(where: { $0.segmentId == segmentId }),
+              idx + 1 < queue.count,
+              let apiClient = lastAPIClient else {
+            return
+        }
+        let next = queue[idx + 1]
+        if audioCache[next.segmentId] != nil { return }
+        let token = lastToken
+        prefetchTask = Task { [weak self] in
+            guard let self else { return }
+            if let data = try? await apiClient.fetchSegmentAudioData(
+                segmentId: next.segmentId,
+                audioPath: next.audioPath,
+                token: token
+            ), !Task.isCancelled {
+                self.cacheData(data, for: next.segmentId)
+            }
+        }
+    }
+
     func stop() {
         fetchTask?.cancel()
         fetchTask = nil
+        prefetchTask?.cancel()
+        prefetchTask = nil
         isLoading = false
         loadingSegmentId = nil
         stopPlaybackOnly()
@@ -234,6 +302,17 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             self.isPlaying = false
             self.currentTime = 0
             player.currentTime = 0
+
+            if flag,
+               let finishedId = self.playingSegmentId,
+               let idx = self.queue.firstIndex(where: { $0.segmentId == finishedId }),
+               idx + 1 < self.queue.count,
+               let apiClient = self.lastAPIClient {
+                let next = self.queue[idx + 1]
+                self.onQueueAdvance?(next.segmentId)
+                self.play(segmentId: next.segmentId, audioPath: next.audioPath, apiClient: apiClient, token: self.lastToken)
+                self.prefetchNextIfAvailable(after: next.segmentId)
+            }
         }
     }
 

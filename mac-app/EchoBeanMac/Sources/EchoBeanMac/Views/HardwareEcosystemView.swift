@@ -4,6 +4,7 @@ import SwiftUI
 private enum QuickConnectModal: String, Identifiable {
     case iphone
     case appleWatch
+    case appleVoiceMemos
     case usbRecorder
     case folderOrPlaud
 
@@ -132,10 +133,20 @@ struct HardwareEcosystemView: View {
                 iphonePairingSheet
             case .appleWatch:
                 appleWatchCompanionSheet
+            case .appleVoiceMemos:
+                AppleVoiceMemosSheet(appState: appState) {
+                    activeQuickModal = nil
+                }
             case .usbRecorder:
                 usbRecorderQuickSheet
             case .folderOrPlaud:
-                folderAndPlaudSheet
+                PlaudIntegrationSheet(
+                    appState: appState,
+                    discovery: discovery,
+                    passportBLE: passportBLE
+                ) {
+                    activeQuickModal = nil
+                }
             }
         }
     }
@@ -284,9 +295,10 @@ struct HardwareEcosystemView: View {
     }
 
     private var pipelineArrow: some View {
-        Image(systemName: "chevron.right")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.tertiary)
+        PipelineFlowPulseConnector(
+            isActive: bonjour.isBroadcasting || (appState.health?.asrReady == true),
+            color: DesignTokens.Colors.accent
+        )
     }
 
     private func pipelineStageTile(
@@ -804,6 +816,7 @@ struct HardwareEcosystemView: View {
             ) {
                 QuickConnectDeviceCard(
                     icon: "iphone.gen3",
+                    asset: .deviceAppleWatchIphone,
                     tint: DesignTokens.Colors.accent,
                     badge: bonjour.isBroadcasting ? "同 Wi-Fi 自动发现" : "扫码即配对",
                     title: "iPhone 随身录 & 蓝牙中继",
@@ -813,17 +826,30 @@ struct HardwareEcosystemView: View {
                 }
 
                 QuickConnectDeviceCard(
+                    icon: "waveform",
+                    asset: .deviceAppleVoiceMemos,
+                    tint: DesignTokens.Colors.coral,
+                    badge: appState.voiceMemosStatus?.enabled == true ? "iCloud 自动增量中" : "免上架直连",
+                    title: "Apple 语音备忘录（iPhone / Watch）",
+                    subtitle: "手机和手表不用上架 App Store，直接用系统「语音备忘录」录音即可无损汇总进 Echooooo。"
+                ) {
+                    activeQuickModal = .appleVoiceMemos
+                }
+
+                QuickConnectDeviceCard(
                     icon: "applewatch.radiowaves.left.and.right",
+                    asset: nil,
                     tint: DesignTokens.Colors.indigo,
                     badge: "watchOS 10+ 原生端",
                     title: "Apple Watch 抬腕录",
-                    subtitle: "不掏手机抬腕按大圆钮即录、震动标重点（★），自动经 iPhone 同步回 Mac 本地转写。"
+                    subtitle: "不掏手机抬腕按大圆钮即录、震动标重点（★），也可搭配上方系统语音备忘录免上架同步。"
                 ) {
                     activeQuickModal = .appleWatch
                 }
 
                 QuickConnectDeviceCard(
                     icon: "waveform.and.mic",
+                    asset: .deviceAiPassport,
                     tint: Color(red: 0.48, green: 0.34, blue: 0.78),
                     badge: discovery.detectedSerialDevices.isEmpty ? "支持多台 ESP32" : "USB 已连 \(discovery.detectedSerialDevices.count) 台",
                     title: "AI Passport / 多台 ESP32",
@@ -835,19 +861,21 @@ struct HardwareEcosystemView: View {
 
                 QuickConnectDeviceCard(
                     icon: "creditcard.fill",
+                    asset: .devicePlaudNote,
                     tint: DesignTokens.Colors.amber,
-                    badge: watchStatus.folders.isEmpty ? "零门槛自动同步" : "已监听 \(watchStatus.folders.count) 个目录",
-                    title: "Plaud 录音卡 / 音频文件夹",
-                    subtitle: "绑定导出目录后自动发现新录音并免费本地转写，免月费直接写入 Obsidian 知识库。"
+                    badge: appState.plaudOAuthStatus?.connected == true
+                        ? "Plaud 官方已连"
+                        : (watchStatus.folders.isEmpty ? "支持官方账号直连" : "已监听 \(watchStatus.folders.count) 个目录"),
+                    title: "Plaud 录音卡 / 官方直连",
+                    subtitle: "一键登录 Plaud 官方账号同步录音与文稿，或启用蓝牙扫描与导出目录零门槛导入。"
                 ) {
                     discovery.scanSuggestedExportFolders()
-                    plaudClientIdInput = appState.config.plaudClientId ?? ""
-                    plaudAPIBaseInput = (appState.config.plaudApiBase ?? "").isEmpty ? "https://platform.plaud.cn/api" : (appState.config.plaudApiBase ?? "https://platform.plaud.cn/api")
                     activeQuickModal = .folderOrPlaud
                 }
 
                 QuickConnectDeviceCard(
                     icon: "cable.connector",
+                    asset: .deviceUsbRecorder,
                     tint: EchoTheme.tealAccent,
                     badge: discovery.detectedUSBVolumes.isEmpty ? "插线自动识别" : "已发现 \(discovery.detectedUSBVolumes.count) 台",
                     title: "USB 录音笔 / SD 卡",
@@ -859,6 +887,7 @@ struct HardwareEcosystemView: View {
 
                 QuickConnectDeviceCard(
                     icon: "bolt.shield.fill",
+                    asset: nil,
                     tint: .secondary,
                     badge: "Chrome 一键刷机",
                     title: "固件刷机 & 开发者 SDK",
@@ -1120,6 +1149,12 @@ struct HardwareEcosystemView: View {
                     Label("下载最新版 IPA（含 Watch）", systemImage: "arrow.down.circle")
                 }
                 .buttonStyle(.bordered)
+
+                Button("改用 Apple 语音备忘录免上架同步") {
+                    activeQuickModal = .appleVoiceMemos
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.Colors.accent)
 
                 Spacer()
             }
@@ -1597,6 +1632,7 @@ private struct PassportBLEWirelessConfigSheet: View {
 
 private struct QuickConnectDeviceCard: View {
     let icon: String
+    var asset: EchoAsset? = nil
     let tint: Color
     let badge: String
     let title: String
@@ -1609,13 +1645,17 @@ private struct QuickConnectDeviceCard: View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(tint.opacity(0.12))
-                            .frame(width: 40, height: 40)
-                        Image(systemName: icon)
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(tint)
+                    if let asset {
+                        EchoAssetImage(asset, size: 42, cornerRadius: 11)
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(tint.opacity(0.12))
+                                .frame(width: 40, height: 40)
+                            Image(systemName: icon)
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(tint)
+                        }
                     }
 
                     Spacer()

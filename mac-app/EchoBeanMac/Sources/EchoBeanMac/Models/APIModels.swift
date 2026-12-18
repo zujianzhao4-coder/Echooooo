@@ -230,6 +230,10 @@ struct TaskItem: Codable, Identifiable, Equatable {
     let author: String?
     let platform: String?
     let transcript: String?
+    let polishedTranscript: String?
+    let polishModel: String?
+    let polishedAt: String?
+    let polishDiffTerms: [PolishDiffTerm]?
     let durationSec: Double?
     let savedSilenceSec: Double?
     let isHighlight: Bool
@@ -239,6 +243,7 @@ struct TaskItem: Codable, Identifiable, Equatable {
     let asrEngine: String?
     let sessionId: String?
     let sessionLabel: String?
+    let seq: Int?
     let deviceType: String?
     let createdAt: String?
     var error: String?
@@ -251,7 +256,11 @@ struct TaskItem: Codable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, kind, status, title, author, platform, transcript, error
-        case stage, highlighted, insights
+        case stage, highlighted, insights, seq
+        case polishedTranscript = "polished_transcript"
+        case polishModel = "polish_model"
+        case polishedAt = "polished_at"
+        case polishDiffTerms = "polish_diff_terms"
         case localHhmm = "local_hhmm"
         case sourceURL = "source_url"
         case durationSec = "duration_sec"
@@ -280,6 +289,10 @@ struct TaskItem: Codable, Identifiable, Equatable {
         author: String? = nil,
         platform: String? = nil,
         transcript: String? = nil,
+        polishedTranscript: String? = nil,
+        polishModel: String? = nil,
+        polishedAt: String? = nil,
+        polishDiffTerms: [PolishDiffTerm]? = nil,
         durationSec: Double? = nil,
         savedSilenceSec: Double? = nil,
         isHighlight: Bool = false,
@@ -289,6 +302,7 @@ struct TaskItem: Codable, Identifiable, Equatable {
         asrEngine: String? = nil,
         sessionId: String? = nil,
         sessionLabel: String? = nil,
+        seq: Int? = nil,
         deviceType: String? = nil,
         createdAt: String? = nil,
         error: String? = nil,
@@ -308,6 +322,10 @@ struct TaskItem: Codable, Identifiable, Equatable {
         self.author = author
         self.platform = platform
         self.transcript = transcript
+        self.polishedTranscript = polishedTranscript
+        self.polishModel = polishModel
+        self.polishedAt = polishedAt
+        self.polishDiffTerms = polishDiffTerms
         self.durationSec = durationSec
         self.savedSilenceSec = savedSilenceSec
         self.isHighlight = isHighlight
@@ -317,6 +335,7 @@ struct TaskItem: Codable, Identifiable, Equatable {
         self.asrEngine = asrEngine
         self.sessionId = sessionId
         self.sessionLabel = sessionLabel
+        self.seq = seq
         self.deviceType = deviceType
         self.createdAt = createdAt
         self.error = error
@@ -339,6 +358,10 @@ struct TaskItem: Codable, Identifiable, Equatable {
         author = try c.decodeIfPresent(String.self, forKey: .author)
         platform = try c.decodeIfPresent(String.self, forKey: .platform)
         transcript = try c.decodeIfPresent(String.self, forKey: .transcript)
+        polishedTranscript = try c.decodeIfPresent(String.self, forKey: .polishedTranscript)
+        polishModel = try c.decodeIfPresent(String.self, forKey: .polishModel)
+        polishedAt = try c.decodeIfPresent(String.self, forKey: .polishedAt)
+        polishDiffTerms = try c.decodeIfPresent([PolishDiffTerm].self, forKey: .polishDiffTerms)
         durationSec = try c.decodeIfPresent(Double.self, forKey: .durationSec)
         savedSilenceSec = try c.decodeIfPresent(Double.self, forKey: .savedSilenceSec)
         isHighlight = try c.decodeIfPresent(Bool.self, forKey: .isHighlight) ?? false
@@ -348,6 +371,7 @@ struct TaskItem: Codable, Identifiable, Equatable {
         asrEngine = try c.decodeIfPresent(String.self, forKey: .asrEngine)
         sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
         sessionLabel = try c.decodeIfPresent(String.self, forKey: .sessionLabel)
+        seq = try c.decodeIfPresent(Int.self, forKey: .seq)
         deviceType = try c.decodeIfPresent(String.self, forKey: .deviceType)
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
         error = try c.decodeIfPresent(String.self, forKey: .error)
@@ -673,6 +697,12 @@ struct TaskSourceBadge: Equatable {
             return TaskSourceBadge(label: "Omi", icon: "dot.radiowaves.left.and.right", tone: .teal)
         case "plaud":
             return TaskSourceBadge(label: "Plaud", icon: "creditcard.fill", tone: .blue)
+        case "apple_voicememos", "voicememos":
+            return TaskSourceBadge(label: "语音备忘录", icon: "waveform", tone: .red)
+        case "apple_watch", "watchos":
+            return TaskSourceBadge(label: "Apple Watch", icon: "applewatch", tone: .indigo)
+        case "feishu", "lark":
+            return TaskSourceBadge(label: "飞书", icon: "doc.text.fill", tone: .blue)
         case "watch_folder", "watch":
             return TaskSourceBadge(label: "自动导入", icon: "folder.badge.gearshape", tone: .orange)
         case "mac_drop":
@@ -925,6 +955,7 @@ struct DailyResponse: Codable, Equatable {
     let date: String
     let stats: DailyStats
     var tasks: [TaskItem]
+    var sessions: [SessionRecord]?
     let transcriptMarkdown: String
     let summaryMarkdown: String
     let summaryStructured: SummaryStructured?
@@ -933,7 +964,7 @@ struct DailyResponse: Codable, Equatable {
     var todoStates: [String: Bool]?
 
     enum CodingKeys: String, CodingKey {
-        case date, stats, tasks
+        case date, stats, tasks, sessions
         case transcriptMarkdown = "transcript_markdown"
         case summaryMarkdown = "summary_markdown"
         case summaryStructured = "summary_structured"
@@ -947,6 +978,7 @@ struct DailyResponse: Codable, Equatable {
         date = try c.decodeIfPresent(String.self, forKey: .date) ?? ""
         stats = try c.decodeIfPresent(DailyStats.self, forKey: .stats) ?? .empty
         tasks = try c.decodeIfPresent([TaskItem].self, forKey: .tasks) ?? []
+        sessions = try c.decodeIfPresent([SessionRecord].self, forKey: .sessions)
         transcriptMarkdown = try c.decodeIfPresent(String.self, forKey: .transcriptMarkdown) ?? ""
         summaryMarkdown = try c.decodeIfPresent(String.self, forKey: .summaryMarkdown) ?? ""
         summaryStructured = try c.decodeIfPresent(SummaryStructured.self, forKey: .summaryStructured)
@@ -1258,7 +1290,29 @@ struct ConfigPatchPayload: Encodable {
     var asrEngine: String?
     var autoSummarizeEnabled: Bool?
     var autoSummarizeDebounceSec: Int?
+    var autoPolishAfterTranscribe: Bool?
+    var sessionGapMinutes: Int?
+    var glossaryEnabled: Bool?
     var recognitionLanguage: String?
+    var plaudAutoSyncEnabled: Bool?
+    var plaudPreferLocalAsr: Bool?
+    var voiceMemosEnabled: Bool?
+    var voiceMemosDir: String?
+    var voiceMemosSinceTs: Double?
+    var voiceMemosPreferAppleTranscript: Bool?
+    var voiceMemosPollSec: Int?
+    var feishuEnabled: Bool?
+    var feishuWebhookUrl: String?
+    var feishuWebhookSecret: String?
+    var feishuAutoPushDaily: Bool?
+    var feishuAppId: String?
+    var feishuAppSecret: String?
+    var feishuDomain: String?
+    var feishuBitableAppToken: String?
+    var feishuBitableTableId: String?
+    var feishuDocFolderToken: String?
+    var feishuUseLarkCli: Bool?
+    var genericWebhookUrl: String?
 
     enum CodingKeys: String, CodingKey {
         case obsidianEnabled = "obsidian_enabled"
@@ -1274,7 +1328,29 @@ struct ConfigPatchPayload: Encodable {
         case asrEngine = "asr_engine"
         case autoSummarizeEnabled = "auto_summarize_enabled"
         case autoSummarizeDebounceSec = "auto_summarize_debounce_sec"
+        case autoPolishAfterTranscribe = "auto_polish_after_transcribe"
+        case sessionGapMinutes = "session_gap_minutes"
+        case glossaryEnabled = "glossary_enabled"
         case recognitionLanguage = "recognition_language"
+        case plaudAutoSyncEnabled = "plaud_auto_sync_enabled"
+        case plaudPreferLocalAsr = "plaud_prefer_local_asr"
+        case voiceMemosEnabled = "voice_memos_enabled"
+        case voiceMemosDir = "voice_memos_dir"
+        case voiceMemosSinceTs = "voice_memos_since_ts"
+        case voiceMemosPreferAppleTranscript = "voice_memos_prefer_apple_transcript"
+        case voiceMemosPollSec = "voice_memos_poll_sec"
+        case feishuEnabled = "feishu_enabled"
+        case feishuWebhookUrl = "feishu_webhook_url"
+        case feishuWebhookSecret = "feishu_webhook_secret"
+        case feishuAutoPushDaily = "feishu_auto_push_daily"
+        case feishuAppId = "feishu_app_id"
+        case feishuAppSecret = "feishu_app_secret"
+        case feishuDomain = "feishu_domain"
+        case feishuBitableAppToken = "feishu_bitable_app_token"
+        case feishuBitableTableId = "feishu_bitable_table_id"
+        case feishuDocFolderToken = "feishu_doc_folder_token"
+        case feishuUseLarkCli = "feishu_use_lark_cli"
+        case genericWebhookUrl = "generic_webhook_url"
     }
 }
 
@@ -1305,8 +1381,32 @@ struct BackendConfig: Codable, Equatable {
     var plaudClientId: String?
     var plaudApiKey: String?
     var plaudApiBase: String?
+    var plaudUserId: String?
+    var plaudMcpUrl: String?
+    var plaudAutoSyncEnabled: Bool?
+    var plaudPreferLocalAsr: Bool?
+    var voiceMemosEnabled: Bool?
+    var voiceMemosDir: String?
+    var voiceMemosSinceTs: Double?
+    var voiceMemosPreferAppleTranscript: Bool?
+    var voiceMemosPollSec: Int?
+    var feishuEnabled: Bool?
+    var feishuWebhookUrl: String?
+    var feishuWebhookSecret: String?
+    var feishuAutoPushDaily: Bool?
+    var feishuAppId: String?
+    var feishuAppSecret: String?
+    var feishuDomain: String?
+    var feishuBitableAppToken: String?
+    var feishuBitableTableId: String?
+    var feishuDocFolderToken: String?
+    var feishuUseLarkCli: Bool?
+    var genericWebhookUrl: String?
     var autoSummarizeEnabled: Bool?
     var autoSummarizeDebounceSec: Int?
+    var autoPolishAfterTranscribe: Bool?
+    var sessionGapMinutes: Int?
+    var glossaryEnabled: Bool?
     var recognitionLanguage: String?
 
     enum CodingKeys: String, CodingKey {
@@ -1336,8 +1436,32 @@ struct BackendConfig: Codable, Equatable {
         case plaudClientId = "plaud_client_id"
         case plaudApiKey = "plaud_api_key"
         case plaudApiBase = "plaud_api_base"
+        case plaudUserId = "plaud_user_id"
+        case plaudMcpUrl = "plaud_mcp_url"
+        case plaudAutoSyncEnabled = "plaud_auto_sync_enabled"
+        case plaudPreferLocalAsr = "plaud_prefer_local_asr"
+        case voiceMemosEnabled = "voice_memos_enabled"
+        case voiceMemosDir = "voice_memos_dir"
+        case voiceMemosSinceTs = "voice_memos_since_ts"
+        case voiceMemosPreferAppleTranscript = "voice_memos_prefer_apple_transcript"
+        case voiceMemosPollSec = "voice_memos_poll_sec"
+        case feishuEnabled = "feishu_enabled"
+        case feishuWebhookUrl = "feishu_webhook_url"
+        case feishuWebhookSecret = "feishu_webhook_secret"
+        case feishuAutoPushDaily = "feishu_auto_push_daily"
+        case feishuAppId = "feishu_app_id"
+        case feishuAppSecret = "feishu_app_secret"
+        case feishuDomain = "feishu_domain"
+        case feishuBitableAppToken = "feishu_bitable_app_token"
+        case feishuBitableTableId = "feishu_bitable_table_id"
+        case feishuDocFolderToken = "feishu_doc_folder_token"
+        case feishuUseLarkCli = "feishu_use_lark_cli"
+        case genericWebhookUrl = "generic_webhook_url"
         case autoSummarizeEnabled = "auto_summarize_enabled"
         case autoSummarizeDebounceSec = "auto_summarize_debounce_sec"
+        case autoPolishAfterTranscribe = "auto_polish_after_transcribe"
+        case sessionGapMinutes = "session_gap_minutes"
+        case glossaryEnabled = "glossary_enabled"
         case recognitionLanguage = "recognition_language"
     }
 
@@ -1367,9 +1491,33 @@ struct BackendConfig: Codable, Equatable {
         watchFolderPollSec: 10,
         plaudClientId: "",
         plaudApiKey: nil,
-        plaudApiBase: "",
+        plaudApiBase: "https://platform.plaud.ai/developer/api",
+        plaudUserId: "echobean-user",
+        plaudMcpUrl: "https://mcp.plaud.ai/mcp",
+        plaudAutoSyncEnabled: false,
+        plaudPreferLocalAsr: false,
+        voiceMemosEnabled: false,
+        voiceMemosDir: "",
+        voiceMemosSinceTs: 0,
+        voiceMemosPreferAppleTranscript: true,
+        voiceMemosPollSec: 15,
+        feishuEnabled: false,
+        feishuWebhookUrl: "",
+        feishuWebhookSecret: nil,
+        feishuAutoPushDaily: false,
+        feishuAppId: "",
+        feishuAppSecret: nil,
+        feishuDomain: "feishu",
+        feishuBitableAppToken: "",
+        feishuBitableTableId: "",
+        feishuDocFolderToken: "",
+        feishuUseLarkCli: true,
+        genericWebhookUrl: "",
         autoSummarizeEnabled: true,
         autoSummarizeDebounceSec: 45,
+        autoPolishAfterTranscribe: false,
+        sessionGapMinutes: 15,
+        glossaryEnabled: true,
         recognitionLanguage: "auto"
     )
 
@@ -1400,8 +1548,32 @@ struct BackendConfig: Codable, Equatable {
         plaudClientId: String? = "",
         plaudApiKey: String? = nil,
         plaudApiBase: String? = "",
+        plaudUserId: String? = "echobean-user",
+        plaudMcpUrl: String? = "https://mcp.plaud.ai/mcp",
+        plaudAutoSyncEnabled: Bool? = false,
+        plaudPreferLocalAsr: Bool? = false,
+        voiceMemosEnabled: Bool? = false,
+        voiceMemosDir: String? = "",
+        voiceMemosSinceTs: Double? = 0,
+        voiceMemosPreferAppleTranscript: Bool? = true,
+        voiceMemosPollSec: Int? = 15,
+        feishuEnabled: Bool? = false,
+        feishuWebhookUrl: String? = "",
+        feishuWebhookSecret: String? = nil,
+        feishuAutoPushDaily: Bool? = false,
+        feishuAppId: String? = "",
+        feishuAppSecret: String? = nil,
+        feishuDomain: String? = "feishu",
+        feishuBitableAppToken: String? = "",
+        feishuBitableTableId: String? = "",
+        feishuDocFolderToken: String? = "",
+        feishuUseLarkCli: Bool? = true,
+        genericWebhookUrl: String? = "",
         autoSummarizeEnabled: Bool? = true,
         autoSummarizeDebounceSec: Int? = 45,
+        autoPolishAfterTranscribe: Bool? = false,
+        sessionGapMinutes: Int? = 15,
+        glossaryEnabled: Bool? = true,
         recognitionLanguage: String? = "auto"
     ) {
         self.obsidianVaultDir = obsidianVaultDir
@@ -1430,8 +1602,32 @@ struct BackendConfig: Codable, Equatable {
         self.plaudClientId = plaudClientId
         self.plaudApiKey = plaudApiKey
         self.plaudApiBase = plaudApiBase
+        self.plaudUserId = plaudUserId
+        self.plaudMcpUrl = plaudMcpUrl
+        self.plaudAutoSyncEnabled = plaudAutoSyncEnabled
+        self.plaudPreferLocalAsr = plaudPreferLocalAsr
+        self.voiceMemosEnabled = voiceMemosEnabled
+        self.voiceMemosDir = voiceMemosDir
+        self.voiceMemosSinceTs = voiceMemosSinceTs
+        self.voiceMemosPreferAppleTranscript = voiceMemosPreferAppleTranscript
+        self.voiceMemosPollSec = voiceMemosPollSec
+        self.feishuEnabled = feishuEnabled
+        self.feishuWebhookUrl = feishuWebhookUrl
+        self.feishuWebhookSecret = feishuWebhookSecret
+        self.feishuAutoPushDaily = feishuAutoPushDaily
+        self.feishuAppId = feishuAppId
+        self.feishuAppSecret = feishuAppSecret
+        self.feishuDomain = feishuDomain
+        self.feishuBitableAppToken = feishuBitableAppToken
+        self.feishuBitableTableId = feishuBitableTableId
+        self.feishuDocFolderToken = feishuDocFolderToken
+        self.feishuUseLarkCli = feishuUseLarkCli
+        self.genericWebhookUrl = genericWebhookUrl
         self.autoSummarizeEnabled = autoSummarizeEnabled
         self.autoSummarizeDebounceSec = autoSummarizeDebounceSec
+        self.autoPolishAfterTranscribe = autoPolishAfterTranscribe
+        self.sessionGapMinutes = sessionGapMinutes
+        self.glossaryEnabled = glossaryEnabled
         self.recognitionLanguage = recognitionLanguage
     }
 
@@ -1463,8 +1659,32 @@ struct BackendConfig: Codable, Equatable {
         plaudClientId = try c.decodeIfPresent(String.self, forKey: .plaudClientId)
         plaudApiKey = try c.decodeIfPresent(String.self, forKey: .plaudApiKey)
         plaudApiBase = try c.decodeIfPresent(String.self, forKey: .plaudApiBase)
+        plaudUserId = try c.decodeIfPresent(String.self, forKey: .plaudUserId)
+        plaudMcpUrl = try c.decodeIfPresent(String.self, forKey: .plaudMcpUrl)
+        plaudAutoSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .plaudAutoSyncEnabled)
+        plaudPreferLocalAsr = try c.decodeIfPresent(Bool.self, forKey: .plaudPreferLocalAsr)
+        voiceMemosEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceMemosEnabled)
+        voiceMemosDir = try c.decodeIfPresent(String.self, forKey: .voiceMemosDir)
+        voiceMemosSinceTs = try c.decodeIfPresent(Double.self, forKey: .voiceMemosSinceTs)
+        voiceMemosPreferAppleTranscript = try c.decodeIfPresent(Bool.self, forKey: .voiceMemosPreferAppleTranscript)
+        voiceMemosPollSec = try c.decodeIfPresent(Int.self, forKey: .voiceMemosPollSec)
+        feishuEnabled = try c.decodeIfPresent(Bool.self, forKey: .feishuEnabled)
+        feishuWebhookUrl = try c.decodeIfPresent(String.self, forKey: .feishuWebhookUrl)
+        feishuWebhookSecret = try c.decodeIfPresent(String.self, forKey: .feishuWebhookSecret)
+        feishuAutoPushDaily = try c.decodeIfPresent(Bool.self, forKey: .feishuAutoPushDaily)
+        feishuAppId = try c.decodeIfPresent(String.self, forKey: .feishuAppId)
+        feishuAppSecret = try c.decodeIfPresent(String.self, forKey: .feishuAppSecret)
+        feishuDomain = try c.decodeIfPresent(String.self, forKey: .feishuDomain)
+        feishuBitableAppToken = try c.decodeIfPresent(String.self, forKey: .feishuBitableAppToken)
+        feishuBitableTableId = try c.decodeIfPresent(String.self, forKey: .feishuBitableTableId)
+        feishuDocFolderToken = try c.decodeIfPresent(String.self, forKey: .feishuDocFolderToken)
+        feishuUseLarkCli = try c.decodeIfPresent(Bool.self, forKey: .feishuUseLarkCli)
+        genericWebhookUrl = try c.decodeIfPresent(String.self, forKey: .genericWebhookUrl)
         autoSummarizeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSummarizeEnabled)
         autoSummarizeDebounceSec = try c.decodeIfPresent(Int.self, forKey: .autoSummarizeDebounceSec)
+        autoPolishAfterTranscribe = try c.decodeIfPresent(Bool.self, forKey: .autoPolishAfterTranscribe)
+        sessionGapMinutes = try c.decodeIfPresent(Int.self, forKey: .sessionGapMinutes)
+        glossaryEnabled = try c.decodeIfPresent(Bool.self, forKey: .glossaryEnabled)
         recognitionLanguage = try c.decodeIfPresent(String.self, forKey: .recognitionLanguage)
     }
 }
@@ -1775,6 +1995,445 @@ struct PlaudTokenTestResponse: Codable, Equatable {
         setupGuide = try c.decodeIfPresent(String.self, forKey: .setupGuide)
         hint = try c.decodeIfPresent(String.self, forKey: .hint)
     }
+}
+
+struct PlaudOAuthStatusResponse: Codable, Equatable {
+    let ok: Bool
+    let connected: Bool
+    let flowStatus: String
+    let flowError: String
+    let authUrl: String
+    let userLabel: String
+    let expiresAt: Double
+    let expired: Bool
+    let scopes: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok, connected, expired, scopes
+        case flowStatus = "flow_status"
+        case flowError = "flow_error"
+        case authUrl = "auth_url"
+        case userLabel = "user_label"
+        case expiresAt = "expires_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        connected = try c.decodeIfPresent(Bool.self, forKey: .connected) ?? false
+        flowStatus = try c.decodeIfPresent(String.self, forKey: .flowStatus) ?? "idle"
+        flowError = try c.decodeIfPresent(String.self, forKey: .flowError) ?? ""
+        authUrl = try c.decodeIfPresent(String.self, forKey: .authUrl) ?? ""
+        userLabel = try c.decodeIfPresent(String.self, forKey: .userLabel) ?? ""
+        expiresAt = try c.decodeIfPresent(Double.self, forKey: .expiresAt) ?? 0
+        expired = try c.decodeIfPresent(Bool.self, forKey: .expired) ?? false
+        scopes = try c.decodeIfPresent(String.self, forKey: .scopes) ?? ""
+    }
+}
+
+struct PlaudOAuthStartRequest: Codable {
+    let openBrowser: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case openBrowser = "open_browser"
+    }
+}
+
+struct PlaudOAuthStartResponse: Codable, Equatable {
+    let ok: Bool
+    let flowStatus: String
+    let authUrl: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case flowStatus = "flow_status"
+        case authUrl = "auth_url"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        flowStatus = try c.decodeIfPresent(String.self, forKey: .flowStatus) ?? ""
+        authUrl = try c.decodeIfPresent(String.self, forKey: .authUrl) ?? ""
+    }
+}
+
+struct PlaudRecordingItem: Codable, Identifiable, Equatable {
+    var id: String { fileId }
+    let fileId: String
+    let title: String
+    let durationSec: Double
+    let recordedAt: String
+    let alreadySynced: Bool
+    let hasTranscript: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case fileId = "file_id"
+        case durationSec = "duration_sec"
+        case recordedAt = "recorded_at"
+        case alreadySynced = "already_synced"
+        case hasTranscript = "has_transcript"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fileId = try c.decodeIfPresent(String.self, forKey: .fileId) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Plaud 录音"
+        durationSec = try c.decodeIfPresent(Double.self, forKey: .durationSec) ?? 0
+        recordedAt = try c.decodeIfPresent(String.self, forKey: .recordedAt) ?? ""
+        alreadySynced = try c.decodeIfPresent(Bool.self, forKey: .alreadySynced) ?? false
+        hasTranscript = try c.decodeIfPresent(Bool.self, forKey: .hasTranscript) ?? false
+    }
+}
+
+struct PlaudRecordingsResponse: Codable, Equatable {
+    let ok: Bool
+    let items: [PlaudRecordingItem]
+    let nextCursor: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok, items
+        case nextCursor = "next_cursor"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        items = try c.decodeIfPresent([PlaudRecordingItem].self, forKey: .items) ?? []
+        nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor) ?? ""
+    }
+}
+
+struct PlaudSyncRequest: Codable {
+    let fileIds: [String]
+    let limit: Int
+    let sync: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case limit, sync
+        case fileIds = "file_ids"
+    }
+}
+
+struct PlaudSyncResponse: Codable, Equatable {
+    let ok: Bool
+    let ingestedCount: Int
+    let skippedCount: Int
+    let errors: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, errors
+        case ingestedCount = "ingested_count"
+        case skippedCount = "skipped_count"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        ingestedCount = try c.decodeIfPresent(Int.self, forKey: .ingestedCount) ?? 0
+        skippedCount = try c.decodeIfPresent(Int.self, forKey: .skippedCount) ?? 0
+        errors = try c.decodeIfPresent([String].self, forKey: .errors) ?? []
+    }
+}
+
+struct VoiceMemosStatusResponse: Codable, Equatable {
+    let ok: Bool
+    let available: Bool
+    let readable: Bool
+    let folder: String
+    let dbPresent: Bool
+    let audioCount: Int
+    let permissionDenied: Bool
+    let error: String
+    let enabled: Bool
+    let running: Bool
+    let pollSec: Int
+    let sinceEpoch: Double
+    let lastScanAt: String?
+    let syncedCount: Int
+    let lastError: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok, available, readable, folder, error, enabled, running
+        case dbPresent = "db_present"
+        case audioCount = "audio_count"
+        case permissionDenied = "permission_denied"
+        case pollSec = "poll_sec"
+        case sinceEpoch = "since_epoch"
+        case lastScanAt = "last_scan_at"
+        case syncedCount = "synced_count"
+        case lastError = "last_error"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        readable = try c.decodeIfPresent(Bool.self, forKey: .readable) ?? false
+        folder = try c.decodeIfPresent(String.self, forKey: .folder) ?? ""
+        dbPresent = try c.decodeIfPresent(Bool.self, forKey: .dbPresent) ?? false
+        audioCount = try c.decodeIfPresent(Int.self, forKey: .audioCount) ?? 0
+        permissionDenied = try c.decodeIfPresent(Bool.self, forKey: .permissionDenied) ?? false
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        pollSec = try c.decodeIfPresent(Int.self, forKey: .pollSec) ?? 15
+        sinceEpoch = try c.decodeIfPresent(Double.self, forKey: .sinceEpoch) ?? 0
+        lastScanAt = try c.decodeIfPresent(String.self, forKey: .lastScanAt)
+        syncedCount = try c.decodeIfPresent(Int.self, forKey: .syncedCount) ?? 0
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError) ?? ""
+    }
+}
+
+struct VoiceMemoItem: Codable, Identifiable, Equatable {
+    var id: String { uniqueId }
+    let uniqueId: String
+    let hardwareFileId: String
+    let filename: String
+    let fileExt: String
+    let title: String
+    let folderName: String
+    let recordedAt: String
+    let epochTs: Double
+    let durationSec: Double
+    let sizeBytes: Int
+    let alreadySynced: Bool
+    let hasTranscript: Bool
+    let transcriptPreview: String
+
+    enum CodingKeys: String, CodingKey {
+        case filename, title
+        case uniqueId = "unique_id"
+        case hardwareFileId = "hardware_file_id"
+        case fileExt = "file_ext"
+        case folderName = "folder_name"
+        case recordedAt = "recorded_at"
+        case epochTs = "epoch_ts"
+        case durationSec = "duration_sec"
+        case sizeBytes = "size_bytes"
+        case alreadySynced = "already_synced"
+        case hasTranscript = "has_transcript"
+        case transcriptPreview = "transcript_preview"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        uniqueId = try c.decodeIfPresent(String.self, forKey: .uniqueId) ?? ""
+        hardwareFileId = try c.decodeIfPresent(String.self, forKey: .hardwareFileId) ?? ""
+        filename = try c.decodeIfPresent(String.self, forKey: .filename) ?? ""
+        fileExt = try c.decodeIfPresent(String.self, forKey: .fileExt) ?? "m4a"
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "语音备忘录"
+        folderName = try c.decodeIfPresent(String.self, forKey: .folderName) ?? ""
+        recordedAt = try c.decodeIfPresent(String.self, forKey: .recordedAt) ?? ""
+        epochTs = try c.decodeIfPresent(Double.self, forKey: .epochTs) ?? 0
+        durationSec = try c.decodeIfPresent(Double.self, forKey: .durationSec) ?? 0
+        sizeBytes = try c.decodeIfPresent(Int.self, forKey: .sizeBytes) ?? 0
+        alreadySynced = try c.decodeIfPresent(Bool.self, forKey: .alreadySynced) ?? false
+        hasTranscript = try c.decodeIfPresent(Bool.self, forKey: .hasTranscript) ?? false
+        transcriptPreview = try c.decodeIfPresent(String.self, forKey: .transcriptPreview) ?? ""
+    }
+}
+
+struct VoiceMemosListResponse: Codable, Equatable {
+    let ok: Bool
+    let readable: Bool
+    let folder: String
+    let audioCount: Int
+    let error: String
+    let items: [VoiceMemoItem]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, readable, folder, error, items
+        case audioCount = "audio_count"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        readable = try c.decodeIfPresent(Bool.self, forKey: .readable) ?? false
+        folder = try c.decodeIfPresent(String.self, forKey: .folder) ?? ""
+        audioCount = try c.decodeIfPresent(Int.self, forKey: .audioCount) ?? 0
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        items = try c.decodeIfPresent([VoiceMemoItem].self, forKey: .items) ?? []
+    }
+}
+
+struct VoiceMemosSyncRequest: Codable {
+    let uniqueIds: [String]
+    let limit: Int
+    let sinceEpoch: Double
+    let sync: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case limit, sync
+        case uniqueIds = "unique_ids"
+        case sinceEpoch = "since_epoch"
+    }
+}
+
+struct VoiceMemosSyncResponse: Codable, Equatable {
+    let ok: Bool
+    let ingestedCount: Int
+    let skippedCount: Int
+    let error: String
+    let errors: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, error, errors
+        case ingestedCount = "ingested_count"
+        case skippedCount = "skipped_count"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        ingestedCount = try c.decodeIfPresent(Int.self, forKey: .ingestedCount) ?? 0
+        skippedCount = try c.decodeIfPresent(Int.self, forKey: .skippedCount) ?? 0
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        errors = try c.decodeIfPresent([String].self, forKey: .errors) ?? []
+    }
+}
+
+struct FeishuLarkCLIStatus: Codable, Equatable {
+    let installed: Bool
+    let authenticated: Bool
+    let binary: String
+}
+
+struct FeishuStatusResponse: Codable, Equatable {
+    let ok: Bool
+    let enabled: Bool
+    let webhookConfigured: Bool
+    let genericWebhookConfigured: Bool
+    let openapiConfigured: Bool
+    let bitableConfigured: Bool
+    let autoPushDaily: Bool
+    let domain: String
+    let useLarkCli: Bool
+    let larkCli: FeishuLarkCLIStatus?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, enabled, domain
+        case webhookConfigured = "webhook_configured"
+        case genericWebhookConfigured = "generic_webhook_configured"
+        case openapiConfigured = "openapi_configured"
+        case bitableConfigured = "bitable_configured"
+        case autoPushDaily = "auto_push_daily"
+        case useLarkCli = "use_lark_cli"
+        case larkCli = "lark_cli"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        webhookConfigured = try c.decodeIfPresent(Bool.self, forKey: .webhookConfigured) ?? false
+        genericWebhookConfigured = try c.decodeIfPresent(Bool.self, forKey: .genericWebhookConfigured) ?? false
+        openapiConfigured = try c.decodeIfPresent(Bool.self, forKey: .openapiConfigured) ?? false
+        bitableConfigured = try c.decodeIfPresent(Bool.self, forKey: .bitableConfigured) ?? false
+        autoPushDaily = try c.decodeIfPresent(Bool.self, forKey: .autoPushDaily) ?? false
+        domain = try c.decodeIfPresent(String.self, forKey: .domain) ?? "feishu"
+        useLarkCli = try c.decodeIfPresent(Bool.self, forKey: .useLarkCli) ?? true
+        larkCli = try c.decodeIfPresent(FeishuLarkCLIStatus.self, forKey: .larkCli)
+    }
+}
+
+struct FeishuWebhookRequest: Codable {
+    let date: String?
+    let webhookUrl: String?
+    let secret: String?
+    let includeGeneric: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case date, secret
+        case webhookUrl = "webhook_url"
+        case includeGeneric = "include_generic"
+    }
+}
+
+struct FeishuActionResponse: Codable, Equatable {
+    let ok: Bool
+    let date: String?
+    let taskCount: Int?
+    let targets: [String]
+    let documentId: String?
+    let recordId: String?
+    let title: String?
+    let url: String?
+    let duplicate: Bool?
+    let minuteToken: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, date, targets, title, url, duplicate
+        case taskCount = "task_count"
+        case documentId = "document_id"
+        case recordId = "record_id"
+        case minuteToken = "minute_token"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        date = try c.decodeIfPresent(String.self, forKey: .date)
+        taskCount = try c.decodeIfPresent(Int.self, forKey: .taskCount)
+        targets = try c.decodeIfPresent([String].self, forKey: .targets) ?? []
+        documentId = try c.decodeIfPresent(String.self, forKey: .documentId)
+        recordId = try c.decodeIfPresent(String.self, forKey: .recordId)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        url = try c.decodeIfPresent(String.self, forKey: .url)
+        duplicate = try c.decodeIfPresent(Bool.self, forKey: .duplicate)
+        minuteToken = try c.decodeIfPresent(String.self, forKey: .minuteToken)
+    }
+}
+
+struct FeishuMinuteItem: Codable, Identifiable, Equatable {
+    var id: String { minuteToken }
+    let minuteToken: String
+    let title: String
+    let url: String
+    let durationSec: Double
+    let createTime: String
+    let alreadySynced: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case title, url
+        case minuteToken = "minute_token"
+        case durationSec = "duration_sec"
+        case createTime = "create_time"
+        case alreadySynced = "already_synced"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        minuteToken = try c.decodeIfPresent(String.self, forKey: .minuteToken) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "飞书妙记"
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        durationSec = try c.decodeIfPresent(Double.self, forKey: .durationSec) ?? 0
+        createTime = try c.decodeIfPresent(String.self, forKey: .createTime) ?? ""
+        alreadySynced = try c.decodeIfPresent(Bool.self, forKey: .alreadySynced) ?? false
+    }
+}
+
+struct FeishuMinutesListResponse: Codable, Equatable {
+    let ok: Bool
+    let items: [FeishuMinuteItem]
+}
+
+struct FeishuSyncMinuteRequest: Codable {
+    let urlOrToken: String
+
+    enum CodingKeys: String, CodingKey {
+        case urlOrToken = "url_or_token"
+    }
+}
+
+struct FeishuDateRequest: Codable {
+    let date: String?
+}
+
+struct BasicOKResponse: Codable, Equatable {
+    let ok: Bool
 }
 
 struct IngestFileResponse: Codable, Equatable {
@@ -2190,10 +2849,12 @@ struct AskMemoryRequest: Encodable {
     let limit: Int
     let includeObsidian: Bool
     let history: [ChatHistoryMessage]?
+    let sessionId: String?
 
     enum CodingKeys: String, CodingKey {
         case question, days, limit, history
         case includeObsidian = "include_obsidian"
+        case sessionId = "session_id"
     }
 }
 
@@ -2615,13 +3276,38 @@ struct SSETaskPayload: Codable, Equatable, Sendable {
     let coverUrl: String?
     let error: String?
     let date: String?
+    let target: String?
+    let method: String?
+    let message: String?
 
     enum CodingKeys: String, CodingKey {
-        case status, stage, title, error, date
+        case status, stage, title, error, date, target, method, message
         case taskId = "task_id"
         case stageLabel = "stage_label"
         case progressPct = "progress_pct"
         case coverUrl = "cover_url"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        stage = try c.decodeIfPresent(String.self, forKey: .stage)
+        stageLabel = try c.decodeIfPresent(String.self, forKey: .stageLabel)
+        if let intPct = try? c.decodeIfPresent(Int.self, forKey: .progressPct) {
+            progressPct = intPct
+        } else if let dblPct = try? c.decodeIfPresent(Double.self, forKey: .progressPct) {
+            progressPct = Int(dblPct.rounded())
+        } else {
+            progressPct = nil
+        }
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        coverUrl = try c.decodeIfPresent(String.self, forKey: .coverUrl)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        date = try c.decodeIfPresent(String.self, forKey: .date)
+        target = try c.decodeIfPresent(String.self, forKey: .target)
+        method = try c.decodeIfPresent(String.self, forKey: .method)
+        message = try c.decodeIfPresent(String.self, forKey: .message)
     }
 }
 

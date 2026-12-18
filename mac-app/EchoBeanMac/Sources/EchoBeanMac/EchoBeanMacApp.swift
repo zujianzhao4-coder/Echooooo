@@ -37,10 +37,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 private struct MenuBarStatusLabel: View {
     @ObservedObject var appState: AppState
     @ObservedObject private var audioRecorder: MacAudioRecorder
+    @ObservedObject private var clipboardMonitor: ClipboardLinkMonitor
 
     init(appState: AppState) {
         self.appState = appState
         _audioRecorder = ObservedObject(wrappedValue: appState.audioRecorder)
+        _clipboardMonitor = ObservedObject(wrappedValue: appState.clipboardMonitor)
     }
 
     private var isBackendOffline: Bool {
@@ -54,11 +56,22 @@ private struct MenuBarStatusLabel: View {
     }
 
     var body: some View {
-        if audioRecorder.isRecording {
+        if audioRecorder.isRecording && audioRecorder.isPaused {
+            HStack(spacing: 4) {
+                Image(systemName: "pause.circle.fill")
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(Color.white, DesignTokens.CeramicGlass.amber)
+                Text(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+            }
+        } else if audioRecorder.isRecording {
             HStack(spacing: 4) {
                 Image(systemName: "record.circle.fill")
                     .symbolRenderingMode(.palette)
-                    .foregroundStyle(Color.white, DesignTokens.Colors.coral)
+                    .foregroundStyle(Color.white, DesignTokens.CeramicGlass.coral)
+                Image(systemName: "waveform")
+                    .font(.system(size: 11, weight: .semibold))
                 Text(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds))
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
@@ -67,14 +80,28 @@ private struct MenuBarStatusLabel: View {
             HStack(spacing: 4) {
                 Image(systemName: "arrow.up.circle.fill")
                     .symbolRenderingMode(.palette)
-                    .foregroundStyle(Color.white, DesignTokens.Colors.accent)
+                    .foregroundStyle(Color.white, DesignTokens.CeramicGlass.emerald)
                 Text("转写中")
                     .font(.system(size: 11.5, weight: .medium))
+            }
+        } else if let clipActivity = appState.islandClipActivity, clipActivity.isInProgress {
+            HStack(spacing: 4) {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(DesignTokens.CeramicGlass.emerald)
+                Text("收录中")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+        } else if clipboardMonitor.detectedClip != nil {
+            HStack(spacing: 3) {
+                Image(systemName: "waveform.circle.fill")
+                Image(systemName: "link.circle.fill")
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(Color.white, DesignTokens.CeramicGlass.emerald)
             }
         } else if isBackendOffline {
             Image(systemName: "exclamationmark.circle.fill")
                 .symbolRenderingMode(.palette)
-                .foregroundStyle(Color.white, DesignTokens.Colors.amber)
+                .foregroundStyle(Color.white, DesignTokens.CeramicGlass.amber)
         } else {
             Image(systemName: "waveform.circle.fill")
         }
@@ -110,6 +137,12 @@ struct EchoBeanMacApp: App {
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
 
+                if appState.audioRecorder.isRecording {
+                    Button(appState.audioRecorder.isPaused ? "继续录音" : "暂停录音") {
+                        appState.toggleRecordingPause()
+                    }
+                }
+
                 Button("粘贴链接并 AI 提炼") {
                     Task { @MainActor in
                         _ = await appState.quickClipFromClipboardOrOpenComposer()
@@ -122,10 +155,16 @@ struct EchoBeanMacApp: App {
                 }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
 
-                Button(appState.isFloatingHUDVisible ? "隐藏桌面悬浮胶囊" : "显示桌面悬浮胶囊") {
+                Button(appState.isFloatingHUDVisible ? "隐藏顶部悬浮胶囊" : "显示顶部悬浮胶囊") {
                     appState.toggleFloatingHUD()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
+
+                if appState.isFloatingHUDVisible {
+                    Button("顶部悬浮胶囊居中归位") {
+                        appState.recenterFloatingHUD()
+                    }
+                }
             }
         }
 

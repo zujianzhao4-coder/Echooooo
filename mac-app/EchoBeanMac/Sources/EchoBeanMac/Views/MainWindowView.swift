@@ -10,6 +10,7 @@ struct MainWindowView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
     @State private var hoveredTab: MainTab? = nil
+    @Namespace private var sidebarNavNamespace
 
     init(appState: AppState) {
         self.appState = appState
@@ -64,6 +65,9 @@ struct MainWindowView: View {
                     }
 
                     detailContent
+                        .id(appState.selectedTab)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 4)))
+                        .animation(reduceMotion ? nil : MotionTokens.tabSpring, value: appState.selectedTab)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .background(DesignTokens.Colors.windowBackground)
@@ -145,6 +149,9 @@ struct MainWindowView: View {
         .sheet(isPresented: $appState.showOnboardingSheet) {
             OnboardingSheet(appState: appState)
         }
+        .sheet(isPresented: $appState.showEnvironmentSetupSheet) {
+            EnvironmentSetupSheet(appState: appState)
+        }
         .sheet(isPresented: $updateManager.isUpdateSheetPresented) {
             UpdateSheetView(updateManager: updateManager)
         }
@@ -180,10 +187,12 @@ struct MainWindowView: View {
                     Text("Echooooo")
                         .font(.system(size: 16.5, weight: .bold, design: .rounded))
                         .foregroundStyle(.primary)
-                    Text("MEMORY STUDIO · v\(Self.appShortVersion)")
+                    Text(Self.sidebarVersionBadge)
                         .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                        .tracking(0.5)
+                        .tracking(0.4)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(Self.sidebarVersionTooltip)
                 }
 
                 Spacer(minLength: 0)
@@ -283,7 +292,7 @@ struct MainWindowView: View {
             if reduceMotion {
                 appState.selectedTab = tab
             } else {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                withAnimation(MotionTokens.tabSpring) {
                     appState.selectedTab = tab
                 }
             }
@@ -349,26 +358,21 @@ struct MainWindowView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? DesignTokens.Colors.cardBackground
-                            : (isHovered ? DesignTokens.Colors.hoverSurface : Color.clear)
-                    )
-                    .shadow(
-                        color: isSelected ? DesignTokens.Elevation.cardShadowColor : Color.clear,
-                        radius: isSelected ? 6 : 0,
-                        y: isSelected ? 1.5 : 0
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? DesignTokens.Colors.hairlineBorder : Color.clear,
-                        lineWidth: 1
-                    )
-            )
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(DesignTokens.Colors.cardBackground)
+                        .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 6, y: 1.5)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 1)
+                        )
+                        .matchedGeometryEffect(id: "sidebarActiveTab", in: sidebarNavNamespace)
+                } else if isHovered {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(DesignTokens.Colors.hoverSurface)
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -545,18 +549,28 @@ struct MainWindowView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.caption)
                 .foregroundStyle(DesignTokens.Colors.amber)
-            Text("本地转录服务暂未运行，请点击右侧按钮尝试恢复")
+            Text("本地工作台环境未就绪或服务未运行（\(appState.processManager.runState.detailLabel)）")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.primary)
+                .lineLimit(1)
             Spacer()
-            Button("修复") {
+            Button("检测与部署环境") {
+                appState.showEnvironmentSetupSheet = true
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(DesignTokens.Colors.accent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
+
+            Button("重试启动") {
                 Task {
                     await appState.processManager.restartBackend()
                     await appState.refreshAll(loadConfig: true)
+                    await appState.refreshEnvironmentPreflight()
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(DesignTokens.Colors.amber)
+            .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
             .controlSize(.small)
             .fixedSize(horizontal: true, vertical: false)
@@ -625,7 +639,27 @@ struct MainWindowView: View {
     private static var appShortVersion: String {
         let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return v.isEmpty ? "1.6.0" : v
+        return v.isEmpty ? "1.6.1" : v
+    }
+
+    private static var sidebarVersionBadge: String {
+        let info = Bundle.main.infoDictionary
+        let commit = (info?["EchoGitCommit"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !commit.isEmpty && commit != "unknown" {
+            let short = commit.replacingOccurrences(of: "-dirty", with: "*")
+            return "v\(appShortVersion) · \(short)"
+        }
+        return "MEMORY STUDIO · v\(appShortVersion)"
+    }
+
+    private static var sidebarVersionTooltip: String {
+        let info = Bundle.main.infoDictionary
+        let build = (info?["CFBundleVersion"] as? String) ?? "-"
+        let commit = (info?["EchoGitCommit"] as? String) ?? "unknown"
+        let buildTime = (info?["EchoBuildTime"] as? String) ?? "-"
+        let mode = (info?["EchoBuildMode"] as? String) ?? "dev"
+        let path = Bundle.main.bundlePath
+        return "版本：v\(appShortVersion) (build \(build))\n提交：\(commit)\n构建时间：\(buildTime) (\(mode))\n安装路径：\(path)"
     }
 
     private func handleGlobalDrop(_ providers: [NSItemProvider]) -> Bool {

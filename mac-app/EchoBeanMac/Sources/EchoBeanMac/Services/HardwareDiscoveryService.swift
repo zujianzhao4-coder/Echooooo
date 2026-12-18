@@ -142,7 +142,7 @@ final class HardwareDiscoveryService: ObservableObject {
     private static let lastProvisionedSSIDKey = "echobean.lastProvisionedSSID"
 
     nonisolated private static let supportedAudioExtensions: Set<String> = [
-        "m4a", "mp3", "wav", "opus", "ogg", "aac", "flac"
+        "m4a", "qta", "mp3", "wav", "opus", "ogg", "aac", "flac"
     ]
 
     nonisolated private static let recorderNameHints: [String] = [
@@ -665,6 +665,7 @@ final class HardwareDiscoveryService: ObservableObject {
                 let fm = FileManager.default
                 let home = fm.homeDirectoryForCurrentUser.path
                 let candidates: [(String, String)] = [
+                    ("Echooooo iCloud 收件箱（手机/手表快捷指令直传）", "\(home)/Library/Mobile Documents/com~apple~CloudDocs/Echooooo Inbox"),
                     ("Plaud 导出目录（文稿）", "\(home)/Documents/Plaud"),
                     ("Plaud 导出目录（下载）", "\(home)/Downloads/Plaud"),
                     ("iCloud 录音目录", "\(home)/Library/Mobile Documents/com~apple~CloudDocs/Plaud"),

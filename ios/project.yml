@@ -22,17 +22,18 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: EchoBean/Sources
-        # Includes AudioRecorderManager, WatchRelayManager, PassportBLERelayManager,
-        # AskEchoesMobileView, OneShotBackgroundTask, and EchoAppIntents
+        # Includes AudioRecorderManager, EchoLiveActivityManager, WatchRelayManager,
+        # PassportBLERelayManager, AskEchoesMobileView, OneShotBackgroundTask, and EchoAppIntents
       - path: EchoBeanWidget/Sources/EchoControlIntents.swift
+      - path: EchoBeanWidget/Sources/EchoLiveActivityIntents.swift
       - path: EchoBean/Assets.xcassets
       - path: EchoBean/PrivacyInfo.xcprivacy
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(ECHO_IOS_BUNDLE_ID)
         PRODUCT_NAME: EchoBean
-        MARKETING_VERSION: "1.6.0"
-        CURRENT_PROJECT_VERSION: "160"
+        MARKETING_VERSION: "1.6.1"
+        CURRENT_PROJECT_VERSION: "161"
         SWIFT_VERSION: "5.0"
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_ENTITLEMENTS: EchoBean/EchoBean.entitlements
@@ -67,8 +68,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(ECHO_IOS_BUNDLE_ID).watchkitapp
         ECHO_COMPANION_BUNDLE_ID: $(ECHO_IOS_BUNDLE_ID)
         PRODUCT_NAME: EchoBeanWatch
-        MARKETING_VERSION: "1.6.0"
-        CURRENT_PROJECT_VERSION: "160"
+        MARKETING_VERSION: "1.6.1"
+        CURRENT_PROJECT_VERSION: "161"
         SWIFT_VERSION: "5.0"
         CODE_SIGN_STYLE: Automatic
         INFOPLIST_FILE: EchoBeanWatch/Info.plist
@@ -95,8 +96,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(ECHO_IOS_BUNDLE_ID).widget
         PRODUCT_NAME: EchoBeanWidget
-        MARKETING_VERSION: "1.6.0"
-        CURRENT_PROJECT_VERSION: "160"
+        MARKETING_VERSION: "1.6.1"
+        CURRENT_PROJECT_VERSION: "161"
         SWIFT_VERSION: "5.0"
         CODE_SIGN_STYLE: Automatic
         INFOPLIST_FILE: EchoBeanWidget/Info.plist
@@ -111,6 +112,7 @@ targets:
     dependencies:
       - package: EchoBeanCore
         product: EchoBeanCore
+      - sdk: ActivityKit.framework
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework
 

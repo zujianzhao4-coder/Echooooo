@@ -25,7 +25,7 @@ from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
-from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -34,15 +34,20 @@ from backend import (
     __version__,
     asr,
     diagnostics,
+    environment,
     event_bus,
     exporter,
+    feishu_integration,
     google_drive_sync,
     memory_ai,
     models_manager,
+    plaud_integration,
+    session_service,
     storage,
     summarizer,
     transcriber,
     video_clip,
+    voice_memos,
 )
 from backend.config import (
     SECRET_MASK,
@@ -60,6 +65,8 @@ _BONJOUR_LOCK = threading.RLock()
 _BONJOUR_PROC: subprocess.Popen[bytes] | None = None
 _WATCH_SERVICE_LOCK = threading.RLock()
 _WATCH_SERVICE: WatchFolderService | None = None
+_VOICE_MEMOS_LOCK = threading.RLock()
+_VOICE_MEMOS_SERVICE: voice_memos.VoiceMemosSyncService | None = None
 
 _HARDWARE_EVENTS_LOCK = threading.RLock()
 _HARDWARE_EVENTS: deque[dict[str, Any]] = deque(maxlen=60)
@@ -884,13 +891,24 @@ def _process_audio_task(
                 cfg = load_config()
                 meta = task.get("metadata") or {}
                 eff_force = bool(meta.get("force_transcribe", False)) if force_transcribe is None else bool(force_transcribe)
-                res = asr.transcribe_audio(
-                    task["audio_path"],
-                    cfg=cfg,
-                    duration_sec=float(task.get("duration_sec") or 0.0),
-                    engine_override=engine_override,
-                    force_transcribe=eff_force,
-                )
+                prebuilt_text = str(meta.get("prebuilt_transcript") or "").strip()
+                if prebuilt_text and not eff_force:
+                    prebuilt_engine = str(meta.get("prebuilt_asr_engine") or "prebuilt").strip() or "prebuilt"
+                    res = {
+                        "text": prebuilt_text,
+                        "engine": prebuilt_engine,
+                        "model": prebuilt_engine,
+                        "duration_sec": float(task.get("duration_sec") or 0.0),
+                        "skipped_reason": None,
+                    }
+                else:
+                    res = asr.transcribe_audio(
+                        task["audio_path"],
+                        cfg=cfg,
+                        duration_sec=float(task.get("duration_sec") or 0.0),
+                        engine_override=engine_override,
+                        force_transcribe=eff_force,
+                    )
                 meta_patch: dict[str, Any] = {
                     "asr_engine": res["engine"],
                     "asr_model": res["model"],
@@ -899,6 +917,19 @@ def _process_audio_task(
                 }
                 transcript_text = (res.get("text") or "").strip()
                 if transcript_text and not summarizer._is_trivial_noise_transcript(transcript_text):
+                    if getattr(cfg, "auto_polish_after_transcribe", False):
+                        _emit_task_stage(task_id, "audio", "polishing", "正在用 AI 完善转写文本…", 78)
+                        try:
+                            pol_res = session_service.polish_transcript_text(transcript_text, cfg=cfg)
+                            if pol_res.get("polished"):
+                                meta_patch["polished_transcript"] = pol_res["polished"]
+                                meta_patch["polish_model"] = pol_res.get("model") or ""
+                                meta_patch["polished_at"] = storage.now_iso()
+                                meta_patch["polish_diff_terms"] = pol_res.get("learned_terms") or pol_res.get("applied_terms") or []
+                            if pol_res.get("learned_terms"):
+                                session_service._save_learned_term_suggestions(pol_res["learned_terms"])
+                        except Exception:
+                            pass
                     _emit_task_stage(task_id, "audio", "generating_insights", "正在提炼语音要点…", 85)
                     try:
                         draft_task = {**task, "transcript": transcript_text, "metadata": {**meta, **meta_patch}}
@@ -1293,8 +1324,32 @@ class ConfigPatchRequest(BaseModel):
     plaud_client_id: str | None = None
     plaud_api_key: str | None = None
     plaud_api_base: str | None = None
+    plaud_user_id: str | None = None
+    plaud_mcp_url: str | None = None
+    plaud_auto_sync_enabled: bool | None = None
+    plaud_prefer_local_asr: bool | None = None
+    voice_memos_enabled: bool | None = None
+    voice_memos_dir: str | None = None
+    voice_memos_since_ts: float | None = None
+    voice_memos_prefer_apple_transcript: bool | None = None
+    voice_memos_poll_sec: int | None = None
+    feishu_enabled: bool | None = None
+    feishu_webhook_url: str | None = None
+    feishu_webhook_secret: str | None = None
+    feishu_auto_push_daily: bool | None = None
+    feishu_app_id: str | None = None
+    feishu_app_secret: str | None = None
+    feishu_domain: str | None = None
+    feishu_bitable_app_token: str | None = None
+    feishu_bitable_table_id: str | None = None
+    feishu_doc_folder_token: str | None = None
+    feishu_use_lark_cli: bool | None = None
+    generic_webhook_url: str | None = None
     auto_summarize_enabled: bool | None = None
     auto_summarize_debounce_sec: int | None = None
+    auto_polish_after_transcribe: bool | None = None
+    session_gap_minutes: int | None = None
+    glossary_enabled: bool | None = None
 
 
 class DeviceRegisterRequest(BaseModel):
@@ -1336,6 +1391,44 @@ class PlaudTokenRequest(BaseModel):
     client_id: str | None = None
     api_key: str | None = None
     api_base: str | None = None
+    user_id: str | None = None
+
+
+class PlaudOAuthStartRequest(BaseModel):
+    open_browser: bool = True
+
+
+class PlaudSyncRequest(BaseModel):
+    file_ids: list[str] = Field(default_factory=list)
+    limit: int = Field(default=10, ge=1, le=50)
+    sync: bool = False
+
+
+class VoiceMemosSyncRequest(BaseModel):
+    unique_ids: list[str] = Field(default_factory=list)
+    limit: int = Field(default=10, ge=1, le=50)
+    since_epoch: float = 0.0
+    sync: bool = False
+
+
+class FeishuWebhookTestRequest(BaseModel):
+    webhook_url: str | None = None
+    secret: str | None = None
+
+
+class FeishuPushDailyRequest(BaseModel):
+    date: str | None = None
+    webhook_url: str | None = None
+    secret: str | None = None
+    include_generic: bool = True
+
+
+class FeishuSyncMinuteRequest(BaseModel):
+    url_or_token: str
+
+
+class FeishuExportRequest(BaseModel):
+    date: str | None = None
 
 
 class WatchFolderScanRequest(BaseModel):
@@ -1349,6 +1442,26 @@ class WatchFolderConfigRequest(BaseModel):
 
 
 class ModelDownloadRequest(BaseModel):
+    force: bool = False
+    sync: bool = False
+
+
+class EnvironmentDeployRequest(BaseModel):
+    target: str
+    method: str = "auto"
+    force: bool = False
+    sync: bool = False
+
+
+class EnvironmentProviderDeployRequest(BaseModel):
+    method: str = "auto"
+    force: bool = False
+    sync: bool = False
+
+
+class EnvironmentDeployMissingRequest(BaseModel):
+    include_optional: bool = False
+    targets: list[str] | None = None
     force: bool = False
     sync: bool = False
 
@@ -1368,6 +1481,7 @@ class AskMemoriesRequest(BaseModel):
     include_obsidian: bool = True
     history: list[dict[str, str]] = Field(default_factory=list)
     task_id: str | None = None
+    session_id: str | None = None
 
 
 def get_watch_folder_service() -> WatchFolderService:
@@ -1419,6 +1533,62 @@ def _reload_watch_folder_service(cfg: EchoBeanConfig) -> WatchFolderService:
     return svc
 
 
+def _on_voice_memos_ingested(count: int) -> None:
+    if count > 0:
+        event_bus.publish("voice_memos.synced", {"count": count})
+
+
+def get_voice_memos_service() -> voice_memos.VoiceMemosSyncService:
+    global _VOICE_MEMOS_SERVICE
+    with _VOICE_MEMOS_LOCK:
+        if _VOICE_MEMOS_SERVICE is None:
+            cfg = load_config()
+            _VOICE_MEMOS_SERVICE = voice_memos.VoiceMemosSyncService(
+                enabled=cfg.voice_memos_enabled,
+                poll_sec=cfg.voice_memos_poll_sec,
+                since_epoch=cfg.voice_memos_since_ts,
+                ingest_callback=_ingest_audio_bytes,
+                on_ingested_callback=_on_voice_memos_ingested,
+            )
+        return _VOICE_MEMOS_SERVICE
+
+
+def _init_voice_memos_service(cfg: EchoBeanConfig) -> voice_memos.VoiceMemosSyncService:
+    global _VOICE_MEMOS_SERVICE
+    with _VOICE_MEMOS_LOCK:
+        if _VOICE_MEMOS_SERVICE is not None:
+            _VOICE_MEMOS_SERVICE.stop()
+        svc = voice_memos.VoiceMemosSyncService(
+            enabled=cfg.voice_memos_enabled,
+            poll_sec=cfg.voice_memos_poll_sec,
+            since_epoch=cfg.voice_memos_since_ts,
+            ingest_callback=_ingest_audio_bytes,
+            on_ingested_callback=_on_voice_memos_ingested,
+        )
+        _VOICE_MEMOS_SERVICE = svc
+        if cfg.voice_memos_enabled:
+            svc.start()
+        return svc
+
+
+def _stop_voice_memos_service() -> None:
+    global _VOICE_MEMOS_SERVICE
+    with _VOICE_MEMOS_LOCK:
+        if _VOICE_MEMOS_SERVICE is not None:
+            _VOICE_MEMOS_SERVICE.stop()
+            _VOICE_MEMOS_SERVICE = None
+
+
+def _reload_voice_memos_service(cfg: EchoBeanConfig) -> voice_memos.VoiceMemosSyncService:
+    svc = get_voice_memos_service()
+    svc.reload(
+        enabled=cfg.voice_memos_enabled,
+        poll_sec=cfg.voice_memos_poll_sec,
+        since_epoch=cfg.voice_memos_since_ts,
+    )
+    return svc
+
+
 def _requeue_recovered_task(task: dict[str, Any]) -> None:
     kind = str(task.get("kind") or "")
     task_id = str(task.get("id") or "")
@@ -1444,12 +1614,14 @@ async def lifespan(_app: FastAPI):
     )
     start_bonjour(get_server_port(), cfg=cfg)
     _init_watch_folder_service(cfg)
+    _init_voice_memos_service(cfg)
     try:
         yield
     finally:
         for teardown_step in (
             stop_bonjour,
             _stop_watch_folder_service,
+            _stop_voice_memos_service,
             _stop_auto_summarize_timers,
             _shutdown_executor,
             event_bus.event_bus.shutdown,
@@ -1475,8 +1647,23 @@ async def _global_exception_handler(_request: Request, exc: Exception) -> JSONRe
     )
 
 
+@app.options("/api/health")
+def api_health_options() -> Response:
+    return Response(
+        status_code=204,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, X-EchoBean-Token, X-Device-Token, Authorization",
+            "Access-Control-Allow-Private-Network": "true",
+        },
+    )
+
+
 @app.get("/api/health")
-def api_health(request: Request) -> dict[str, Any]:
+def api_health(request: Request, response: Response) -> dict[str, Any]:
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Private-Network"] = "true"
     cfg = load_config()
     port = get_server_port()
     lan_ip = detect_lan_ip()
@@ -1526,6 +1713,7 @@ def api_health(request: Request) -> dict[str, Any]:
         "yt_dlp_ready": yt_mode in ("cli", "python"),
         "yt_dlp_mode": yt_mode,
         "ffmpeg_ready": asr_status["ffmpeg_ready"],
+        "runtime_mode": models_manager.get_runtime_mode(),
         "stuck_tasks_count": diagnostics.count_stuck_tasks(active_task_ids=_get_active_running_task_ids()),
         "local_llm_detected": len(local_llms) > 0,
         "local_llm_provider": (local_llms[0].get("provider") if local_llms else None),
@@ -1588,7 +1776,7 @@ def api_diagnostics_repair(
     )
 
 
-_SUPPORTED_CODECS = ("m4a", "wav", "opus", "pcm16", "adpcm", "aac", "mp3", "ogg", "flac", "caf", "aiff")
+_SUPPORTED_CODECS = ("m4a", "wav", "opus", "pcm16", "adpcm", "aac", "mp3", "ogg", "flac", "caf", "aiff", "qta")
 _MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 _MAX_WEBHOOK_AUDIO_BYTES = 150 * 1024 * 1024
 _MAX_WS_BUFFER_BYTES = 8 * 1024 * 1024
@@ -1655,6 +1843,9 @@ def _ingest_audio_bytes(
     ip_address: str = "",
     record_device: bool = True,
     force_transcribe: bool = False,
+    title_override: str = "",
+    prebuilt_transcript: str = "",
+    prebuilt_asr_engine: str = "",
     sync: bool = False,
 ) -> dict[str, Any]:
     """Shared ingestion pipeline for iOS, ESP32/Omi, Plaud, Watch Folder, and WS streams."""
@@ -1713,7 +1904,7 @@ def _ingest_audio_bytes(
                     tmp_dest.unlink(missing_ok=True)
     else:
         orig_suffix = Path(filename or f"audio.{clean_codec}").suffix.lower() or f".{clean_codec}"
-        if orig_suffix not in (".m4a", ".wav", ".aac", ".mp3", ".ogg", ".flac", ".caf", ".aiff"):
+        if orig_suffix not in (".m4a", ".wav", ".aac", ".mp3", ".ogg", ".flac", ".caf", ".aiff", ".qta"):
             orig_suffix = f".{clean_codec}"
         dest_path = audio_dir / f"{stem}{orig_suffix}"
         if not dest_path.exists():
@@ -1741,6 +1932,10 @@ def _ingest_audio_bytes(
         "channels": channels,
         "force_transcribe": force_transcribe,
     }
+    clean_prebuilt = (prebuilt_transcript or "").strip()
+    if clean_prebuilt:
+        meta_extra["prebuilt_transcript"] = clean_prebuilt
+        meta_extra["prebuilt_asr_engine"] = (prebuilt_asr_engine or "").strip() or "prebuilt"
     task, duplicate = storage.create_audio_task(
         chunk_id=clean_chunk_id,
         recorded_at=recorded_at or None,
@@ -1750,6 +1945,7 @@ def _ingest_audio_bytes(
         is_highlight=is_highlight,
         highlight_note=highlight_note,
         device_name=effective_device_name,
+        title_override=title_override,
         metadata_extra=meta_extra,
     )
     audio_saved = bool(dest_path.is_file() and dest_path.stat().st_size > 0)
@@ -2116,6 +2312,8 @@ _AUDIO_EXT_BY_CONTENT_TYPE = {
     "audio/mp4": "m4a",
     "audio/m4a": "m4a",
     "audio/x-m4a": "m4a",
+    "audio/quicktime": "qta",
+    "video/quicktime": "qta",
     "audio/mpeg": "mp3",
     "audio/mp3": "mp3",
     "audio/aac": "aac",
@@ -2640,6 +2838,7 @@ def api_tasks(
 
 _AUDIO_MEDIA_TYPES = {
     ".m4a": "audio/mp4",
+    ".qta": "audio/quicktime",
     ".wav": "audio/wav",
     ".mp3": "audio/mpeg",
     ".aac": "audio/aac",
@@ -2954,10 +3153,17 @@ def api_daily(date: str = Query("")) -> dict[str, Any]:
 
     obsidian_daily_path = str(resolve_path(cfg.obsidian_vault_dir) / "Daily" / f"{date_str}.md")
     notebooklm_daily_path = str(resolve_path(cfg.notebooklm_dir) / f"EchoBean_{date_str}.md")
+    day_session_ids = list({
+        str((t.get("metadata") or {}).get("session_id") or "").strip()
+        for t in tasks
+        if str((t.get("metadata") or {}).get("session_id") or "").strip()
+    })
+    sessions_list = storage.list_sessions(date_str=date_str, session_ids=day_session_ids or None, limit=500)
     return {
         "date": date_str,
         "stats": stats,
         "tasks": [storage.task_to_api_dict(t) for t in tasks],
+        "sessions": sessions_list,
         "transcript_markdown": transcript_md,
         "summary_markdown": summary_md,
         "summary_structured": summary_structured,
@@ -3017,6 +3223,14 @@ def _run_daily_summary_pipeline(
             written_paths=written_paths,
             summary_structured=summary_structured,
         )
+        if cfg.feishu_enabled and cfg.feishu_auto_push_daily and (cfg.feishu_webhook_url or cfg.generic_webhook_url):
+            def _bg_push_feishu(d: str = clean_date, c: EchoBeanConfig = cfg) -> None:
+                try:
+                    feishu_integration.push_daily_to_feishu_webhook(d, cfg=c)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg_push_feishu, name=f"feishu-push-{clean_date}", daemon=True).start()
     event_bus.publish(
         "summary.ready",
         {
@@ -3719,6 +3933,19 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
     features = _extract_ask_query_features(retrieval_question)
 
     task_rows = storage.list_tasks_since(start_str, limit=3000)
+    if body.session_id and body.session_id.strip():
+        scoped_tasks = session_service.resolve_session_tasks(
+            body.session_id.strip(),
+            gap_minutes=load_config().session_gap_minutes,
+        )
+        if scoped_tasks:
+            task_rows = scoped_tasks
+        else:
+            clean_sid = body.session_id.strip()
+            task_rows = [
+                t for t in task_rows
+                if str((t.get("metadata") or {}).get("session_id") or "").strip() == clean_sid
+            ]
     summary_rows = storage.list_daily_summaries_since(start_str, limit=400)
     fts_hits = storage.search_tasks_fts(retrieval_question, limit=40, date_from=start_str)
     fts_hit_ids = {str(t["id"]) for t in fts_hits}
@@ -4000,6 +4227,8 @@ def api_post_config(body: ConfigPatchRequest) -> dict[str, Any]:
         start_bonjour(get_server_port(), cfg=updated)
     if any(k in patch for k in ("watch_folder_enabled", "watch_folders", "watch_folder_poll_sec")):
         _reload_watch_folder_service(updated)
+    if any(k.startswith("voice_memos_") for k in patch):
+        _reload_voice_memos_service(updated)
     if any(k.startswith("gdrive_") for k in patch):
         google_drive_sync.invalidate_rclone_cache()
     if any(k.startswith("llm_") for k in patch):
@@ -4183,10 +4412,7 @@ def api_devices(online_window_sec: int = Query(180, ge=1, le=86400)) -> dict[str
     }
 
 
-@app.post("/api/integrations/plaud/token", dependencies=[Depends(require_token)])
-def api_plaud_token(body: PlaudTokenRequest | None = Body(default=None)) -> dict[str, Any]:
-    cfg = load_config()
-    req = body or PlaudTokenRequest()
+def _resolve_plaud_credentials(cfg: EchoBeanConfig, req: PlaudTokenRequest) -> tuple[str, str, str, str]:
     client_id = (
         (req.client_id or "").strip()
         or (cfg.plaud_client_id or "").strip()
@@ -4204,8 +4430,21 @@ def api_plaud_token(body: PlaudTokenRequest | None = Body(default=None)) -> dict
         (req.api_base or "").strip()
         or (cfg.plaud_api_base or "").strip()
         or os.environ.get("PLAUD_API_BASE", "").strip()
-        or "https://platform.plaud.cn/api"
+        or "https://platform.plaud.ai/developer/api"
     ).rstrip("/")
+    user_id = (
+        (req.user_id or "").strip()
+        or (cfg.plaud_user_id or "").strip()
+        or "echobean-user"
+    )
+    return client_id, api_key, api_base, user_id
+
+
+@app.post("/api/integrations/plaud/token", dependencies=[Depends(require_token)])
+def api_plaud_token(body: PlaudTokenRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or PlaudTokenRequest()
+    client_id, api_key, api_base, user_id = _resolve_plaud_credentials(cfg, req)
 
     if not client_id or not api_key:
         return {
@@ -4213,9 +4452,19 @@ def api_plaud_token(body: PlaudTokenRequest | None = Body(default=None)) -> dict
             "configured": False,
             "error": "尚未配置 PLAUD_CLIENT_ID 或 PLAUD_API_KEY",
             "setup_guide": "docs/PLAUD_ADAPTER.md",
-            "hint": "个人用户可直接使用右侧「自动监听文件夹」免资质接入 Plaud 导出音频；开发者请在设置或环境变量填入 Plaud Partner 凭证。",
+            "hint": "个人用户可直接使用「Plaud 官方账号一键授权同步」或右侧「自动监听文件夹」免资质接入 Plaud；开发者请在设置填入 Plaud Partner 凭证。",
         }
 
+    # Official Plaud Developer Portal / Embedded SDK uses 2-step Partner->User token exchange
+    if api_base.endswith("/developer/api") or "platform.plaud.ai" in api_base or "platform-us.plaud.ai" in api_base:
+        return plaud_integration.exchange_partner_user_token(
+            client_id=client_id,
+            secret_key=api_key,
+            api_base=api_base,
+            user_id=user_id,
+        )
+
+    # Custom/legacy OAuth token gateway compatibility
     token_url = f"{api_base}/oauth/token"
     try:
         resp = httpx.post(
@@ -4260,6 +4509,177 @@ def api_plaud_token(body: PlaudTokenRequest | None = Body(default=None)) -> dict
             "error": str(exc).strip()[:300],
             "setup_guide": "docs/PLAUD_ADAPTER.md",
         }
+
+
+@app.post("/api/integrations/plaud/partner-token", dependencies=[Depends(require_token)])
+def api_plaud_partner_token(body: PlaudTokenRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or PlaudTokenRequest()
+    client_id, api_key, api_base, user_id = _resolve_plaud_credentials(cfg, req)
+    return plaud_integration.exchange_partner_user_token(
+        client_id=client_id,
+        secret_key=api_key,
+        api_base=api_base,
+        user_id=user_id,
+    )
+
+
+@app.get("/api/integrations/plaud/oauth/status", dependencies=[Depends(require_token)])
+def api_plaud_oauth_status() -> dict[str, Any]:
+    return {"ok": True, **plaud_integration.get_plaud_oauth_status()}
+
+
+@app.post("/api/integrations/plaud/oauth/start", dependencies=[Depends(require_token)])
+def api_plaud_oauth_start(body: PlaudOAuthStartRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or PlaudOAuthStartRequest()
+    return plaud_integration.start_plaud_oauth_login(cfg=cfg, open_browser=req.open_browser)
+
+
+@app.post("/api/integrations/plaud/oauth/disconnect", dependencies=[Depends(require_token)])
+def api_plaud_oauth_disconnect() -> dict[str, Any]:
+    return {"ok": True, **plaud_integration.disconnect_plaud_oauth()}
+
+
+@app.get("/api/integrations/plaud/recordings", dependencies=[Depends(require_token)])
+def api_plaud_recordings(limit: int = Query(default=25, ge=1, le=100), cursor: str | None = None) -> dict[str, Any]:
+    cfg = load_config()
+    try:
+        client = plaud_integration.PlaudMCPClient(mcp_url=cfg.plaud_mcp_url)
+        data = client.list_recordings(limit=limit, cursor=cursor)
+        return {"ok": True, **data}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/integrations/plaud/sync", dependencies=[Depends(require_token)])
+def api_plaud_sync(body: PlaudSyncRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or PlaudSyncRequest()
+    try:
+        return plaud_integration.sync_plaud_recordings(
+            ingest_callback=_ingest_audio_bytes,
+            cfg=cfg,
+            file_ids=req.file_ids or None,
+            limit=req.limit,
+            sync=req.sync,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/integrations/voice-memos/status", dependencies=[Depends(require_token)])
+def api_voice_memos_status() -> dict[str, Any]:
+    svc = get_voice_memos_service()
+    return {"ok": True, **svc.get_status()}
+
+
+@app.get("/api/integrations/voice-memos/list", dependencies=[Depends(require_token)])
+def api_voice_memos_list(
+    limit: int = Query(default=40, ge=1, le=200),
+    since_epoch: float = 0.0,
+    include_transcripts: bool = False,
+) -> dict[str, Any]:
+    cfg = load_config()
+    data = voice_memos.list_voice_memos(
+        cfg=cfg,
+        limit=limit,
+        since_epoch=since_epoch,
+        include_transcripts=include_transcripts,
+    )
+    return {"ok": True, **data}
+
+
+@app.post("/api/integrations/voice-memos/sync", dependencies=[Depends(require_token)])
+def api_voice_memos_sync(body: VoiceMemosSyncRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or VoiceMemosSyncRequest()
+    return voice_memos.sync_voice_memos(
+        ingest_callback=_ingest_audio_bytes,
+        cfg=cfg,
+        unique_ids=req.unique_ids or None,
+        limit=req.limit,
+        since_epoch=req.since_epoch,
+        sync=req.sync,
+    )
+
+
+@app.get("/api/integrations/feishu/status", dependencies=[Depends(require_token)])
+def api_feishu_status(verify_lark_cli: bool = False) -> dict[str, Any]:
+    cfg = load_config()
+    return {"ok": True, **feishu_integration.get_feishu_status(cfg=cfg, verify_lark_cli=verify_lark_cli)}
+
+
+@app.post("/api/integrations/feishu/test", dependencies=[Depends(require_token)])
+def api_feishu_test(body: FeishuWebhookTestRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or FeishuWebhookTestRequest()
+    try:
+        return feishu_integration.send_feishu_test_message(
+            cfg=cfg,
+            webhook_url=req.webhook_url or "",
+            secret=req.secret or "",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/integrations/feishu/push-daily", dependencies=[Depends(require_token)])
+def api_feishu_push_daily(body: FeishuPushDailyRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or FeishuPushDailyRequest()
+    try:
+        return feishu_integration.push_daily_to_feishu_webhook(
+            date_str=req.date,
+            cfg=cfg,
+            webhook_url=req.webhook_url or "",
+            secret=req.secret or "",
+            include_generic=req.include_generic,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/integrations/feishu/minutes", dependencies=[Depends(require_token)])
+def api_feishu_minutes(query: str = "", count: int = Query(default=12, ge=1, le=30)) -> dict[str, Any]:
+    items = feishu_integration.lark_cli_list_minutes(query=query, count=count)
+    return {"ok": True, "items": items}
+
+
+@app.post("/api/integrations/feishu/sync-minute", dependencies=[Depends(require_token)])
+def api_feishu_sync_minute(body: FeishuSyncMinuteRequest) -> dict[str, Any]:
+    cfg = load_config()
+    try:
+        res = feishu_integration.sync_feishu_minute(body.url_or_token, cfg=cfg)
+        task = res.get("task")
+        return {
+            "ok": True,
+            "duplicate": bool(res.get("duplicate")),
+            "minute_token": res.get("minute_token"),
+            "task": storage.task_to_api_dict(task) if task else None,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/integrations/feishu/export-doc", dependencies=[Depends(require_token)])
+def api_feishu_export_doc(body: FeishuExportRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or FeishuExportRequest()
+    try:
+        return feishu_integration.export_daily_to_feishu_doc(date_str=req.date, cfg=cfg)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/integrations/feishu/export-bitable", dependencies=[Depends(require_token)])
+def api_feishu_export_bitable(body: FeishuExportRequest | None = Body(default=None)) -> dict[str, Any]:
+    cfg = load_config()
+    req = body or FeishuExportRequest()
+    try:
+        return feishu_integration.export_daily_to_feishu_bitable(date_str=req.date, cfg=cfg)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/watch-folder/status", dependencies=[Depends(require_token)])
@@ -4321,3 +4741,361 @@ def api_models_download(
     req = body or ModelDownloadRequest()
     eff_sync = (sync == 1) or bool(req.sync)
     return models_manager.start_sensevoice_download(force=bool(req.force), sync=eff_sync)
+
+
+@app.get("/api/environment/status", dependencies=[Depends(require_token)])
+@app.get("/api/environment/preflight", dependencies=[Depends(require_token)])
+def api_environment_status() -> dict[str, Any]:
+    return environment.collect_environment_status(cfg=load_config())
+
+
+@app.get("/api/environment/jobs", dependencies=[Depends(require_token)])
+def api_environment_jobs() -> dict[str, Any]:
+    return environment.get_deploy_jobs_status()
+
+
+@app.get("/api/environment/jobs/{component_id}", dependencies=[Depends(require_token)])
+def api_environment_job_detail(component_id: str) -> dict[str, Any]:
+    return environment.get_deploy_jobs_status(target=component_id)
+
+
+@app.post("/api/environment/deploy-missing", dependencies=[Depends(require_token)])
+def api_environment_deploy_missing(
+    body: EnvironmentDeployMissingRequest | None = Body(default=None),
+    sync: int = Query(0),
+) -> dict[str, Any]:
+    req = body or EnvironmentDeployMissingRequest()
+    eff_sync = (sync == 1) or bool(req.sync)
+    return environment.deploy_missing_environment(
+        include_optional=bool(req.include_optional),
+        targets=req.targets,
+        force=bool(req.force),
+        sync=eff_sync,
+        cfg=load_config(),
+    )
+
+
+@app.post("/api/environment/deploy", dependencies=[Depends(require_token)])
+def api_environment_deploy(
+    body: EnvironmentDeployRequest,
+    sync: int = Query(0),
+) -> dict[str, Any]:
+    eff_sync = (sync == 1) or bool(body.sync)
+    return environment.deploy_environment_target(
+        body.target,
+        method=body.method,
+        force=bool(body.force),
+        sync=eff_sync,
+        cfg=load_config(),
+    )
+
+
+@app.post("/api/environment/deploy/{component_id}", dependencies=[Depends(require_token)])
+@app.post("/api/environment/providers/{component_id}/deploy", dependencies=[Depends(require_token)])
+def api_environment_provider_deploy(
+    component_id: str,
+    body: EnvironmentProviderDeployRequest | None = Body(default=None),
+    sync: int = Query(0),
+) -> dict[str, Any]:
+    req = body or EnvironmentProviderDeployRequest()
+    eff_sync = (sync == 1) or bool(req.sync)
+    return environment.deploy_environment_target(
+        component_id,
+        method=req.method,
+        force=bool(req.force),
+        sync=eff_sync,
+        cfg=load_config(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sessions, Transcript Polishing, Grouped Search & Personal Glossary
+# ---------------------------------------------------------------------------
+
+
+class SessionUpdateRequest(BaseModel):
+    title: str | None = None
+    todo_states: dict[str, bool] | None = None
+    date_str: str | None = None
+
+
+class SessionSummarizeRequest(BaseModel):
+    force: bool = False
+    date: str | None = None
+
+
+class SessionPolishRequest(BaseModel):
+    force: bool = False
+    apply_glossary: bool = True
+    save_suggestions: bool = True
+    date: str | None = None
+
+
+class SessionSplitRequest(BaseModel):
+    split_task_id: str
+    date: str | None = None
+
+
+class SessionMergeRequest(BaseModel):
+    session_ids: list[str]
+    title: str = ""
+    date: str | None = None
+
+
+class SegmentPolishRequest(BaseModel):
+    apply_glossary: bool = True
+    save_suggestions: bool = True
+
+
+class SegmentTranscriptPatchRequest(BaseModel):
+    polished_transcript: str | None = None
+    learn_alias: str | None = None
+    learn_canonical: str | None = None
+    learn_category: str = ""
+
+
+class GlossaryCreateRequest(BaseModel):
+    canonical: str
+    aliases: list[str] = Field(default_factory=list)
+    category: str = ""
+    note: str = ""
+    approved: bool = True
+
+
+class GlossaryUpdateRequest(BaseModel):
+    canonical: str | None = None
+    aliases: list[str] | None = None
+    category: str | None = None
+    note: str | None = None
+    approved: bool | None = None
+
+
+@app.get("/api/sessions", dependencies=[Depends(require_token)])
+def api_list_sessions(
+    date: str = Query(""),
+    limit: int = Query(500, ge=1, le=2000),
+) -> dict[str, Any]:
+    items = storage.list_sessions(date_str=date.strip() or None, limit=limit)
+    return {"ok": True, "sessions": items}
+
+
+@app.get("/api/sessions/{session_id}", dependencies=[Depends(require_token)])
+def api_get_session(session_id: str, date: str = Query("")) -> dict[str, Any]:
+    cfg = load_config()
+    tasks = session_service.resolve_session_tasks(
+        session_id, date_hint=date.strip() or None, gap_minutes=cfg.session_gap_minutes
+    )
+    rec = storage.get_session(session_id)
+    if rec is None and not tasks:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {
+        "ok": True,
+        "session": rec,
+        "tasks": [storage.task_to_api_dict(t) for t in tasks],
+    }
+
+
+@app.patch("/api/sessions/{session_id}", dependencies=[Depends(require_token)])
+def api_update_session(session_id: str, body: SessionUpdateRequest) -> dict[str, Any]:
+    clean_sid = (session_id or "").strip()
+    if not clean_sid:
+        raise HTTPException(status_code=400, detail="session_id is required")
+    existing = storage.get_session(clean_sid)
+    llm_backend = "manual" if (body.title is not None and (not existing or not existing.get("used_llm"))) else None
+    updated = storage.upsert_session(
+        clean_sid,
+        title=body.title,
+        todo_states=body.todo_states,
+        date_str=body.date_str,
+        llm_backend=llm_backend,
+    )
+    return {"ok": True, "session": updated}
+
+
+@app.post("/api/sessions/{session_id}/summarize", dependencies=[Depends(require_token)])
+def api_summarize_session(
+    session_id: str,
+    body: SessionSummarizeRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    req = body or SessionSummarizeRequest()
+    try:
+        res = session_service.summarize_session(
+            session_id,
+            cfg=load_config(),
+            force=bool(req.force),
+            date_hint=(req.date or "").strip() or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return res
+
+
+@app.post("/api/sessions/{session_id}/polish", dependencies=[Depends(require_token)])
+def api_polish_session(
+    session_id: str,
+    body: SessionPolishRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    req = body or SessionPolishRequest()
+    try:
+        res = session_service.polish_session(
+            session_id,
+            cfg=load_config(),
+            force=bool(req.force),
+            apply_glossary=bool(req.apply_glossary),
+            save_suggestions=bool(req.save_suggestions),
+            date_hint=(req.date or "").strip() or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return res
+
+
+@app.post("/api/sessions/{session_id}/split", dependencies=[Depends(require_token)])
+def api_split_session(session_id: str, body: SessionSplitRequest) -> dict[str, Any]:
+    try:
+        return session_service.split_session_at(
+            session_id,
+            body.split_task_id,
+            date_hint=(body.date or "").strip() or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/merge", dependencies=[Depends(require_token)])
+def api_merge_sessions(body: SessionMergeRequest) -> dict[str, Any]:
+    try:
+        return session_service.merge_sessions(
+            body.session_ids,
+            title=body.title or "",
+            date_hint=(body.date or "").strip() or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/segments/{segment_id}/polish", dependencies=[Depends(require_token)])
+def api_polish_segment(
+    segment_id: str,
+    body: SegmentPolishRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    req = body or SegmentPolishRequest()
+    try:
+        return session_service.polish_segment(
+            segment_id,
+            cfg=load_config(),
+            apply_glossary=bool(req.apply_glossary),
+            save_suggestions=bool(req.save_suggestions),
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        code = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=code, detail=msg) from exc
+
+
+@app.patch("/api/segments/{segment_id}/transcript", dependencies=[Depends(require_token)])
+def api_patch_segment_transcript(
+    segment_id: str,
+    body: SegmentTranscriptPatchRequest,
+) -> dict[str, Any]:
+    task = storage.get_task(segment_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    patch: dict[str, Any] = {}
+    if body.polished_transcript is not None:
+        patch["polished_transcript"] = body.polished_transcript.strip()
+        patch["polish_model"] = "user-edited"
+        patch["polished_at"] = storage.now_iso()
+    updated = storage.update_task_metadata(segment_id, patch) if patch else task
+    learned_term = None
+    if body.learn_canonical and body.learn_canonical.strip():
+        aliases = [body.learn_alias.strip()] if (body.learn_alias and body.learn_alias.strip()) else []
+        learned_term = storage.upsert_glossary_term(
+            body.learn_canonical.strip(),
+            aliases=aliases,
+            category=body.learn_category or "",
+            source="user_edit",
+            approved=True,
+            bump_hit=True,
+        )
+    return {
+        "ok": True,
+        "task": storage.task_to_api_dict(updated or task),
+        "learned_term": learned_term,
+    }
+
+
+@app.get("/api/search", dependencies=[Depends(require_token)])
+def api_search_grouped(
+    q: str = Query(""),
+    scope: str = Query("day"),
+    date: str = Query(""),
+    session_id: str = Query(""),
+    days: int = Query(180, ge=1, le=365),
+    limit: int = Query(50, ge=1, le=200),
+    use_glossary: bool = Query(True),
+) -> dict[str, Any]:
+    return session_service.search_memories_grouped(
+        q,
+        scope=scope,
+        date_str=date.strip() or None,
+        session_id=session_id.strip() or None,
+        days=days,
+        limit=limit,
+        use_glossary=use_glossary,
+    )
+
+
+@app.get("/api/glossary", dependencies=[Depends(require_token)])
+def api_list_glossary(
+    approved_only: bool = Query(False),
+    include_pending: bool = Query(True),
+) -> dict[str, Any]:
+    terms = storage.list_glossary_terms(approved_only=approved_only, include_pending=include_pending)
+    pending_count = sum(1 for t in terms if not t.get("approved"))
+    approved_count = sum(1 for t in terms if t.get("approved"))
+    return {
+        "ok": True,
+        "terms": terms,
+        "approved_count": approved_count,
+        "pending_count": pending_count,
+    }
+
+
+@app.post("/api/glossary", dependencies=[Depends(require_token)])
+def api_create_glossary(body: GlossaryCreateRequest) -> dict[str, Any]:
+    try:
+        term = storage.upsert_glossary_term(
+            body.canonical,
+            aliases=body.aliases,
+            category=body.category,
+            note=body.note,
+            source="manual",
+            approved=body.approved,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "term": term}
+
+
+@app.patch("/api/glossary/{term_id}", dependencies=[Depends(require_token)])
+def api_update_glossary(term_id: str, body: GlossaryUpdateRequest) -> dict[str, Any]:
+    updated = storage.update_glossary_term(
+        term_id,
+        canonical=body.canonical,
+        aliases=body.aliases,
+        category=body.category,
+        note=body.note,
+        approved=body.approved,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Glossary term not found")
+    return {"ok": True, "term": updated}
+
+
+@app.delete("/api/glossary/{term_id}", dependencies=[Depends(require_token)])
+def api_delete_glossary(term_id: str) -> dict[str, Any]:
+    ok = storage.delete_glossary_term(term_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Glossary term not found")
+    return {"ok": True, "id": term_id}

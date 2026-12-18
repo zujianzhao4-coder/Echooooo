@@ -321,6 +321,7 @@ public struct HighlightURLPayload: Equatable, Sendable {
 /// Routes supported by the `echobean://` URL scheme across iOS, Watch, Widgets, AppIntents, and macOS.
 public enum EchoBeanRoute: Equatable, Sendable {
     case record(RecordURLPayload)
+    case togglePause
     case stop
     case highlight(HighlightURLPayload)
     case clip(ClipURLPayload)
@@ -334,6 +335,8 @@ public enum EchoBeanRoute: Equatable, Sendable {
         switch self {
         case .record(let payload):
             return "record:\(payload.source)"
+        case .togglePause:
+            return "togglePause"
         case .stop:
             return "stop"
         case .highlight(let payload):
@@ -369,6 +372,10 @@ public enum EchoDeepLink {
 
     public static var stopURL: URL {
         buildURL(action: "stop")
+    }
+
+    public static var togglePauseURL: URL {
+        buildURL(action: "pause")
     }
 
     public static func highlightURL(note: String? = nil) -> URL {
@@ -505,6 +512,16 @@ public final class EchoAppActionDispatcher {
         return true
     }
 
+    /// Executes an interactive control route (such as Dynamic Island / Lock Screen Live Activity pills)
+    /// immediately without applying the 1.5s deep-link deduplication cooldown.
+    public func dispatchImmediate(_ route: EchoActionRoute) {
+        if let handler {
+            handler(route)
+        } else {
+            pendingRoute = route
+        }
+    }
+
     public func resetForTesting() {
         routeGate.reset()
         pendingRoute = nil
@@ -617,6 +634,9 @@ public enum URLSchemeParser {
         case "record", "start":
             let source = (queryMap["source"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return .record(RecordURLPayload(source: source))
+
+        case "pause", "resume", "toggle-pause":
+            return .togglePause
 
         case "stop":
             return .stop
@@ -874,10 +894,16 @@ public enum URLSchemeParser {
         if host.contains("podcasts.apple.com") || host.contains("overcast.fm") || host.contains("pocketcasts.com") || host.contains("pca.st") {
             return "podcast"
         }
+        if host.contains("plaud.ai") {
+            return "plaud"
+        }
+        if host.hasSuffix("feishu.cn") || host.hasSuffix("larksuite.com") || host.hasSuffix("larkoffice.com") {
+            return "feishu"
+        }
 
         let pathLower = parsed.path.lowercased()
         let pathExt = parsed.pathExtension.lowercased()
-        let directMediaExtensions: Set<String> = ["mp3", "m4a", "wav", "mp4", "aac", "opus", "webm", "ogg", "flac", "mov"]
+        let directMediaExtensions: Set<String> = ["mp3", "m4a", "wav", "mp4", "aac", "opus", "webm", "ogg", "flac", "mov", "qta"]
         if directMediaExtensions.contains(pathExt) {
             return "direct_media"
         }
@@ -905,6 +931,9 @@ public enum URLSchemeParser {
         case "x", "twitter": return "X"
         case "xiaoyuzhou", "xiaoyuzhoufm": return "小宇宙播客"
         case "podcast", "apple_podcasts", "rss": return "播客"
+        case "plaud": return "Plaud"
+        case "feishu", "lark": return "飞书"
+        case "apple_voicememos", "voicememos": return "语音备忘录"
         case "direct_media", "media", "audio_url": return "音视频直链"
         case "webhook": return "快捷推送"
         case "web", "": return "网页"
@@ -917,7 +946,7 @@ public enum URLSchemeParser {
     public static func isSupportedMediaPlatform(_ sourceApp: String) -> Bool {
         let lower = sourceApp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lower {
-        case "douyin", "youtube", "bilibili", "xiaohongshu", "x", "twitter", "xiaoyuzhou", "podcast", "direct_media":
+        case "douyin", "youtube", "bilibili", "xiaohongshu", "x", "twitter", "xiaoyuzhou", "podcast", "direct_media", "plaud", "feishu":
             return true
         default:
             return false

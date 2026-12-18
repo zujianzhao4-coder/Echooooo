@@ -131,6 +131,7 @@ struct SetupSettingsView: View {
                 generalAndRecordingSection
                 transcriptionAndSummarySection
                 storageAndPrivacySection
+                EnvironmentPreflightSection(appState: appState, mode: .settings)
                 systemHealthAndRepairSection
                 UpdateSettingsSection(
                     updateManager: appState.updateManager,
@@ -154,10 +155,17 @@ struct SetupSettingsView: View {
         .onAppear {
             audioRecorder.refreshInputDevices()
             syncDraftFromAppState()
-            Task { await appState.refreshDiagnostics(force: true) }
+            Task {
+                await appState.refreshEnvironmentPreflight()
+                await appState.refreshDiagnostics(force: true)
+                await appState.loadGlossary()
+            }
             if appState.expandPairingInSettings {
                 showAdvancedSettings = true
             }
+        }
+        .sheet(isPresented: $appState.showGlossarySheet) {
+            GlossaryManagerSheet(appState: appState)
         }
         .onChange(of: appState.config) { _, newVal in
             if !didSyncDraft {
@@ -423,6 +431,83 @@ struct SetupSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.leading, DesignTokens.Layout.settingsLabelWidth + 16)
+
+                    Divider()
+                        .padding(.vertical, 6)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("转写完善与个人词库")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button {
+                                appState.showGlossarySheet = true
+                            } label: {
+                                let pending = appState.pendingGlossaryCount
+                                Label(
+                                    pending > 0 ? "管理词库（\(pending) 条待确认）" : "管理个人词库…",
+                                    systemImage: "character.book.closed"
+                                )
+                                .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { appState.config.autoPolishAfterTranscribe ?? false },
+                            set: { val in
+                                Task { await appState.updateConfigPatch(autoPolishAfterTranscribe: val) }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("转录完成后自动用 LLM 完善")
+                                    .font(.caption.weight(.medium))
+                                Text("默认关闭（先出原始转写，在场次页按需点「AI 完善」）。原稿始终保留。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        Toggle(isOn: Binding(
+                            get: { appState.config.glossaryEnabled ?? true },
+                            set: { val in
+                                Task { await appState.updateConfigPatch(glossaryEnabled: val) }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("启用个人词库与日常学习")
+                                    .font(.caption.weight(.medium))
+                                Text("自动将已采纳的专有名词注入 Whisper 提示词、AI 完善和搜索谐音匹配。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        HStack {
+                            Text("无会话 ID 切片自动合并间隔")
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { appState.config.sessionGapMinutes ?? 15 },
+                                set: { val in
+                                    Task { await appState.updateConfigPatch(sessionGapMinutes: val) }
+                                }
+                            )) {
+                                Text("5 分钟").tag(5)
+                                Text("10 分钟").tag(10)
+                                Text("15 分钟（默认）").tag(15)
+                                Text("30 分钟").tag(30)
+                                Text("60 分钟").tag(60)
+                            }
+                            .labelsHidden()
+                            .frame(width: 150)
+                        }
+                    }
                 }
                 .padding(16)
             }
@@ -595,7 +680,10 @@ struct SetupSettingsView: View {
                     .font(.headline)
                 Spacer()
                 Button {
-                    Task { await appState.refreshDiagnostics(force: true) }
+                    Task {
+                        await appState.refreshDiagnostics(force: true)
+                        await appState.refreshEnvironmentPreflight()
+                    }
                 } label: {
                     Label("重新检测", systemImage: "arrow.clockwise")
                         .font(.caption)
@@ -864,7 +952,7 @@ struct SetupSettingsView: View {
                         Text("新手引导")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                        Text("重新查看笔记目录、语音模型和 3 秒试录向导")
+                        Text("重新查看环境检测、笔记目录和 3 秒试录向导")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

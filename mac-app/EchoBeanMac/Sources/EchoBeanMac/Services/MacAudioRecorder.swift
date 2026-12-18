@@ -113,12 +113,33 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
     @Published private(set) var availableDevices: [AudioInputDevice] = []
     @Published private(set) var sessionPhase: RecordingSessionPhase = .idle
     @Published private(set) var isRecording: Bool = false
+    @Published private(set) var isPaused: Bool = false
     @Published private(set) var elapsedSeconds: TimeInterval = 0
     @Published private(set) var currentLevel: Float = 0
     @Published private(set) var permissionDenied: Bool = false
 
     var isBusy: Bool {
         sessionPhase.isBusy
+    }
+
+    var canPause: Bool {
+        sessionPhase.canPause
+    }
+
+    var canResume: Bool {
+        sessionPhase.canResume
+    }
+
+    func activeMicrophoneDisplayName(preferredDeviceID: String) -> String {
+        let clean = preferredDeviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty && clean != Self.systemDefaultID,
+           let matched = availableDevices.first(where: { $0.id == clean }) {
+            return matched.name
+        }
+        if let def = availableDevices.first(where: { $0.isDefault }) {
+            return def.name
+        }
+        return availableDevices.first?.name ?? "系统默认麦克风"
     }
 
     private var stateMachine = RecordingSessionStateMachine()
@@ -137,7 +158,8 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
 
     private func syncPhaseFromStateMachine() {
         sessionPhase = stateMachine.phase
-        isRecording = stateMachine.phase.isRecording
+        isRecording = stateMachine.phase.isActiveSession
+        isPaused = stateMachine.phase.isPaused
     }
 
     override init() {
@@ -285,6 +307,40 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         currentLevel = 0
         syncPhaseFromStateMachine()
         startElapsedTimer(generation: sessionGeneration)
+    }
+
+    func pauseRecording() {
+        let now = monotonicNow()
+        let result = stateMachine.transition(.pause(reason: .user, now: now))
+        guard result.accepted else { return }
+        audioRecorder?.pause()
+        if let output = captureAudioOutput, output.isRecording, !output.isRecordingPaused {
+            output.pauseRecording()
+        }
+        elapsedSeconds = stateMachine.elapsedSeconds(at: now)
+        currentLevel = 0
+        syncPhaseFromStateMachine()
+    }
+
+    func resumeRecording() {
+        let now = monotonicNow()
+        let result = stateMachine.transition(.resume(now: now))
+        guard result.accepted else { return }
+        if let recorder = audioRecorder {
+            _ = recorder.record()
+        }
+        if let output = captureAudioOutput, output.isRecording, output.isRecordingPaused {
+            output.resumeRecording()
+        }
+        syncPhaseFromStateMachine()
+    }
+
+    func togglePause() {
+        if isPaused {
+            resumeRecording()
+        } else if canPause {
+            pauseRecording()
+        }
     }
 
     func stopRecording() async throws -> URL {
@@ -483,9 +539,13 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
                 guard let self,
                       !Task.isCancelled,
                       self.stateMachine.isCurrentGeneration(generation),
-                      self.stateMachine.phase.isRecording else { break }
+                      self.stateMachine.phase.isActiveSession else { break }
                 self.elapsedSeconds = self.stateMachine.elapsedSeconds(at: self.monotonicNow())
-                self.sampleInputLevel()
+                if self.stateMachine.phase.isRecording {
+                    self.sampleInputLevel()
+                } else {
+                    self.currentLevel = 0
+                }
             }
         }
     }

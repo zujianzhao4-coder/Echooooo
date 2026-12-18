@@ -2,14 +2,14 @@ import AppKit
 import SwiftUI
 
 private enum OnboardingStep: Int, CaseIterable {
-    case directory = 1
-    case model = 2
+    case environment = 1
+    case directory = 2
     case testRecord = 3
 
     var shortTitle: String {
         switch self {
+        case .environment: return "环境检测"
         case .directory: return "笔记目录"
-        case .model: return "语音模型"
         case .testRecord: return "3秒试录"
         }
     }
@@ -18,9 +18,10 @@ private enum OnboardingStep: Int, CaseIterable {
 struct OnboardingSheet: View {
     @ObservedObject var appState: AppState
     @ObservedObject var audioRecorder: MacAudioRecorder
+    @ObservedObject private var preflight: EnvironmentPreflightService
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var currentStep: OnboardingStep = .directory
+    @State private var currentStep: OnboardingStep = .environment
     @State private var isMovingForward: Bool = true
     @State private var selectedVaultPath: String = ""
     @State private var isSavingDirectory: Bool = false
@@ -36,6 +37,7 @@ struct OnboardingSheet: View {
     init(appState: AppState) {
         self.appState = appState
         self.audioRecorder = appState.audioRecorder
+        _preflight = ObservedObject(wrappedValue: appState.environmentPreflight)
     }
 
     private var isObsidianDetected: Bool {
@@ -62,14 +64,18 @@ struct OnboardingSheet: View {
                 .padding(.horizontal, DesignTokens.Spacing.xxl)
                 .padding(.vertical, DesignTokens.Spacing.lg)
         }
-        .frame(width: 600)
-        .frame(minHeight: 460)
-        .background(DesignTokens.Colors.windowBackground)
+        .frame(width: 660, height: 590)
+        .background(DesignTokens.CeramicGlass.popoverCanvas)
+        .environment(\.colorScheme, .light)
         .onAppear {
             initializeDefaultVaultPath()
             Task {
+                await appState.refreshEnvironmentPreflight()
                 if let status = try? await appState.apiClient.fetchModelStatus(token: appState.localPairingToken) {
                     appState.modelStatus = status
+                    if status.downloading {
+                        appState.startModelDownloadPolling()
+                    }
                 }
             }
         }
@@ -209,13 +215,13 @@ struct OnboardingSheet: View {
     private var stepContentContainer: some View {
         ZStack(alignment: .topLeading) {
             switch currentStep {
-            case .directory:
-                stepOneDirectoryView
-                    .id(OnboardingStep.directory)
+            case .environment:
+                stepOneEnvironmentView
+                    .id(OnboardingStep.environment)
                     .transition(stepTransition)
-            case .model:
-                stepTwoModelView
-                    .id(OnboardingStep.model)
+            case .directory:
+                stepTwoDirectoryView
+                    .id(OnboardingStep.directory)
                     .transition(stepTransition)
             case .testRecord:
                 stepThreeTestRecordView
@@ -236,9 +242,29 @@ struct OnboardingSheet: View {
         )
     }
 
-    // MARK: - Step 1: 选择笔记保存位置
+    // MARK: - Step 1: 本地工作台环境自动检测与一键部署
 
-    private var stepOneDirectoryView: some View {
+    private var stepOneEnvironmentView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("检测本地工作台环境")
+                        .font(.title3.bold())
+                        .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
+                    Text("自动检测麦克风权限、离线语音模型、FFmpeg 与 Python 运行时，缺失项可直接在应用内下载部署。")
+                        .font(.callout)
+                        .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
+                }
+
+                EnvironmentPreflightSection(appState: appState, mode: .onboarding)
+            }
+            .padding(.bottom, 6)
+        }
+    }
+
+    // MARK: - Step 2: 选择笔记保存位置
+
+    private var stepTwoDirectoryView: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("选择笔记保存位置")
@@ -304,148 +330,6 @@ struct OnboardingSheet: View {
             .padding(.top, DesignTokens.Spacing.xs)
 
             Spacer(minLength: 0)
-        }
-    }
-
-    // MARK: - Step 2: 准备免费本地语音识别
-
-    private var stepTwoModelView: some View {
-        let status = appState.modelStatus
-        let isReady = status?.sensevoiceReady ?? false
-        let isDownloading = (status?.downloading ?? false) || appState.isStartingModelDownload
-        let progressPct = status?.progressPct ?? 0
-        let downloadedBytes = status?.downloadedBytes ?? 0
-        let totalBytes = (status?.totalBytes ?? 0) > 0 ? (status?.totalBytes ?? 0) : Int64(228 * 1024 * 1024)
-        let cleanedError = ErrorMessageCleaner.clean(status?.error)
-
-        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("准备免费本地语音识别")
-                    .font(.title3.bold())
-                Text("下载一次轻量级离线语音模型后，即可完全免费在本机将语音转为中文与英文笔记。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-
-            EchoCard {
-                VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                    HStack(spacing: DesignTokens.Spacing.md) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: DesignTokens.Radius.banner, style: .continuous)
-                                .fill((isReady ? Color.green : DesignTokens.Colors.accent).opacity(0.12))
-                                .frame(width: 42, height: 42)
-                            if isDownloading {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: isReady ? "checkmark.seal.fill" : "waveform.badge.mic")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(isReady ? .green : DesignTokens.Colors.accent)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("本地离线语音模型（SenseVoiceSmall）")
-                                .font(.headline)
-
-                            if isReady {
-                                StatusPill(
-                                    text: "免费本地模型已就绪（完全免费离线可用）",
-                                    color: .green,
-                                    icon: "checkmark.circle.fill"
-                                )
-                                .fixedSize(horizontal: true, vertical: false)
-                            } else {
-                                Text("约 228 MB · ¥0 免费 · 无需联网即可高速识别")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        Spacer(minLength: 0)
-                    }
-
-                    if !isReady && isDownloading {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ProgressView(value: min(max(progressPct / 100.0, 0), 1))
-                                .progressViewStyle(.linear)
-                                .tint(DesignTokens.Colors.accent)
-
-                            HStack {
-                                Text("\(formatMegabytes(downloadedBytes)) / \(formatMegabytes(totalBytes)) (\(Int(progressPct.rounded()))%)")
-                                    .font(.caption.weight(.medium))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if let file = status?.currentFile, !file.isEmpty {
-                                    Text(file)
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
-                    }
-
-                    if !isReady, !isDownloading, let cleanedError, !cleanedError.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                            Text(cleanedError)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                                .lineLimit(2)
-                        }
-                        .padding(DesignTokens.Spacing.sm)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous))
-                    }
-
-                    if !isReady {
-                        HStack(spacing: DesignTokens.Spacing.md) {
-                            Button {
-                                Task { await appState.startSenseVoiceModelDownload(force: false) }
-                            } label: {
-                                if isDownloading {
-                                    HStack(spacing: 6) {
-                                        ProgressView().controlSize(.small)
-                                        Text("正在下载语音模型...")
-                                    }
-                                } else {
-                                    Label("一键下载语音模型 (~228 MB，¥0 免费)", systemImage: "arrow.down.circle.fill")
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(DesignTokens.Colors.accent)
-                            .controlSize(.regular)
-                            .frame(minHeight: DesignTokens.Layout.controlHeight)
-                            .disabled(isDownloading)
-
-                            Spacer()
-
-                            Button("改用云端接口跳过下载") {
-                                advance(to: .testRecord)
-                            }
-                            .buttonStyle(.link)
-                            .font(.caption)
-                        }
-                    }
-                }
-            }
-
-            Spacer(minLength: 0)
-        }
-        .onAppear {
-            Task {
-                if let status = try? await appState.apiClient.fetchModelStatus(token: appState.localPairingToken) {
-                    appState.modelStatus = status
-                    if status.downloading {
-                        appState.startModelDownloadPolling()
-                    }
-                }
-            }
         }
     }
 
@@ -610,9 +494,9 @@ struct OnboardingSheet: View {
 
     private var footerSection: some View {
         HStack {
-            if currentStep != .directory {
+            if currentStep != .environment {
                 Button {
-                    let prev = OnboardingStep(rawValue: currentStep.rawValue - 1) ?? .directory
+                    let prev = OnboardingStep(rawValue: currentStep.rawValue - 1) ?? .environment
                     retreat(to: prev)
                 } label: {
                     Label("上一步", systemImage: "chevron.left")
@@ -621,11 +505,37 @@ struct OnboardingSheet: View {
                 .controlSize(.regular)
                 .frame(minHeight: DesignTokens.Layout.controlHeight)
                 .disabled(audioRecorder.isRecording || isTestingUpload)
+            } else if preflight.missingRequiredCount == 0 {
+                Label("核心运行环境已就绪", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(DesignTokens.CeramicGlass.emerald)
+            } else {
+                Text("可先一键补齐，也可稍后在「设置」继续部署")
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
             }
 
             Spacer()
 
             switch currentStep {
+            case .environment:
+                if preflight.missingRequiredCount == 0 {
+                    Button("下一步：选择笔记目录") {
+                        advance(to: .directory)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(DesignTokens.CeramicGlass.emerald)
+                    .controlSize(.regular)
+                    .frame(minHeight: DesignTokens.Layout.controlHeight)
+                } else {
+                    Button("稍后配置，继续") {
+                        advance(to: .directory)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .frame(minHeight: DesignTokens.Layout.controlHeight)
+                }
+
             case .directory:
                 Button {
                     confirmDirectoryAndContinue()
@@ -640,28 +550,10 @@ struct OnboardingSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(DesignTokens.Colors.accent)
+                .tint(DesignTokens.CeramicGlass.emerald)
                 .controlSize(.regular)
                 .frame(minHeight: DesignTokens.Layout.controlHeight)
                 .disabled(isSavingDirectory)
-
-            case .model:
-                if appState.modelStatus?.sensevoiceReady == true {
-                    Button("下一步") {
-                        advance(to: .testRecord)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(DesignTokens.Colors.accent)
-                    .controlSize(.regular)
-                    .frame(minHeight: DesignTokens.Layout.controlHeight)
-                } else {
-                    Button("稍后下载，先体验") {
-                        advance(to: .testRecord)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .frame(minHeight: DesignTokens.Layout.controlHeight)
-                }
 
             case .testRecord:
                 Button("开始使用 Echooooo") {
@@ -669,7 +561,7 @@ struct OnboardingSheet: View {
                     appState.markOnboardingCompleted()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(DesignTokens.Colors.accent)
+                .tint(DesignTokens.CeramicGlass.emerald)
                 .controlSize(.regular)
                 .frame(minHeight: DesignTokens.Layout.controlHeight)
                 .disabled(isTestingUpload)
@@ -718,7 +610,7 @@ struct OnboardingSheet: View {
             )
             isSavingDirectory = false
             if ok {
-                advance(to: .model)
+                advance(to: .testRecord)
             }
         }
     }
@@ -820,10 +712,5 @@ struct OnboardingSheet: View {
                 currentStep = previous
             }
         }
-    }
-
-    private func formatMegabytes(_ bytes: Int64) -> String {
-        let mb = max(0, Double(bytes)) / (1024.0 * 1024.0)
-        return String(format: "%.1f MB", mb)
     }
 }

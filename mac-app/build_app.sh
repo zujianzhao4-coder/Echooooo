@@ -50,6 +50,9 @@ USAGE
 done
 
 OUTPUT_APP="${POSITIONAL_OUTPUT:-${ECHOBEAN_APP_OUTPUT:-$REPO_ROOT/dist/Echooooo.app}}"
+if [[ "$OUTPUT_APP" != /* ]]; then
+  OUTPUT_APP="$PWD/$OUTPUT_APP"
+fi
 OUTPUT_DIR="$(dirname "$OUTPUT_APP")"
 
 # Read single version truth from root VERSION (fallback 1.6.0)
@@ -135,6 +138,18 @@ chmod +x "$OUTPUT_APP/Contents/MacOS/EchoBeanMac"
 cp "$ICNS_PATH" "$OUTPUT_APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$OUTPUT_APP/Contents/PkgInfo"
 
+ASSETS_DIR="$PKG_DIR/Sources/EchoBeanMac/Resources/Assets"
+if [[ -d "$ASSETS_DIR" ]]; then
+  mkdir -p "$OUTPUT_APP/Contents/Resources/Assets"
+  ditto "$ASSETS_DIR" "$OUTPUT_APP/Contents/Resources/Assets"
+fi
+BIN_DIR="$(dirname "$BIN_PATH")"
+for spm_bundle in "$BIN_DIR"/*.bundle; do
+  if [[ -d "$spm_bundle" ]]; then
+    ditto "$spm_bundle" "$OUTPUT_APP/Contents/Resources/$(basename "$spm_bundle")"
+  fi
+done
+
 PRIVACY_MANIFEST="$PKG_DIR/Resources/PrivacyInfo.xcprivacy"
 if [[ -f "$PRIVACY_MANIFEST" ]]; then
   cp "$PRIVACY_MANIFEST" "$OUTPUT_APP/Contents/Resources/PrivacyInfo.xcprivacy"
@@ -158,6 +173,16 @@ else
   REPO_PLIST_BLOCK="    <key>EchoBeanRepoPath</key>
     <string>$REPO_ROOT</string>"
 fi
+
+GIT_COMMIT="unknown"
+if command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --short HEAD >/dev/null 2>&1; then
+  GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD)"
+  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]]; then
+    GIT_COMMIT="${GIT_COMMIT}-dirty"
+  fi
+fi
+BUILD_TIME="$(date '+%Y-%m-%d %H:%M')"
+BUILD_MODE="$([[ "$EMBED_RUNTIME" -eq 1 ]] && echo 'standalone' || echo 'dev')"
 
 # Read pinned Ed25519 OTA public key from UpdateTrustAnchor.swift (single source of truth)
 OTA_PUBLIC_KEY=""
@@ -192,6 +217,12 @@ cat > "$OUTPUT_APP/Contents/Info.plist" <<PLIST
     <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${APP_BUILD}</string>
+    <key>EchoGitCommit</key>
+    <string>${GIT_COMMIT}</string>
+    <key>EchoBuildTime</key>
+    <string>${BUILD_TIME}</string>
+    <key>EchoBuildMode</key>
+    <string>${BUILD_MODE}</string>
     <key>EchoUpdatePublicKey</key>
     <string>${OTA_PUBLIC_KEY}</string>
     <key>EchoUpdateFeedURLs</key>
@@ -308,4 +339,8 @@ else
   codesign --verify --deep --strict "$OUTPUT_APP"
 fi
 
-echo "Done! Built and signed: $OUTPUT_APP (v${APP_VERSION}, build ${APP_BUILD})"
+if [[ "$OUTPUT_DIR" == "$REPO_ROOT/dist" ]]; then
+  touch "$OUTPUT_DIR/.metadata_never_index" 2>/dev/null || true
+fi
+
+echo "Done! Built and signed: $OUTPUT_APP (v${APP_VERSION}, build ${APP_BUILD}, ${GIT_COMMIT}, ${BUILD_MODE})"

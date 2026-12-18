@@ -185,10 +185,10 @@ struct WearableHubView: View {
 
     private let plaudBridge: any PlaudHardwareBridgeAdapter = PlaudBridgeFactory.makeDefault()
 
-    /// Supported audio formats: .m4a, .mp3, .wav, .opus, .ogg, .flac
+    /// Supported audio formats: .m4a, .qta, .mp3, .wav, .opus, .ogg, .flac
     private static let supportedImportTypes: [UTType] = {
         var types: [UTType] = [.mpeg4Audio, .mp3, .wav, .audio]
-        for ext in ["m4a", "mp3", "wav", "opus", "ogg", "flac"] {
+        for ext in ["m4a", "qta", "mp3", "wav", "opus", "ogg", "flac"] {
             if let custom = UTType(filenameExtension: ext), !types.contains(custom) {
                 types.append(custom)
             }
@@ -273,13 +273,13 @@ struct WearableHubView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("导入 Plaud / 语音备忘录 / 文件")
                         .font(.subheadline.weight(.bold))
-                    Text("支持 .m4a · .mp3 · .wav · .opus · .ogg · .flac")
+                    Text("支持 .m4a · .qta · .mp3 · .wav · .opus · .ogg · .flac")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
 
-            Text("在 Plaud App 或苹果「语音备忘录」中导出音频到「文件」，或点下方按钮批量导入。导入后立即支持手机本地回放；连上 Mac Wi-Fi 自动私密转写归档。")
+            Text("手机与 Apple Watch 暂不上架 App Store 时：直接在系统「语音备忘录」录音，即可通过 Mac 端 iCloud 自动同步，或在备忘录里点「共享」存至 Echooooo Inbox。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

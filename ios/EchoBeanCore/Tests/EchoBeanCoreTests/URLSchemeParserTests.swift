@@ -361,4 +361,20 @@ struct URLSchemeParserTests {
         #expect(clipAccepted)
         #expect(received == [coldRoute, .openClipComposer])
     }
+
+    @Test("Plaud, Feishu/Lark, and Apple Voice Memos identifiers and URLs resolve cleanly")
+    func ecosystemsSourceAppAndLabels() {
+        #expect(URLSchemeParser.inferSourceApp(for: "https://web.plaud.ai/s/abc123") == "plaud")
+        #expect(URLSchemeParser.inferSourceApp(for: "https://acme.feishu.cn/minutes/obcn123456") == "feishu")
+        #expect(URLSchemeParser.inferSourceApp(for: "https://acme.feishu.cn/docx/doxcn123456") == "feishu")
+        #expect(URLSchemeParser.inferSourceApp(for: "https://acme.larksuite.com/wiki/wikcn123456") == "feishu")
+        #expect(URLSchemeParser.inferSourceApp(for: "https://cdn.example.com/memo.qta") == "direct_media")
+
+        #expect(URLSchemeParser.platformDisplayName(for: "plaud") == "Plaud")
+        #expect(URLSchemeParser.platformDisplayName(for: "feishu") == "飞书")
+        #expect(URLSchemeParser.platformDisplayName(for: "apple_voicememos") == "语音备忘录")
+
+        #expect(URLSchemeParser.isSupportedMediaPlatform("plaud"))
+        #expect(URLSchemeParser.isSupportedMediaPlatform("feishu"))
+    }
 }

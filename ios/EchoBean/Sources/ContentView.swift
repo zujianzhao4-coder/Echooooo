@@ -22,6 +22,7 @@ struct ContentView: View {
     @ObservedObject var playbackController: AudioPlaybackController
     @ObservedObject var watchRelay: WatchRelayManager
     @ObservedObject var passportBLE: PassportBLERelayManager
+    @ObservedObject var liveActivity: EchoLiveActivityManager
     @Binding var toastMessage: String?
     @Binding var externalAction: ExternalNavigationRequest?
 
@@ -42,6 +43,7 @@ struct ContentView: View {
                     playbackController: playbackController,
                     watchRelay: watchRelay,
                     passportBLE: passportBLE,
+                    liveActivity: liveActivity,
                     onSwitchToSettings: {
                         selectedTab = .settings
                     },
@@ -120,7 +122,19 @@ struct ContentView: View {
         .sheet(isPresented: $showAddClipSheet) {
             AddClipSheet { url, sourceApp, note in
                 syncManager.enqueueClip(url: url, sourceApp: sourceApp, note: note)
-                showToast("已收藏\(EchoBeanTheme.sourceDisplayName(sourceApp))内容，正在整理")
+                let sourceName = EchoBeanTheme.sourceDisplayName(sourceApp)
+                if !recorder.hasActiveSession {
+                    liveActivity.showTransientPulse(
+                        phase: .transcribing,
+                        sourceLabel: "\(sourceName)收录",
+                        engineBadge: syncManager.connectionState.isConnected
+                            ? "Mac 联动 · 本地 \(syncManager.activeASREngineDisplayName)"
+                            : "已加入本地收录队列",
+                        detailLine: note.isEmpty ? "正在提取音视频并整理文字" : note,
+                        isMacConnected: syncManager.connectionState.isConnected
+                    )
+                }
+                showToast("已收录\(sourceName)内容，正在整理")
             }
         }
         .sheet(isPresented: $showWearableHubSheet) {
@@ -259,6 +273,9 @@ struct ContentView: View {
             selectedTab = .records
         } else if args.contains("-UITestTabSettings") {
             selectedTab = .settings
+        }
+        if args.contains("-UITestOpenClip") {
+            showAddClipSheet = true
         }
     }
     #endif

@@ -9,7 +9,7 @@ enum EchoTheme {
     static let coralRecord = DesignTokens.Colors.coral
 
     static let supportedAudioExtensions: Set<String> = [
-        "m4a", "mp3", "wav", "opus", "ogg", "aac", "flac"
+        "m4a", "qta", "mp3", "wav", "opus", "ogg", "aac", "flac"
     ]
 
     static func sourceColor(for tone: SourceBadgeTone) -> Color {

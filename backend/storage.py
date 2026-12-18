@@ -122,13 +122,26 @@ def _sync_task_fts_row(conn: sqlite3.Connection, row: sqlite3.Row | dict[str, An
         return
     try:
         task_id = str(row["id"])
+        transcript_text = str(row["transcript"] or "")
+        try:
+            meta_raw = row["metadata_json"] if "metadata_json" in row.keys() else "{}"  # type: ignore[union-attr]
+        except Exception:
+            meta_raw = "{}"
+        if isinstance(meta_raw, str) and meta_raw:
+            try:
+                meta_obj = json.loads(meta_raw)
+                polished = str(meta_obj.get("polished_transcript") or "").strip() if isinstance(meta_obj, dict) else ""
+                if polished and polished != transcript_text.strip():
+                    transcript_text = f"{transcript_text}\n{polished}".strip()
+            except json.JSONDecodeError:
+                pass
         conn.execute("DELETE FROM tasks_fts WHERE task_id = ?", (task_id,))
         conn.execute(
             "INSERT INTO tasks_fts (task_id, title, transcript, platform, source_url) VALUES (?, ?, ?, ?, ?)",
             (
                 task_id,
                 str(row["title"] or ""),
-                str(row["transcript"] or ""),
+                transcript_text,
                 str(row["platform"] or ""),
                 str(row["source_url"] or ""),
             ),
@@ -232,6 +245,35 @@ def init_db(db_path: Path | None = None) -> None:
                     processed_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_watch_seen_chunk ON watch_folder_seen(chunk_id);
+
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    chapters_json TEXT NOT NULL DEFAULT '[]',
+                    topics_json TEXT NOT NULL DEFAULT '[]',
+                    todos_json TEXT NOT NULL DEFAULT '[]',
+                    todo_states_json TEXT NOT NULL DEFAULT '{}',
+                    used_llm INTEGER NOT NULL DEFAULT 0,
+                    llm_backend TEXT NOT NULL DEFAULT '',
+                    date_str TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sessions_date ON sessions(date_str, updated_at);
+
+                CREATE TABLE IF NOT EXISTS glossary_terms (
+                    id TEXT PRIMARY KEY,
+                    canonical TEXT NOT NULL UNIQUE,
+                    aliases_json TEXT NOT NULL DEFAULT '[]',
+                    category TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    approved INTEGER NOT NULL DEFAULT 1,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_glossary_approved ON glossary_terms(approved, canonical);
                 """
             )
             cols = {
@@ -331,6 +373,13 @@ def task_to_api_dict(task: dict[str, Any]) -> dict[str, Any]:
     insights = meta.get("insights") if isinstance(meta.get("insights"), dict) else None
     tags = meta.get("tags") if isinstance(meta.get("tags"), list) else []
     is_hl = bool(task["is_highlight"])
+    raw_seq = meta.get("seq")
+    seq_val: int | None = None
+    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool):
+        seq_val = raw_seq
+    elif isinstance(raw_seq, str) and raw_seq.strip().lstrip("-").isdigit():
+        seq_val = int(raw_seq.strip())
+    polish_diff_terms = meta.get("polish_diff_terms") if isinstance(meta.get("polish_diff_terms"), list) else []
     return {
         "id": task["id"],
         "kind": task["kind"],
@@ -341,6 +390,10 @@ def task_to_api_dict(task: dict[str, Any]) -> dict[str, Any]:
         "author": task["author"],
         "platform": task.get("platform"),
         "transcript": task["transcript"],
+        "polished_transcript": str(meta.get("polished_transcript") or ""),
+        "polish_model": str(meta.get("polish_model") or ""),
+        "polished_at": str(meta.get("polished_at") or ""),
+        "polish_diff_terms": polish_diff_terms,
         "duration_sec": task["duration_sec"],
         "saved_silence_sec": task["saved_silence_sec"],
         "is_highlight": is_hl,
@@ -351,6 +404,7 @@ def task_to_api_dict(task: dict[str, Any]) -> dict[str, Any]:
         "asr_engine": meta.get("asr_engine"),
         "session_id": meta.get("session_id") or "",
         "session_label": meta.get("session_label") or "",
+        "seq": seq_val,
         "device_type": meta.get("device_type") or (task.get("device_name") or ""),
         "device_id": meta.get("device_id") or "",
         "hardware_file_id": meta.get("hardware_file_id") or "",
@@ -378,6 +432,7 @@ def create_audio_task(
     is_highlight: bool,
     highlight_note: str,
     device_name: str,
+    title_override: str = "",
     metadata_extra: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Insert an audio chunk task or return existing one if chunk_id already exists."""
@@ -393,7 +448,10 @@ def create_audio_task(
             ts = _normalize_local_iso(recorded_at)
             date_str = parse_date_str(ts)
             task_id = f"audio_{uuid.uuid4().hex[:12]}"
-            title = f"语音切片 {format_hhmm(ts)}"
+            clean_title = (title_override or "").strip()
+            if not clean_title and isinstance(metadata_extra, dict):
+                clean_title = str(metadata_extra.get("title_override") or "").strip()
+            title = clean_title or f"语音切片 {format_hhmm(ts)}"
             now = now_iso()
             meta: dict[str, Any] = {"device_name": device_name}
             if metadata_extra:
@@ -434,10 +492,11 @@ def create_clip_task(
     url: str,
     source_app: str,
     note: str,
-    clipped_at: str | None,
+    clipped_at: str | None = None,
     title: str = "",
     author: str = "",
     platform: str = "",
+    chunk_id: str | None = None,
     metadata_extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a queued video/web clip task."""
@@ -454,6 +513,7 @@ def create_clip_task(
         eff_title = (title or "").strip() or f"视频剪藏 {format_hhmm(ts)}"
         eff_author = (author or "").strip() or None
         eff_platform = (platform or "").strip() or source_app or "web"
+        eff_chunk_id = (chunk_id or "").strip() or None
         with _connect() as conn:
             conn.execute(
                 """
@@ -462,10 +522,11 @@ def create_clip_task(
                     author, platform, transcript, audio_path, duration_sec,
                     saved_silence_sec, is_highlight, highlight_note, device_name,
                     date_str, created_at, updated_at, metadata_json, error
-                ) VALUES (?, 'clip', 'queued', NULL, ?, ?, ?, ?, ?, '', NULL, 0.0, 0.0, 0, ?, '', ?, ?, ?, ?, NULL)
+                ) VALUES (?, 'clip', 'queued', ?, ?, ?, ?, ?, ?, '', NULL, 0.0, 0.0, 0, ?, '', ?, ?, ?, ?, NULL)
                 """,
                 (
                     task_id,
+                    eff_chunk_id,
                     eff_title,
                     url,
                     source_app or "",
@@ -1461,3 +1522,429 @@ def list_devices(*, online_window_sec: int = 180) -> list[dict[str, Any]]:
                 "SELECT * FROM devices ORDER BY last_seen_at DESC, device_id ASC"
             ).fetchall()
             return [_row_to_device(r, online_window_sec=online_window_sec) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Sessions & Meeting Rollup Persistence
+# ---------------------------------------------------------------------------
+
+
+def _row_to_session(row: sqlite3.Row) -> dict[str, Any]:
+    def _loads_list(raw: Any) -> list[Any]:
+        try:
+            v = json.loads(raw or "[]")
+            return v if isinstance(v, list) else []
+        except (json.JSONDecodeError, TypeError):
+            return []
+
+    def _loads_dict(raw: Any) -> dict[str, Any]:
+        try:
+            v = json.loads(raw or "{}")
+            return v if isinstance(v, dict) else {}
+        except (json.JSONDecodeError, TypeError):
+            return {}
+
+    return {
+        "session_id": str(row["session_id"]),
+        "title": str(row["title"] or ""),
+        "summary": str(row["summary"] or ""),
+        "chapters": _loads_list(row["chapters_json"]),
+        "topics": [str(x) for x in _loads_list(row["topics_json"]) if str(x).strip()],
+        "todos": _loads_list(row["todos_json"]),
+        "todo_states": {str(k): bool(v) for k, v in _loads_dict(row["todo_states_json"]).items()},
+        "used_llm": bool(row["used_llm"]),
+        "llm_backend": str(row["llm_backend"] or ""),
+        "date_str": str(row["date_str"] or ""),
+        "updated_at": str(row["updated_at"] or ""),
+    }
+
+
+def get_session(session_id: str) -> dict[str, Any] | None:
+    clean_id = (session_id or "").strip()
+    if not clean_id:
+        return None
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (clean_id,)
+            ).fetchone()
+            return _row_to_session(row) if row is not None else None
+
+
+def list_sessions(
+    *,
+    date_str: str | None = None,
+    session_ids: list[str] | None = None,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    init_db()
+    eff_limit = max(1, min(2000, int(limit)))
+    with _DB_LOCK:
+        with _connect() as conn:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if date_str:
+                clauses.append("date_str = ?")
+                params.append(parse_date_str(date_str))
+            if session_ids:
+                clean_ids = [s.strip() for s in session_ids if s and s.strip()]
+                if clean_ids:
+                    placeholders = ",".join("?" for _ in clean_ids)
+                    clauses.append(f"session_id IN ({placeholders})")
+                    params.extend(clean_ids)
+            where_sql = f"WHERE {' OR '.join(clauses)}" if clauses else ""
+            params.append(eff_limit)
+            rows = conn.execute(
+                f"SELECT * FROM sessions {where_sql} ORDER BY updated_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [_row_to_session(r) for r in rows]
+
+
+def upsert_session(
+    session_id: str,
+    *,
+    title: str | None = None,
+    summary: str | None = None,
+    chapters: list[dict[str, Any]] | None = None,
+    topics: list[str] | None = None,
+    todos: list[dict[str, Any]] | None = None,
+    todo_states: dict[str, bool] | None = None,
+    used_llm: bool | None = None,
+    llm_backend: str | None = None,
+    date_str: str | None = None,
+) -> dict[str, Any]:
+    clean_id = (session_id or "").strip()
+    if not clean_id:
+        raise ValueError("session_id is required")
+    init_db()
+    now = now_iso()
+    with _DB_LOCK:
+        with _connect() as conn:
+            cur_row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (clean_id,)
+            ).fetchone()
+            cur = _row_to_session(cur_row) if cur_row is not None else {}
+            eff_title = title.strip() if title is not None else str(cur.get("title") or "")
+            eff_summary = summary.strip() if summary is not None else str(cur.get("summary") or "")
+            eff_chapters = chapters if chapters is not None else list(cur.get("chapters") or [])
+            eff_topics = topics if topics is not None else list(cur.get("topics") or [])
+            eff_todos = todos if todos is not None else list(cur.get("todos") or [])
+            eff_todo_states = dict(cur.get("todo_states") or {})
+            if todo_states is not None:
+                for k, v in todo_states.items():
+                    ck = str(k or "").strip()
+                    if ck:
+                        eff_todo_states[ck] = bool(v)
+            eff_used_llm = bool(used_llm) if used_llm is not None else bool(cur.get("used_llm") or False)
+            eff_backend = llm_backend.strip() if llm_backend is not None else str(cur.get("llm_backend") or "")
+            eff_date = parse_date_str(date_str) if date_str else str(cur.get("date_str") or "")
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, title, summary, chapters_json, topics_json, todos_json,
+                    todo_states_json, used_llm, llm_backend, date_str, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    title = excluded.title,
+                    summary = excluded.summary,
+                    chapters_json = excluded.chapters_json,
+                    topics_json = excluded.topics_json,
+                    todos_json = excluded.todos_json,
+                    todo_states_json = excluded.todo_states_json,
+                    used_llm = excluded.used_llm,
+                    llm_backend = excluded.llm_backend,
+                    date_str = excluded.date_str,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_id,
+                    eff_title,
+                    eff_summary,
+                    json.dumps(eff_chapters, ensure_ascii=False),
+                    json.dumps(eff_topics, ensure_ascii=False),
+                    json.dumps(eff_todos, ensure_ascii=False),
+                    json.dumps(eff_todo_states, ensure_ascii=False),
+                    1 if eff_used_llm else 0,
+                    eff_backend,
+                    eff_date,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (clean_id,)
+            ).fetchone()
+            return _row_to_session(row)
+
+
+def delete_session(session_id: str) -> None:
+    clean_id = (session_id or "").strip()
+    if not clean_id:
+        return
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE session_id = ?", (clean_id,))
+
+
+def list_tasks_by_session(session_id: str) -> list[dict[str, Any]]:
+    """Return all tasks belonging to a session ordered by seq (then created_at)."""
+    clean_id = (session_id or "").strip()
+    if not clean_id:
+        return []
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE json_extract(metadata_json, '$.session_id') = ?
+                ORDER BY
+                    CASE
+                        WHEN json_extract(metadata_json, '$.seq') IS NULL THEN 1
+                        ELSE 0
+                    END ASC,
+                    CAST(json_extract(metadata_json, '$.seq') AS INTEGER) ASC,
+                    created_at ASC
+                """,
+                (clean_id,),
+            ).fetchall()
+            return [_row_to_task(r) for r in rows]
+
+
+def assign_tasks_session(
+    task_ids: list[str],
+    new_session_id: str,
+    *,
+    session_label: str | None = None,
+) -> list[dict[str, Any]]:
+    """Reassign a list of tasks to a new session_id (used by split/merge)."""
+    clean_sid = (new_session_id or "").strip()
+    if not clean_sid:
+        raise ValueError("new_session_id is required")
+    updated_list: list[dict[str, Any]] = []
+    patch: dict[str, Any] = {"session_id": clean_sid}
+    if session_label is not None:
+        patch["session_label"] = session_label.strip() or None
+    for tid in task_ids:
+        clean_tid = (tid or "").strip()
+        if not clean_tid:
+            continue
+        res = update_task_metadata(clean_tid, dict(patch))
+        if res is not None:
+            updated_list.append(res)
+    return updated_list
+
+
+# ---------------------------------------------------------------------------
+# Personal Vocabulary / Glossary (Daily Learning)
+# ---------------------------------------------------------------------------
+
+
+def _row_to_glossary(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        aliases_raw = json.loads(row["aliases_json"] or "[]")
+        aliases = [str(a).strip() for a in aliases_raw if str(a).strip()] if isinstance(aliases_raw, list) else []
+    except (json.JSONDecodeError, TypeError):
+        aliases = []
+    return {
+        "id": str(row["id"]),
+        "canonical": str(row["canonical"]),
+        "aliases": aliases,
+        "category": str(row["category"] or ""),
+        "note": str(row["note"] or ""),
+        "source": str(row["source"] or "manual"),
+        "approved": bool(row["approved"]),
+        "hit_count": int(row["hit_count"] or 0),
+        "created_at": str(row["created_at"] or ""),
+        "updated_at": str(row["updated_at"] or ""),
+    }
+
+
+def _dedupe_aliases(canonical: str, aliases: list[str] | None) -> list[str]:
+    if not aliases:
+        return []
+    canon_low = canonical.strip().lower()
+    seen: set[str] = {canon_low} if canon_low else set()
+    out: list[str] = []
+    for a in aliases:
+        ca = str(a or "").strip()
+        if not ca:
+            continue
+        low = ca.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(ca)
+    return out[:30]
+
+
+def list_glossary_terms(
+    *,
+    approved_only: bool = False,
+    include_pending: bool = True,
+) -> list[dict[str, Any]]:
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            if approved_only or not include_pending:
+                rows = conn.execute(
+                    "SELECT * FROM glossary_terms WHERE approved = 1 ORDER BY hit_count DESC, updated_at DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM glossary_terms ORDER BY approved ASC, hit_count DESC, updated_at DESC"
+                ).fetchall()
+            return [_row_to_glossary(r) for r in rows]
+
+
+def get_glossary_term(term_id: str) -> dict[str, Any] | None:
+    clean_id = (term_id or "").strip()
+    if not clean_id:
+        return None
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            row = conn.execute("SELECT * FROM glossary_terms WHERE id = ?", (clean_id,)).fetchone()
+            return _row_to_glossary(row) if row is not None else None
+
+
+def upsert_glossary_term(
+    canonical: str,
+    *,
+    aliases: list[str] | None = None,
+    category: str = "",
+    note: str = "",
+    source: str = "manual",
+    approved: bool = True,
+    bump_hit: bool = False,
+) -> dict[str, Any]:
+    clean_canon = (canonical or "").strip()
+    if not clean_canon:
+        raise ValueError("canonical term is required")
+    init_db()
+    now = now_iso()
+    with _DB_LOCK:
+        with _connect() as conn:
+            existing_row = conn.execute(
+                "SELECT * FROM glossary_terms WHERE lower(canonical) = lower(?)",
+                (clean_canon,),
+            ).fetchone()
+            if existing_row is not None:
+                existing = _row_to_glossary(existing_row)
+                merged_aliases = _dedupe_aliases(
+                    existing["canonical"],
+                    existing["aliases"] + (aliases or []),
+                )
+                eff_cat = category.strip() or existing["category"]
+                eff_note = note.strip() or existing["note"]
+                # Never downgrade an already-approved term to pending
+                eff_approved = True if (existing["approved"] or approved) else False
+                eff_hits = existing["hit_count"] + (1 if bump_hit else 0)
+                conn.execute(
+                    """
+                    UPDATE glossary_terms
+                    SET aliases_json = ?, category = ?, note = ?, approved = ?, hit_count = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        json.dumps(merged_aliases, ensure_ascii=False),
+                        eff_cat,
+                        eff_note,
+                        1 if eff_approved else 0,
+                        eff_hits,
+                        now,
+                        existing["id"],
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM glossary_terms WHERE id = ?", (existing["id"],)
+                ).fetchone()
+                return _row_to_glossary(row)
+
+            term_id = f"gl_{uuid.uuid4().hex[:10]}"
+            clean_aliases = _dedupe_aliases(clean_canon, aliases)
+            conn.execute(
+                """
+                INSERT INTO glossary_terms (
+                    id, canonical, aliases_json, category, note, source, approved, hit_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    term_id,
+                    clean_canon,
+                    json.dumps(clean_aliases, ensure_ascii=False),
+                    category.strip(),
+                    note.strip(),
+                    source.strip() or "manual",
+                    1 if approved else 0,
+                    1 if bump_hit else 0,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM glossary_terms WHERE id = ?", (term_id,)).fetchone()
+            return _row_to_glossary(row)
+
+
+def update_glossary_term(
+    term_id: str,
+    *,
+    canonical: str | None = None,
+    aliases: list[str] | None = None,
+    category: str | None = None,
+    note: str | None = None,
+    approved: bool | None = None,
+) -> dict[str, Any] | None:
+    clean_id = (term_id or "").strip()
+    if not clean_id:
+        return None
+    init_db()
+    now = now_iso()
+    with _DB_LOCK:
+        with _connect() as conn:
+            cur_row = conn.execute("SELECT * FROM glossary_terms WHERE id = ?", (clean_id,)).fetchone()
+            if cur_row is None:
+                return None
+            cur = _row_to_glossary(cur_row)
+            eff_canon = canonical.strip() if canonical is not None and canonical.strip() else cur["canonical"]
+            eff_aliases = _dedupe_aliases(eff_canon, aliases) if aliases is not None else cur["aliases"]
+            eff_cat = category.strip() if category is not None else cur["category"]
+            eff_note = note.strip() if note is not None else cur["note"]
+            eff_approved = bool(approved) if approved is not None else cur["approved"]
+            conn.execute(
+                """
+                UPDATE glossary_terms
+                SET canonical = ?, aliases_json = ?, category = ?, note = ?, approved = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    eff_canon,
+                    json.dumps(eff_aliases, ensure_ascii=False),
+                    eff_cat,
+                    eff_note,
+                    1 if eff_approved else 0,
+                    now,
+                    clean_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM glossary_terms WHERE id = ?", (clean_id,)).fetchone()
+            return _row_to_glossary(row) if row is not None else None
+
+
+def delete_glossary_term(term_id: str) -> bool:
+    clean_id = (term_id or "").strip()
+    if not clean_id:
+        return False
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            cur = conn.execute("DELETE FROM glossary_terms WHERE id = ?", (clean_id,))
+            return cur.rowcount > 0
+
+
+def get_glossary_prompt_terms(limit: int = 50) -> list[str]:
+    """Return approved canonical terms for ASR initial_prompt injection."""
+    terms = list_glossary_terms(approved_only=True)
+    return [t["canonical"] for t in terms[: max(1, min(120, int(limit)))] if t.get("canonical")]

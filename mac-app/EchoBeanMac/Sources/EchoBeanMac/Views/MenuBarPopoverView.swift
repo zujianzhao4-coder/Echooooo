@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 
+/// Flagship bright Apple Daylight Ceramic Liquid Glass MenuBar Workbench.
 struct MenuBarPopoverView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var audioRecorder: MacAudioRecorder
@@ -12,6 +13,7 @@ struct MenuBarPopoverView: View {
     /// Lazily refreshed once on popover appear (never polled inside `body`).
     @State private var popoverClipboardClip: DetectedClipboardLink?
     @State private var justMarkedHighlight: Bool = false
+    @State private var hoveredRow: String? = nil
 
     init(appState: AppState) {
         self.appState = appState
@@ -37,90 +39,93 @@ struct MenuBarPopoverView: View {
             return "本地引擎就绪"
         }
         if case .starting = appState.processManager.runState {
-            return "服务启动中..."
+            return "服务启动中…"
         }
         return "服务离线"
     }
 
-    private var asrModePillText: String {
-        let mode = (appState.health?.asrMode ?? appState.config.asrMode).lowercased()
-        return mode == "local" ? "本地 · ¥0" : "云端增强"
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
-            // Studio Header + Health Pill
+            // 1. Studio Header + SenseVoice Local Badge
             headerSection
 
-            // Subtle Verified Update Badge Row (zero modal interruption)
+            // 2. Multi-Device Online Strip (Mac / iPhone / Watch / AI Passport / Plaud)
+            deviceOnlineStrip
+
+            // 3. Verified Update Banner (zero modal interruption)
             if updateManager.shouldShowChromeBadge {
                 updateAvailableBannerRow
             }
 
-            // Primary Gradient Record / Stop Card (+ inline Highlight while recording)
+            // 4. Hardware Sync Live Receipt (if active)
+            if let hwToast = appState.islandHardwareToast {
+                hardwareSyncBannerRow(hwToast)
+            }
+
+            // 5. Primary Luminous Ceramic Record / Pause / ★ 重点 / Stop Card
             primaryRecordCard
 
-            // Smart Clipboard Quick-Clip Banner / Action (zero pasteboard polling in body)
+            // 6. Smart Clipboard Quick-Clip / Live Pipeline Progress Section
             smartClipboardSection
 
-            // Today Compact Studio Metrics
+            // 7. Today Compact Studio Metrics Card
             todayStatsStrip
 
-            // Quick Actions
+            // 8. Streamlined Quick Actions
             VStack(spacing: 5) {
                 studioActionRow(
+                    id: "ask",
                     title: "问问过去的自己",
                     icon: "sparkles",
-                    iconColor: DesignTokens.Colors.accent,
-                    shortcut: "⌘⇧K"
+                    iconColor: DesignTokens.CeramicGlass.emerald,
+                    shortcut: "⌘⇧K",
+                    emphasized: true
                 ) {
                     appState.openAskMemoryFromGlobalTrigger()
                 }
 
-                studioActionRow(
-                    title: "桌面悬浮小组件",
-                    icon: appState.isFloatingHUDVisible ? "pip.exit" : "pip.enter",
-                    iconColor: appState.isFloatingHUDVisible ? DesignTokens.Colors.accent : .secondary,
-                    badge: appState.isFloatingHUDVisible ? "悬浮中" : nil,
-                    badgeColor: DesignTokens.Colors.accent,
-                    shortcut: "⌘⇧E"
-                ) {
-                    appState.toggleFloatingHUD()
-                }
+                floatingIslandControlRow
 
                 studioActionRow(
-                    title: "打开主面板",
+                    id: "main",
+                    title: "打开主工作台",
                     icon: "macwindow",
-                    iconColor: .primary
+                    iconColor: DesignTokens.CeramicGlass.inkPrimary
                 ) {
                     openMainWindow()
                 }
 
                 studioActionRow(
-                    title: appState.isSummarizing ? "正在生成今日总结..." : "生成今日总结",
+                    id: "summarize",
+                    title: appState.isSummarizing ? "正在生成今日总结…" : "生成今日总结",
                     icon: "wand.and.stars",
-                    iconColor: DesignTokens.Colors.indigo,
+                    iconColor: DesignTokens.CeramicGlass.indigo,
                     disabled: appState.isSummarizing
                 ) {
                     Task { await appState.summarizeToday() }
                 }
 
                 studioActionRow(
-                    title: "打开学习包目录",
-                    icon: "folder",
-                    iconColor: .secondary
+                    id: "vault",
+                    title: appState.obsidianEnabled ? "打开 Obsidian 笔记目录" : "打开学习包目录",
+                    icon: appState.obsidianEnabled ? "book.closed.fill" : "folder",
+                    iconColor: DesignTokens.CeramicGlass.inkSecondary
                 ) {
-                    let dir = appState.health?.notebooklmDir ?? appState.config.notebooklmDir
+                    let dir = appState.obsidianEnabled
+                        ? (appState.health?.obsidianDir.isEmpty == false ? appState.health!.obsidianDir : appState.config.obsidianVaultDir)
+                        : (appState.health?.notebooklmDir ?? appState.config.notebooklmDir)
                     appState.openInFinder(dir)
                 }
             }
 
-            // Compact Global Shortcut Legend
+            // 9. Compact Shortcut Legend
             shortcutLegendStrip
 
-            Divider()
+            Rectangle()
+                .fill(DesignTokens.CeramicGlass.subtleDivider)
+                .frame(height: 0.75)
 
-            // Footer: Quit
+            // 10. Clean Quit Row
             Button(role: .destructive) {
                 appState.shutdown()
                 NSApplication.shared.terminate(nil)
@@ -133,17 +138,38 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 12.5, weight: .medium))
                     Spacer()
                 }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5.5)
-                .contentShape(Rectangle())
+                .foregroundStyle(hoveredRow == "quit" ? DesignTokens.CeramicGlass.coral : DesignTokens.CeramicGlass.inkSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(hoveredRow == "quit" ? DesignTokens.CeramicGlass.coral.opacity(0.08) : Color.clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             .buttonStyle(.plain)
-            .background(Color.primary.opacity(0.025))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .onHover { setHover("quit", $0) }
         }
         .padding(14)
-        .frame(width: 308)
+        .frame(width: 320)
+        .background(
+            ZStack {
+                DesignTokens.CeramicGlass.popoverCanvas
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.75),
+                        DesignTokens.CeramicGlass.popoverCanvas
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        )
+        .preferredColorScheme(.light)
+        .environment(\.colorScheme, .light)
+        .animation(reduceMotion ? nil : DesignTokens.CeramicGlass.islandSpring, value: audioRecorder.isRecording)
+        .animation(reduceMotion ? nil : DesignTokens.CeramicGlass.microSpring, value: audioRecorder.isPaused)
+        .animation(reduceMotion ? nil : DesignTokens.CeramicGlass.microSpring, value: appState.islandClipActivity?.statusHeadline)
         .onAppear {
             appState.registerMainWindowOpener {
                 openWindow(id: "main")
@@ -159,35 +185,37 @@ struct MenuBarPopoverView: View {
         HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(EchoTheme.heroGradient)
+                    .fill(DesignTokens.CeramicGlass.emeraldCTA)
                     .frame(width: 34, height: 34)
-                    .shadow(color: DesignTokens.Colors.indigo.opacity(0.22), radius: 5, y: 2)
+                    .shadow(color: DesignTokens.CeramicGlass.emerald.opacity(0.24), radius: 6, y: 2)
                 Image(systemName: "waveform")
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: 15.5, weight: .bold))
                     .foregroundStyle(.white)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 6) {
                     Text("Echooooo")
-                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
-                    Text(asrModePillText)
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
+
+                    Text(appState.asrIslandBadgeText)
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(DesignTokens.Colors.accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(DesignTokens.Colors.accent.opacity(0.11))
-                        .clipShape(Capsule())
+                        .foregroundStyle(DesignTokens.CeramicGlass.emerald)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(DesignTokens.CeramicGlass.emerald.opacity(0.11))
+                        .clipShape(Capsule(style: .continuous))
                 }
 
                 HStack(spacing: 4) {
                     PulsingStatusDot(
                         isOnline: isEngineOnline,
-                        onlineColor: DesignTokens.Colors.accent
+                        onlineColor: DesignTokens.CeramicGlass.emerald
                     )
                     Text(engineStatusLabel)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(isEngineOnline ? .secondary : DesignTokens.Colors.amber)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(isEngineOnline ? DesignTokens.CeramicGlass.inkSecondary : DesignTokens.CeramicGlass.amber)
                 }
             }
 
@@ -200,105 +228,324 @@ struct MenuBarPopoverView: View {
                         await appState.refreshAll(loadConfig: true)
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.CeramicGlass.emerald)
                 .controlSize(.mini)
             }
         }
     }
 
-    // MARK: - Gradient Primary Record / Stop Card
+    // MARK: - Device Online Pill Strip (Mac / iPhone / Watch / AI Passport / Plaud)
+
+    private var deviceOnlineStrip: some View {
+        let pills = appState.connectedDevicePills
+        let hasExternal = pills.count > 1
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(pills) { pill in
+                    Button {
+                        appState.bringMainWindowToFront()
+                        appState.selectedTab = .devices
+                    } label: {
+                        HStack(spacing: 4.5) {
+                            Circle()
+                                .fill(DesignTokens.CeramicGlass.emerald)
+                                .frame(width: 5.5, height: 5.5)
+                            Image(systemName: pill.icon)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
+                            Text(pill.name)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
+                            if let detail = pill.detail, !detail.isEmpty {
+                                Text(detail)
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(DesignTokens.CeramicGlass.emerald)
+                            }
+                        }
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(DesignTokens.CeramicGlass.elevatedCard)
+                                .shadow(color: DesignTokens.CeramicGlass.contactShadow, radius: 2, y: 1)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(
+                                    pill.isPrimaryMac
+                                        ? DesignTokens.CeramicGlass.hairlineBorder
+                                        : DesignTokens.CeramicGlass.emerald.opacity(0.28),
+                                    lineWidth: 0.85
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击打开多设备连接中心")
+                }
+
+                // Subtle ecosystem quick-add pill
+                Button {
+                    appState.bringMainWindowToFront()
+                    appState.selectedTab = .devices
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text(hasExternal ? "设备" : "iPhone · Watch · Passport · Plaud")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(DesignTokens.CeramicGlass.pillFill)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(DesignTokens.CeramicGlass.hairlineBorder, lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("管理 iPhone / Apple Watch / AI Passport / Plaud 多端接入")
+            }
+            .padding(.vertical, 1)
+        }
+    }
+
+    // MARK: - Hardware Sync Live Receipt Row
+
+    private func hardwareSyncBannerRow(_ toast: IslandHardwareSyncToast) -> some View {
+        HStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill(DesignTokens.CeramicGlass.emerald.opacity(0.13))
+                    .frame(width: 24, height: 24)
+                Image(systemName: toast.deviceIcon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DesignTokens.CeramicGlass.emerald)
+            }
+
+            Button {
+                appState.openIslandTaskInWorkbench(taskId: nil)
+            } label: {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(toast.headline)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
+                        .lineLimit(1)
+                    Text("\(toast.transportLabel)同步完成 · 点击查看")
+                        .font(.system(size: 10))
+                        .foregroundStyle(DesignTokens.CeramicGlass.emerald)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                appState.dismissIslandHardwareToast()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(DesignTokens.CeramicGlass.inkTertiary)
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7.5)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(DesignTokens.CeramicGlass.elevatedCard)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(DesignTokens.CeramicGlass.emerald.opacity(0.06))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(DesignTokens.CeramicGlass.emerald.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Primary Record / Pause / Highlight / Stop Card
 
     @ViewBuilder
     private var primaryRecordCard: some View {
         if appState.isUploadingRecording {
-            HStack(spacing: 9) {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(.white)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("正在转写刚才的录音...")
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(Color.white.opacity(0.22))
+                        .frame(width: 28, height: 28)
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                }
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("SenseVoice 正在本地转写…")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text("完成后将自动写入今日工作台")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.82))
+                    Text("完成后将自动写入 \(appState.primaryDestinationLabel)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.86))
                 }
                 Spacer()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .background(EchoTheme.recordIdleGradient.opacity(0.84))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(DesignTokens.CeramicGlass.recordReadyCTA)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .shadow(color: DesignTokens.CeramicGlass.emerald.opacity(0.22), radius: 8, y: 2.5)
         } else if audioRecorder.isRecording {
-            HStack(spacing: 8) {
-                Button {
-                    Task { await appState.toggleRecording() }
-                } label: {
-                    HStack(spacing: 9) {
-                        ZStack {
-                            Circle()
-                                .fill(Color.white.opacity(0.24))
-                                .frame(width: 24, height: 24)
-                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                .fill(Color.white)
-                                .frame(width: 9, height: 9)
+            let isPaused = audioRecorder.isPaused
+            VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    // Live waveform + status + monospaced timer
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            PulsingStatusDot(
+                                isOnline: !isPaused,
+                                onlineColor: DesignTokens.CeramicGlass.coral
+                            )
+                            Text(isPaused ? "录音已暂停" : "正在语音收录")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(isPaused ? DesignTokens.CeramicGlass.amber : DesignTokens.CeramicGlass.coral)
+
+                            Spacer(minLength: 4)
+
+                            IslandAcousticWaveform(
+                                level: audioRecorder.currentLevel,
+                                isPaused: isPaused,
+                                activeColor: DesignTokens.CeramicGlass.coral,
+                                pausedColor: DesignTokens.CeramicGlass.amber,
+                                barWidth: 2.4,
+                                spacing: 2.2,
+                                maxHeight: 15
+                            )
                         }
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text("停止并转写")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundStyle(.white)
-                                if !reduceMotion {
-                                    RecordingMicroWaveformBars(level: audioRecorder.currentLevel, color: .white)
-                                }
-                            }
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds))
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 20, weight: .bold, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(.white.opacity(0.92))
+                                .contentTransition(.numericText())
+                                .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
+
+                            Text(appState.asrIslandBadgeText)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(DesignTokens.CeramicGlass.emerald)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(DesignTokens.CeramicGlass.emerald.opacity(0.10))
+                                .clipShape(Capsule(style: .continuous))
                         }
-
-                        Spacer(minLength: 4)
                     }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 9)
-                    .background(EchoTheme.recordActiveGradient)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: DesignTokens.Colors.coral.opacity(0.28), radius: 8, y: 2.5)
                 }
-                .buttonStyle(.plain)
 
-                Button {
-                    triggerHighlightTap()
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: justMarkedHighlight ? "checkmark" : "star.fill")
-                            .font(.system(size: 13, weight: .bold))
-                        Text(justMarkedHighlight ? "已标" : "重点")
-                            .font(.system(size: 9.5, weight: .semibold))
+                // Tactile 3-Button Recording Control Bar: ★ 标重点 / 暂停 / 停止并转写
+                HStack(spacing: 6) {
+                    Button {
+                        triggerHighlightTap()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: justMarkedHighlight ? "checkmark" : "star.fill")
+                                .font(.system(size: 11, weight: .bold))
+                            Text(justMarkedHighlight ? "已标" : "标重点")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(justMarkedHighlight ? DesignTokens.CeramicGlass.emerald : DesignTokens.CeramicGlass.amber)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(
+                                    justMarkedHighlight
+                                        ? DesignTokens.CeramicGlass.emerald.opacity(0.13)
+                                        : DesignTokens.CeramicGlass.amber.opacity(0.12)
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(
+                                    (justMarkedHighlight ? DesignTokens.CeramicGlass.emerald : DesignTokens.CeramicGlass.amber).opacity(0.28),
+                                    lineWidth: 0.85
+                                )
+                        )
                     }
-                    .foregroundStyle(justMarkedHighlight ? DesignTokens.Colors.accent : DesignTokens.Colors.amber)
-                    .frame(width: 50, height: 50)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(
-                                justMarkedHighlight
-                                    ? DesignTokens.Colors.accent.opacity(0.14)
-                                    : DesignTokens.Colors.amber.opacity(0.14)
-                            )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(
-                                (justMarkedHighlight ? DesignTokens.Colors.accent : DesignTokens.Colors.amber).opacity(0.32),
-                                lineWidth: 1
-                            )
-                    )
+                    .buttonStyle(.plain)
+                    .help("在录音中标记此刻为重点高光 ★")
+
+                    Button {
+                        appState.toggleRecordingPause()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text(isPaused ? "继续" : "暂停")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(isPaused ? DesignTokens.CeramicGlass.emerald : DesignTokens.CeramicGlass.inkPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(
+                                    isPaused
+                                        ? DesignTokens.CeramicGlass.emerald.opacity(0.12)
+                                        : DesignTokens.CeramicGlass.recessedWell
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(
+                                    isPaused
+                                        ? DesignTokens.CeramicGlass.emerald.opacity(0.28)
+                                        : DesignTokens.CeramicGlass.hairlineBorder,
+                                    lineWidth: 0.85
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        Task { await appState.toggleRecording() }
+                    } label: {
+                        HStack(spacing: 4.5) {
+                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                .fill(Color.white)
+                                .frame(width: 8, height: 8)
+                            Text("停止")
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .background(DesignTokens.CeramicGlass.coralStopCTA)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .shadow(color: DesignTokens.CeramicGlass.coral.opacity(0.24), radius: 5, y: 1.5)
+                    }
+                    .buttonStyle(.plain)
+                    .help("停止录音并本地转写 (⌘⇧R)")
                 }
-                .buttonStyle(.plain)
-                .help("在录音中标记一个重点高光 ★")
             }
+            .padding(11)
+            .background(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(DesignTokens.CeramicGlass.elevatedCard)
+                    .shadow(color: (isPaused ? DesignTokens.CeramicGlass.amber : DesignTokens.CeramicGlass.coral).opacity(0.12), radius: 10, y: 3)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(
+                        (isPaused ? DesignTokens.CeramicGlass.amber : DesignTokens.CeramicGlass.coral).opacity(0.30),
+                        lineWidth: 1.1
+                    )
+            )
         } else {
             Button {
                 Task { await appState.toggleRecording() }
@@ -306,118 +553,224 @@ struct MenuBarPopoverView: View {
                 HStack(spacing: 10) {
                     ZStack {
                         Circle()
-                            .fill(Color.white.opacity(0.18))
-                            .frame(width: 30, height: 30)
+                            .fill(Color.white.opacity(0.22))
+                            .frame(width: 32, height: 32)
                         Image(systemName: "mic.fill")
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white)
                     }
 
-                    VStack(alignment: .leading, spacing: 1.5) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("开始语音记录")
                             .font(.system(size: 13.5, weight: .bold))
                             .foregroundStyle(.white)
-                        Text("本地静音降噪 · 自动转写整理")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.80))
+                        Text("SenseVoice 本地静音过滤 · ¥0 费用")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.86))
                     }
 
                     Spacer(minLength: 4)
 
                     Text("⌘⇧R")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(.white.opacity(0.95))
                         .padding(.horizontal, 6.5)
                         .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.18))
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .background(Color.white.opacity(0.20))
+                        .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-                .background(EchoTheme.recordIdleGradient)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shadow(color: DesignTokens.Colors.accent.opacity(0.24), radius: 8, y: 2.5)
+                .background(DesignTokens.CeramicGlass.recordReadyCTA)
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .shadow(color: DesignTokens.CeramicGlass.emerald.opacity(0.24), radius: 8, y: 2.5)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
                 )
             }
             .buttonStyle(.plain)
         }
     }
 
-    // MARK: - Smart Clipboard Quick-Clip Banner
+    // MARK: - Smart Clipboard Quick-Clip / Live Pipeline Section
 
     @ViewBuilder
     private var smartClipboardSection: some View {
-        if let clip = activeClipboardClip {
-            Button {
-                let raw = clip.rawText
-                let note = clip.suggestedNote
-                clipboardMonitor.markConsumed(clip.url)
-                popoverClipboardClip = nil
-                Task {
-                    _ = await appState.submitClip(url: raw, note: note)
-                }
-            } label: {
-                HStack(spacing: 9) {
-                    ZStack {
-                        Circle()
-                            .fill(DesignTokens.Colors.indigo.opacity(0.16))
-                            .frame(width: 26, height: 26)
-                        if appState.isSubmittingClip {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else {
-                            Image(systemName: "link.badge.plus")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(DesignTokens.Colors.indigo)
-                        }
-                    }
+        if let activity = appState.islandClipActivity {
+            let visual = activity.platformVisual
+            HStack(spacing: 9) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            activity.isCompleted
+                                ? DesignTokens.CeramicGlass.emerald.opacity(0.14)
+                                : (activity.isFailed ? DesignTokens.CeramicGlass.coral.opacity(0.14) : visual.accentColor.opacity(0.12))
+                        )
+                        .frame(width: 28, height: 28)
 
+                    if activity.isInProgress {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(DesignTokens.CeramicGlass.emerald)
+                    } else if activity.isCompleted {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(DesignTokens.CeramicGlass.emerald)
+                    } else {
+                        Image(systemName: "exclamationmark")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(DesignTokens.CeramicGlass.coral)
+                    }
+                }
+
+                Button {
+                    appState.openIslandTaskInWorkbench(taskId: activity.taskId)
+                } label: {
                     VStack(alignment: .leading, spacing: 1.5) {
                         HStack(spacing: 5) {
-                            Text("检测到 \(clip.platformLabel) 链接")
+                            Text(visual.shortBadge)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(visual.accentColor)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(visual.accentColor.opacity(0.10))
+                                .clipShape(Capsule(style: .continuous))
+                            Text(activity.statusHeadline)
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(
+                                    activity.isCompleted
+                                        ? DesignTokens.CeramicGlass.emerald
+                                        : (activity.isFailed ? DesignTokens.CeramicGlass.coral : DesignTokens.CeramicGlass.inkPrimary)
+                                )
                                 .lineLimit(1)
                         }
-                        Text(clip.suggestedNote.isEmpty ? "点击一键收录并 AI 提炼要点" : clip.suggestedNote)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        if !activity.title.isEmpty {
+                            Text(activity.title)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
-
-                    Spacer(minLength: 4)
-
-                    Text("提炼")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8.5)
-                        .padding(.vertical, 3.5)
-                        .background(DesignTokens.Colors.indigo)
-                        .clipShape(Capsule())
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(DesignTokens.Colors.indigo.opacity(0.085))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(DesignTokens.Colors.indigo.opacity(0.28), lineWidth: 1)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .buttonStyle(.plain)
+
+                Button {
+                    appState.dismissIslandClipActivity()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(DesignTokens.CeramicGlass.inkTertiary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
-            .disabled(appState.isSubmittingClip)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8.5)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(DesignTokens.CeramicGlass.elevatedCard)
+                    .shadow(color: DesignTokens.CeramicGlass.contactShadow, radius: 3, y: 1)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(
+                        activity.isFailed
+                            ? DesignTokens.CeramicGlass.coral.opacity(0.28)
+                            : DesignTokens.CeramicGlass.emerald.opacity(0.28),
+                        lineWidth: 1
+                    )
+            )
+        } else if let clip = activeClipboardClip {
+            let visual = clip.platformVisual
+            HStack(spacing: 8) {
+                Button {
+                    let raw = clip.rawText
+                    let note = clip.suggestedNote
+                    clipboardMonitor.markConsumed(clip.url)
+                    popoverClipboardClip = nil
+                    Task {
+                        _ = await appState.submitClip(url: raw, note: note)
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        ZStack {
+                            Circle()
+                                .fill(visual.accentColor.opacity(0.12))
+                                .frame(width: 28, height: 28)
+                            Image(systemName: visual.icon)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(visual.accentColor)
+                        }
+
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            HStack(spacing: 5) {
+                                Text(visual.shortBadge)
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(visual.accentColor)
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 1)
+                                    .background(visual.accentColor.opacity(0.10))
+                                    .clipShape(Capsule(style: .continuous))
+                                Text("剪贴板可收录")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
+                            }
+                            Text(clip.concisePreview)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Text("一键收录")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9.5)
+                            .padding(.vertical, 4.5)
+                            .background(DesignTokens.CeramicGlass.emeraldCTA)
+                            .clipShape(Capsule(style: .continuous))
+                            .shadow(color: DesignTokens.CeramicGlass.emerald.opacity(0.22), radius: 4, y: 1.5)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(appState.isSubmittingClip)
+
+                Button {
+                    clipboardMonitor.dismiss()
+                    popoverClipboardClip = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(DesignTokens.CeramicGlass.inkTertiary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("忽略此链接")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8.5)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(DesignTokens.CeramicGlass.elevatedCard)
+                    .shadow(color: DesignTokens.CeramicGlass.contactShadow, radius: 4, y: 1.5)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(DesignTokens.CeramicGlass.emerald.opacity(0.26), lineWidth: 1)
+            )
         } else {
             studioActionRow(
-                title: appState.isSubmittingClip ? "正在提交链接..." : "剪贴板链接提炼",
+                id: "clip",
+                title: appState.isSubmittingClip ? "正在收录剪贴板链接…" : "剪贴板链接一键收录",
                 icon: "link.badge.plus",
-                iconColor: DesignTokens.Colors.indigo,
+                iconColor: DesignTokens.CeramicGlass.emerald,
                 shortcut: "⌘⇧V",
                 disabled: appState.isSubmittingClip
             ) {
@@ -431,49 +784,144 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Today Stats & Action Rows
+    // MARK: - Today Stats Strip & Floating Island Row
 
     private var todayStatsStrip: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
             miniStat("录音", "\(stats.audioChunks)")
+            statDivider
             miniStat("时长", EchoTheme.formatDurationMMSS(stats.speechSec))
+            statDivider
             miniStat("收藏", "\(stats.clipsCount)")
+            statDivider
             miniStat("重点", "\(stats.highlightsCount)")
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 6)
+        .padding(.vertical, 8.5)
+        .padding(.horizontal, 4)
         .frame(maxWidth: .infinity)
-        .background(DesignTokens.Colors.subtleSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 1)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(DesignTokens.CeramicGlass.elevatedCard)
+                .shadow(color: DesignTokens.CeramicGlass.contactShadow, radius: 3, y: 1)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(DesignTokens.CeramicGlass.hairlineBorder, lineWidth: 0.85)
+        )
+    }
+
+    private var statDivider: some View {
+        Rectangle()
+            .fill(DesignTokens.CeramicGlass.subtleDivider)
+            .frame(width: 0.75, height: 22)
     }
 
     private func miniStat(_ label: String, _ value: String) -> some View {
         VStack(spacing: 2) {
             Text(value)
-                .font(.caption.bold().monospacedDigit())
-                .foregroundStyle(.primary)
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
             Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
         }
         .frame(maxWidth: .infinity)
     }
 
+    private var floatingIslandControlRow: some View {
+        let isHovered = hoveredRow == "hud"
+        return HStack(spacing: 6) {
+            Button {
+                appState.toggleFloatingHUD()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: appState.isFloatingHUDVisible ? "pip.exit" : "pip.enter")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(appState.isFloatingHUDVisible ? DesignTokens.CeramicGlass.emerald : DesignTokens.CeramicGlass.inkSecondary)
+                        .frame(width: 17)
+
+                    Text("顶部悬浮胶囊")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if appState.isFloatingHUDVisible {
+                        HStack(spacing: 3.5) {
+                            Circle()
+                                .fill(DesignTokens.CeramicGlass.emerald)
+                                .frame(width: 5, height: 5)
+                            Text("悬浮中")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(DesignTokens.CeramicGlass.emerald)
+                        }
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(DesignTokens.CeramicGlass.emerald.opacity(0.11))
+                        .clipShape(Capsule(style: .continuous))
+                    }
+
+                    Text("⌘⇧E")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .background(DesignTokens.CeramicGlass.recessedWell)
+                        .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                }
+                .padding(.horizontal, 9.5)
+                .padding(.vertical, 7)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if appState.isFloatingHUDVisible && !appState.isFloatingHUDDockedTopCenter {
+                Button {
+                    appState.recenterFloatingHUD()
+                } label: {
+                    Image(systemName: "arrow.up.to.line.compact")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(DesignTokens.CeramicGlass.emerald)
+                        .frame(width: 26, height: 26)
+                        .background(DesignTokens.CeramicGlass.emerald.opacity(0.11))
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 5)
+                .help("将悬浮胶囊归位至屏幕顶部居中")
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isHovered ? DesignTokens.CeramicGlass.elevatedCard : DesignTokens.CeramicGlass.elevatedCard.opacity(0.75))
+                .shadow(color: isHovered ? DesignTokens.CeramicGlass.contactShadow : Color.clear, radius: 3, y: 1)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    isHovered ? DesignTokens.CeramicGlass.emerald.opacity(0.24) : DesignTokens.CeramicGlass.hairlineBorder,
+                    lineWidth: 0.75
+                )
+        )
+        .onHover { setHover("hud", $0) }
+    }
+
     private func studioActionRow(
+        id: String,
         title: String,
         icon: String,
         iconColor: Color,
         badge: String? = nil,
-        badgeColor: Color = DesignTokens.Colors.accent,
+        badgeColor: Color = DesignTokens.CeramicGlass.emerald,
         shortcut: String? = nil,
+        emphasized: Bool = false,
         disabled: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        let isHovered = hoveredRow == id
+        return Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 12.5, weight: .semibold))
@@ -481,8 +929,8 @@ struct MenuBarPopoverView: View {
                     .frame(width: 17)
 
                 Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 12.5, weight: emphasized ? .semibold : .medium))
+                    .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -494,40 +942,61 @@ struct MenuBarPopoverView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(badgeColor.opacity(0.12))
-                        .clipShape(Capsule())
+                        .clipShape(Capsule(style: .continuous))
                 }
 
                 if let shortcut {
                     Text(shortcut)
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 2)
-                        .background(DesignTokens.Colors.subtleSurface)
+                        .background(DesignTokens.CeramicGlass.recessedWell)
                         .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
                 }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6.5)
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 7)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
         .opacity(disabled ? 0.55 : 1.0)
-        .background(Color.primary.opacity(0.032))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(
+                    emphasized
+                        ? (isHovered ? DesignTokens.CeramicGlass.emerald.opacity(0.11) : DesignTokens.CeramicGlass.elevatedCard)
+                        : (isHovered ? DesignTokens.CeramicGlass.elevatedCard : DesignTokens.CeramicGlass.elevatedCard.opacity(0.75))
+                )
+                .shadow(color: (isHovered || emphasized) ? DesignTokens.CeramicGlass.contactShadow : Color.clear, radius: 3, y: 1)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    emphasized
+                        ? DesignTokens.CeramicGlass.emerald.opacity(isHovered ? 0.34 : 0.22)
+                        : (isHovered ? DesignTokens.CeramicGlass.hairlineBorder.opacity(1.5) : DesignTokens.CeramicGlass.hairlineBorder),
+                    lineWidth: 0.75
+                )
+        )
+        .onHover { setHover(id, $0) }
     }
 
     private var shortcutLegendStrip: some View {
         HStack(spacing: 0) {
-            Text("全局快捷键 · ⌘⇧R 录音 · ⌘⇧V 剪藏 · ⌘⇧K 问AI · ⌘⇧E 悬浮窗")
+            Text("全局快捷键 · ⌘⇧R 录音 · ⌘⇧V 收录 · ⌘⇧K 问AI · ⌘⇧E 胶囊")
                 .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(DesignTokens.CeramicGlass.inkTertiary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.top, 2)
+    }
+
+    private func setHover(_ id: String, _ hovering: Bool) {
+        hoveredRow = hovering ? id : (hoveredRow == id ? nil : hoveredRow)
     }
 
     private func triggerHighlightTap() {
@@ -550,35 +1019,39 @@ struct MenuBarPopoverView: View {
             HStack(spacing: 8) {
                 ZStack {
                     Circle()
-                        .fill(DesignTokens.Colors.accent.opacity(0.16))
+                        .fill(DesignTokens.CeramicGlass.emerald.opacity(0.14))
                         .frame(width: 24, height: 24)
                     Image(systemName: updateManager.isReadyToInstall ? "checkmark.seal.fill" : "arrow.down.circle.fill")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(DesignTokens.Colors.accent)
+                        .foregroundStyle(DesignTokens.CeramicGlass.emerald)
                 }
 
                 Text(updateManager.menuBarBadgeTitle)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7.5)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(DesignTokens.Colors.accent.opacity(0.085))
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(DesignTokens.CeramicGlass.elevatedCard)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(DesignTokens.CeramicGlass.emerald.opacity(0.06))
+                    )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(DesignTokens.Colors.accent.opacity(0.28), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(DesignTokens.CeramicGlass.emerald.opacity(0.28), lineWidth: 1)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
         .buttonStyle(.plain)
     }

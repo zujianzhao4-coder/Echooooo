@@ -10,6 +10,7 @@ struct EchoBeanApp: App {
     @StateObject private var playbackController: AudioPlaybackController
     @StateObject private var watchRelay: WatchRelayManager
     @StateObject private var passportBLE: PassportBLERelayManager
+    @StateObject private var liveActivityManager = EchoLiveActivityManager()
     @State private var toastMessage: String?
     @State private var toastClearTask: Task<Void, Never>?
     @State private var pendingContentAction: ContentView.ExternalNavigationRequest?
@@ -124,6 +125,7 @@ struct EchoBeanApp: App {
                 playbackController: playbackController,
                 watchRelay: watchRelay,
                 passportBLE: passportBLE,
+                liveActivity: liveActivityManager,
                 toastMessage: $toastMessage,
                 externalAction: $pendingContentAction
             )
@@ -131,6 +133,8 @@ struct EchoBeanApp: App {
                 EchoAppActionDispatcher.shared.attachHandler { route in
                     executeRoute(route)
                 }
+                liveActivityManager.bindMeter(to: recorder)
+                syncLiveActivityFromRecorder()
             }
             .onOpenURL { url in
                 handleIncomingURL(url)
@@ -138,10 +142,68 @@ struct EchoBeanApp: App {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     syncManager.handleAppBecameActive()
+                    liveActivityManager.refreshSystemAvailability()
                 }
+                #if DEBUG
+                if phase == .background && ProcessInfo.processInfo.arguments.contains("-UITestExpandIslandOnBackground") {
+                    let bgTask = UIApplication.shared.beginBackgroundTask(withName: "EchoIslandExpandPreview")
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_400_000_000)
+                        liveActivityManager.triggerExpandedIslandAlert(
+                            title: "Echooooo 已标重点",
+                            body: "★ 2 · Mac 联动本地 SenseVoice 实时转写中"
+                        )
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        if bgTask != .invalid {
+                            UIApplication.shared.endBackgroundTask(bgTask)
+                        }
+                    }
+                }
+                #endif
             }
             .onChange(of: recorder.state) { _, newState in
                 syncManager.publishSharedWidgetSnapshotIfEntitled(isRecording: newState == .recording)
+                syncLiveActivityFromRecorder()
+            }
+            .onChange(of: recorder.sessionHighlightCount) { _, _ in
+                syncLiveActivityFromRecorder()
+            }
+            .onChange(of: recorder.currentHighlightNote) { _, _ in
+                syncLiveActivityFromRecorder()
+            }
+            .onChange(of: syncManager.connectionState) { _, _ in
+                if recorder.hasActiveSession {
+                    syncLiveActivityFromRecorder()
+                }
+            }
+            .onChange(of: syncManager.remoteAsrEngine) { _, _ in
+                if recorder.hasActiveSession {
+                    syncLiveActivityFromRecorder()
+                }
+            }
+            .onChange(of: passportBLE.isRemoteRecording) { _, isRemote in
+                liveActivityManager.syncPassportRemoteRecording(
+                    isRemoteRecording: isRemote,
+                    deviceName: passportBLE.deviceName,
+                    durationSec: passportBLE.activeSessionDurationSec,
+                    liveLevel: passportBLE.liveAudioLevel,
+                    isMacConnected: syncManager.connectionState.isConnected,
+                    asrEngineLabel: syncManager.activeASREngineDisplayName,
+                    iPhoneIsRecording: recorder.state == .recording
+                )
+            }
+            .onChange(of: watchRelay.lastReceivedAt) { _, _ in
+                if let summary = watchRelay.lastReceivedSummary, !recorder.hasActiveSession {
+                    liveActivityManager.showTransientPulse(
+                        phase: .syncing,
+                        sourceLabel: "Apple Watch 回传",
+                        engineBadge: syncManager.connectionState.isConnected
+                            ? "Mac 联动 · 本地 \(syncManager.activeASREngineDisplayName)"
+                            : "已接收至 iPhone 本地队列",
+                        detailLine: summary,
+                        isMacConnected: syncManager.connectionState.isConnected
+                    )
+                }
             }
         }
     }
@@ -170,6 +232,16 @@ struct EchoBeanApp: App {
                 presentToast("已开始录音")
             }
 
+        case .togglePause:
+            if recorder.state == .recording {
+                recorder.pauseRecording(byUser: true)
+                presentToast("已暂停录音，前段已安全保存")
+            } else if recorder.state == .pausedByUser || recorder.state == .pausedByInterruption {
+                playbackController.stop()
+                recorder.resumeRecording()
+                presentToast("已继续录音")
+            }
+
         case .stop:
             if recorder.state == .recording || recorder.hasActiveSession {
                 recorder.stopAndFinishSession()
@@ -188,7 +260,19 @@ struct EchoBeanApp: App {
                 sourceApp: payload.sourceApp,
                 note: payload.note
             )
-            presentToast("已收藏\(EchoBeanTheme.sourceDisplayName(payload.sourceApp))内容，正在整理")
+            let sourceName = EchoBeanTheme.sourceDisplayName(payload.sourceApp)
+            if !recorder.hasActiveSession {
+                liveActivityManager.showTransientPulse(
+                    phase: .transcribing,
+                    sourceLabel: "\(sourceName)收录",
+                    engineBadge: syncManager.connectionState.isConnected
+                        ? "Mac 联动 · 本地 \(syncManager.activeASREngineDisplayName)"
+                        : "已加入本地收录队列",
+                    detailLine: payload.note.isEmpty ? "正在提取音视频并整理文字" : payload.note,
+                    isMacConnected: syncManager.connectionState.isConnected
+                )
+            }
+            presentToast("已收藏\(sourceName)内容，正在整理")
 
         case .openClipComposer:
             pendingContentAction = .openClipComposer
@@ -207,6 +291,21 @@ struct EchoBeanApp: App {
             }
             presentToast(payload.note.isEmpty ? "已标重点" : "已标重点：\(payload.note)")
         }
+    }
+
+    private func syncLiveActivityFromRecorder() {
+        liveActivityManager.syncRecordingSession(
+            recorderState: recorder.state,
+            hasActiveSession: recorder.hasActiveSession,
+            sessionId: recorder.currentSessionId,
+            elapsedSeconds: recorder.liveMeter.sessionElapsedSeconds,
+            highlightCount: recorder.sessionHighlightCount,
+            highlightNote: recorder.currentHighlightNote,
+            waveformSamples: recorder.liveMeter.waveformSamples,
+            isSpeechActive: recorder.liveMeter.isSpeechActive,
+            isMacConnected: syncManager.connectionState.isConnected,
+            asrEngineLabel: syncManager.activeASREngineDisplayName
+        )
     }
 
     private func presentToast(_ message: String) {

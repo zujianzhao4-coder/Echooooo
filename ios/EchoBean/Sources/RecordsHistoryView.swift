@@ -36,6 +36,8 @@ struct RecordsHistoryView: View {
     @State private var showCalendarSheet = false
     @State private var selectedDateDailyResponse: RemoteDailyResponse? = nil
     @State private var hasProbableURLInPasteboard = false
+    @State private var collapseSessions = true
+    @State private var expandedSessionIds: Set<String> = []
 
     private static let isoDayFormatter: DateFormatter = {
         let fmt = DateFormatter()
@@ -165,6 +167,16 @@ struct RecordsHistoryView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            collapseSessions.toggle()
+                        }
+                    } label: {
+                        Image(systemName: collapseSessions ? "rectangle.stack" : "list.bullet")
+                            .foregroundStyle(collapseSessions ? EchoBeanTheme.teal : .primary)
+                    }
+                    .accessibilityLabel(collapseSessions ? "切换平铺切片" : "按场次折叠收纳")
+
                     Button {
                         draftCalendarDate = selectedCalendarDate ?? Date()
                         showCalendarSheet = true
@@ -623,27 +635,242 @@ struct RecordsHistoryView: View {
     }
 
     private func dateSectionView(title: String, items: [RecordEntry]) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let displayItems = buildDisplayItems(from: items)
+        return VStack(alignment: .leading, spacing: 9) {
             Text(title)
                 .font(.footnote.weight(.bold))
                 .foregroundStyle(.secondary)
                 .padding(.leading, 4)
                 .padding(.top, 4)
 
-            ForEach(items) { entry in
-                NavigationLink {
-                    RecordDetailView(
-                        initialEntry: entry,
-                        syncManager: syncManager,
-                        playbackController: playbackController,
-                        onShowToast: onShowToast
-                    )
-                } label: {
-                    RecordRowCard(entry: entry)
+            ForEach(displayItems) { item in
+                switch item {
+                case .single(let entry):
+                    NavigationLink {
+                        RecordDetailView(
+                            initialEntry: entry,
+                            syncManager: syncManager,
+                            playbackController: playbackController,
+                            onShowToast: onShowToast
+                        )
+                    } label: {
+                        RecordRowCard(entry: entry)
+                    }
+                    .buttonStyle(.plain)
+
+                case .session(let sid, let entries):
+                    let isExpanded = expandedSessionIds.contains(sid)
+                    mobileSessionGroupCard(sessionId: sid, entries: entries, isExpanded: isExpanded)
                 }
-                .buttonStyle(.plain)
             }
         }
+    }
+
+    private enum HistoryDisplayItem: Identifiable {
+        case single(RecordEntry)
+        case session(id: String, entries: [RecordEntry])
+
+        var id: String {
+            switch self {
+            case .single(let e): return "s_\(e.id)"
+            case .session(let id, _): return "g_\(id)"
+            }
+        }
+
+        var sortDate: Date {
+            switch self {
+            case .single(let e): return e.date
+            case .session(_, let list): return list.map(\.date).max() ?? Date.distantPast
+            }
+        }
+    }
+
+    private func sessionKey(for entry: RecordEntry) -> String? {
+        switch entry {
+        case .remote(let item):
+            let s = item.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return s.isEmpty ? nil : s
+        case .localAudio(let chunk):
+            let s = chunk.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return s.isEmpty ? nil : s
+        case .localClip:
+            return nil
+        }
+    }
+
+    private func entryDuration(_ entry: RecordEntry) -> TimeInterval {
+        switch entry {
+        case .remote(let item): return max(0, item.durationSec ?? 0)
+        case .localAudio(let chunk): return max(0, chunk.durationSec)
+        case .localClip: return 0
+        }
+    }
+
+    private func entryPreview(_ entry: RecordEntry) -> String {
+        switch entry {
+        case .remote(let item):
+            let pol = item.polishedTranscript?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let raw = item.transcript?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (!pol.isEmpty ? pol : raw).replacingOccurrences(of: "\n", with: " ")
+        case .localAudio(let chunk):
+            return chunk.highlightNote.isEmpty ? "待同步录音切片" : chunk.highlightNote
+        case .localClip(let clip):
+            return clip.note.isEmpty ? clip.url : clip.note
+        }
+    }
+
+    private func buildDisplayItems(from items: [RecordEntry]) -> [HistoryDisplayItem] {
+        guard collapseSessions else {
+            return items.map { .single($0) }
+        }
+        var explicit: [String: [RecordEntry]] = [:]
+        var looseAudio: [RecordEntry] = []
+        var result: [HistoryDisplayItem] = []
+
+        for e in items {
+            if !e.isAudio {
+                result.append(.single(e))
+                continue
+            }
+            if let key = sessionKey(for: e) {
+                explicit[key, default: []].append(e)
+            } else {
+                looseAudio.append(e)
+            }
+        }
+
+        for (sid, bucket) in explicit {
+            let ordered = bucket.sorted { $0.date < $1.date }
+            if ordered.count == 1, let only = ordered.first {
+                result.append(.single(only))
+            } else {
+                result.append(.session(id: sid, entries: ordered))
+            }
+        }
+
+        let sortedLoose = looseAudio.sorted { $0.date < $1.date }
+        var clusters: [[RecordEntry]] = []
+        for e in sortedLoose {
+            guard var last = clusters.last, let prev = last.last else {
+                clusters.append([e])
+                continue
+            }
+            let prevEnd = prev.date.addingTimeInterval(entryDuration(prev))
+            let gap = e.date.timeIntervalSince(prevEnd)
+            if gap >= -60 && gap <= 900 {
+                last.append(e)
+                clusters[clusters.count - 1] = last
+            } else {
+                clusters.append([e])
+            }
+        }
+        for c in clusters {
+            guard let first = c.first else { continue }
+            if c.count == 1 {
+                result.append(.single(first))
+            } else {
+                result.append(.session(id: "auto_\(first.id)", entries: c))
+            }
+        }
+        return result.sorted { $0.sortDate > $1.sortDate }
+    }
+
+    private func mobileSessionGroupCard(sessionId: String, entries: [RecordEntry], isExpanded: Bool) -> some View {
+        let firstDate = entries.first?.date ?? Date()
+        let lastDate = entries.last?.date ?? Date()
+        let startStr = EchoBeanTheme.formatLocalHHMM(firstDate)
+        let endStr = EchoBeanTheme.formatLocalHHMM(lastDate)
+        let totalSec = entries.reduce(0.0) { $0 + entryDuration($1) }
+        let totalMin = max(1, Int((totalSec / 60.0).rounded()))
+        let hlCount = entries.filter(\.isHighlighted).count
+        let leadText = entries.lazy.map { entryPreview($0) }.first { !$0.isEmpty } ?? "共 \(entries.count) 个切片"
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if isExpanded {
+                        expandedSessionIds.remove(sessionId)
+                    } else {
+                        expandedSessionIds.insert(sessionId)
+                    }
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text(startStr == endStr ? startStr : "\(startStr)–\(endStr)")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(EchoBeanTheme.teal)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(EchoBeanTheme.teal.opacity(0.12), in: Capsule())
+                        Text("\(totalMin) 分钟 · \(entries.count) 片")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        if hlCount > 0 {
+                            Text("★ \(hlCount)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        Spacer()
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text(leadText)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Divider()
+                VStack(spacing: 0) {
+                    ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                        NavigationLink {
+                            RecordDetailView(
+                                initialEntry: entry,
+                                syncManager: syncManager,
+                                playbackController: playbackController,
+                                onShowToast: onShowToast
+                            )
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(EchoBeanTheme.formatLocalHHMM(entry.date))
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(EchoBeanTheme.teal)
+                                    .frame(width: 36, alignment: .leading)
+                                if entry.isHighlighted {
+                                    Text("★").font(.caption2).foregroundStyle(.orange)
+                                }
+                                Text(entryPreview(entry).isEmpty ? "（无文本）" : entryPreview(entry))
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 7)
+                        }
+                        .buttonStyle(.plain)
+                        if idx < entries.count - 1 {
+                            Divider().opacity(0.5)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(EchoBeanTheme.teal.opacity(0.35), lineWidth: 1)
+        )
     }
 
     private var noMatchCard: some View {
@@ -688,6 +915,7 @@ struct RecordsHistoryView: View {
             return [
                 EchoBeanTheme.humanTitle(for: item),
                 item.transcript ?? "",
+                item.polishedTranscript ?? "",
                 item.highlightNote ?? "",
                 item.author ?? "",
                 EchoBeanTheme.sourceDisplayName(item.platform ?? "")
