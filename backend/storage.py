@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -82,14 +84,37 @@ def _db_key(db_path: Path | None = None) -> str:
         return str(target)
 
 
-def _connect(db_path: Path | None = None) -> sqlite3.Connection:
+@contextlib.contextmanager
+def _connect(
+    db_path: Path | None = None,
+    *,
+    isolation_level: str | None = "",
+) -> Iterator[sqlite3.Connection]:
     target = db_path or get_db_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), check_same_thread=False)
+    conn = sqlite3.connect(
+        str(target),
+        timeout=30.0,
+        isolation_level=isolation_level,
+        check_same_thread=False,
+    )
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
+    try:
+        conn.execute("PRAGMA busy_timeout=10000;")
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        yield conn
+        if conn.in_transaction:
+            conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+        raise
+    finally:
+        conn.close()
 
 
 def _sync_task_fts_row(conn: sqlite3.Connection, row: sqlite3.Row | dict[str, Any], db_key: str) -> None:
@@ -928,12 +953,9 @@ def vacuum_db(db_path: Path | None = None) -> None:
     """Compact SQLite database and truncate WAL file safely."""
     init_db(db_path)
     with _DB_LOCK:
-        conn = _connect(db_path)
-        try:
+        with _connect(db_path, isolation_level=None) as conn:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             conn.execute("VACUUM;")
-        finally:
-            conn.close()
 
 
 def save_daily_summary(

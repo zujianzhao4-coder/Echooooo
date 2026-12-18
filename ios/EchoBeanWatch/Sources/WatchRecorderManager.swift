@@ -1,36 +1,44 @@
 import AVFoundation
+import EchoBeanCore
 import Foundation
+import os
 import WatchConnectivity
 import WatchKit
 
-/// Captures compact 16kHz mono AAC/M4A voice memos on Apple Watch with pause/resume,
-/// automatic 120s rolling chunk rotation (crash-safe `.tmp.m4a -> .m4a`), bounded O(1) metering,
-/// wrist highlight bookmarking, and background-serialized WatchConnectivity transfer to iPhone.
+/// Captures compact 16kHz mono AAC/M4A voice memos on Apple Watch with a deterministic
+/// `RecordingSessionStateMachine`, `AVAudioRecorderDelegate` `moov`-safe finalization,
+/// automatic 120s rolling chunk rotation (shared `sessionId`, chunk-local highlights),
+/// persistent standalone highlight queue, and automatic retry WatchConnectivity transfer to iPhone.
 @MainActor
 final class WatchRecorderManager: NSObject, ObservableObject {
+    static let shared = WatchRecorderManager()
+
     static let meterBarCount = 9
     static let autoRotateChunkSeconds: TimeInterval = 120.0
     private static let maxHighlightsPerChunk = 200
 
     @Published private(set) var isRecording: Bool = false
     @Published private(set) var isPaused: Bool = false
+    @Published private(set) var isFinalizing: Bool = false
     @Published private(set) var elapsedWholeSeconds: Int = 0
     @Published private(set) var elapsedSeconds: TimeInterval = 0
     @Published private(set) var meterLevels: [CGFloat] = Array(repeating: 0.16, count: meterBarCount)
     @Published private(set) var currentHighlightOffsets: [TimeInterval] = []
     @Published private(set) var currentHighlightTimestamps: [TimeInterval] = []
     @Published private(set) var pendingTransferCount: Int = 0
+    @Published private(set) var isTransferringToPhone: Bool = false
     @Published private(set) var isCompanionReachable: Bool = false
     @Published private(set) var isMacConnectedOnPhone: Bool = false
     @Published private(set) var statusBanner: String?
     @Published private(set) var errorMessage: String?
 
     var hasActiveSession: Bool {
-        isRecording || isPaused
+        sessionMachine.phase.isActiveSession
     }
 
     private struct PendingRecordingMetadata: Codable, Sendable {
         let chunkId: String
+        let sessionId: String?
         let fileName: String
         let recordedAt: Double
         let durationSec: Double
@@ -52,6 +60,9 @@ final class WatchRecorderManager: NSObject, ObservableObject {
                 "device_name": deviceName,
                 "session_label": "Apple Watch"
             ]
+            if let sessionId, !sessionId.isEmpty {
+                dict["session_id"] = sessionId
+            }
             if let highlightTimestamps, !highlightTimestamps.isEmpty {
                 dict["highlight_timestamps"] = highlightTimestamps
             }
@@ -59,11 +70,43 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         }
     }
 
+    private struct PendingStandaloneHighlight: Codable, Equatable, Sendable {
+        let id: String
+        let timestamp: Double
+        let note: String
+
+        func toPayload() -> [String: Any] {
+            [
+                "type": "highlight",
+                "id": id,
+                "timestamp": timestamp,
+                "note": note
+            ]
+        }
+    }
+
+    private struct PendingFinalizationJob {
+        let chunkId: UUID
+        let sessionId: String
+        let tempURL: URL
+        let finalFileName: String
+        let startedAt: Date
+        let durationSec: TimeInterval
+        let offsets: [TimeInterval]
+        let timestamps: [TimeInterval]
+        let isRotation: Bool
+        let interrupted: Bool
+        var fallbackTimer: Task<Void, Never>?
+    }
+
     private let ioQueue = DispatchQueue(
         label: "com.echobean.watch.io",
         qos: .utility,
         autoreleaseFrequency: .workItem
     )
+
+    private var sessionMachine = RecordingSessionStateMachine()
+    private let activeTempNamesLock = OSAllocatedUnfairLock<Set<String>>(initialState: [])
 
     private var audioRecorder: AVAudioRecorder?
     private var meterTimer: Timer?
@@ -74,6 +117,15 @@ final class WatchRecorderManager: NSObject, ObservableObject {
     private var sessionAccumulatedSeconds: TimeInterval = 0
     private var totalSessionHighlightsCount: Int = 0
     private var isLuminanceReduced: Bool = false
+    private var wasRecordingBeforeInterruption: Bool = false
+
+    // Pending `AVAudioRecorderDelegate` seal callbacks keyed by standardized temp file path.
+    private var pendingFinalizations: [String: PendingFinalizationJob] = [:]
+
+    // Deduplication sets preventing duplicate `transferFile` before async post-transfer delete finishes.
+    private var inFlightTransferNames: Set<String> = []
+    private var completedTransferNames: Set<String> = []
+    private var retryTransferTask: Task<Void, Never>?
 
     // Fixed-capacity O(1) circular ring buffer for watch meter bars.
     private var meterRing: [CGFloat] = Array(repeating: 0.16, count: meterBarCount)
@@ -92,6 +144,10 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         return dir
     }()
 
+    private nonisolated var pendingHighlightsFileURL: URL {
+        recordingsDirectory.appendingPathComponent("pending_highlights.json", isDirectory: false)
+    }
+
     override init() {
         super.init()
         installAudioSessionObservers()
@@ -102,6 +158,7 @@ final class WatchRecorderManager: NSObject, ObservableObject {
     deinit {
         meterTimer?.invalidate()
         bannerClearTask?.cancel()
+        retryTransferTask?.cancel()
         if let obs = interruptionObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -117,6 +174,30 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         isLuminanceReduced = reduced
     }
 
+    private nonisolated func registerProtectedTempFile(_ url: URL) {
+        let name = url.lastPathComponent
+        activeTempNamesLock.withLock { $0.insert(name) }
+    }
+
+    private nonisolated func unregisterProtectedTempFile(_ url: URL?) {
+        guard let name = url?.lastPathComponent else { return }
+        activeTempNamesLock.withLock { $0.remove(name) }
+    }
+
+    private nonisolated func snapshotProtectedTempFileNames() -> Set<String> {
+        activeTempNamesLock.withLock { $0 }
+    }
+
+    private func syncPublishedFlagsFromMachine() {
+        isRecording = sessionMachine.phase.isRecording
+        isPaused = sessionMachine.phase.isPaused
+        if case .finalizing = sessionMachine.phase {
+            isFinalizing = true
+        } else {
+            isFinalizing = false
+        }
+    }
+
     private func installAudioSessionObservers() {
         let session = AVAudioSession.sharedInstance()
 
@@ -126,13 +207,28 @@ final class WatchRecorderManager: NSObject, ObservableObject {
             queue: .main
         ) { [weak self] notification in
             let typeRaw = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+            let optionsRaw = (notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
             Task { @MainActor [weak self] in
                 guard let self, let typeRaw,
                       let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
                     return
                 }
-                if type == .began, self.hasActiveSession {
-                    self.stopRecordingAndQueueTransfer(interrupted: true)
+                switch type {
+                case .began:
+                    if self.isRecording {
+                        self.wasRecordingBeforeInterruption = true
+                        self.pauseRecording(reason: .interruption)
+                    }
+                case .ended:
+                    let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+                    if self.wasRecordingBeforeInterruption && self.isPaused && options.contains(.shouldResume) {
+                        self.wasRecordingBeforeInterruption = false
+                        self.resumeRecording()
+                    } else {
+                        self.wasRecordingBeforeInterruption = false
+                    }
+                @unknown default:
+                    break
                 }
             }
         }
@@ -164,12 +260,12 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Recording Controls
+    // MARK: - Recording Controls (State-Machine Guarded & Idempotent)
 
     func toggleRecording() {
-        if hasActiveSession {
+        if sessionMachine.phase.isActiveSession {
             stopRecordingAndQueueTransfer()
-        } else {
+        } else if sessionMachine.phase.canStart {
             Task {
                 await startRecording()
             }
@@ -181,19 +277,40 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         if isPaused {
             resumeRecording()
         } else {
-            pauseRecording()
+            pauseRecording(reason: .user)
         }
     }
 
-    func startRecording() async {
-        guard !hasActiveSession else { return }
+    /// Idempotently starts or resumes Watch recording (safe for Action Button / Siri / rapid taps).
+    @discardableResult
+    func startRecording() async -> Bool {
+        if sessionMachine.phase.isRecording {
+            return true
+        }
+        if sessionMachine.phase.isPaused {
+            resumeRecording()
+            return isRecording
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let sessionId = "watch_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6).lowercased())"
+        let prep = sessionMachine.transition(.beginPrepare(sessionId: sessionId, now: now))
+        guard prep.accepted else { return false }
+        let expectedGen = prep.generation
+        syncPublishedFlagsFromMachine()
         errorMessage = nil
 
         let granted = await requestMicrophonePermissionIfNeeded()
+        // Reject stale completion if user stopped/cancelled while permission prompt was shown.
+        guard sessionMachine.isCurrentGeneration(expectedGen), sessionMachine.phase == .preparing else {
+            return false
+        }
         guard granted else {
             WKInterfaceDevice.current().play(.failure)
             errorMessage = "请在手表设置中开启麦克风权限"
-            return
+            sessionMachine.transition(.fail(message: errorMessage ?? "", now: ProcessInfo.processInfo.systemUptime))
+            syncPublishedFlagsFromMachine()
+            return false
         }
 
         do {
@@ -209,26 +326,30 @@ final class WatchRecorderManager: NSObject, ObservableObject {
 
             try openNextChunkRecorder()
 
-            isRecording = true
-            isPaused = false
+            sessionMachine.transition(.engineStarted(now: ProcessInfo.processInfo.systemUptime))
+            syncPublishedFlagsFromMachine()
             WKInterfaceDevice.current().play(.start)
             startMeterTimer()
+            return true
         } catch {
             WKInterfaceDevice.current().play(.failure)
             errorMessage = "录音启动失败：\(error.localizedDescription)"
+            sessionMachine.transition(.fail(message: errorMessage ?? "", now: ProcessInfo.processInfo.systemUptime))
             cleanupActiveRecorderState(resetSession: true)
+            syncPublishedFlagsFromMachine()
+            return false
         }
     }
 
-    func pauseRecording() {
-        guard isRecording, !isPaused, let recorder = audioRecorder else { return }
+    func pauseRecording(reason: RecordingPauseReason = .user) {
+        guard isRecording, let recorder = audioRecorder else { return }
         recorder.pause()
         stopMeterTimer()
-        isRecording = false
-        isPaused = true
+        sessionMachine.transition(.pause(reason: reason, now: ProcessInfo.processInfo.systemUptime))
+        syncPublishedFlagsFromMachine()
         resetMeterRing()
         WKInterfaceDevice.current().play(.stop)
-        showTemporaryBanner("已暂停")
+        showTemporaryBanner(reason == .interruption ? "通话中断已暂停" : "已暂停")
     }
 
     func resumeRecording() {
@@ -236,17 +357,51 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         do {
             try AVAudioSession.sharedInstance().setActive(true)
             if let recorder = audioRecorder, recorder.record() {
-                isPaused = false
-                isRecording = true
+                sessionMachine.transition(.resume(now: ProcessInfo.processInfo.systemUptime))
+                syncPublishedFlagsFromMachine()
                 WKInterfaceDevice.current().play(.start)
                 startMeterTimer()
                 showTemporaryBanner("继续录音")
             } else {
+                // Preserve any audio captured BEFORE the interruption before opening a replacement chunk recorder.
+                let oldRec = audioRecorder
+                let oldChunkDuration = max(0, max(oldRec?.currentTime ?? 0, elapsedSeconds - sessionAccumulatedSeconds))
+                let oldChunkId = activeChunkId ?? UUID()
+                let oldSessionId = sessionMachine.activeSessionId ?? "watch_\(Int(Date().timeIntervalSince1970))"
+                let oldTempURL = activeTempFileURL
+                let oldFinalFileName = activeFinalFileName
+                let oldStartedAt = chunkStartedAt ?? Date()
+                let oldOffsets = currentHighlightOffsets
+                let oldTimestamps = currentHighlightTimestamps
+
+                audioRecorder = nil
+                if oldChunkDuration > 0 {
+                    sessionAccumulatedSeconds += oldChunkDuration
+                }
+                if let oldTempURL, let oldFinalFileName {
+                    scheduleMoovSafeFinalization(
+                        recorder: oldRec,
+                        chunkId: oldChunkId,
+                        sessionId: oldSessionId,
+                        tempURL: oldTempURL,
+                        finalFileName: oldFinalFileName,
+                        startedAt: oldStartedAt,
+                        durationSec: oldChunkDuration,
+                        offsets: oldOffsets,
+                        timestamps: oldTimestamps,
+                        isRotation: true,
+                        interrupted: true
+                    )
+                } else {
+                    oldRec?.stop()
+                }
+
                 try openNextChunkRecorder()
-                isPaused = false
-                isRecording = true
+                sessionMachine.transition(.resume(now: ProcessInfo.processInfo.systemUptime))
+                syncPublishedFlagsFromMachine()
                 WKInterfaceDevice.current().play(.start)
                 startMeterTimer()
+                showTemporaryBanner("继续录音")
             }
         } catch {
             WKInterfaceDevice.current().play(.failure)
@@ -256,23 +411,32 @@ final class WatchRecorderManager: NSObject, ObservableObject {
     }
 
     func stopRecordingAndQueueTransfer(interrupted: Bool = false) {
-        guard hasActiveSession else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let fin = sessionMachine.transition(.beginFinalize(now: now))
+        guard fin.accepted else { return }
+        syncPublishedFlagsFromMachine()
+        wasRecordingBeforeInterruption = false
         stopMeterTimer()
 
-        let currentChunkTime = audioRecorder?.currentTime ?? 0
-        let finalChunkDuration = max(currentChunkTime, max(0, elapsedSeconds - sessionAccumulatedSeconds))
+        let activeRec = audioRecorder
+        let currentChunkTime = activeRec?.currentTime ?? 0
+        let finalChunkDuration = max(0, max(currentChunkTime, elapsedSeconds - sessionAccumulatedSeconds))
         let startedAt = chunkStartedAt ?? Date()
         let chunkId = activeChunkId ?? UUID()
+        let sessionId = fin.sessionId ?? "watch_\(Int(Date().timeIntervalSince1970))"
         let tempURL = activeTempFileURL
         let finalFileName = activeFinalFileName
         let offsets = currentHighlightOffsets
         let timestamps = currentHighlightTimestamps
 
-        audioRecorder?.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        // Clear live state BEFORE waiting for CoreAudio `audioRecorderDidFinishRecording` callback.
         cleanupActiveRecorderState(resetSession: true)
 
         guard let tempURL, let finalFileName else {
+            activeRec?.stop()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            sessionMachine.transition(.finalizeCompleted(now: ProcessInfo.processInfo.systemUptime))
+            syncPublishedFlagsFromMachine()
             if !interrupted {
                 WKInterfaceDevice.current().play(.failure)
                 errorMessage = "未保存有效音频"
@@ -280,8 +444,10 @@ final class WatchRecorderManager: NSObject, ObservableObject {
             return
         }
 
-        finalizeAndQueueChunkAsync(
+        scheduleMoovSafeFinalization(
+            recorder: activeRec,
             chunkId: chunkId,
+            sessionId: sessionId,
             tempURL: tempURL,
             finalFileName: finalFileName,
             startedAt: startedAt,
@@ -293,52 +459,39 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         )
     }
 
-    /// Marks a highlight timestamp during recording (or sends an instant standalone highlight bookmark when idle).
+    /// Marks a chunk-local highlight timestamp during recording, or queues a persistent standalone highlight when idle.
     func markHighlight() {
         WKInterfaceDevice.current().play(.click)
 
         if hasActiveSession {
-            let offset = max(elapsedSeconds, sessionAccumulatedSeconds + (audioRecorder?.currentTime ?? 0))
+            // Store CHUNK-LOCAL offset so rotated 120s chunks always have accurate in-chunk timestamps.
+            let chunkOffset = max(0, audioRecorder?.currentTime ?? (elapsedSeconds - sessionAccumulatedSeconds))
+            let totalDisplay = max(0, sessionAccumulatedSeconds + chunkOffset)
             if currentHighlightOffsets.count < Self.maxHighlightsPerChunk {
-                currentHighlightOffsets.append(offset)
+                currentHighlightOffsets.append(chunkOffset)
                 currentHighlightTimestamps.append(Date().timeIntervalSince1970)
                 totalSessionHighlightsCount += 1
             }
-            showTemporaryBanner("★ 已标高光 \(Self.formatDuration(offset))")
+            showTemporaryBanner("★ 已标高光 \(Self.formatDuration(totalDisplay))")
             return
         }
 
-        // Standalone instant highlight bookmark sent via WatchConnectivity.
-        let payload: [String: Any] = [
-            "type": "highlight",
-            "id": UUID().uuidString,
-            "timestamp": Date().timeIntervalSince1970,
-            "note": "Apple Watch 腕上重点"
-        ]
-        if WCSession.isSupported(), WCSession.default.activationState == .activated {
-            if WCSession.default.isReachable {
-                WCSession.default.sendMessage(payload, replyHandler: nil) { _ in
-                    WCSession.default.transferUserInfo(payload)
-                }
-            } else {
-                WCSession.default.transferUserInfo(payload)
-            }
-            WKInterfaceDevice.current().play(.success)
-            showTemporaryBanner("★ 重点已发往 iPhone")
-        } else {
-            showTemporaryBanner("正在连接 iPhone…")
-        }
+        let item = PendingStandaloneHighlight(
+            id: UUID().uuidString,
+            timestamp: Date().timeIntervalSince1970,
+            note: "Apple Watch 腕上重点"
+        )
+        persistAndSendStandaloneHighlight(item)
     }
 
-    // MARK: - Rolling Chunk Rotation (Crash-Safe Long Recording)
+    // MARK: - Rolling Chunk Rotation & `moov`-Safe Finalization
 
     private func openNextChunkRecorder() throws {
         let chunkId = UUID()
         let finalFileName = "\(chunkId.uuidString.lowercased()).m4a"
-        let tempFileName = ".\(chunkId.uuidString.lowercased()).tmp.m4a"
-        let tempURL = recordingsDirectory.appendingPathComponent(tempFileName, isDirectory: false)
+        let tempURL = AtomicAudioFileNaming.temporaryURL(in: recordingsDirectory, finalFileName: finalFileName)
+        registerProtectedTempFile(tempURL)
 
-        // 16kHz mono AAC @ 32kbps: crisp speech for SenseVoice/Whisper, ~240 KB/min for fast WatchConnectivity transfer.
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: 16_000.0,
@@ -347,52 +500,51 @@ final class WatchRecorderManager: NSObject, ObservableObject {
             AVEncoderBitRateKey: 32_000
         ]
 
-        let recorder = try AVAudioRecorder(url: tempURL, settings: settings)
-        recorder.delegate = self
-        recorder.isMeteringEnabled = true
-        guard recorder.prepareToRecord(), recorder.record() else {
-            throw NSError(
-                domain: "EchoBeanWatch.Recorder",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "无法启动麦克风录音"]
-            )
-        }
+        do {
+            let recorder = try AVAudioRecorder(url: tempURL, settings: settings)
+            recorder.delegate = self
+            recorder.isMeteringEnabled = true
+            guard recorder.prepareToRecord(), recorder.record() else {
+                throw NSError(
+                    domain: "EchoBeanWatch.Recorder",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "无法启动麦克风录音"]
+                )
+            }
 
-        audioRecorder = recorder
-        activeChunkId = chunkId
-        activeTempFileURL = tempURL
-        activeFinalFileName = finalFileName
-        chunkStartedAt = Date()
-        currentHighlightOffsets = []
-        currentHighlightTimestamps = []
+            audioRecorder = recorder
+            activeChunkId = chunkId
+            activeTempFileURL = tempURL
+            activeFinalFileName = finalFileName
+            chunkStartedAt = Date()
+            currentHighlightOffsets = []
+            currentHighlightTimestamps = []
+        } catch {
+            unregisterProtectedTempFile(tempURL)
+            throw error
+        }
     }
 
     private func rotateActiveChunkIfNeeded(currentChunkDuration: TimeInterval) {
         guard isRecording, !isPaused, currentChunkDuration >= Self.autoRotateChunkSeconds else { return }
 
+        let oldRec = audioRecorder
         let oldChunkId = activeChunkId ?? UUID()
+        let oldSessionId = sessionMachine.activeSessionId ?? "watch_\(Int(Date().timeIntervalSince1970))"
         let oldTempURL = activeTempFileURL
         let oldFinalFileName = activeFinalFileName
         let oldStartedAt = chunkStartedAt ?? Date()
         let oldOffsets = currentHighlightOffsets
         let oldTimestamps = currentHighlightTimestamps
 
-        audioRecorder?.stop()
         audioRecorder = nil
-        sessionAccumulatedSeconds += currentChunkDuration
-
-        do {
-            try openNextChunkRecorder()
-        } catch {
-            // If opening next chunk fails, finish session gracefully without losing the sealed chunk.
-            stopMeterTimer()
-            cleanupActiveRecorderState(resetSession: true)
-            errorMessage = "分段切换中断，前段已安全保存"
-        }
+        sessionAccumulatedSeconds += max(0, currentChunkDuration)
 
         if let oldTempURL, let oldFinalFileName {
-            finalizeAndQueueChunkAsync(
+            scheduleMoovSafeFinalization(
+                recorder: oldRec,
                 chunkId: oldChunkId,
+                sessionId: oldSessionId,
                 tempURL: oldTempURL,
                 finalFileName: oldFinalFileName,
                 startedAt: oldStartedAt,
@@ -402,11 +554,96 @@ final class WatchRecorderManager: NSObject, ObservableObject {
                 isRotation: true,
                 interrupted: false
             )
+        } else {
+            oldRec?.stop()
         }
+
+        do {
+            try openNextChunkRecorder()
+        } catch {
+            stopMeterTimer()
+            cleanupActiveRecorderState(resetSession: true)
+            sessionMachine.transition(.fail(message: "分段切换中断，前段已安全保存", now: ProcessInfo.processInfo.systemUptime))
+            syncPublishedFlagsFromMachine()
+            errorMessage = "分段切换中断，前段已安全保存"
+        }
+    }
+
+    /// Stops `AVAudioRecorder` and waits for `audioRecorderDidFinishRecording(_:successfully:)` (with a 1.5s fallback)
+    /// BEFORE renaming `.tmp.m4a -> .m4a`, guaranteeing CoreAudio flushes the MP4 `moov` atom cleanly.
+    private func scheduleMoovSafeFinalization(
+        recorder: AVAudioRecorder?,
+        chunkId: UUID,
+        sessionId: String,
+        tempURL: URL,
+        finalFileName: String,
+        startedAt: Date,
+        durationSec: TimeInterval,
+        offsets: [TimeInterval],
+        timestamps: [TimeInterval],
+        isRotation: Bool,
+        interrupted: Bool
+    ) {
+        let key = tempURL.standardizedFileURL.path
+        var job = PendingFinalizationJob(
+            chunkId: chunkId,
+            sessionId: sessionId,
+            tempURL: tempURL,
+            finalFileName: finalFileName,
+            startedAt: startedAt,
+            durationSec: durationSec,
+            offsets: offsets,
+            timestamps: timestamps,
+            isRotation: isRotation,
+            interrupted: interrupted,
+            fallbackTimer: nil
+        )
+        job.fallbackTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.completeMoovFinalization(forPathKey: key)
+        }
+        pendingFinalizations[key] = job
+
+        if let recorder {
+            recorder.stop()
+        } else {
+            completeMoovFinalization(forPathKey: key)
+        }
+    }
+
+    private func completeMoovFinalization(forPathKey key: String) {
+        guard var job = pendingFinalizations.removeValue(forKey: key) else { return }
+        job.fallbackTimer?.cancel()
+        job.fallbackTimer = nil
+
+        if !job.isRotation {
+            if !hasActiveSession {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+            if case .finalizing = sessionMachine.phase {
+                sessionMachine.transition(.finalizeCompleted(now: ProcessInfo.processInfo.systemUptime))
+                syncPublishedFlagsFromMachine()
+            }
+        }
+
+        finalizeAndQueueChunkAsync(
+            chunkId: job.chunkId,
+            sessionId: job.sessionId,
+            tempURL: job.tempURL,
+            finalFileName: job.finalFileName,
+            startedAt: job.startedAt,
+            durationSec: job.durationSec,
+            offsets: job.offsets,
+            timestamps: job.timestamps,
+            isRotation: job.isRotation,
+            interrupted: job.interrupted
+        )
     }
 
     private func finalizeAndQueueChunkAsync(
         chunkId: UUID,
+        sessionId: String,
         tempURL: URL,
         finalFileName: String,
         startedAt: Date,
@@ -418,6 +655,7 @@ final class WatchRecorderManager: NSObject, ObservableObject {
     ) {
         let dir = recordingsDirectory
         ioQueue.async { [weak self] in
+            defer { self?.unregisterProtectedTempFile(tempURL) }
             let fm = FileManager.default
             guard fm.fileExists(atPath: tempURL.path) else {
                 Task { @MainActor [weak self] in
@@ -442,12 +680,13 @@ final class WatchRecorderManager: NSObject, ObservableObject {
                 return
             }
 
-            let finalURL = dir.appendingPathComponent(finalFileName, isDirectory: false)
-            if fm.fileExists(atPath: finalURL.path) {
-                try? fm.removeItem(at: finalURL)
-            }
+            let finalURL = AtomicAudioFileNaming.finalURL(in: dir, finalFileName: finalFileName)
             do {
-                try fm.moveItem(at: tempURL, to: finalURL)
+                let committed = try AtomicAudioFileNaming.commitTemporaryFile(at: tempURL, to: finalURL, fileManager: fm)
+                guard committed > 256 else {
+                    try? fm.removeItem(at: finalURL)
+                    return
+                }
             } catch {
                 Task { @MainActor [weak self] in
                     if !isRotation {
@@ -467,6 +706,7 @@ final class WatchRecorderManager: NSObject, ObservableObject {
 
             let metadata = PendingRecordingMetadata(
                 chunkId: chunkId.uuidString,
+                sessionId: sessionId,
                 fileName: finalFileName,
                 recordedAt: startedAt.timeIntervalSince1970,
                 durationSec: durationSec,
@@ -495,6 +735,73 @@ final class WatchRecorderManager: NSObject, ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    // MARK: - Persistent Standalone Highlight Queue
+
+    private func persistAndSendStandaloneHighlight(_ item: PendingStandaloneHighlight) {
+        let queueURL = pendingHighlightsFileURL
+        ioQueue.async { [weak self] in
+            var list = Self.loadPendingHighlightsSync(from: queueURL)
+            if !list.contains(where: { $0.id == item.id }) {
+                list.append(item)
+                Self.savePendingHighlightsSync(list, to: queueURL)
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.flushPendingStandaloneHighlightsIfPossible()
+                WKInterfaceDevice.current().play(.success)
+                self.showTemporaryBanner(self.isCompanionReachable ? "★ 重点已发往 iPhone" : "★ 重点已暂存，靠近自动同步")
+            }
+        }
+    }
+
+    private func flushPendingStandaloneHighlightsIfPossible() {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        let queueURL = pendingHighlightsFileURL
+        ioQueue.async { [weak self] in
+            let list = Self.loadPendingHighlightsSync(from: queueURL)
+            guard !list.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self, WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+                var dispatchedIDs = Set<String>()
+                for item in list {
+                    let payload = item.toPayload()
+                    if WCSession.default.isReachable {
+                        WCSession.default.sendMessage(payload, replyHandler: nil) { _ in
+                            WCSession.default.transferUserInfo(payload)
+                        }
+                    } else {
+                        WCSession.default.transferUserInfo(payload)
+                    }
+                    dispatchedIDs.insert(item.id)
+                }
+                guard !dispatchedIDs.isEmpty else { return }
+                self.ioQueue.async {
+                    let remaining = Self.loadPendingHighlightsSync(from: queueURL)
+                        .filter { !dispatchedIDs.contains($0.id) }
+                    Self.savePendingHighlightsSync(remaining, to: queueURL)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func loadPendingHighlightsSync(from url: URL) -> [PendingStandaloneHighlight] {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([PendingStandaloneHighlight].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private nonisolated static func savePendingHighlightsSync(_ list: [PendingStandaloneHighlight], to url: URL) {
+        if list.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        if let data = try? JSONEncoder().encode(list) {
+            try? data.write(to: url, options: [.atomic])
         }
     }
 
@@ -542,8 +849,8 @@ final class WatchRecorderManager: NSObject, ObservableObject {
 
     private func sampleAudioMeter() {
         guard let recorder = audioRecorder, recorder.isRecording else { return }
-        let chunkElapsed = recorder.currentTime
-        let totalElapsed = sessionAccumulatedSeconds + chunkElapsed
+        let chunkElapsed = max(0, recorder.currentTime)
+        let totalElapsed = max(0, sessionAccumulatedSeconds + chunkElapsed)
         elapsedSeconds = totalElapsed
 
         let whole = max(0, Int(totalElapsed))
@@ -551,17 +858,15 @@ final class WatchRecorderManager: NSObject, ObservableObject {
             elapsedWholeSeconds = whole
         }
 
-        // Auto-rotate every 2 minutes for zero-loss long recordings.
         if chunkElapsed >= Self.autoRotateChunkSeconds {
             rotateActiveChunkIfNeeded(currentChunkDuration: chunkElapsed)
             return
         }
 
-        // Conserve watchOS GPU/battery during Always-On Display reduced luminance.
         guard !isLuminanceReduced else { return }
 
         recorder.updateMeters()
-        let power = recorder.averagePower(forChannel: 0) // -160 ... 0 dBFS
+        let power = recorder.averagePower(forChannel: 0)
         let clamped = max(-55.0, min(0.0, power))
         let normalized = CGFloat((clamped + 55.0) / 55.0)
         let boosted = max(0.14, min(1.0, pow(normalized, 1.35)))
@@ -592,8 +897,6 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         activeTempFileURL = nil
         activeFinalFileName = nil
         chunkStartedAt = nil
-        isRecording = false
-        isPaused = false
         currentHighlightOffsets = []
         currentHighlightTimestamps = []
         resetMeterRing()
@@ -623,9 +926,14 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         session.delegate = self
-        session.activate()
-        isCompanionReachable = session.isReachable
-        applyApplicationContext(session.receivedApplicationContext)
+        if session.activationState == .activated {
+            isCompanionReachable = session.isReachable
+            applyApplicationContext(session.receivedApplicationContext)
+            flushPendingLocalFilesAsync()
+            flushPendingStandaloneHighlightsIfPossible()
+        } else {
+            session.activate()
+        }
     }
 
     private nonisolated static func sidecarURL(forAudioURL audioURL: URL) -> URL {
@@ -649,6 +957,7 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         let estimatedDur = max(1.0, Double(size) / 4_000.0)
         return PendingRecordingMetadata(
             chunkId: UUID(uuidString: chunkId)?.uuidString ?? UUID().uuidString,
+            sessionId: nil,
             fileName: audioURL.lastPathComponent,
             recordedAt: Date().timeIntervalSince1970,
             durationSec: estimatedDur,
@@ -662,30 +971,50 @@ final class WatchRecorderManager: NSObject, ObservableObject {
 
     private func enqueueFileTransferIfPossible(audioURL: URL, metadata: PendingRecordingMetadata) {
         guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        let fileName = audioURL.lastPathComponent
+        guard !completedTransferNames.contains(fileName), !inFlightTransferNames.contains(fileName) else { return }
         let alreadyQueued = WCSession.default.outstandingFileTransfers.contains {
-            $0.file.fileURL.lastPathComponent == audioURL.lastPathComponent
+            $0.file.fileURL.lastPathComponent == fileName
         }
-        guard !alreadyQueued else { return }
+        guard !alreadyQueued else {
+            inFlightTransferNames.insert(fileName)
+            isTransferringToPhone = true
+            return
+        }
+        inFlightTransferNames.insert(fileName)
+        isTransferringToPhone = true
         WCSession.default.transferFile(audioURL, metadata: metadata.toTransferMetadata())
+    }
+
+    private func scheduleTransferRetry() {
+        retryTransferTask?.cancel()
+        retryTransferTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.flushPendingLocalFilesAsync()
+            self.flushPendingStandaloneHighlightsIfPossible()
+        }
     }
 
     private func cleanupStaleFilesAndRefreshCountAsync() {
         let dir = recordingsDirectory
-        let activeTemp = activeTempFileURL
         ioQueue.async { [weak self] in
+            guard let self else { return }
+            let protectedNames = self.snapshotProtectedTempFileNames()
+            _ = AtomicAudioFileNaming.purgeTemporaryFiles(
+                in: dir,
+                excludingFileNames: protectedNames,
+                fileManager: .default
+            )
             let fm = FileManager.default
             if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
-                for url in files {
-                    if let activeTemp, url.standardizedFileURL == activeTemp.standardizedFileURL { continue }
+                for url in files where url.pathExtension.lowercased() == "m4a" {
                     let name = url.lastPathComponent
-                    if name.contains(".tmp.") || name.hasSuffix(".tmp") {
+                    if protectedNames.contains(name) || AtomicAudioFileNaming.isTemporaryFileName(name) { continue }
+                    let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    if size <= 256 {
                         try? fm.removeItem(at: url)
-                    } else if url.pathExtension.lowercased() == "m4a" {
-                        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                        if size <= 256 {
-                            try? fm.removeItem(at: url)
-                            try? fm.removeItem(at: Self.sidecarURL(forAudioURL: url))
-                        }
+                        try? fm.removeItem(at: Self.sidecarURL(forAudioURL: url))
                     }
                 }
             }
@@ -695,14 +1024,15 @@ final class WatchRecorderManager: NSObject, ObservableObject {
         }
     }
 
-    private func flushPendingLocalFilesAsync() {
+    func flushPendingLocalFilesAsync() {
         guard WCSession.isSupported(), WCSession.default.activationState == .activated else {
             refreshPendingTransfersCountAsync()
             return
         }
         let dir = recordingsDirectory
-        let activeTemp = activeTempFileURL
         ioQueue.async { [weak self] in
+            guard let self else { return }
+            let protectedNames = self.snapshotProtectedTempFileNames()
             let fm = FileManager.default
             guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) else {
                 Task { @MainActor [weak self] in
@@ -713,8 +1043,7 @@ final class WatchRecorderManager: NSObject, ObservableObject {
             var ready: [(URL, PendingRecordingMetadata)] = []
             for fileURL in files where fileURL.pathExtension.lowercased() == "m4a" {
                 let name = fileURL.lastPathComponent
-                if name.contains(".tmp.") { continue }
-                if let activeTemp, fileURL.standardizedFileURL == activeTemp.standardizedFileURL { continue }
+                if AtomicAudioFileNaming.isTemporaryFileName(name) || protectedNames.contains(name) { continue }
                 let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                 if size <= 256 {
                     try? fm.removeItem(at: fileURL)
@@ -735,21 +1064,31 @@ final class WatchRecorderManager: NSObject, ObservableObject {
 
     private func refreshPendingTransfersCountAsync() {
         let dir = recordingsDirectory
-        let activeTemp = activeTempFileURL
         ioQueue.async { [weak self] in
+            guard let self else { return }
+            let protectedNames = self.snapshotProtectedTempFileNames()
             let fm = FileManager.default
             let localCount = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))?
                 .filter { url in
                     let name = url.lastPathComponent
-                    guard url.pathExtension.lowercased() == "m4a", !name.contains(".tmp.") else { return false }
-                    if let activeTemp, url.standardizedFileURL == activeTemp.standardizedFileURL { return false }
+                    guard url.pathExtension.lowercased() == "m4a",
+                          !AtomicAudioFileNaming.isTemporaryFileName(name),
+                          !protectedNames.contains(name) else {
+                        return false
+                    }
                     return true
                 }
                 .count ?? 0
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let outstanding = WCSession.isSupported() ? WCSession.default.outstandingFileTransfers.count : 0
+                let outstanding: Int
+                if WCSession.isSupported(), WCSession.default.activationState == .activated {
+                    outstanding = WCSession.default.outstandingFileTransfers.count
+                } else {
+                    outstanding = 0
+                }
                 self.pendingTransferCount = max(localCount, outstanding)
+                self.isTransferringToPhone = outstanding > 0
             }
         }
     }
@@ -764,6 +1103,19 @@ final class WatchRecorderManager: NSObject, ObservableObject {
 }
 
 extension WatchRecorderManager: AVAudioRecorderDelegate {
+    nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+        let pathKey = recorder.url.standardizedFileURL.path
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.pendingFinalizations[pathKey] != nil {
+                self.completeMoovFinalization(forPathKey: pathKey)
+            } else if self.activeTempFileURL?.standardizedFileURL.path == pathKey, self.hasActiveSession {
+                // System stopped AVAudioRecorder unexpectedly; save captured audio instead of freezing UI.
+                self.stopRecordingAndQueueTransfer(interrupted: true)
+            }
+        }
+    }
+
     nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: (any Error)?) {
         let msg = error?.localizedDescription ?? "音频编码中断"
         Task { @MainActor [weak self] in
@@ -773,6 +1125,8 @@ extension WatchRecorderManager: AVAudioRecorderDelegate {
             } else {
                 self.stopMeterTimer()
                 self.cleanupActiveRecorderState(resetSession: true)
+                self.sessionMachine.transition(.fail(message: msg, now: ProcessInfo.processInfo.systemUptime))
+                self.syncPublishedFlagsFromMachine()
             }
             self.errorMessage = msg
             WKInterfaceDevice.current().play(.failure)
@@ -786,27 +1140,31 @@ extension WatchRecorderManager: WCSessionDelegate {
         activationDidCompleteWith activationState: WCSessionActivationState,
         error: (any Error)?
     ) {
-        let reachable = session.isReachable
-        let macConnected = (session.receivedApplicationContext["mac_connected"] as? Bool)
-            ?? (session.receivedApplicationContext["mac_connected"] as? NSNumber)?.boolValue
-            ?? false
+        let reachable = (activationState == .activated) ? session.isReachable : false
+        let macConnected = (activationState == .activated)
+            ? ((session.receivedApplicationContext["mac_connected"] as? Bool)
+                ?? (session.receivedApplicationContext["mac_connected"] as? NSNumber)?.boolValue
+                ?? false)
+            : false
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.isCompanionReachable = reachable
             self.isMacConnectedOnPhone = macConnected
             if activationState == .activated {
                 self.flushPendingLocalFilesAsync()
+                self.flushPendingStandaloneHighlightsIfPossible()
             }
         }
     }
 
     nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
-        let reachable = session.isReachable
+        let reachable = (session.activationState == .activated) ? session.isReachable : false
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.isCompanionReachable = reachable
             if reachable {
                 self.flushPendingLocalFilesAsync()
+                self.flushPendingStandaloneHighlightsIfPossible()
             }
         }
     }
@@ -822,15 +1180,30 @@ extension WatchRecorderManager: WCSessionDelegate {
 
     nonisolated func session(_ session: WCSession, didFinish fileTransfer: WCSessionFileTransfer, error: (any Error)?) {
         let transferredFileURL = fileTransfer.file.fileURL
+        let fileName = transferredFileURL.lastPathComponent
         let succeeded = (error == nil)
-        ioQueue.async { [weak self] in
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.inFlightTransferNames.remove(fileName)
             if succeeded {
-                let fm = FileManager.default
-                try? fm.removeItem(at: transferredFileURL)
-                try? fm.removeItem(at: Self.sidecarURL(forAudioURL: transferredFileURL))
+                self.completedTransferNames.insert(fileName)
             }
-            Task { @MainActor [weak self] in
-                self?.refreshPendingTransfersCountAsync()
+            self.ioQueue.async { [weak self] in
+                if succeeded {
+                    let fm = FileManager.default
+                    try? fm.removeItem(at: transferredFileURL)
+                    try? fm.removeItem(at: Self.sidecarURL(forAudioURL: transferredFileURL))
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if succeeded {
+                        self.completedTransferNames.remove(fileName)
+                    } else {
+                        self.scheduleTransferRetry()
+                    }
+                    self.refreshPendingTransfersCountAsync()
+                }
             }
         }
     }

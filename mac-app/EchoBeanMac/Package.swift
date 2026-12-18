@@ -10,18 +10,32 @@ let package = Package(
         .executable(
             name: "EchoBeanMac",
             targets: ["EchoBeanMac"]
+        ),
+        .library(
+            name: "EchoUpdater",
+            targets: ["EchoUpdater"]
         )
     ],
     dependencies: [
         .package(path: "../../ios/EchoBeanCore")
     ],
     targets: [
+        .target(
+            name: "EchoUpdater",
+            path: "Sources/EchoUpdater"
+        ),
         .executableTarget(
             name: "EchoBeanMac",
             dependencies: [
-                .product(name: "EchoBeanCore", package: "EchoBeanCore")
+                .product(name: "EchoBeanCore", package: "EchoBeanCore"),
+                "EchoUpdater"
             ],
             path: "Sources/EchoBeanMac"
+        ),
+        .testTarget(
+            name: "EchoBeanMacTests",
+            dependencies: ["EchoUpdater"],
+            path: "Tests/EchoBeanMacTests"
         )
     ]
 )

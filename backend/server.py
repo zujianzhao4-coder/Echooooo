@@ -66,6 +66,10 @@ _HARDWARE_EVENTS: deque[dict[str, Any]] = deque(maxlen=60)
 
 _TASK_RUN_LOCKS_GUARD = threading.Lock()
 _TASK_RUN_LOCKS: dict[str, threading.Lock] = {}
+_SUBMITTED_TASK_IDS: set[str] = set()
+
+_DAILY_EXPORT_LOCKS_GUARD = threading.Lock()
+_DAILY_EXPORT_LOCKS: dict[str, threading.Lock] = {}
 
 _LAN_IP_CACHE_TTL_SEC = 30.0
 _LAN_IP_CACHE_LOCK = threading.RLock()
@@ -85,10 +89,10 @@ def _get_task_run_lock(task_id: str) -> threading.Lock:
         lock = _TASK_RUN_LOCKS.get(task_id)
         if lock is None:
             if len(_TASK_RUN_LOCKS) > 512:
-                # Prune unlocked entries to keep dict bounded
+                # Prune unlocked entries that are not queued/submitted to keep dict bounded
                 for key in list(_TASK_RUN_LOCKS.keys()):
                     cand = _TASK_RUN_LOCKS.get(key)
-                    if cand is not None and not cand.locked():
+                    if cand is not None and not cand.locked() and key not in _SUBMITTED_TASK_IDS:
                         _TASK_RUN_LOCKS.pop(key, None)
             lock = threading.Lock()
             _TASK_RUN_LOCKS[task_id] = lock
@@ -96,9 +100,26 @@ def _get_task_run_lock(task_id: str) -> threading.Lock:
 
 
 def _get_active_running_task_ids() -> set[str]:
-    """Return task IDs currently executing inside a worker lock so live diagnostics never kill active jobs."""
+    """Return task IDs queued in the executor or currently executing inside a worker lock."""
     with _TASK_RUN_LOCKS_GUARD:
-        return {key for key, lock in _TASK_RUN_LOCKS.items() if lock.locked()}
+        active = {key for key, lock in _TASK_RUN_LOCKS.items() if lock.locked()}
+        active.update(_SUBMITTED_TASK_IDS)
+        return active
+
+
+def _get_daily_export_lock(date_str: str) -> threading.Lock:
+    clean_date = storage.parse_date_str(date_str or None)
+    with _DAILY_EXPORT_LOCKS_GUARD:
+        lock = _DAILY_EXPORT_LOCKS.get(clean_date)
+        if lock is None:
+            if len(_DAILY_EXPORT_LOCKS) > 128:
+                for key in list(_DAILY_EXPORT_LOCKS.keys()):
+                    cand = _DAILY_EXPORT_LOCKS.get(key)
+                    if cand is not None and not cand.locked():
+                        _DAILY_EXPORT_LOCKS.pop(key, None)
+            lock = threading.Lock()
+            _DAILY_EXPORT_LOCKS[clean_date] = lock
+        return lock
 
 
 def clear_tailscale_cache() -> None:
@@ -731,6 +752,26 @@ def _shutdown_executor() -> None:
             _EXECUTOR = None
 
 
+def _submit_task(task_id: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Submit a task to the worker executor while marking it active in _SUBMITTED_TASK_IDS."""
+    with _TASK_RUN_LOCKS_GUARD:
+        _SUBMITTED_TASK_IDS.add(task_id)
+
+    def _runner() -> Any:
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            with _TASK_RUN_LOCKS_GUARD:
+                _SUBMITTED_TASK_IDS.discard(task_id)
+
+    try:
+        return _get_executor().submit(_runner)
+    except Exception:
+        with _TASK_RUN_LOCKS_GUARD:
+            _SUBMITTED_TASK_IDS.discard(task_id)
+        raise
+
+
 def _extract_token_from_headers_and_query(headers: Any, query_params: Any) -> str:
     for hdr in ("X-EchoBean-Token", "X-Device-Token"):
         val = (headers.get(hdr, "") or "").strip()
@@ -760,12 +801,14 @@ def require_token(request: Request) -> None:
 
 
 def _refresh_daily_obsidian(date_str: str) -> None:
-    cfg = load_config()
-    tasks = storage.list_tasks(date_str=date_str, limit=5000)
-    stats = storage.get_daily_stats(date_str, tasks=tasks)
-    summary_rec = storage.get_daily_summary(date_str)
-    summary_md = summary_rec["summary_markdown"] if summary_rec else ""
-    exporter.export_daily_obsidian(date_str, tasks, stats, summary_md, cfg=cfg)
+    clean_date = storage.parse_date_str(date_str or None)
+    with _get_daily_export_lock(clean_date):
+        cfg = load_config()
+        tasks = storage.list_tasks(date_str=clean_date, limit=5000)
+        stats = storage.get_daily_stats(clean_date, tasks=tasks)
+        summary_rec = storage.get_daily_summary(clean_date)
+        summary_md = summary_rec["summary_markdown"] if summary_rec else ""
+        exporter.export_daily_obsidian(clean_date, tasks, stats, summary_md, cfg=cfg)
 
 
 def _emit_task_stage(
@@ -788,7 +831,9 @@ def _emit_task_stage(
     update_fields: dict[str, Any] = {"metadata": meta_patch}
     if extra and extra.get("title"):
         update_fields["title"] = str(extra["title"])
-    storage.update_task(task_id, **update_fields)
+    updated = storage.update_task(task_id, **update_fields)
+    if updated is None:
+        return
     event_bus.publish(
         "task.stage",
         {
@@ -808,237 +853,275 @@ def _process_audio_task(
     *,
     engine_override: str | None = None,
     force_transcribe: bool | None = None,
-) -> dict[str, Any]:
-    with _get_task_run_lock(task_id):
-        task = storage.get_task(task_id)
-        if task is None:
-            raise RuntimeError(f"Audio task not found: {task_id}")
-        storage.update_task(
-            task_id,
-            status="processing",
-            error=None,
-            metadata={"stage": "transcribing", "stage_label": "正在本地语音转写…", "progress_pct": 40},
-        )
-        event_bus.publish(
-            "task.stage",
-            {
-                "task_id": task_id,
-                "kind": "audio",
-                "status": "processing",
-                "stage": "transcribing",
-                "stage_label": "正在本地语音转写…",
-                "progress_pct": 40,
-            },
-        )
-        try:
-            cfg = load_config()
-            meta = task.get("metadata") or {}
-            eff_force = bool(meta.get("force_transcribe", False)) if force_transcribe is None else bool(force_transcribe)
-            res = asr.transcribe_audio(
-                task["audio_path"],
-                cfg=cfg,
-                duration_sec=float(task.get("duration_sec") or 0.0),
-                engine_override=engine_override,
-                force_transcribe=eff_force,
-            )
-            meta_patch: dict[str, Any] = {
-                "asr_engine": res["engine"],
-                "asr_model": res["model"],
-                "force_transcribe": eff_force,
-                "skipped_reason": res.get("skipped_reason"),
-            }
-            transcript_text = (res.get("text") or "").strip()
-            if transcript_text and not summarizer._is_trivial_noise_transcript(transcript_text):
-                _emit_task_stage(task_id, "audio", "generating_insights", "正在提炼语音要点…", 85)
-                try:
-                    draft_task = {**task, "transcript": transcript_text, "metadata": {**meta, **meta_patch}}
-                    meta_patch["insights"] = memory_ai.generate_segment_insights(draft_task, cfg)
-                except Exception:
-                    pass
-
-            _emit_task_stage(task_id, "audio", "exporting", "正在同步写入 Obsidian…", 95)
-            meta_patch.update({"stage": "done", "stage_label": "已完成", "progress_pct": 100})
-            updated = storage.update_task(
-                task_id,
-                status="done",
-                transcript=res["text"],
-                duration_sec=res["duration_sec"],
-                metadata=meta_patch,
-                error=None,
-            )
-            if updated is None:
-                # Task was deleted while transcription was in flight; exit cleanly without ghost error events.
+    allow_rerun: bool = False,
+) -> dict[str, Any] | None:
+    try:
+        with _get_task_run_lock(task_id):
+            task = storage.get_task(task_id)
+            if task is None:
+                return None
+            if not allow_rerun and task.get("status") == "done":
                 return task
-            _refresh_daily_obsidian(updated["date_str"])
+            started = storage.update_task(
+                task_id,
+                status="processing",
+                error=None,
+                metadata={"stage": "transcribing", "stage_label": "正在本地语音转写…", "progress_pct": 40},
+            )
+            if started is None:
+                return None
             event_bus.publish(
-                "task.done",
+                "task.stage",
                 {
                     "task_id": task_id,
                     "kind": "audio",
-                    "status": "done",
-                    "stage": "done",
-                    "progress_pct": 100,
-                    "title": str(updated.get("title") or ""),
-                    "task": storage.task_to_api_dict(updated),
+                    "status": "processing",
+                    "stage": "transcribing",
+                    "stage_label": "正在本地语音转写…",
+                    "progress_pct": 40,
                 },
             )
-            if updated["status"] == "done" and (updated.get("transcript") or "").strip():
-                _schedule_auto_summarize(updated["date_str"])
-            return updated
-        except Exception as exc:
-            err_msg = _sanitize_error_message(exc)
-            failed = storage.update_task(
-                task_id,
-                status="error",
-                error=err_msg,
-                metadata={"stage": "error", "stage_label": "处理失败", "progress_pct": 0},
-            )
-            event_bus.publish(
-                "task.error",
-                {
-                    "task_id": task_id,
-                    "kind": "audio",
-                    "status": "error",
-                    "error": err_msg,
-                    "task": storage.task_to_api_dict(failed) if failed is not None else None,
-                },
-            )
-            return failed or task
+            try:
+                cfg = load_config()
+                meta = task.get("metadata") or {}
+                eff_force = bool(meta.get("force_transcribe", False)) if force_transcribe is None else bool(force_transcribe)
+                res = asr.transcribe_audio(
+                    task["audio_path"],
+                    cfg=cfg,
+                    duration_sec=float(task.get("duration_sec") or 0.0),
+                    engine_override=engine_override,
+                    force_transcribe=eff_force,
+                )
+                meta_patch: dict[str, Any] = {
+                    "asr_engine": res["engine"],
+                    "asr_model": res["model"],
+                    "force_transcribe": eff_force,
+                    "skipped_reason": res.get("skipped_reason"),
+                }
+                transcript_text = (res.get("text") or "").strip()
+                if transcript_text and not summarizer._is_trivial_noise_transcript(transcript_text):
+                    _emit_task_stage(task_id, "audio", "generating_insights", "正在提炼语音要点…", 85)
+                    try:
+                        draft_task = {**task, "transcript": transcript_text, "metadata": {**meta, **meta_patch}}
+                        meta_patch["insights"] = memory_ai.generate_segment_insights(draft_task, cfg)
+                    except Exception:
+                        pass
 
-
-def _process_clip_task(task_id: str) -> dict[str, Any]:
-    with _get_task_run_lock(task_id):
-        task = storage.get_task(task_id)
-        if task is None:
-            raise RuntimeError(f"Clip task not found: {task_id}")
-        storage.update_task(
-            task_id,
-            status="processing",
-            error=None,
-            metadata={"stage": "resolving_url", "stage_label": "正在解析链接…", "progress_pct": 10},
-        )
-        event_bus.publish(
-            "task.stage",
-            {
-                "task_id": task_id,
-                "kind": "clip",
-                "status": "processing",
-                "stage": "resolving_url",
-                "stage_label": "正在解析链接…",
-                "progress_pct": 10,
-            },
-        )
-        try:
-            cfg = load_config()
-            meta = task.get("metadata") or {}
-
-            def _progress_cb(
-                stage: str,
-                stage_label: str,
-                progress_pct: int,
-                extra: dict[str, Any] | None = None,
-            ) -> None:
-                _emit_task_stage(task_id, "clip", stage, stage_label, progress_pct, extra=extra)
-
-            res = video_clip.clip_url(
-                meta.get("raw_share_text") or task["source_url"] or "",
-                source_app=task.get("source_app") or "",
-                note=task.get("highlight_note") or "",
-                cfg=cfg,
-                caption_title=str(meta.get("caption_title") or ""),
-                caption_author=str(meta.get("caption_author") or ""),
-                progress_cb=_progress_cb,
-            )
-            clip_meta: dict[str, Any] = {
-                "track": res.get("track"),
-                "asr_engine": res.get("asr_engine"),
-                "asr_model": res.get("asr_model"),
-                "cover_url": str(res.get("cover_url") or ""),
-                "publish_date": str(res.get("publish_date") or ""),
-                "description": str(res.get("description") or ""),
-                "tags": res.get("tags") if isinstance(res.get("tags"), list) else [],
-            }
-            if (res.get("transcript") or "").strip():
-                _emit_task_stage(task_id, "clip", "generating_insights", "正在提炼核心要点与闪卡…", 88)
-                try:
-                    draft_task = {
-                        **task,
-                        "title": res["title"],
-                        "author": res["author"],
-                        "platform": res["platform"],
-                        "source_url": res["source_url"],
-                        "transcript": res["transcript"],
-                        "highlight_note": str(
-                            res.get("note") if res.get("note") is not None else (task.get("highlight_note") or "")
-                        ),
-                        "metadata": {**meta, **clip_meta},
-                    }
-                    clip_meta["insights"] = memory_ai.generate_segment_insights(draft_task, cfg)
-                except Exception:
-                    pass
-
-            _emit_task_stage(task_id, "clip", "exporting", "正在写入 Obsidian 剪藏笔记…", 95)
-            clip_meta.update({"stage": "done", "stage_label": "已完成", "progress_pct": 100})
-            updated = storage.update_task(
-                task_id,
-                status="done",
-                title=res["title"],
-                author=res["author"],
-                platform=res["platform"],
-                source_url=res["source_url"],
-                transcript=res["transcript"],
-                duration_sec=float(res.get("duration_sec") or 0.0),
-                highlight_note=str(
-                    res.get("note") if res.get("note") is not None else (task.get("highlight_note") or "")
-                ),
-                metadata=clip_meta,
-                error=None,
-            )
-            if updated is None:
-                # Task was deleted while extraction was in flight; skip orphan Obsidian export & ghost events.
-                return task
-            exported_clip_paths = exporter.export_clip_note(updated, cfg=cfg)
-            if exported_clip_paths:
-                updated = storage.update_task_metadata(
+                _emit_task_stage(task_id, "audio", "exporting", "正在同步写入 Obsidian…", 95)
+                meta_patch.update({"stage": "done", "stage_label": "已完成", "progress_pct": 100})
+                updated = storage.update_task(
                     task_id,
-                    {"exported_clip_paths": exported_clip_paths},
-                ) or updated
-            _refresh_daily_obsidian(updated["date_str"])
-            event_bus.publish(
-                "task.done",
-                {
-                    "task_id": task_id,
-                    "kind": "clip",
-                    "status": "done",
-                    "stage": "done",
-                    "progress_pct": 100,
-                    "title": str(updated.get("title") or ""),
-                    "cover_url": str((updated.get("metadata") or {}).get("cover_url") or ""),
-                    "task": storage.task_to_api_dict(updated),
-                },
-            )
-            if updated["status"] == "done":
-                _schedule_auto_summarize(updated["date_str"])
-            return updated
-        except Exception as exc:
-            err_msg = _sanitize_error_message(exc)
-            failed = storage.update_task(
+                    status="done",
+                    transcript=res["text"],
+                    duration_sec=res["duration_sec"],
+                    metadata=meta_patch,
+                    error=None,
+                )
+                if updated is None:
+                    # Task was deleted while transcription was in flight; exit cleanly without ghost error events.
+                    return None
+                _refresh_daily_obsidian(updated["date_str"])
+                event_bus.publish(
+                    "task.done",
+                    {
+                        "task_id": task_id,
+                        "kind": "audio",
+                        "status": "done",
+                        "stage": "done",
+                        "progress_pct": 100,
+                        "title": str(updated.get("title") or ""),
+                        "task": storage.task_to_api_dict(updated),
+                    },
+                )
+                if updated["status"] == "done" and (updated.get("transcript") or "").strip():
+                    _schedule_auto_summarize(updated["date_str"])
+                return updated
+            except Exception as exc:
+                err_msg = _sanitize_error_message(exc)
+                if storage.get_task(task_id) is None:
+                    return None
+                failed = storage.update_task(
+                    task_id,
+                    status="error",
+                    error=err_msg,
+                    metadata={"stage": "error", "stage_label": "处理失败", "progress_pct": 0},
+                )
+                if failed is None:
+                    return None
+                event_bus.publish(
+                    "task.error",
+                    {
+                        "task_id": task_id,
+                        "kind": "audio",
+                        "status": "error",
+                        "error": err_msg,
+                        "task": storage.task_to_api_dict(failed),
+                    },
+                )
+                return failed
+    finally:
+        with _TASK_RUN_LOCKS_GUARD:
+            _SUBMITTED_TASK_IDS.discard(task_id)
+
+
+def _process_clip_task(
+    task_id: str,
+    *,
+    allow_rerun: bool = False,
+) -> dict[str, Any] | None:
+    try:
+        with _get_task_run_lock(task_id):
+            task = storage.get_task(task_id)
+            if task is None:
+                return None
+            if not allow_rerun and task.get("status") == "done":
+                return task
+            started = storage.update_task(
                 task_id,
-                status="error",
-                error=err_msg,
-                metadata={"stage": "error", "stage_label": "提取失败", "progress_pct": 0},
+                status="processing",
+                error=None,
+                metadata={"stage": "resolving_url", "stage_label": "正在解析链接…", "progress_pct": 10},
             )
+            if started is None:
+                return None
             event_bus.publish(
-                "task.error",
+                "task.stage",
                 {
                     "task_id": task_id,
                     "kind": "clip",
-                    "status": "error",
-                    "error": err_msg,
-                    "task": storage.task_to_api_dict(failed) if failed is not None else None,
+                    "status": "processing",
+                    "stage": "resolving_url",
+                    "stage_label": "正在解析链接…",
+                    "progress_pct": 10,
                 },
             )
-            return failed or task
+            try:
+                cfg = load_config()
+                meta = task.get("metadata") or {}
+
+                def _progress_cb(
+                    stage: str,
+                    stage_label: str,
+                    progress_pct: int,
+                    extra: dict[str, Any] | None = None,
+                ) -> None:
+                    _emit_task_stage(task_id, "clip", stage, stage_label, progress_pct, extra=extra)
+
+                res = video_clip.clip_url(
+                    meta.get("raw_share_text") or task["source_url"] or "",
+                    source_app=task.get("source_app") or "",
+                    note=task.get("highlight_note") or "",
+                    cfg=cfg,
+                    caption_title=str(meta.get("caption_title") or ""),
+                    caption_author=str(meta.get("caption_author") or ""),
+                    progress_cb=_progress_cb,
+                )
+                clip_meta: dict[str, Any] = {
+                    "track": res.get("track"),
+                    "asr_engine": res.get("asr_engine"),
+                    "asr_model": res.get("asr_model"),
+                    "cover_url": str(res.get("cover_url") or ""),
+                    "publish_date": str(res.get("publish_date") or ""),
+                    "description": str(res.get("description") or ""),
+                    "tags": res.get("tags") if isinstance(res.get("tags"), list) else [],
+                }
+                if (res.get("transcript") or "").strip():
+                    _emit_task_stage(task_id, "clip", "generating_insights", "正在提炼核心要点与闪卡…", 88)
+                    try:
+                        draft_task = {
+                            **task,
+                            "title": res["title"],
+                            "author": res["author"],
+                            "platform": res["platform"],
+                            "source_url": res["source_url"],
+                            "transcript": res["transcript"],
+                            "highlight_note": str(
+                                res.get("note") if res.get("note") is not None else (task.get("highlight_note") or "")
+                            ),
+                            "metadata": {**meta, **clip_meta},
+                        }
+                        clip_meta["insights"] = memory_ai.generate_segment_insights(draft_task, cfg)
+                    except Exception:
+                        pass
+
+                _emit_task_stage(task_id, "clip", "exporting", "正在写入 Obsidian 剪藏笔记…", 95)
+                clip_meta.update({"stage": "done", "stage_label": "已完成", "progress_pct": 100})
+                updated = storage.update_task(
+                    task_id,
+                    status="done",
+                    title=res["title"],
+                    author=res["author"],
+                    platform=res["platform"],
+                    source_url=res["source_url"],
+                    transcript=res["transcript"],
+                    duration_sec=float(res.get("duration_sec") or 0.0),
+                    highlight_note=str(
+                        res.get("note") if res.get("note") is not None else (task.get("highlight_note") or "")
+                    ),
+                    metadata=clip_meta,
+                    error=None,
+                )
+                if updated is None:
+                    # Task was deleted while extraction was in flight; skip orphan Obsidian export & ghost events.
+                    return None
+                exported_clip_paths = exporter.export_clip_note(updated, cfg=cfg)
+                if storage.get_task(task_id) is None:
+                    # Task was deleted while Obsidian clip export was in flight; clean up newly written file.
+                    cleanup_candidate = {
+                        **updated,
+                        "metadata": {**(updated.get("metadata") or {}), "exported_clip_paths": exported_clip_paths},
+                    }
+                    _cleanup_exported_clip_files(cleanup_candidate, cfg)
+                    _refresh_daily_obsidian(updated["date_str"])
+                    return None
+                if exported_clip_paths:
+                    updated = storage.update_task_metadata(
+                        task_id,
+                        {"exported_clip_paths": exported_clip_paths},
+                    ) or updated
+                _refresh_daily_obsidian(updated["date_str"])
+                event_bus.publish(
+                    "task.done",
+                    {
+                        "task_id": task_id,
+                        "kind": "clip",
+                        "status": "done",
+                        "stage": "done",
+                        "progress_pct": 100,
+                        "title": str(updated.get("title") or ""),
+                        "cover_url": str((updated.get("metadata") or {}).get("cover_url") or ""),
+                        "task": storage.task_to_api_dict(updated),
+                    },
+                )
+                if updated["status"] == "done":
+                    _schedule_auto_summarize(updated["date_str"])
+                return updated
+            except Exception as exc:
+                err_msg = _sanitize_error_message(exc)
+                if storage.get_task(task_id) is None:
+                    return None
+                failed = storage.update_task(
+                    task_id,
+                    status="error",
+                    error=err_msg,
+                    metadata={"stage": "error", "stage_label": "提取失败", "progress_pct": 0},
+                )
+                if failed is None:
+                    return None
+                event_bus.publish(
+                    "task.error",
+                    {
+                        "task_id": task_id,
+                        "kind": "clip",
+                        "status": "error",
+                        "error": err_msg,
+                        "task": storage.task_to_api_dict(failed),
+                    },
+                )
+                return failed
+    finally:
+        with _TASK_RUN_LOCKS_GUARD:
+            _SUBMITTED_TASK_IDS.discard(task_id)
 
 
 def _sanitize_error_message(err: Any, max_len: int = 240) -> str:
@@ -1343,9 +1426,9 @@ def _requeue_recovered_task(task: dict[str, Any]) -> None:
     if not task_id:
         return
     if kind == "audio":
-        _get_executor().submit(_process_audio_task, task_id)
+        _submit_task(task_id, _process_audio_task, task_id)
     elif kind == "clip":
-        _get_executor().submit(_process_clip_task, task_id)
+        _submit_task(task_id, _process_clip_task, task_id)
 
 
 @asynccontextmanager
@@ -1365,11 +1448,17 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
-        event_bus.event_bus.shutdown()
-        _stop_auto_summarize_timers()
-        _stop_watch_folder_service()
-        stop_bonjour()
-        _shutdown_executor()
+        for teardown_step in (
+            stop_bonjour,
+            _stop_watch_folder_service,
+            _stop_auto_summarize_timers,
+            _shutdown_executor,
+            event_bus.event_bus.shutdown,
+        ):
+            try:
+                teardown_step()
+            except Exception:
+                pass
 
 
 app = FastAPI(title="EchoBean Backend", version=__version__, lifespan=lifespan)
@@ -1711,7 +1800,7 @@ def _ingest_audio_bytes(
 
     if duplicate:
         if sync and task["status"] == "queued":
-            task = _process_audio_task(task["id"], force_transcribe=force_transcribe)
+            task = _process_audio_task(task["id"], force_transcribe=force_transcribe) or task
         elif sync and task["status"] == "processing":
             # Wait for the active worker to finish instead of starting a duplicate ASR run
             deadline = time.monotonic() + 30.0
@@ -1741,7 +1830,7 @@ def _ingest_audio_bytes(
         }
 
     if sync:
-        updated = _process_audio_task(task["id"], force_transcribe=force_transcribe)
+        updated = _process_audio_task(task["id"], force_transcribe=force_transcribe) or task
         return {
             "ok": updated["status"] == "done",
             "chunk_id": clean_chunk_id,
@@ -1761,7 +1850,7 @@ def _ingest_audio_bytes(
             "error": updated.get("error"),
         }
 
-    _get_executor().submit(_process_audio_task, task["id"], force_transcribe=force_transcribe)
+    _submit_task(task["id"], _process_audio_task, task["id"], force_transcribe=force_transcribe)
     return {
         "ok": True,
         "chunk_id": clean_chunk_id,
@@ -2179,7 +2268,7 @@ def api_ingest_webhook(request: Request, body: WebhookIngestRequest) -> dict[str
             status="ok",
         )
         if body.sync:
-            updated = _process_clip_task(task["id"])
+            updated = _process_clip_task(task["id"]) or task
             return {
                 "ok": updated["status"] == "done",
                 "task_id": updated["id"],
@@ -2190,7 +2279,7 @@ def api_ingest_webhook(request: Request, body: WebhookIngestRequest) -> dict[str
                 "transcript": updated.get("transcript", ""),
                 "error": updated.get("error"),
             }
-        _get_executor().submit(_process_clip_task, task["id"])
+        _submit_task(task["id"], _process_clip_task, task["id"])
         return {
             "ok": True,
             "task_id": task["id"],
@@ -2466,7 +2555,7 @@ def api_clip(body: ClipRequest) -> dict[str, Any]:
     )
 
     if body.sync:
-        updated = _process_clip_task(task["id"])
+        updated = _process_clip_task(task["id"]) or task
         meta = updated.get("metadata") or {}
         return {
             "ok": updated["status"] == "done",
@@ -2486,7 +2575,7 @@ def api_clip(body: ClipRequest) -> dict[str, Any]:
             "error": updated.get("error"),
         }
 
-    _get_executor().submit(_process_clip_task, task["id"])
+    _submit_task(task["id"], _process_clip_task, task["id"])
     return {
         "ok": True,
         "task_id": task["id"],
@@ -2506,7 +2595,9 @@ def api_clip_retry(task_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Clip task not found")
     if task["kind"] != "clip":
         raise HTTPException(status_code=400, detail="Only clip tasks can be retried")
-    updated = _process_clip_task(task_id)
+    updated = _process_clip_task(task_id, allow_rerun=True)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Clip task not found")
     return {
         "ok": updated["status"] == "done",
         "task_id": updated["id"],
@@ -2597,7 +2688,9 @@ def api_segment_retranscribe(
     if task is None:
         raise HTTPException(status_code=404, detail="Segment not found")
     if task["kind"] == "clip":
-        updated = _process_clip_task(segment_id)
+        updated = _process_clip_task(segment_id, allow_rerun=True)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Segment not found")
         return {
             "ok": updated["status"] == "done",
             "task": storage.task_to_api_dict(updated),
@@ -2607,7 +2700,14 @@ def api_segment_retranscribe(
     if _resolve_segment_audio_path(task) is None:
         raise HTTPException(status_code=404, detail="Audio file not found")
     engine_override = (body.engine or "").strip() if body and body.engine else None
-    updated = _process_audio_task(segment_id, engine_override=engine_override, force_transcribe=True)
+    updated = _process_audio_task(
+        segment_id,
+        engine_override=engine_override,
+        force_transcribe=True,
+        allow_rerun=True,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
     return {
         "ok": updated["status"] == "done",
         "task": storage.task_to_api_dict(updated),
@@ -2694,7 +2794,8 @@ def api_segment_highlight(
     if body.note is not None:
         fields["highlight_note"] = body.note.strip()
     updated = storage.update_task(segment_id, **fields)
-    assert updated is not None
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Segment not found")
     _refresh_daily_obsidian(updated["date_str"])
     event_bus.publish(
         "task.done",
@@ -2759,39 +2860,55 @@ def _cleanup_exported_clip_files(task: dict[str, Any], cfg: EchoBeanConfig) -> N
 
 @app.delete("/api/segments/{segment_id}", dependencies=[Depends(require_token)])
 def api_segment_delete(segment_id: str) -> dict[str, Any]:
-    task = storage.get_task(segment_id)
-    if task is None:
+    if storage.get_task(segment_id) is None:
         raise HTTPException(status_code=404, detail="Segment not found")
-    audio_path = _resolve_segment_audio_path(task)
-    deleted = storage.delete_task(segment_id)
-    if deleted is None:
-        raise HTTPException(status_code=404, detail="Segment not found")
-    if audio_path is not None:
-        try:
-            audio_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-    cfg = load_config()
-    _cleanup_exported_clip_files(deleted, cfg)
-    date_str = deleted["date_str"]
-    summary_rec = storage.get_daily_summary(date_str)
-    if summary_rec is not None:
-        remaining = storage.list_tasks(date_str=date_str, limit=5000)
-        if not remaining:
-            storage.delete_daily_summary(date_str)
-        elif not summary_rec.get("used_llm"):
-            stats = storage.get_daily_stats(date_str, tasks=remaining)
-            new_md = summarizer.offline_structured_summary(date_str, remaining, stats)
-            new_struct = summarizer.parse_summary_structured(new_md, remaining, stats)
-            storage.save_daily_summary(
-                date_str=date_str,
-                summary_markdown=new_md,
-                used_llm=False,
-                llm_backend=summary_rec.get("llm_backend") or "offline-structured",
-                written_paths=summary_rec.get("written_paths") or [],
-                summary_structured=new_struct,
-            )
-    _refresh_daily_obsidian(date_str)
+    run_lock = _get_task_run_lock(segment_id)
+    acquired = run_lock.acquire(timeout=0.5)
+    try:
+        task = storage.get_task(segment_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Segment not found")
+        audio_path = _resolve_segment_audio_path(task)
+        deleted = storage.delete_task(segment_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Segment not found")
+        if audio_path is not None:
+            try:
+                audio_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        cfg = load_config()
+        _cleanup_exported_clip_files(deleted, cfg)
+        date_str = deleted["date_str"]
+        summary_rec = storage.get_daily_summary(date_str)
+        if summary_rec is not None:
+            remaining = storage.list_tasks(date_str=date_str, limit=5000)
+            if not remaining:
+                storage.delete_daily_summary(date_str)
+            elif not summary_rec.get("used_llm"):
+                stats = storage.get_daily_stats(date_str, tasks=remaining)
+                new_md = summarizer.offline_structured_summary(date_str, remaining, stats)
+                new_struct = summarizer.parse_summary_structured(new_md, remaining, stats)
+                storage.save_daily_summary(
+                    date_str=date_str,
+                    summary_markdown=new_md,
+                    used_llm=False,
+                    llm_backend=summary_rec.get("llm_backend") or "offline-structured",
+                    written_paths=summary_rec.get("written_paths") or [],
+                    summary_structured=new_struct,
+                )
+        _refresh_daily_obsidian(date_str)
+    finally:
+        if acquired:
+            run_lock.release()
+    event_bus.publish(
+        "task.deleted",
+        {
+            "task_id": segment_id,
+            "kind": str(deleted.get("kind") or ""),
+            "date": date_str,
+        },
+    )
     return {"ok": True, "deleted_id": segment_id}
 
 
@@ -2878,26 +2995,29 @@ def _run_daily_summary_pipeline(
         cfg=cfg,
         provider_override=provider_override,
     )
-    _, written_paths = exporter.export_daily_obsidian(
-        clean_date,
-        tasks,
-        stats,
-        result["summary_markdown"],
-        cfg=cfg,
-    )
-    written_paths.extend(_maybe_auto_sync_desktop(cfg, clean_date))
-    written_paths = list(dict.fromkeys(written_paths))
-    summary_structured = summarizer.parse_summary_structured(
-        result["summary_markdown"], tasks, stats
-    )
-    storage.save_daily_summary(
-        date_str=clean_date,
-        summary_markdown=result["summary_markdown"],
-        used_llm=result["used_llm"],
-        llm_backend=result["llm_backend"],
-        written_paths=written_paths,
-        summary_structured=summary_structured,
-    )
+    with _get_daily_export_lock(clean_date):
+        latest_tasks = storage.list_tasks(date_str=clean_date, limit=5000)
+        latest_stats = storage.get_daily_stats(clean_date, tasks=latest_tasks)
+        _, written_paths = exporter.export_daily_obsidian(
+            clean_date,
+            latest_tasks,
+            latest_stats,
+            result["summary_markdown"],
+            cfg=cfg,
+        )
+        written_paths.extend(_maybe_auto_sync_desktop(cfg, clean_date))
+        written_paths = list(dict.fromkeys(written_paths))
+        summary_structured = summarizer.parse_summary_structured(
+            result["summary_markdown"], latest_tasks, latest_stats
+        )
+        storage.save_daily_summary(
+            date_str=clean_date,
+            summary_markdown=result["summary_markdown"],
+            used_llm=result["used_llm"],
+            llm_backend=result["llm_backend"],
+            written_paths=written_paths,
+            summary_structured=summary_structured,
+        )
     event_bus.publish(
         "summary.ready",
         {

@@ -1,12 +1,15 @@
 import SwiftUI
+import WatchKit
 
-/// Ultra-ergonomic OLED dark acoustic wrist capture screen for Apple Watch.
-/// Features GPU `Canvas` metering, Always-On Display power awareness, Pause/Resume, and 1-tap Highlight.
+/// Ultra-ergonomic OLED dark acoustic wrist capture screen crafted for Apple Watch Ultra 2.
+/// Features GPU `Canvas` metering, Always-On Display awareness, explicit iPhone/Mac sync status,
+/// Digital Crown haptic highlight trigger while recording, and Action Button readiness.
 struct WatchHomeView: View {
     @ObservedObject var recorder: WatchRecorderManager
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulseExpanded = false
+    @State private var crownDetent: Double = 0
 
     // Echooooo Watch OLED Palette
     private let obsidianBg = Color(red: 6.0 / 255.0, green: 9.0 / 255.0, blue: 15.0 / 255.0)
@@ -23,7 +26,7 @@ struct WatchHomeView: View {
                 Color.black.ignoresSafeArea()
             } else {
                 LinearGradient(
-                    colors: [midnightGlow.opacity(0.62), obsidianBg],
+                    colors: [midnightGlow.opacity(0.68), obsidianBg],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -49,6 +52,16 @@ struct WatchHomeView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
         }
+        .focusable(true)
+        .digitalCrownRotation(
+            $crownDetent,
+            from: 0,
+            through: 100,
+            by: 1,
+            sensitivity: .low,
+            isContinuous: false,
+            isHapticFeedbackEnabled: true
+        )
         .onChange(of: recorder.isRecording) { _, recording in
             updatePulse(recording: recording)
         }
@@ -62,33 +75,44 @@ struct WatchHomeView: View {
         }
     }
 
-    // MARK: - Top Sync Status Pill
+    // MARK: - Top Sync Queue & Connection Pill
 
     private var topStatusPill: some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(statusDotColor)
-                .frame(width: 6, height: 6)
+        Button {
+            if recorder.pendingTransferCount > 0 {
+                recorder.flushPendingLocalFilesAsync()
+                WKInterfaceDevice.current().play(.click)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if recorder.isTransferringToPhone {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(acousticTeal)
+                } else {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 6, height: 6)
+                }
 
-            Text(statusPillLabel)
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.65 : 0.92))
-                .lineLimit(1)
-                .minimumScaleFactor(0.78)
+                Text(statusPillLabel)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.65 : 0.94))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.76)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color.white.opacity(isLuminanceReduced ? 0.05 : 0.11), in: Capsule())
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(Color.white.opacity(isLuminanceReduced ? 0.05 : 0.10), in: Capsule())
+        .buttonStyle(.plain)
     }
 
     private var statusDotColor: Color {
         if recorder.isRecording {
             return studioCoral
         }
-        if recorder.isPaused {
-            return studioAmber
-        }
-        if recorder.pendingTransferCount > 0 {
+        if recorder.isPaused || recorder.pendingTransferCount > 0 {
             return studioAmber
         }
         return recorder.isCompanionReachable ? acousticTeal : .gray
@@ -101,14 +125,20 @@ struct WatchHomeView: View {
         if let err = recorder.errorMessage {
             return err
         }
+        if recorder.isFinalizing {
+            return "正在封存音频…"
+        }
         if recorder.isPaused {
             return "已暂停"
         }
+        if recorder.isTransferringToPhone && recorder.pendingTransferCount > 0 {
+            return "回传 iPhone (\(recorder.pendingTransferCount))"
+        }
         if recorder.pendingTransferCount > 0 {
-            return "待传 \(recorder.pendingTransferCount) 段"
+            return "待传 \(recorder.pendingTransferCount) 段 · 点重试"
         }
         if recorder.isCompanionReachable {
-            return recorder.isMacConnectedOnPhone ? "Mac 就绪" : "已连 iPhone"
+            return recorder.isMacConnectedOnPhone ? "Mac 联动就绪" : "iPhone 已连接"
         }
         return "离线可录"
     }
@@ -122,7 +152,7 @@ struct WatchHomeView: View {
                     let levels = recorder.meterLevels
                     let count = max(levels.count, 1)
                     let spacing: CGFloat = 2.0
-                    let barWidth: CGFloat = 2.6
+                    let barWidth: CGFloat = 2.8
                     let totalW = CGFloat(count) * barWidth + CGFloat(count - 1) * spacing
                     let startX = (size.width - totalW) * 0.5
                     let midY = size.height * 0.5
@@ -143,12 +173,12 @@ struct WatchHomeView: View {
                         context.fill(path, with: fill)
                     }
                 }
-                .frame(width: 42, height: 18)
+                .frame(width: 44, height: 18)
                 .accessibilityHidden(true)
             }
 
             Text(WatchRecorderManager.formatDuration(TimeInterval(recorder.elapsedWholeSeconds)))
-                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                .font(.system(size: 18, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.white)
 
@@ -177,16 +207,16 @@ struct WatchHomeView: View {
             ZStack {
                 if recorder.isRecording && !reduceMotion && !isLuminanceReduced {
                     Circle()
-                        .stroke(studioCoral.opacity(pulseExpanded ? 0.10 : 0.42), lineWidth: 3)
-                        .frame(width: 82, height: 82)
-                        .scaleEffect(pulseExpanded ? 1.15 : 1.0)
+                        .stroke(studioCoral.opacity(pulseExpanded ? 0.10 : 0.45), lineWidth: 3)
+                        .frame(width: 86, height: 86)
+                        .scaleEffect(pulseExpanded ? 1.14 : 1.0)
                 } else {
                     Circle()
                         .stroke(
-                            (recorder.hasActiveSession ? studioCoral : acousticTeal).opacity(0.28),
+                            (recorder.hasActiveSession ? studioCoral : acousticTeal).opacity(0.30),
                             lineWidth: 2
                         )
-                        .frame(width: 80, height: 80)
+                        .frame(width: 84, height: 84)
                 }
 
                 Circle()
@@ -195,30 +225,31 @@ struct WatchHomeView: View {
                             ? LinearGradient(colors: [studioCoralDeep, studioCoral], startPoint: .topLeading, endPoint: .bottomTrailing)
                             : LinearGradient(colors: [acousticTealDeep, acousticTeal], startPoint: .topLeading, endPoint: .bottomTrailing)
                     )
-                    .frame(width: 66, height: 66)
+                    .frame(width: 70, height: 70)
                     .shadow(
-                        color: (recorder.hasActiveSession ? studioCoralDeep : acousticTeal).opacity(isLuminanceReduced ? 0.0 : 0.34),
-                        radius: 10,
+                        color: (recorder.hasActiveSession ? studioCoralDeep : acousticTeal).opacity(isLuminanceReduced ? 0.0 : 0.36),
+                        radius: 12,
                         y: 3
                     )
 
                 if recorder.hasActiveSession {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(.white)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 23, height: 23)
                 } else {
                     Image(systemName: "mic.fill")
-                        .font(.system(size: 25, weight: .semibold))
+                        .font(.system(size: 26, weight: .semibold))
                         .foregroundStyle(.white)
                 }
             }
-            .frame(width: 84, height: 84)
+            .frame(width: 88, height: 88)
         }
         .buttonStyle(.plain)
+        .disabled(recorder.isFinalizing)
         .accessibilityLabel(recorder.hasActiveSession ? "停止录音并静默同步" : "开始腕上录音")
     }
 
-    // MARK: - Bottom Ergonomic Controls (Pause/Resume + Highlight)
+    // MARK: - Bottom Ergonomic Controls
 
     @ViewBuilder
     private var bottomActionRow: some View {
@@ -234,8 +265,8 @@ struct WatchHomeView: View {
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
                     .background(Color.white.opacity(0.16), in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -251,19 +282,32 @@ struct WatchHomeView: View {
                             .font(.system(size: 12, weight: .bold, design: .rounded))
                     }
                     .foregroundStyle(obsidianBg)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
                     .background(studioAmber, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("标记当前时刻为高光")
             }
         } else {
-            Text("抬腕轻点 · 静默同步 Echooooo")
-                .font(.system(size: 10, weight: .medium, design: .rounded))
-                .foregroundStyle(.white.opacity(0.62))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+            HStack(spacing: 8) {
+                Button {
+                    recorder.markHighlight()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("速标高光")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    }
+                    .foregroundStyle(studioAmber)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(studioAmber.opacity(0.15), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("快速标记此刻高光")
+            }
         }
     }
 

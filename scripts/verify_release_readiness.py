@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import plistlib
+import py_compile
 import re
 import struct
 import subprocess
@@ -223,6 +225,11 @@ class ReadinessChecker:
                 {"CA92.1", "C617.1"},
             ),
             (
+                "iOS Widget PrivacyInfo.xcprivacy",
+                REPO_ROOT / "ios" / "EchoBeanWidget" / "PrivacyInfo.xcprivacy",
+                {"CA92.1", "C617.1"},
+            ),
+            (
                 "macOS PrivacyInfo.xcprivacy",
                 REPO_ROOT / "mac-app" / "EchoBeanMac" / "Resources" / "PrivacyInfo.xcprivacy",
                 {"CA92.1", "C617.1"},
@@ -254,12 +261,12 @@ class ReadinessChecker:
         if pbxproj.is_file():
             text = pbxproj.read_text(encoding="utf-8")
             reg_count = len(re.findall(r"PrivacyInfo\.xcprivacy in Resources", text))
-            if reg_count >= 4:  # 2 in PBXBuildFile + 2 in PBXResourcesBuildPhase
-                self.ok("Xcode PrivacyInfo registration", "registered in EchoBean & EchoBeanWatch Resources")
+            if reg_count >= 6:  # 3 in PBXBuildFile + 3 in PBXResourcesBuildPhase
+                self.ok("Xcode PrivacyInfo registration", "registered in EchoBean, EchoBeanWatch & EchoBeanWidget Resources")
             else:
                 self.fail(
                     "Xcode PrivacyInfo registration",
-                    f"expected PrivacyInfo.xcprivacy registered in both targets (matches={reg_count})",
+                    f"expected PrivacyInfo.xcprivacy registered in all 3 targets (matches={reg_count})",
                 )
 
     def check_plists_and_build_script(self) -> None:
@@ -310,6 +317,28 @@ class ReadinessChecker:
                 self.fail("watchOS Info.plist", "; ".join(errors))
             else:
                 self.ok("watchOS Info.plist", "dynamic version, independent watch app, export compliance")
+
+        # Widget Info.plist
+        widget_plist_path = REPO_ROOT / "ios" / "EchoBeanWidget" / "Info.plist"
+        try:
+            widget_plist = plistlib.loads(widget_plist_path.read_bytes())
+        except Exception as exc:
+            self.fail("iOS Widget Info.plist", f"cannot parse: {exc}")
+        else:
+            errors = []
+            if widget_plist.get("ITSAppUsesNonExemptEncryption") is not False:
+                errors.append("ITSAppUsesNonExemptEncryption must be false")
+            if widget_plist.get("CFBundleShortVersionString") != "$(MARKETING_VERSION)":
+                errors.append("CFBundleShortVersionString must be $(MARKETING_VERSION)")
+            if widget_plist.get("CFBundleVersion") != "$(CURRENT_PROJECT_VERSION)":
+                errors.append("CFBundleVersion must be $(CURRENT_PROJECT_VERSION)")
+            ext = widget_plist.get("NSExtension", {})
+            if not isinstance(ext, dict) or ext.get("NSExtensionPointIdentifier") != "com.apple.widgetkit-extension":
+                errors.append("NSExtensionPointIdentifier must be com.apple.widgetkit-extension")
+            if errors:
+                self.fail("iOS Widget Info.plist", "; ".join(errors))
+            else:
+                self.ok("iOS Widget Info.plist", "dynamic version, WidgetKit extension, export compliance")
 
         # mac-app/build_app.sh checks
         build_app_path = REPO_ROOT / "mac-app" / "build_app.sh"
@@ -389,6 +418,94 @@ class ReadinessChecker:
         else:
             self.ok("Hardcoded local path scan", f"0 leaks across {len(tracked)} files")
 
+    def check_macos_ota_security(self) -> None:
+        # 1. Verify scripts/release_mac_update.py exists & compiles cleanly
+        publisher_script = REPO_ROOT / "scripts" / "release_mac_update.py"
+        if not publisher_script.is_file():
+            self.fail("macOS OTA publisher script", "missing scripts/release_mac_update.py")
+        else:
+            try:
+                py_compile.compile(str(publisher_script), doraise=True)
+            except Exception as exc:
+                self.fail("macOS OTA publisher script", f"syntax error: {exc}")
+            else:
+                self.ok("macOS OTA publisher script", "scripts/release_mac_update.py present and valid syntax")
+
+        # 2. Verify pinned Ed25519 public key is valid 32-byte non-placeholder Base64
+        trust_anchor = REPO_ROOT / "mac-app" / "EchoBeanMac" / "Sources" / "EchoUpdater" / "UpdateTrustAnchor.swift"
+        if not trust_anchor.is_file():
+            self.fail("macOS OTA Ed25519 trust anchor", "missing UpdateTrustAnchor.swift")
+        else:
+            anchor_text = trust_anchor.read_text(encoding="utf-8")
+            m = re.search(r'pinnedPublicKeyBase64\s*=\s*"([^"]+)"', anchor_text)
+            if not m:
+                self.fail("macOS OTA Ed25519 trust anchor", "pinnedPublicKeyBase64 assignment missing")
+            else:
+                raw_b64 = m.group(1).strip()
+                try:
+                    decoded = base64.b64decode(raw_b64, validate=True)
+                except Exception as exc:
+                    self.fail("macOS OTA Ed25519 trust anchor", f"invalid Base64 public key: {exc}")
+                else:
+                    if len(decoded) != 32 or all(b == 0 for b in decoded):
+                        self.fail(
+                            "macOS OTA Ed25519 trust anchor",
+                            f"public key must be non-zero 32 bytes (got {len(decoded)} bytes); run scripts/release_mac_update.py --init-keys",
+                        )
+                    else:
+                        self.ok("macOS OTA Ed25519 trust anchor", f"valid 32-byte pinned public key ({raw_b64[:12]}...)")
+
+            # 3. Verify all default feed URLs in UpdateTrustAnchor.swift are strictly HTTPS
+            feed_urls = re.findall(r'"(https?://[^"]+latest-mac\.json[^"]*)"', anchor_text)
+            insecure = [u for u in feed_urls if not u.startswith("https://")]
+            if not feed_urls:
+                self.fail("macOS OTA default feed URLs", "no default latest-mac.json feed URL found")
+            elif insecure:
+                self.fail("macOS OTA default feed URLs", f"non-HTTPS default feed URL(s): {insecure}")
+            else:
+                self.ok("macOS OTA default feed URLs", f"{len(feed_urls)} HTTPS feed URL(s) verified")
+
+        # 4. Scan repo for any accidentally tracked/unignored private keys
+        try:
+            repo_files = subprocess.check_output(
+                ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+                cwd=REPO_ROOT,
+                text=True,
+            ).splitlines()
+        except Exception as exc:
+            self.fail("Private key leak scan", f"git ls-files failed: {exc}")
+            return
+
+        pem_private_re = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----")
+        forbidden_name_re = re.compile(r"(^|/)release_ed25519\.key$", re.IGNORECASE)
+        key_leaks: list[str] = []
+        for rel in repo_files:
+            if forbidden_name_re.search(rel):
+                key_leaks.append(f"{rel}: forbidden Ed25519 private key file")
+                continue
+            p = REPO_ROOT / rel
+            if not p.is_file():
+                continue
+            raw = p.read_bytes()
+            if b"\x00" in raw:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if pem_private_re.search(line):
+                    # Allow regex detector patterns themselves in CI/readiness/tests
+                    if rel in {
+                        ".github/workflows/ci.yml",
+                        "scripts/verify_release_readiness.py",
+                        "scripts/release_mac_update.py",
+                    } or rel.startswith("tests/"):
+                        continue
+                    key_leaks.append(f"{rel}:{lineno}: private key PEM header detected")
+
+        if key_leaks:
+            self.fail("Private key leak scan", f"{len(key_leaks)} leak(s): " + ", ".join(key_leaks[:5]))
+        else:
+            self.ok("Private key leak scan", f"0 private keys across {len(repo_files)} repo files")
+
     def run_all(self) -> int:
         self.check_versions()
         self.check_app_icons()
@@ -396,6 +513,7 @@ class ReadinessChecker:
         self.check_plists_and_build_script()
         self.check_shared_schemes()
         self.check_no_hardcoded_user_paths()
+        self.check_macos_ota_security()
         print(f"\nRelease readiness summary: {len(self.passed)} passed, {len(self.failed)} failed.")
         return 0 if not self.failed else 1
 

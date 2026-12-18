@@ -132,6 +132,18 @@ struct SetupSettingsView: View {
                 transcriptionAndSummarySection
                 storageAndPrivacySection
                 systemHealthAndRepairSection
+                UpdateSettingsSection(
+                    updateManager: appState.updateManager,
+                    onCopyCompanionGuide: {
+                        let ver = appState.updateManager.currentShortVersion
+                        appState.copyToClipboard(
+                            "Echooooo 伴侣端同步指引（当前基线 v\(ver)）：\n"
+                            + "1. TestFlight 商业轨：在 iPhone 打开 TestFlight 一键更新，Apple Watch 将自动伴随更新。\n"
+                            + "2. 个人开发同步轨：连接数据线在 Xcode 打开 ios/EchoBean.xcodeproj，分别运行 EchoBean 与 EchoBeanWatch 即可同步至 v\(ver)。",
+                            label: "iPhone / Watch 伴侣端更新指引"
+                        )
+                    }
+                )
                 advancedSettingsDisclosure
             }
             .padding(24)

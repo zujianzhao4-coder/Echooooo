@@ -290,4 +290,75 @@ struct URLSchemeParserTests {
         #expect(EndpointURLResolver.displayLabel(host: "https://my-mac.tail1234.ts.net", port: 8765, explicitPort: false) == "https://my-mac.tail1234.ts.net")
         #expect(EndpointURLResolver.displayLabel(host: "192.168.1.42", port: 8765, explicitPort: true) == "192.168.1.42:8765")
     }
+
+    @Test("EchoDeepLink builders and parsers round-trip all widget/shortcut/mac action routes")
+    func echoDeepLinkBuildersAndParsersRoundTrip() throws {
+        #expect(try EchoDeepLink.parse(EchoDeepLink.recordURL) == .record(RecordURLPayload(source: "")))
+        #expect(try EchoDeepLink.parse(EchoDeepLink.recordURL(source: "widget")) == .record(RecordURLPayload(source: "widget")))
+        #expect(try EchoDeepLink.parse("echobean://start?source=siri") == .record(RecordURLPayload(source: "siri")))
+        #expect(try EchoDeepLink.parse(EchoDeepLink.stopURL) == .stop)
+        #expect(try EchoDeepLink.parse(EchoDeepLink.highlightURL(note: "架构重点")) == .highlight(HighlightURLPayload(note: "架构重点")))
+        #expect(try EchoDeepLink.parse(EchoDeepLink.clipURL()) == .openClipComposer)
+        #expect(try EchoDeepLink.parse("echobean://clip") == .openClipComposer)
+        #expect(
+            try EchoDeepLink.parse(EchoDeepLink.clipURL(url: "https://youtu.be/abc123", note: "演讲"))
+                == .clip(ClipURLPayload(url: "https://youtu.be/abc123", note: "演讲", sourceApp: "youtube"))
+        )
+        #expect(try EchoDeepLink.parse(EchoDeepLink.askURL()) == .ask(AskURLPayload(query: "")))
+        #expect(try EchoDeepLink.parse(EchoDeepLink.askURL(query: "昨天讨论的决策")) == .ask(AskURLPayload(query: "昨天讨论的决策")))
+        #expect(try EchoDeepLink.parse(EchoDeepLink.todayURL) == .today)
+        #expect(try EchoDeepLink.parse("echobean://summary") == .today)
+        #expect(throws: URLParseError.invalidParameter("url", "not-a-url")) {
+            try EchoDeepLink.parse("echobean://clip?url=not-a-url")
+        }
+    }
+
+    @Test("IdempotentRouteGate blocks duplicate rapid-fire routes while allowing distinct actions or post-cooldown retries")
+    func idempotentRouteGatePreventsRapidDuplicates() {
+        var gate = IdempotentRouteGate(cooldownSeconds: 1.5)
+        let r1 = gate.shouldAccept(.record(RecordURLPayload(source: "widget")), at: 10.0)
+        let r2 = gate.shouldAccept(.record(RecordURLPayload(source: "widget")), at: 10.5)
+        let r3 = gate.shouldAccept(.stop, at: 10.6)
+        let r4 = gate.shouldAccept(.record(RecordURLPayload(source: "widget")), at: 10.7)
+        let r5 = gate.shouldAccept(.record(RecordURLPayload(source: "widget")), at: 11.9)
+        let r6 = gate.shouldAccept(.record(RecordURLPayload(source: "widget")), at: 12.3)
+        #expect(r1)
+        #expect(!r2)
+        #expect(r3) // distinct action allowed immediately
+        #expect(r4) // different from last (.stop)
+        #expect(!r5)
+        #expect(r6) // after cooldown
+    }
+
+    @Test("EchoAppActionDispatcher preserves cold-launch intent across attachHandler without tripping 1.5s cooldown")
+    @MainActor
+    func actionDispatcherPreservesColdLaunchIntentAndDeduplicatesRapidRepeats() {
+        let dispatcher = EchoAppActionDispatcher(cooldownSeconds: 1.5)
+        var received: [EchoActionRoute] = []
+
+        // 1. Cold launch: intent fires BEFORE ContentView attaches its handler.
+        let coldRoute: EchoActionRoute = .record(RecordURLPayload(source: "control_center"))
+        let acceptedFirst = dispatcher.dispatch(coldRoute, at: 100.00)
+        // Duplicate OS redelivery 20ms later during cold launch is blocked.
+        let rejectedDupCold = dispatcher.dispatch(coldRoute, at: 100.02)
+        #expect(acceptedFirst)
+        #expect(!rejectedDupCold)
+        #expect(received.isEmpty)
+
+        // 2. Root view mounts 50ms later (well inside 1.5s cooldown): queued route MUST execute!
+        dispatcher.attachHandler { route in
+            received.append(route)
+        }
+        #expect(received == [coldRoute])
+
+        // 3. Another duplicate redelivery 100ms after attach is still blocked by the gate.
+        let rejectedPostAttach = dispatcher.dispatch(coldRoute, at: 100.15)
+        #expect(!rejectedPostAttach)
+        #expect(received.count == 1)
+
+        // 4. Distinct route (.openClipComposer) is delivered immediately.
+        let clipAccepted = dispatcher.dispatch(.openClipComposer, at: 100.20)
+        #expect(clipAccepted)
+        #expect(received == [coldRoute, .openClipComposer])
+    }
 }

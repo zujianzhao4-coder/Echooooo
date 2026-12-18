@@ -1,5 +1,7 @@
 import AppKit
+import Combine
 import EchoBeanCore
+import EchoUpdater
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -29,6 +31,8 @@ struct BannerNotice: Equatable {
 
 @MainActor
 final class AppState: ObservableObject {
+    static let shared = AppState()
+
     @Published var selectedTab: MainTab = .records
     @Published var selectedDate: String = EchoTheme.todayString()
     @Published var selectedTaskId: String?
@@ -61,6 +65,12 @@ final class AppState: ObservableObject {
 
     @Published var pendingAskQuestion: String?
     @Published var showAskSheetFromOmnibox: Bool = false
+    @Published var showClipComposerSheet: Bool = false
+    @Published var isFloatingHUDVisible: Bool {
+        didSet {
+            UserDefaults.standard.set(isFloatingHUDVisible, forKey: Self.floatingHUDVisibleKey)
+        }
+    }
 
     @Published var lastSummarizeInfo: SummarizeResponse?
     @Published var lastExportInfo: NotebookLMExportResponse?
@@ -138,6 +148,21 @@ final class AppState: ObservableObject {
     let apiClient: EchoBeanAPIClient
     let audioPlayer: AudioPlayerManager
     let audioRecorder: MacAudioRecorder
+    let hotkeyManager: GlobalHotkeyManager
+    let updateManager: UpdateManager
+
+    private var floatingHUDController: FloatingHUDController?
+    private var mainWindowOpener: (() -> Void)?
+    private var cancellables = Set<AnyCancellable>()
+    private var routeGate = IdempotentRouteGate(cooldownSeconds: 1.5)
+    private var inFlightUploadURLs: Set<URL> = []
+    private var pendingUploadFailCounts: [URL: Int] = [:]
+    private static let maxPendingUploadRetries = 5
+    private var pendingSSERefresh = false
+    private var pendingRefreshNeedsConfig = false
+    private var consecutiveRefreshFailures = 0
+    private var didStartUp = false
+    private var didShutdown = false
 
     private var pollingTask: Task<Void, Never>?
     private var modelPollingTask: Task<Void, Never>?
@@ -150,6 +175,7 @@ final class AppState: ObservableObject {
     private var lastDiagnosticsRefreshAt: Date = .distantPast
 
     static let onboardingCompletedKey = "echooooo.onboarding.completed.v1"
+    static let floatingHUDVisibleKey = "echobean.floatingHUDVisible"
     static let defaultNotebookLMPath = "~/Documents/Echooooo/NotebookLM"
 
     static var detectedDefaultObsidianVaultPath: String {
@@ -172,15 +198,24 @@ final class AppState: ObservableObject {
         let client = EchoBeanAPIClient(port: pm.port)
         let sse = SSEEventClient()
         let clipboard = ClipboardLinkMonitor()
+        let bonjour = BonjourMonitor()
+        let discovery = HardwareDiscoveryService()
+        let ble = PassportBLEMacManager()
+        let recorder = MacAudioRecorder()
+        let hotkeys = GlobalHotkeyManager()
+        let updater = UpdateManager()
         self.processManager = pm
-        self.bonjourMonitor = BonjourMonitor()
-        self.hardwareDiscovery = HardwareDiscoveryService()
-        self.passportBLE = PassportBLEMacManager()
+        self.bonjourMonitor = bonjour
+        self.hardwareDiscovery = discovery
+        self.passportBLE = ble
         self.sseClient = sse
         self.clipboardMonitor = clipboard
         self.apiClient = client
         self.audioPlayer = AudioPlayerManager()
-        self.audioRecorder = MacAudioRecorder()
+        self.audioRecorder = recorder
+        self.hotkeyManager = hotkeys
+        self.updateManager = updater
+        self.isFloatingHUDVisible = UserDefaults.standard.bool(forKey: Self.floatingHUDVisibleKey)
         self.localPairingToken = UserDefaults.standard.string(forKey: "echobean.localPairingToken") ?? ""
         self.selectedMicrophoneId = UserDefaults.standard.string(forKey: "echobean.selectedMicrophoneId") ?? MacAudioRecorder.systemDefaultID
         let savedLang = UserDefaults.standard.string(forKey: "echobean.recognitionLanguage") ?? "auto"
@@ -197,11 +232,60 @@ final class AppState: ObservableObject {
             self.localHighlightOverrides = [:]
         }
         self.pendingLocalUploadsCount = MacAudioRecorder.listPendingUploadFiles().count
+
+        // Single Source of Truth: forward nested ObservableObject updates to AppState
+        let forwardChange: () -> Void = { [weak self] in
+            self?.objectWillChange.send()
+        }
+        pm.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        recorder.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        sse.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        clipboard.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        ble.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        bonjour.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        discovery.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        updater.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+
+        updater.activeBlockerProvider = { [weak self] in
+            self?.activeUpdateBlocker()
+        }
+        updater.prepareForTermination = { [weak self] in
+            self?.prepareForUpdateTermination()
+        }
+        updater.bringWindowToFront = { [weak self] in
+            self?.bringMainWindowToFront()
+        }
+        updater.showToast = { [weak self] msg, isErr in
+            self?.showBanner(msg, isError: isErr)
+        }
+
+        Publishers.CombineLatest4(
+            recorder.$isRecording,
+            $isUploadingRecording,
+            $isUploadingAudioFile,
+            $isSubmittingClip
+        )
+        .combineLatest($isRetryingPendingUploads)
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _, _ in
+            self?.updateManager.notifyActivityStateChanged()
+        }
+        .store(in: &cancellables)
+
         pm.onPortChanged = { [weak self] newPort in
             client.updatePort(newPort)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.sseClient.updateEndpoint(baseURL: client.baseURL, token: self.localPairingToken)
+            }
+        }
+        pm.onBackendReset = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.sseClient.resetCursor(reconnect: false)
+                if !self.processManager.runState.isRunning {
+                    self.health = nil
+                }
             }
         }
         sse.onEvent = { [weak self] event in
@@ -315,11 +399,114 @@ final class AppState: ObservableObject {
         Task { await refreshAll() }
     }
 
+    func registerMainWindowOpener(_ opener: @escaping () -> Void) {
+        mainWindowOpener = opener
+    }
+
+    func bringMainWindowToFront() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let mainWindow = NSApp.windows.first(where: { !($0 is NSPanel) && $0.canBecomeMain }) {
+            if mainWindow.isMiniaturized {
+                mainWindow.deminiaturize(nil)
+            }
+            mainWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+        mainWindowOpener?()
+    }
+
+    func setFloatingHUDVisible(_ visible: Bool) {
+        isFloatingHUDVisible = visible
+        if visible {
+            if floatingHUDController == nil {
+                floatingHUDController = FloatingHUDController(appState: self)
+            }
+            floatingHUDController?.show()
+        } else {
+            floatingHUDController?.hide()
+        }
+    }
+
+    func toggleFloatingHUD() {
+        setFloatingHUDVisible(!isFloatingHUDVisible)
+    }
+
     func openAskSheet(with question: String) {
         let clean = question.trimmingCharacters(in: .whitespacesAndNewlines)
         pendingAskQuestion = clean.isEmpty ? nil : clean
         selectedTab = .records
         showAskSheetFromOmnibox = true
+    }
+
+    func openAskMemoryFromGlobalTrigger(query: String = "") {
+        bringMainWindowToFront()
+        openAskSheet(with: query)
+    }
+
+    func openClipComposer() {
+        bringMainWindowToFront()
+        selectedTab = .records
+        showClipComposerSheet = true
+    }
+
+    @discardableResult
+    func quickClipFromClipboardOrOpenComposer() async -> Bool {
+        if let clip = clipboardMonitor.inspectCurrentClipboardAnyURL() {
+            return await submitClip(url: clip.rawText, note: clip.suggestedNote)
+        }
+        openClipComposer()
+        return false
+    }
+
+    func handleDeepLink(_ url: URL) {
+        guard let route = try? EchoDeepLink.parse(url) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard routeGate.shouldAccept(route, at: now) else { return }
+
+        switch route {
+        case .record:
+            Task { await startRecordingIfIdle() }
+        case .stop:
+            Task { await stopRecordingIfActive() }
+        case .highlight(let payload):
+            Task {
+                await waitForBackendIfStarting()
+                await markHighlight(note: payload.note)
+            }
+        case .clip(let payload):
+            Task {
+                await waitForBackendIfStarting()
+                _ = await submitClip(
+                    url: payload.url,
+                    note: payload.note,
+                    explicitSourceApp: payload.sourceApp
+                )
+            }
+        case .openClipComposer:
+            openClipComposer()
+        case .ask(let payload):
+            openAskMemoryFromGlobalTrigger(query: payload.query)
+        case .today:
+            bringMainWindowToFront()
+            selectedTab = .records
+            goToToday()
+        case .pair:
+            bringMainWindowToFront()
+            openSettingsPairing()
+        }
+    }
+
+    private func waitForBackendIfStarting(timeoutSec: TimeInterval = 8.0) async {
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while Date() < deadline {
+            if processManager.runState.isRunning || health != nil {
+                return
+            }
+            if case .error = processManager.runState {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
     }
 
     static func normalizedRecognitionLanguage(_ raw: String) -> String {
@@ -541,10 +728,43 @@ final class AppState: ObservableObject {
         }
     }
 
+    func startRecordingIfIdle() async {
+        if audioRecorder.isRecording || audioRecorder.isBusy || isUploadingRecording {
+            showBanner("当前已在录音中", isError: false)
+            return
+        }
+        await toggleRecording()
+    }
+
+    func stopRecordingIfActive() async {
+        if audioRecorder.isRecording {
+            await toggleRecording()
+        } else {
+            showBanner("当前未在录音", isError: false)
+        }
+    }
+
+    func markHighlight(note: String = "") async {
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedNote: String
+        if !trimmed.isEmpty {
+            resolvedNote = trimmed
+        } else if audioRecorder.isRecording {
+            resolvedNote = "录音高光 (\(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds)))"
+        } else {
+            resolvedNote = "快捷高光标记"
+        }
+        await submitHighlight(note: resolvedNote)
+    }
+
     func toggleRecording() async {
         if audioRecorder.isRecording {
             isUploadingRecording = true
+            var trackedUploadURL: URL?
             defer {
+                if let trackedUploadURL {
+                    inFlightUploadURLs.remove(trackedUploadURL)
+                }
                 isUploadingRecording = false
                 refreshPendingLocalUploadsCount()
             }
@@ -552,6 +772,9 @@ final class AppState: ObservableObject {
             do {
                 let fileURL = try await audioRecorder.stopRecording()
                 savedFileURL = fileURL
+                let canonical = fileURL.standardizedFileURL
+                inFlightUploadURLs.insert(canonical)
+                trackedUploadURL = canonical
                 refreshPendingLocalUploadsCount()
                 let res = try await apiClient.ingestAudioFile(
                     fileURL: fileURL,
@@ -564,6 +787,7 @@ final class AppState: ObservableObject {
                 )
                 if res.ok || res.duplicate {
                     try? FileManager.default.removeItem(at: fileURL)
+                    pendingUploadFailCounts.removeValue(forKey: canonical)
                     selectedDate = EchoTheme.todayString()
                     selectedTab = .records
                     if let tid = res.taskId, !tid.isEmpty {
@@ -578,16 +802,21 @@ final class AppState: ObservableObject {
                     showBanner(msg, isError: true)
                 }
             } catch MacRecorderError.emptyRecording {
-                if let u = savedFileURL { try? FileManager.default.removeItem(at: u) }
+                if let u = savedFileURL {
+                    try? FileManager.default.removeItem(at: u)
+                    pendingUploadFailCounts.removeValue(forKey: u.standardizedFileURL)
+                }
                 showBanner("录音时间过短，请多说几秒再停止", isError: true)
+            } catch MacRecorderError.notRecording {
+                // Duplicate stop attempt safely ignored
             } catch {
-                // NEVER delete recorded audio on upload/network failure! It remains in PendingUploads for auto-retry.
+                // NEVER delete recorded audio on upload/network failure; it remains in PendingUploads for auto-retry.
                 showBanner("录音已安全保留在本地，稍后将自动补传（\(error.localizedDescription)）", isError: true)
             }
             return
         }
 
-        guard !isUploadingRecording else { return }
+        guard !isUploadingRecording, !audioRecorder.isBusy else { return }
         do {
             if !isSelectedDateToday {
                 selectedDate = EchoTheme.todayString()
@@ -599,6 +828,10 @@ final class AppState: ObservableObject {
         } catch MacRecorderError.noMicrophoneAvailable {
             micAlertNeedsSystemSettings = false
             micAlertMessage = MacRecorderError.noMicrophoneAvailable.errorDescription
+        } catch MacRecorderError.alreadyRecording {
+            // Double-tap while preparing safely ignored
+        } catch is CancellationError {
+            // Cancelled before engine start
         } catch {
             micAlertNeedsSystemSettings = false
             micAlertMessage = error.localizedDescription
@@ -612,9 +845,10 @@ final class AppState: ObservableObject {
     }
 
     func retryPendingLocalUploadsIfNeeded() async {
-        guard !isRetryingPendingUploads, !audioRecorder.isRecording else { return }
-        let pending = MacAudioRecorder.listPendingUploadFiles(excluding: audioRecorder.currentActiveRecordingURL)
-        pendingLocalUploadsCount = pending.count
+        guard !isRetryingPendingUploads, !audioRecorder.isRecording, !audioRecorder.isBusy else { return }
+        let allPending = MacAudioRecorder.listPendingUploadFiles(excluding: audioRecorder.currentActiveRecordingURL)
+        pendingLocalUploadsCount = allPending.count
+        let pending = allPending.filter { !inFlightUploadURLs.contains($0.standardizedFileURL) }
         guard !pending.isEmpty else { return }
 
         isRetryingPendingUploads = true
@@ -624,7 +858,13 @@ final class AppState: ObservableObject {
         }
 
         var uploadedCount = 0
+        var quarantinedCount = 0
         for fileURL in pending {
+            let canonical = fileURL.standardizedFileURL
+            guard !inFlightUploadURLs.contains(canonical) else { continue }
+            inFlightUploadURLs.insert(canonical)
+            defer { inFlightUploadURLs.remove(canonical) }
+
             do {
                 let res = try await apiClient.ingestAudioFile(
                     fileURL: fileURL,
@@ -637,15 +877,43 @@ final class AppState: ObservableObject {
                 )
                 if res.ok || res.duplicate {
                     try? FileManager.default.removeItem(at: fileURL)
+                    pendingUploadFailCounts.removeValue(forKey: canonical)
                     uploadedCount += 1
+                } else {
+                    let fails = (pendingUploadFailCounts[canonical] ?? 0) + 1
+                    pendingUploadFailCounts[canonical] = fails
+                    if fails >= Self.maxPendingUploadRetries {
+                        MacAudioRecorder.quarantinePendingUploadFile(fileURL)
+                        pendingUploadFailCounts.removeValue(forKey: canonical)
+                        quarantinedCount += 1
+                    }
+                }
+            } catch let apiErr as APIError {
+                if case .networkError = apiErr {
+                    // Stop retrying remaining files until next healthy tick
+                    break
+                }
+                let fails = (pendingUploadFailCounts[canonical] ?? 0) + 1
+                pendingUploadFailCounts[canonical] = fails
+                if fails >= Self.maxPendingUploadRetries {
+                    MacAudioRecorder.quarantinePendingUploadFile(fileURL)
+                    pendingUploadFailCounts.removeValue(forKey: canonical)
+                    quarantinedCount += 1
                 }
             } catch {
-                // Stop retrying remaining files until next healthy tick
-                break
+                let fails = (pendingUploadFailCounts[canonical] ?? 0) + 1
+                pendingUploadFailCounts[canonical] = fails
+                if fails >= Self.maxPendingUploadRetries {
+                    MacAudioRecorder.quarantinePendingUploadFile(fileURL)
+                    pendingUploadFailCounts.removeValue(forKey: canonical)
+                    quarantinedCount += 1
+                }
             }
         }
         if uploadedCount > 0 {
             showBanner("已自动补传 \(uploadedCount) 段本地待传录音", isError: false)
+        } else if quarantinedCount > 0 {
+            showBanner("已将 \(quarantinedCount) 个连续补传失败的异常录音移入隔离目录", isError: true)
         }
     }
 
@@ -665,10 +933,36 @@ final class AppState: ObservableObject {
     }
 
     func startUp() {
+        guard !didStartUp else { return }
+        didStartUp = true
+        didShutdown = false
+
         bonjourMonitor.start()
         hardwareDiscovery.start()
         passportBLE.start()
         clipboardMonitor.start()
+
+        hotkeyManager.registerAll { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .toggleRecording:
+                Task { await self.toggleRecording() }
+            case .quickClip:
+                Task { _ = await self.quickClipFromClipboardOrOpenComposer() }
+            case .askMemory:
+                self.openAskMemoryFromGlobalTrigger()
+            case .toggleFloatingHUD:
+                self.toggleFloatingHUD()
+            }
+        }
+
+        if isFloatingHUDVisible {
+            if floatingHUDController == nil {
+                floatingHUDController = FloatingHUDController(appState: self)
+            }
+            floatingHUDController?.show()
+        }
+
         Task {
             await processManager.ensureStartedOnLaunch()
             sseClient.start(baseURL: apiClient.baseURL, token: localPairingToken)
@@ -677,15 +971,58 @@ final class AppState: ObservableObject {
             await syncPendingSerialDevicesIfNeeded()
             startPollingLoop()
         }
+
+        updateManager.startBackgroundScheduler()
+    }
+
+    func activeUpdateBlocker() -> UpdateActivityBlocker? {
+        if audioRecorder.isRecording {
+            return .recording
+        }
+        let pending = (isUploadingRecording ? 1 : 0)
+            + (isUploadingAudioFile ? 1 : 0)
+            + (isSubmittingClip ? 1 : 0)
+            + (isRetryingPendingUploads ? max(1, pendingLocalUploadsCount) : 0)
+        if pending > 0 {
+            return .uploading(pendingCount: pending)
+        }
+        return nil
+    }
+
+    func checkForUpdatesManually() {
+        Task {
+            await updateManager.checkForUpdates(userInitiated: true, presentSheetIfFound: true)
+        }
+    }
+
+    func prepareForUpdateTermination() {
+        updateManager.stopBackgroundScheduler()
+        stopServicesForTermination()
     }
 
     func shutdown() {
+        guard !didShutdown else { return }
+        updateManager.stopBackgroundScheduler()
+        stopServicesForTermination()
+        updateManager.performInstallOnQuitIfScheduled()
+    }
+
+    private func stopServicesForTermination() {
+        guard !didShutdown else { return }
+        didShutdown = true
+
+        hotkeyManager.unregisterAll()
+        floatingHUDController?.close()
+        floatingHUDController = nil
+
         pollingTask?.cancel()
         pollingTask = nil
         modelPollingTask?.cancel()
         modelPollingTask = nil
         sseRefreshDebounceTask?.cancel()
         sseRefreshDebounceTask = nil
+        bannerClearTask?.cancel()
+        bannerClearTask = nil
         sseClient.stop()
         clipboardMonitor.stop()
         audioRecorder.cancelRecording()
@@ -739,6 +1076,15 @@ final class AppState: ObservableObject {
             scheduleSSERefresh(delayMs: 300)
         case "task.created", "summary.ready":
             scheduleSSERefresh(delayMs: 350)
+        case "task.deleted":
+            if let tid = p.taskId, !tid.isEmpty {
+                tasks.removeAll { $0.id == tid }
+                daily?.tasks.removeAll { $0.id == tid }
+                if selectedTaskId == tid {
+                    selectedTaskId = nil
+                }
+            }
+            scheduleSSERefresh(delayMs: 250)
         case "task.stage":
             if let tid = p.taskId, !tasks.contains(where: { $0.id == tid }) && !(daily?.tasks.contains(where: { $0.id == tid }) ?? false) {
                 scheduleSSERefresh(delayMs: 400)
@@ -761,8 +1107,10 @@ final class AppState: ObservableObject {
         if let idx = tasks.firstIndex(where: { $0.id == taskId }) {
             patch(&tasks[idx])
         }
-        if let dIdx = daily?.tasks.firstIndex(where: { $0.id == taskId }) {
-            patch(&daily!.tasks[dIdx])
+        if var currentDaily = daily,
+           let dIdx = currentDaily.tasks.firstIndex(where: { $0.id == taskId }) {
+            patch(&currentDaily.tasks[dIdx])
+            daily = currentDaily
         }
     }
 
@@ -771,29 +1119,57 @@ final class AppState: ObservableObject {
         sseRefreshDebounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             guard let self, !Task.isCancelled else { return }
-            if !self.isLoadingRefresh {
+            if self.isLoadingRefresh {
+                self.pendingSSERefresh = true
+            } else {
                 await self.refreshAll()
             }
         }
     }
 
     func refreshAll(loadConfig: Bool = false) async {
+        if isLoadingRefresh {
+            pendingSSERefresh = true
+            if loadConfig {
+                pendingRefreshNeedsConfig = true
+            }
+            return
+        }
         isLoadingRefresh = true
         defer { isLoadingRefresh = false }
 
+        var shouldLoadConfig = loadConfig
+        var passCount = 0
+        repeat {
+            pendingSSERefresh = false
+            pendingRefreshNeedsConfig = false
+            passCount += 1
+            await performSingleRefresh(loadConfig: shouldLoadConfig)
+            shouldLoadConfig = pendingRefreshNeedsConfig
+        } while pendingSSERefresh && passCount < 4
+    }
+
+    private func performSingleRefresh(loadConfig: Bool) async {
+        let requestedDate = selectedDate
+
         do {
             let h = try await apiClient.fetchHealth(token: localPairingToken)
+            consecutiveRefreshFailures = 0
             health = h
             autoSummarizeEnabled = h.autoSummarizeEnabled
             autoSummarizeDebounceSec = h.autoSummarizeDebounceSec
-            if case .stopped = processManager.runState {
+            if processManager.hasRunningManagedProcess {
+                if processManager.runState != .runningManaged {
+                    processManager.markManagedHealthyFromProbe()
+                }
+            } else if case .stopped = processManager.runState {
                 processManager.runState = .runningExternal
-            } else if case .starting = processManager.runState {
-                processManager.runState = .runningManaged
+            } else if case .error = processManager.runState {
+                processManager.runState = .runningExternal
             }
 
-            async let tasksCall = apiClient.fetchTasks(date: selectedDate, limit: 80, token: localPairingToken)
-            async let dailyCall = apiClient.fetchDaily(date: selectedDate, token: localPairingToken)
+            async let tasksCall = apiClient.fetchTasks(date: requestedDate, limit: 80, token: localPairingToken)
+            async let dailyCall = apiClient.fetchDaily(date: requestedDate, token: localPairingToken)
             async let activityCall = try? apiClient.fetchActivity(days: 84, token: localPairingToken)
             async let gdriveCall = try? apiClient.fetchGDriveStatus(token: localPairingToken)
             async let devicesCall = try? apiClient.fetchDevices(token: localPairingToken)
@@ -801,17 +1177,21 @@ final class AppState: ObservableObject {
             async let modelCall = try? apiClient.fetchModelStatus(token: localPairingToken)
 
             let (tRes, dRes) = try await (tasksCall, dailyCall)
-            tasks = tRes.tasks
-            daily = dRes
-            if let states = dRes.todoStates {
-                dailyTodoStates = states
-            } else {
-                dailyTodoStates = [:]
-            }
-            for item in (dRes.tasks + tRes.tasks) {
-                if let ins = item.insights, ins.isMeaningful {
-                    segmentInsightsCache[item.id] = ins
+            if requestedDate == self.selectedDate {
+                tasks = tRes.tasks
+                daily = dRes
+                if let states = dRes.todoStates {
+                    dailyTodoStates = states
+                } else {
+                    dailyTodoStates = [:]
                 }
+                for item in (dRes.tasks + tRes.tasks) {
+                    if let ins = item.insights, ins.isMeaningful {
+                        segmentInsightsCache[item.id] = ins
+                    }
+                }
+            } else {
+                pendingSSERefresh = true
             }
             hasCheckedInitialData = true
             if !sseClient.isConnected {
@@ -863,9 +1243,13 @@ final class AppState: ObservableObject {
             await refreshDiagnostics(force: false)
             evaluateAutoOnboardingIfNeeded()
         } catch {
+            consecutiveRefreshFailures += 1
             // Keep existing process state if starting; only mark stopped when external vanished
             if case .runningExternal = processManager.runState {
                 processManager.runState = .stopped
+            }
+            if consecutiveRefreshFailures >= 2 || !processManager.runState.isRunning {
+                self.health = nil
             }
         }
     }
@@ -950,7 +1334,8 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    func submitClip(url: String, note: String = "") async -> Bool {
+    func submitClip(url: String, note: String = "", explicitSourceApp: String? = nil) async -> Bool {
+        guard !isSubmittingClip else { return false }
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             showBanner("请输入视频、播客、网页链接或分享文案", isError: true)
@@ -962,6 +1347,13 @@ final class AppState: ObservableObject {
         }
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalNote = trimmedNote.isEmpty ? extracted.suggestedNote : trimmedNote
+        let cleanedExplicitSource = explicitSourceApp?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedSourceApp: String = {
+            if !cleanedExplicitSource.isEmpty {
+                return cleanedExplicitSource
+            }
+            return extracted.sourceApp.isEmpty ? "mac_app" : extracted.sourceApp
+        }()
 
         isSubmittingClip = true
         defer { isSubmittingClip = false }
@@ -970,7 +1362,7 @@ final class AppState: ObservableObject {
             let res = try await apiClient.submitClip(
                 url: extracted.url,
                 note: finalNote,
-                sourceApp: extracted.sourceApp.isEmpty ? "mac_app" : extracted.sourceApp,
+                sourceApp: resolvedSourceApp,
                 token: localPairingToken
             )
             if res.ok {
@@ -1081,6 +1473,7 @@ final class AppState: ObservableObject {
     }
 
     func summarizeToday() async {
+        guard !isSummarizing else { return }
         isSummarizing = true
         defer { isSummarizing = false }
         do {
@@ -1592,10 +1985,12 @@ final class AppState: ObservableObject {
     ) async -> Bool {
         guard processManager.runState.isRunning || health != nil else { return false }
         let isOffline = metadata?.isOfflineTransfer ?? false
-        let deviceId = (metadata?.deviceId?.isEmpty == false) ? metadata!.deviceId! : passportBLE.resolvedDeviceId
-        let fw = (metadata?.firmwareVersion?.isEmpty == false)
-            ? metadata!.firmwareVersion!
-            : (passportBLE.telemetry?.firmwareVersion ?? "1.6.0")
+        let metaDeviceId = metadata?.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let deviceId = metaDeviceId.isEmpty ? passportBLE.resolvedDeviceId : metaDeviceId
+        let metaFirmware = metadata?.firmwareVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fw = metaFirmware.isEmpty
+            ? (passportBLE.telemetry?.firmwareVersion ?? "1.6.0")
+            : metaFirmware
         do {
             let res = try await apiClient.ingestPassportBLEWAV(
                 wavData: wavData,

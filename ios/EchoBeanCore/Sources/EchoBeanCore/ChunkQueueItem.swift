@@ -23,6 +23,7 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
     public var deviceType: String?
     public var status: SyncItemStatus
     public var retryCount: Int
+    public var isPermanentFailure: Bool?
     public var lastError: String?
     public let createdAt: Date
     public var sessionId: String?
@@ -47,6 +48,7 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
         deviceType: String? = nil,
         status: SyncItemStatus = .pending,
         retryCount: Int = 0,
+        isPermanentFailure: Bool? = nil,
         lastError: String? = nil,
         createdAt: Date = Date(),
         sessionId: String? = nil,
@@ -70,6 +72,7 @@ public struct ChunkQueueItem: Codable, Identifiable, Equatable, Sendable {
         self.deviceType = deviceType
         self.status = status
         self.retryCount = retryCount
+        self.isPermanentFailure = isPermanentFailure
         self.lastError = lastError
         self.createdAt = createdAt
         self.sessionId = sessionId

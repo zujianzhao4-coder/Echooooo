@@ -192,9 +192,9 @@ public enum RecordingEncoderAction: Equatable, Sendable {
     /// Write current frame to the open active speech file.
     case writeActiveSpeech
     /// Write current frame, seal & enqueue active speech chunk, then seamlessly open a fresh active speech file.
-    case splitActiveChunk(VADCompletedChunk)
+    case splitActiveChunk(VADCompletedChunk, isHighlight: Bool, highlightNote: String)
     /// Write current frame, seal & enqueue active speech chunk, and return to waiting mode.
-    case finishActiveSpeech(VADCompletedChunk)
+    case finishActiveSpeech(VADCompletedChunk, isHighlight: Bool, highlightNote: String)
 }
 
 /// Pure-Swift, deterministic recording pipeline state machine combining `VADDetector`,
@@ -212,6 +212,7 @@ public final class RecordingPipelineStateMachine {
     public private(set) var sessionElapsedSeconds: TimeInterval = 0
     public private(set) var fallbackWrittenDuration: TimeInterval = 0
     public private(set) var pendingSilenceFlushCounter: TimeInterval = 0
+    private var alreadyPersistedSilenceSinceLastChunk: TimeInterval = 0
     public private(set) var isActiveSpeechOpen: Bool = false
     public private(set) var isFallbackOpen: Bool = false
 
@@ -255,6 +256,7 @@ public final class RecordingPipelineStateMachine {
         sessionElapsedSeconds = 0
         fallbackWrittenDuration = 0
         pendingSilenceFlushCounter = 0
+        alreadyPersistedSilenceSinceLastChunk = 0
         isActiveSpeechOpen = false
         isFallbackOpen = false
         activeHighlightFlag = false
@@ -269,6 +271,7 @@ public final class RecordingPipelineStateMachine {
         meterThrottler.reset()
         fallbackWrittenDuration = 0
         pendingSilenceFlushCounter = 0
+        alreadyPersistedSilenceSinceLastChunk = 0
         isActiveSpeechOpen = false
         isFallbackOpen = false
         activeHighlightFlag = false
@@ -313,6 +316,7 @@ public final class RecordingPipelineStateMachine {
                 pendingSilenceFlushCounter += duration
                 if pendingSilenceFlushCounter + 1e-6 >= silenceFlushBatchSeconds {
                     silenceDeltaToPersist = pendingSilenceFlushCounter
+                    alreadyPersistedSilenceSinceLastChunk += silenceDeltaToPersist
                     pendingSilenceFlushCounter = 0
                 }
                 let needsRotate = isFallbackOpen && (fallbackWrittenDuration + duration > maxFallbackDurationSeconds)
@@ -345,21 +349,28 @@ public final class RecordingPipelineStateMachine {
 
         case .chunkSplit(let completed):
             // Speech continues seamlessly into a fresh chunk.
+            // Preserve highlight metadata BEFORE resetting state so auto-splits never lose highlights.
+            let chunkHighlight = activeHighlightFlag
+            let chunkNote = activeHighlightNote
+            let adjusted = deduplicatedSilenceChunk(from: completed)
             isActiveSpeechOpen = true
             isFallbackOpen = false
             fallbackWrittenDuration = 0
             activeHighlightFlag = false
             activeHighlightNote = ""
-            action = .splitActiveChunk(completed)
+            action = .splitActiveChunk(adjusted, isHighlight: chunkHighlight, highlightNote: chunkNote)
 
         case .speechEnded(let completed):
+            let chunkHighlight = activeHighlightFlag
+            let chunkNote = activeHighlightNote
+            let adjusted = deduplicatedSilenceChunk(from: completed)
             preRollBuffer.clear()
             isActiveSpeechOpen = false
             isFallbackOpen = false
             fallbackWrittenDuration = 0
             activeHighlightFlag = false
             activeHighlightNote = ""
-            action = .finishActiveSpeech(completed)
+            action = .finishActiveSpeech(adjusted, isHighlight: chunkHighlight, highlightNote: chunkNote)
         }
 
         let forceEmit = (result.event != .none)
@@ -380,15 +391,46 @@ public final class RecordingPipelineStateMachine {
     public func drainPendingSilence() -> TimeInterval {
         let delta = pendingSilenceFlushCounter
         pendingSilenceFlushCounter = 0
+        alreadyPersistedSilenceSinceLastChunk += delta
         return delta
     }
 
     public func flushForManualSplitOrStop() -> VADCompletedChunk? {
-        let flushed = vadDetector.flush()
+        guard let flushed = vadDetector.flush() else {
+            preRollBuffer.clear()
+            isActiveSpeechOpen = false
+            isFallbackOpen = false
+            fallbackWrittenDuration = 0
+            return nil
+        }
         preRollBuffer.clear()
         isActiveSpeechOpen = false
         isFallbackOpen = false
         fallbackWrittenDuration = 0
-        return flushed
+        return deduplicatedSilenceChunk(from: flushed)
+    }
+
+    /// Atomically flushes the active speech chunk AND captures/resets its highlight flags.
+    public func flushForManualSplitOrStopWithHighlight() -> (chunk: VADCompletedChunk, isHighlight: Bool, highlightNote: String)? {
+        let chunkHighlight = activeHighlightFlag
+        let chunkNote = activeHighlightNote
+        guard let chunk = flushForManualSplitOrStop() else {
+            return nil
+        }
+        activeHighlightFlag = false
+        activeHighlightNote = ""
+        return (chunk, chunkHighlight, chunkNote)
+    }
+
+    private func deduplicatedSilenceChunk(from completed: VADCompletedChunk) -> VADCompletedChunk {
+        let unpersistedSilence = max(0, completed.savedSilenceSec - alreadyPersistedSilenceSinceLastChunk)
+        alreadyPersistedSilenceSinceLastChunk = 0
+        return VADCompletedChunk(
+            durationSec: completed.durationSec,
+            pureSpeechSec: completed.pureSpeechSec,
+            savedSilenceSec: unpersistedSilence,
+            reason: completed.reason,
+            meetsMinimumDuration: completed.meetsMinimumDuration
+        )
     }
 }

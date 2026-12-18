@@ -115,10 +115,29 @@ public final class SyncQueueStore: @unchecked Sendable {
         return snapshot.dailyStats
     }
 
+    public func hasAudioChunk(chunkId: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshot.audioChunks.contains { $0.chunkId == chunkId }
+    }
+
+    public func hasRecentClip(url: String, within seconds: TimeInterval = 5.0, now: Date = Date()) -> Bool {
+        let normalized = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshot.clips.contains { item in
+            item.url.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
+                && abs(now.timeIntervalSince(item.clippedAt)) <= seconds
+        }
+    }
+
     public func pendingAudioChunks() -> [ChunkQueueItem] {
         lock.lock()
         defer { lock.unlock() }
-        return snapshot.audioChunks.filter { $0.status == .pending || $0.status == .failed }
+        return snapshot.audioChunks.filter {
+            ($0.status == .pending || $0.status == .failed) && ($0.isPermanentFailure != true)
+        }
     }
 
     public func pendingClips() -> [ClipQueueItem] {
@@ -136,7 +155,7 @@ public final class SyncQueueStore: @unchecked Sendable {
     public var pendingCount: Int {
         lock.lock()
         defer { lock.unlock() }
-        let a = snapshot.audioChunks.filter { $0.status != .uploaded }.count
+        let a = snapshot.audioChunks.filter { $0.status != .uploaded && $0.isPermanentFailure != true }.count
         let c = snapshot.clips.filter { $0.status != .uploaded }.count
         let h = snapshot.highlights.filter { $0.status != .uploaded }.count
         return a + c + h
@@ -253,6 +272,17 @@ public final class SyncQueueStore: @unchecked Sendable {
         try persistLocked()
     }
 
+    /// Marks an audio chunk as permanently failed (e.g. missing unrecoverable local audio file) so it never loops forever.
+    public func markAudioPermanentlyFailed(chunkId: UUID, error: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let idx = snapshot.audioChunks.firstIndex(where: { $0.chunkId == chunkId }) else { return }
+        snapshot.audioChunks[idx].status = .failed
+        snapshot.audioChunks[idx].isPermanentFailure = true
+        snapshot.audioChunks[idx].lastError = error
+        try persistLocked()
+    }
+
     public func markClipUploading(clipId: UUID) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -278,6 +308,15 @@ public final class SyncQueueStore: @unchecked Sendable {
         snapshot.clips[idx].status = .failed
         snapshot.clips[idx].retryCount += 1
         snapshot.clips[idx].lastError = error
+        try persistLocked()
+    }
+
+    public func markHighlightUploading(id: UUID) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let idx = snapshot.highlights.firstIndex(where: { $0.id == id }) else { return }
+        snapshot.highlights[idx].status = .uploading
+        snapshot.highlights[idx].lastError = nil
         try persistLocked()
     }
 
@@ -321,20 +360,26 @@ public final class SyncQueueStore: @unchecked Sendable {
         try persistLocked()
     }
 
-    /// Prunes completed (`.uploaded`) records from the visible history while keeping pending/failed items intact.
-    /// Also removes any orphaned `.m4a` files in `audioDirectoryURL` that are not referenced by pending/failed items.
+    /// Prunes completed (`.uploaded`) and permanently failed records from the visible history while keeping
+    /// pending/retryable items AND any live temporary recording files (`.tmp.<ext>`) intact.
     @discardableResult
-    public func pruneUploadedAndOrphanFiles() throws -> Int {
+    public func pruneUploadedAndOrphanFiles(excludingFileNames: Set<String> = []) throws -> Int {
         lock.lock()
         defer { lock.unlock() }
-        snapshot.audioChunks.removeAll { $0.status == .uploaded }
+        snapshot.audioChunks.removeAll { $0.status == .uploaded || $0.isPermanentFailure == true }
         snapshot.clips.removeAll { $0.status == .uploaded }
         snapshot.highlights.removeAll { $0.status == .uploaded }
 
         let activeNames = Set(snapshot.audioChunks.map { $0.fileName })
         var removedOrphans = 0
         if let files = try? fileManager.contentsOfDirectory(at: audioDirectoryURL, includingPropertiesForKeys: nil) {
-            for fileURL in files where !activeNames.contains(fileURL.lastPathComponent) {
+            for fileURL in files {
+                let name = fileURL.lastPathComponent
+                if activeNames.contains(name)
+                    || excludingFileNames.contains(name)
+                    || AtomicAudioFileNaming.isTemporaryFileName(name) {
+                    continue
+                }
                 try? fileManager.removeItem(at: fileURL)
                 removedOrphans += 1
             }
@@ -343,14 +388,19 @@ public final class SyncQueueStore: @unchecked Sendable {
         return removedOrphans
     }
 
-    /// Cleans up stale `.tmp` files left behind by an interrupted recording and recovers any valid
-    /// finalized audio files on disk that are not yet registered in `sync_queue.json`.
+    /// Cleans up stale `.tmp` files left behind by an interrupted recording (never deleting `excludingTempFileNames`)
+    /// and recovers any valid finalized audio files on disk that are not yet registered in `sync_queue.json`.
     @discardableResult
     public func recoverOrphanedAudioFiles(
         deviceName: String = "iPhone",
+        excludingTempFileNames: Set<String> = [],
         now: Date = Date()
     ) -> (recoveredCount: Int, purgedTempCount: Int) {
-        let purgedTemp = AtomicAudioFileNaming.purgeTemporaryFiles(in: audioDirectoryURL, fileManager: fileManager)
+        let purgedTemp = AtomicAudioFileNaming.purgeTemporaryFiles(
+            in: audioDirectoryURL,
+            excludingFileNames: excludingTempFileNames,
+            fileManager: fileManager
+        )
 
         lock.lock()
         let knownNames = Set(snapshot.audioChunks.map(\.fileName))

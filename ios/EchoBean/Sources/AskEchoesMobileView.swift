@@ -24,9 +24,11 @@ struct AskEchoesMobileView: View {
 
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
+    var initialQuery: String = ""
     let onShowToast: (String) -> Void
 
     @State private var question: String = ""
+    @State private var didApplyInitialQuery: Bool = false
     @State private var selectedDays: Int = 90
     @State private var isAsking: Bool = false
     @State private var turns: [MobileAskTurn] = []
@@ -120,6 +122,14 @@ struct AskEchoesMobileView: View {
             .background(EchoBeanTheme.canvasBackground.ignoresSafeArea())
             .navigationTitle("问问过去")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                let trimmed = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !didApplyInitialQuery && !trimmed.isEmpty {
+                    didApplyInitialQuery = true
+                    question = trimmed
+                    submitQuery()
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {

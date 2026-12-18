@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import EchoBeanCore
 import Foundation
 
 struct AudioInputDevice: Identifiable, Hashable {
@@ -49,6 +50,36 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         return dir
     }
 
+    /// Persistent local folder for corrupted/exhausted uploads quarantined out of `PendingUploads`.
+    static var quarantinedUploadsDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let dir = base
+            .appendingPathComponent("Echooooo", isDirectory: true)
+            .appendingPathComponent("QuarantinedUploads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func quarantinePendingUploadFile(_ url: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        let destDir = quarantinedUploadsDirectory
+        let baseName = url.lastPathComponent.isEmpty ? "corrupted_\(UUID().uuidString.prefix(8)).m4a" : url.lastPathComponent
+        var destURL = destDir.appendingPathComponent(baseName)
+        if fm.fileExists(atPath: destURL.path) {
+            let stem = url.deletingPathExtension().lastPathComponent
+            let ext = url.pathExtension
+            let suffix = String(UUID().uuidString.prefix(6))
+            destURL = destDir.appendingPathComponent("\(stem)_\(suffix).\(ext)")
+        }
+        do {
+            try fm.moveItem(at: url, to: destURL)
+        } catch {
+            try? fm.removeItem(at: url)
+        }
+    }
+
     static func listPendingUploadFiles(excluding activeURL: URL? = nil) -> [URL] {
         let dir = pendingUploadsDirectory
         guard let urls = try? FileManager.default.contentsOfDirectory(
@@ -80,20 +111,34 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
     }
 
     @Published private(set) var availableDevices: [AudioInputDevice] = []
+    @Published private(set) var sessionPhase: RecordingSessionPhase = .idle
     @Published private(set) var isRecording: Bool = false
     @Published private(set) var elapsedSeconds: TimeInterval = 0
     @Published private(set) var currentLevel: Float = 0
     @Published private(set) var permissionDenied: Bool = false
 
+    var isBusy: Bool {
+        sessionPhase.isBusy
+    }
+
+    private var stateMachine = RecordingSessionStateMachine()
     private var audioRecorder: AVAudioRecorder?
     private var captureSession: AVCaptureSession?
     private var captureAudioOutput: AVCaptureAudioFileOutput?
     private var activeRecordingURL: URL?
-    private var recordingStartDate: Date?
     private var timerTask: Task<Void, Never>?
     private var finishContinuation: CheckedContinuation<URL, Error>?
     private var finishTimeoutTask: Task<Void, Never>?
     private var deviceObservers: [NSObjectProtocol] = []
+
+    private func monotonicNow() -> TimeInterval {
+        ProcessInfo.processInfo.systemUptime
+    }
+
+    private func syncPhaseFromStateMachine() {
+        sessionPhase = stateMachine.phase
+        isRecording = stateMachine.phase.isRecording
+    }
 
     override init() {
         super.init()
@@ -163,16 +208,29 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
     }
 
     func startRecording(preferredDeviceID: String) async throws {
-        guard !isRecording else { throw MacRecorderError.alreadyRecording }
+        let prep = stateMachine.transition(.beginPrepare(now: monotonicNow()))
+        guard prep.accepted else {
+            throw MacRecorderError.alreadyRecording
+        }
+        let sessionGeneration = prep.generation
+        syncPhaseFromStateMachine()
 
         let permitted = await ensurePermission()
+        guard stateMachine.isCurrentGeneration(sessionGeneration),
+              stateMachine.phase == .preparing else {
+            throw CancellationError()
+        }
         guard permitted else {
+            stateMachine.transition(.fail(message: MacRecorderError.permissionDenied.errorDescription ?? "权限未开启", now: monotonicNow()))
+            syncPhaseFromStateMachine()
             throw MacRecorderError.permissionDenied
         }
 
         refreshInputDevices()
         let defaultDevice = AVCaptureDevice.default(for: .audio)
         guard !availableDevices.isEmpty || defaultDevice != nil else {
+            stateMachine.transition(.fail(message: MacRecorderError.noMicrophoneAvailable.errorDescription ?? "无可用麦克风", now: monotonicNow()))
+            syncPhaseFromStateMachine()
             throw MacRecorderError.noMicrophoneAvailable
         }
 
@@ -187,34 +245,84 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         try? FileManager.default.removeItem(at: outputURL)
 
         let actualOutputURL: URL
-        if !useSystemDefault, let targetDevice = findCaptureDevice(uniqueID: cleanPreferred) {
-            actualOutputURL = try startCaptureSessionRecording(device: targetDevice, to: outputURL)
-        } else {
-            try startAVAudioRecorder(to: outputURL)
-            actualOutputURL = outputURL
+        do {
+            if !useSystemDefault, let targetDevice = findCaptureDevice(uniqueID: cleanPreferred) {
+                actualOutputURL = try startCaptureSessionRecording(device: targetDevice, to: outputURL)
+            } else {
+                try startAVAudioRecorder(to: outputURL)
+                actualOutputURL = outputURL
+            }
+        } catch {
+            audioRecorder?.stop()
+            audioRecorder = nil
+            teardownCaptureSession()
+            try? FileManager.default.removeItem(at: outputURL)
+            stateMachine.transition(.fail(message: error.localizedDescription, now: monotonicNow()))
+            syncPhaseFromStateMachine()
+            throw error
+        }
+
+        guard stateMachine.isCurrentGeneration(sessionGeneration) else {
+            audioRecorder?.stop()
+            audioRecorder = nil
+            teardownCaptureSession()
+            try? FileManager.default.removeItem(at: actualOutputURL)
+            throw CancellationError()
+        }
+
+        let started = stateMachine.transition(.engineStarted(now: monotonicNow()))
+        guard started.accepted else {
+            audioRecorder?.stop()
+            audioRecorder = nil
+            teardownCaptureSession()
+            try? FileManager.default.removeItem(at: actualOutputURL)
+            syncPhaseFromStateMachine()
+            throw MacRecorderError.failedToStart("录音状态机未能切换到录制阶段")
         }
 
         activeRecordingURL = actualOutputURL
-        recordingStartDate = Date()
         elapsedSeconds = 0
         currentLevel = 0
-        isRecording = true
-        startElapsedTimer()
+        syncPhaseFromStateMachine()
+        startElapsedTimer(generation: sessionGeneration)
     }
 
     func stopRecording() async throws -> URL {
-        guard isRecording else { throw MacRecorderError.notRecording }
-
+        let now = monotonicNow()
+        let recordedDuration = stateMachine.elapsedSeconds(at: now)
+        let fin = stateMachine.transition(.beginFinalize(now: now))
+        guard fin.accepted else {
+            throw MacRecorderError.notRecording
+        }
+        let sessionGeneration = fin.generation
         stopElapsedTimer()
-        let recordedDuration = elapsedSeconds
+        syncPhaseFromStateMachine()
+
+        defer {
+            finishTimeoutTask?.cancel()
+            finishTimeoutTask = nil
+            if let cont = finishContinuation {
+                finishContinuation = nil
+                cont.resume(throwing: CancellationError())
+            }
+            if let recorder = audioRecorder {
+                recorder.stop()
+                audioRecorder = nil
+            }
+            teardownCaptureSession()
+            activeRecordingURL = nil
+            elapsedSeconds = 0
+            currentLevel = 0
+            if stateMachine.isCurrentGeneration(sessionGeneration),
+               case .finalizing = stateMachine.phase {
+                stateMachine.transition(.finalizeCompleted(now: monotonicNow()))
+            }
+            syncPhaseFromStateMachine()
+        }
 
         if let recorder = audioRecorder {
             recorder.stop()
             audioRecorder = nil
-            isRecording = false
-            elapsedSeconds = 0
-            currentLevel = 0
-            recordingStartDate = nil
 
             guard let url = activeRecordingURL else {
                 throw MacRecorderError.emptyRecording
@@ -233,7 +341,10 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
                     self.finishTimeoutTask?.cancel()
                     self.finishTimeoutTask = Task { @MainActor [weak self] in
                         try? await Task.sleep(nanoseconds: 4_000_000_000)
-                        guard let self, let cont = self.finishContinuation else { return }
+                        guard let self,
+                              !Task.isCancelled,
+                              self.stateMachine.isCurrentGeneration(sessionGeneration),
+                              let cont = self.finishContinuation else { return }
                         self.finishContinuation = nil
                         if let expectedURL,
                            let size = (try? FileManager.default.attributesOfItem(atPath: expectedURL.path)[.size] as? NSNumber)?.int64Value,
@@ -248,31 +359,13 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
             } else if let expectedURL {
                 finalURL = expectedURL
             } else {
-                teardownCaptureSession()
-                isRecording = false
-                elapsedSeconds = 0
-                currentLevel = 0
-                recordingStartDate = nil
-                activeRecordingURL = nil
                 throw MacRecorderError.emptyRecording
             }
-            finishTimeoutTask?.cancel()
-            finishTimeoutTask = nil
-            teardownCaptureSession()
-            isRecording = false
-            elapsedSeconds = 0
-            currentLevel = 0
-            recordingStartDate = nil
             activeRecordingURL = nil
             try validateRecordedFile(at: finalURL, duration: recordedDuration)
             return finalURL
         }
 
-        isRecording = false
-        elapsedSeconds = 0
-        currentLevel = 0
-        recordingStartDate = nil
-        activeRecordingURL = nil
         throw MacRecorderError.notRecording
     }
 
@@ -292,10 +385,10 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
             try? FileManager.default.removeItem(at: url)
         }
         activeRecordingURL = nil
-        recordingStartDate = nil
         elapsedSeconds = 0
         currentLevel = 0
-        isRecording = false
+        stateMachine.transition(.reset)
+        syncPhaseFromStateMachine()
         if let cont = finishContinuation {
             finishContinuation = nil
             cont.resume(throwing: CancellationError())
@@ -382,15 +475,16 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         }
     }
 
-    private func startElapsedTimer() {
+    private func startElapsedTimer(generation: UInt64) {
         stopElapsedTimer()
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 90_000_000)
-                guard let self, !Task.isCancelled, self.isRecording else { break }
-                if let start = self.recordingStartDate {
-                    self.elapsedSeconds = max(0, Date().timeIntervalSince(start))
-                }
+                guard let self,
+                      !Task.isCancelled,
+                      self.stateMachine.isCurrentGeneration(generation),
+                      self.stateMachine.phase.isRecording else { break }
+                self.elapsedSeconds = self.stateMachine.elapsedSeconds(at: self.monotonicNow())
                 self.sampleInputLevel()
             }
         }
@@ -454,7 +548,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
 
     nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.audioRecorder === recorder else { return }
             self.stopElapsedTimer()
             recorder.stop()
             self.audioRecorder = nil
@@ -466,10 +560,10 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
                 }
             }
             self.activeRecordingURL = nil
-            self.recordingStartDate = nil
             self.elapsedSeconds = 0
             self.currentLevel = 0
-            self.isRecording = false
+            self.stateMachine.transition(.fail(message: error?.localizedDescription ?? "录音编码中断", now: self.monotonicNow()))
+            self.syncPhaseFromStateMachine()
         }
     }
 

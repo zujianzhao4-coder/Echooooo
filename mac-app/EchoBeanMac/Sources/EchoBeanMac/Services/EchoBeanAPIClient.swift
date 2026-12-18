@@ -45,17 +45,26 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         return _baseURL
     }
 
+    private static func makeLocalBaseURL(port: Int) -> URL {
+        let safePort = (1...65_535).contains(port) ? port : 8765
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = "127.0.0.1"
+        components.port = safePort
+        return components.url ?? URL(fileURLWithPath: "/")
+    }
+
     init(port: Int = 8765) {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 240
         self.session = URLSession(configuration: config)
-        self._baseURL = URL(string: "http://127.0.0.1:\(port)")!
+        self._baseURL = Self.makeLocalBaseURL(port: port)
     }
 
     func updatePort(_ port: Int) {
         portLock.lock()
-        _baseURL = URL(string: "http://127.0.0.1:\(port)")!
+        _baseURL = Self.makeLocalBaseURL(port: port)
         portLock.unlock()
     }
 
@@ -319,12 +328,16 @@ final class EchoBeanAPIClient: @unchecked Sendable {
 
     func fetchHardwareEvents(limit: Int = 30, token: String = "") async throws -> HardwareEventsResponse {
         let clamped = max(1, min(60, limit))
-        return try await request(
-            path: "/api/hardware/events?limit=\(clamped)",
-            method: "GET",
-            token: token,
-            body: Optional<String>.none
+        var components = URLComponents(
+            url: baseURL
+                .appendingPathComponent("api")
+                .appendingPathComponent("hardware")
+                .appendingPathComponent("events"),
+            resolvingAgainstBaseURL: false
         )
+        components?.queryItems = [URLQueryItem(name: "limit", value: String(clamped))]
+        guard let url = components?.url else { throw APIError.invalidURL }
+        return try await perform(url: url, method: "GET", token: token, bodyData: nil)
     }
 
     func simulateHardwareDevice(
@@ -411,9 +424,10 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         let safeStem = rawStem.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" ? Character($0) : "_" }
         let stemToken = String(String(safeStem).prefix(40))
         let hardwareFileId = "\(vendor)_\(stemToken.isEmpty ? "audio" : stemToken)_\(modSec)_\(fileSize)"
-        let resolvedDeviceName = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            ? deviceName!
-            : (Host.current().localizedName ?? "Mac")
+        let trimmedDeviceName = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedDeviceName = trimmedDeviceName.isEmpty
+            ? (Host.current().localizedName ?? "Mac")
+            : trimmedDeviceName
 
         var components = URLComponents(url: baseURL.appendingPathComponent("/api/ingest/file"), resolvingAgainstBaseURL: false)
         components?.queryItems = [
@@ -673,16 +687,16 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         let boundary = "EchoBeanBoundary-\(UUID().uuidString)"
         var body = Data()
         for (name, value) in fields {
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
-            body.append("\(value)\r\n".data(using: .utf8)!)
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
         }
         let safeFilename = filename.replacingOccurrences(of: "\"", with: "_")
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"\(fileField)\"; filename=\"\(safeFilename)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"\(fileField)\"; filename=\"\(safeFilename)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
         body.append(fileData)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
 
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "POST"

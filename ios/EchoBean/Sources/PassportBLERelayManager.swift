@@ -341,13 +341,17 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
     private var userInitiatedDisconnect = false
     private var scanStopWorkItem: DispatchWorkItem?
     private var passiveDiscoveryWorkItem: DispatchWorkItem?
+    private var connectTimeoutWorkItem: DispatchWorkItem?
 
     // Streaming audio session accumulator (bleQueue-confined)
     private var isSessionActive = false
     private var isOfflineTransferSession = false
     private var activeSessionMetadata: PassportSessionMetadata?
     private var lastTelemetryBatteryPct: Int?
+    private var lastTelemetryOfflineCount: Int = 0
     private var lastTelemetryFirmwareVersion: String?
+    private var lastAudioSeq: UInt16?
+    private var syncedOfflineKeysOrder: [String]
     private var syncedOfflineKeys: Set<String>
     private var activeSessionId = ""
     private var segmentStartDate = Date()
@@ -361,8 +365,15 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
     init(queueStore: SyncQueueStore) {
         self.queueStore = queueStore
         let savedOffline = UserDefaults.standard.stringArray(forKey: Self.syncedOfflineKeysKey) ?? []
+        self.syncedOfflineKeysOrder = savedOffline
         self.syncedOfflineKeys = Set(savedOffline)
         super.init()
+    }
+
+    deinit {
+        scanStopWorkItem?.cancel()
+        passiveDiscoveryWorkItem?.cancel()
+        connectTimeoutWorkItem?.cancel()
     }
 
     func start() {
@@ -472,6 +483,8 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
             self.userInitiatedDisconnect = userInitiated
             self.shouldAutoConnectFirst = false
             self.scanStopWorkItem?.cancel()
+            self.passiveDiscoveryWorkItem?.cancel()
+            self.connectTimeoutWorkItem?.cancel()
             if central.isScanning {
                 central.stopScan()
             }
@@ -520,8 +533,13 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
     private func connectLocked(to peripheral: CBPeripheral) {
         guard let central = centralManager else { return }
         scanStopWorkItem?.cancel()
+        passiveDiscoveryWorkItem?.cancel()
+        connectTimeoutWorkItem?.cancel()
         if central.isScanning {
             central.stopScan()
+        }
+        if let existing = activePeripheral, existing.identifier != peripheral.identifier {
+            central.cancelPeripheralConnection(existing)
         }
         activePeripheral = peripheral
         peripheral.delegate = self
@@ -530,6 +548,20 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
         central.connect(peripheral, options: [
             CBConnectPeripheralOptionNotifyOnDisconnectionKey: false
         ])
+
+        let targetId = peripheral.identifier
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self, let c = self.centralManager else { return }
+            if let current = self.activePeripheral,
+               current.identifier == targetId,
+               current.state != .connected {
+                c.cancelPeripheralConnection(current)
+                self.activePeripheral = nil
+                self.emit(.connectionStateChanged(.disconnected, deviceName: nil))
+            }
+        }
+        connectTimeoutWorkItem = timeoutWork
+        bleQueue.asyncAfter(deadline: .now() + 12.0, execute: timeoutWork)
     }
 
     private func attemptAutoReconnectSavedPeripheralLocked() {
@@ -553,16 +585,21 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
             // Pending connection wakes automatically in foreground or background when Passport is in range.
             central.connect(peripheral, options: nil)
 
-            // Also probe active broadcasters after 2s in case Passport rotated identity or wasn't cached.
+            // Also probe active broadcasters after 2.5s in case Passport rotated identity or wasn't cached.
+            // Clear stale pending `activePeripheral` BEFORE scanning so `didDiscover` auto-connect & timeout work!
             passiveDiscoveryWorkItem?.cancel()
             let fallbackScan = DispatchWorkItem { [weak self] in
                 guard let self, let c = self.centralManager, c.state == .poweredOn else { return }
                 if self.activePeripheral?.state != .connected && !self.userInitiatedDisconnect {
+                    if let pending = self.activePeripheral {
+                        c.cancelPeripheralConnection(pending)
+                        self.activePeripheral = nil
+                    }
                     self.startScanningLocked(autoConnectFirst: true, reportOffError: false)
                 }
             }
             passiveDiscoveryWorkItem = fallbackScan
-            bleQueue.asyncAfter(deadline: .now() + 2.0, execute: fallbackScan)
+            bleQueue.asyncAfter(deadline: .now() + 2.5, execute: fallbackScan)
             return
         }
 
@@ -595,7 +632,7 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
                     emit(.telemetryReceived(PassportTelemetry(
                         batteryPercent: meta.batteryPct,
                         isRecording: !meta.isOfflineTransfer,
-                        offlinePendingCount: 0,
+                        offlinePendingCount: lastTelemetryOfflineCount,
                         firmwareVersion: meta.firmwareVersion
                     )))
                 }
@@ -604,6 +641,10 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
                 if !isSessionActive {
                     startSessionLocked(metadata: nil, initialHighlight: frame.isHighlightActive)
                 }
+                if let lastSeq = lastAudioSeq, frame.seq == lastSeq {
+                    return
+                }
+                lastAudioSeq = frame.seq
                 if frame.isHighlightActive {
                     segmentHasHighlight = true
                 }
@@ -674,6 +715,7 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
         if let fw = telemetry.firmwareVersion, !fw.isEmpty {
             lastTelemetryFirmwareVersion = fw
         }
+        lastTelemetryOfflineCount = telemetry.offlinePendingCount
         if !telemetry.isRecording && isSessionActive && !isOfflineTransferSession && segmentSampleCount >= Self.minSegmentSamples {
             flushCurrentSegmentLocked(endSession: true)
         }
@@ -711,6 +753,7 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
             isSessionActive = false
             isOfflineTransferSession = false
             activeSessionMetadata = nil
+            lastAudioSeq = nil
             sessionTotalSampleCount = 0
             if wasOffline {
                 emit(.offlineTransferStateChanged(false))
@@ -744,6 +787,9 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
         let fwVer = meta?.firmwareVersion ?? lastTelemetryFirmwareVersion
 
         resetCurrentSegmentBufferLocked(endSession: endSession)
+
+        let bgTask = OneShotBackgroundTask(name: "EchoBeanBLEFlush")
+        defer { bgTask.end() }
 
         guard samplesToWrite >= Self.minSegmentSamples, !pcmToWrite.isEmpty else {
             return
@@ -812,11 +858,15 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
             )
             try queueStore.enqueueAudio(item)
             if let offlineDedupKey {
-                syncedOfflineKeys.insert(offlineDedupKey)
-                if syncedOfflineKeys.count > 500 {
-                    syncedOfflineKeys = Set(Array(syncedOfflineKeys.suffix(300)))
+                if syncedOfflineKeys.insert(offlineDedupKey).inserted {
+                    syncedOfflineKeysOrder.append(offlineDedupKey)
                 }
-                UserDefaults.standard.set(Array(syncedOfflineKeys), forKey: Self.syncedOfflineKeysKey)
+                if syncedOfflineKeysOrder.count > 500 {
+                    let kept = Array(syncedOfflineKeysOrder.suffix(300))
+                    syncedOfflineKeysOrder = kept
+                    syncedOfflineKeys = Set(kept)
+                }
+                UserDefaults.standard.set(syncedOfflineKeysOrder, forKey: Self.syncedOfflineKeysKey)
             }
             emit(.segmentSaved(durationSec: durationSec, highlighted: highlighted))
         } catch {
@@ -898,16 +948,19 @@ extension PassportBLEWorker: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        connectTimeoutWorkItem?.cancel()
+        passiveDiscoveryWorkItem?.cancel()
         activePeripheral = peripheral
         peripheral.delegate = self
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.lastPeripheralKey)
 
         let displayName = normalizedPeripheralName(peripheral.name)
-        emit(.connectionStateChanged(.connected(displayName), deviceName: displayName))
+        emit(.connectionStateChanged(.connecting(displayName), deviceName: displayName))
         peripheral.discoverServices([Self.serviceCBUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: (any Error)?) {
+        connectTimeoutWorkItem?.cancel()
         if activePeripheral?.identifier == peripheral.identifier {
             activePeripheral = nil
         }
@@ -918,6 +971,7 @@ extension PassportBLEWorker: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: (any Error)?) {
+        connectTimeoutWorkItem?.cancel()
         finishSessionOnLinkDropLocked()
         audioCharacteristic = nil
         controlCharacteristic = nil
@@ -929,10 +983,14 @@ extension PassportBLEWorker: CBCentralManagerDelegate {
         emit(.connectionStateChanged(.disconnected, deviceName: nil))
 
         if !userInitiatedDisconnect && central.state == .poweredOn {
-            // Re-arm automatic reconnect so Passport reconnects transparently when back in BLE range.
-            activePeripheral = peripheral
-            peripheral.delegate = self
-            central.connect(peripheral, options: nil)
+            // Delay reconnect briefly so `ensureAutoDiscovery` / manual scan is not deadlocked immediately.
+            passiveDiscoveryWorkItem?.cancel()
+            let reconnectWork = DispatchWorkItem { [weak self] in
+                guard let self, !self.userInitiatedDisconnect, self.activePeripheral == nil else { return }
+                self.attemptAutoReconnectOrDiscoverLocked()
+            }
+            passiveDiscoveryWorkItem = reconnectWork
+            bleQueue.asyncAfter(deadline: .now() + 2.0, execute: reconnectWork)
         }
     }
 }
@@ -978,6 +1036,9 @@ extension PassportBLEWorker: CBPeripheralDelegate {
                 break
             }
         }
+
+        let displayName = normalizedPeripheralName(peripheral.name)
+        emit(.connectionStateChanged(.connected(displayName), deviceName: displayName))
 
         // Request an initial telemetry snapshot (battery / fw / rec state) once control characteristic is ready.
         if let controlChar = controlCharacteristic {

@@ -14,17 +14,31 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _safe_queue_put(queue: asyncio.Queue[dict[str, Any] | None], item: dict[str, Any] | None) -> None:
-    """Enqueue an event (or None shutdown sentinel) on the subscriber's loop, dropping oldest if full."""
+def _safe_queue_put(queue: asyncio.Queue[dict[str, Any] | None], item: dict[str, Any] | None) -> bool:
+    """Enqueue an event (or None shutdown sentinel) on the subscriber's loop, dropping oldest if full.
+
+    Returns True if an older non-sentinel event was dropped due to queue overflow.
+    """
+    dropped = False
     if queue.full():
         try:
-            queue.get_nowait()
+            oldest = queue.get_nowait()
         except asyncio.QueueEmpty:
-            pass
+            oldest = None
+        else:
+            if oldest is None:
+                # Never evict a shutdown sentinel for a subsequent event.
+                try:
+                    queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+                return item is not None
+            dropped = True
     try:
         queue.put_nowait(item)
     except asyncio.QueueFull:
-        pass
+        return item is not None
+    return dropped
 
 
 class EventBus:
@@ -45,6 +59,23 @@ class EventBus:
         self._queue_maxsize = max(16, queue_maxsize)
         self._max_subscribers = max(4, max_subscribers)
         self._closed = False
+        self._dropped_count = 0
+
+    @property
+    def dropped_count(self) -> int:
+        with self._lock:
+            return self._dropped_count
+
+    def _enqueue_for_subscriber(
+        self,
+        queue: asyncio.Queue[dict[str, Any] | None],
+        item: dict[str, Any] | None,
+    ) -> None:
+        if item is not None and self._closed:
+            return
+        if _safe_queue_put(queue, item):
+            with self._lock:
+                self._dropped_count += 1
 
     def startup(self) -> None:
         with self._lock:
@@ -59,16 +90,18 @@ class EventBus:
             if loop.is_closed():
                 continue
             try:
-                loop.call_soon_threadsafe(_safe_queue_put, queue, None)
+                loop.call_soon_threadsafe(self._enqueue_for_subscriber, queue, None)
             except RuntimeError:
                 pass
 
-    def publish(self, event_type: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+    def publish(self, event_type: str, data: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Publish an event safely from any thread or coroutine."""
         clean_type = (event_type or "message").strip() or "message"
         payload_data = dict(data) if isinstance(data, dict) else {}
         ts = _now_iso()
         with self._lock:
+            if self._closed:
+                return None
             self._seq += 1
             event_record: dict[str, Any] = {
                 "id": str(self._seq),
@@ -85,7 +118,7 @@ class EventBus:
                 dead_ids.append(sub_id)
                 continue
             try:
-                loop.call_soon_threadsafe(_safe_queue_put, queue, event_record)
+                loop.call_soon_threadsafe(self._enqueue_for_subscriber, queue, event_record)
             except RuntimeError:
                 dead_ids.append(sub_id)
 
@@ -139,7 +172,7 @@ class EventBus:
         for ev_loop, ev_queue in evicted:
             if not ev_loop.is_closed():
                 try:
-                    ev_loop.call_soon_threadsafe(_safe_queue_put, ev_queue, None)
+                    ev_loop.call_soon_threadsafe(self._enqueue_for_subscriber, ev_queue, None)
                 except RuntimeError:
                     pass
 
@@ -190,6 +223,7 @@ class EventBus:
     def reset(self) -> None:
         with self._lock:
             self._closed = False
+            self._dropped_count = 0
             self._history.clear()
             self._subscribers.clear()
 
@@ -197,7 +231,7 @@ class EventBus:
 event_bus = EventBus()
 
 
-def publish(event_type: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+def publish(event_type: str, data: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """Publish an event onto the global Echooooo SSE bus."""
     return event_bus.publish(event_type, data)
 

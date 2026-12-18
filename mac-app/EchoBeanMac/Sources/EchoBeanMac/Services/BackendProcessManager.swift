@@ -61,6 +61,7 @@ final class BackendProcessManager: ObservableObject {
 
     @Published private(set) var port: Int
     var onPortChanged: ((Int) -> Void)?
+    var onBackendReset: (() -> Void)?
 
     private static let customRepoDefaultsKey = "echobean.customRepoPath"
     private static let maxLogLines = 600
@@ -69,10 +70,17 @@ final class BackendProcessManager: ObservableObject {
     private var outputPipe: Pipe?
     private var errorPipe: Pipe?
     private var intentionallyStopped = false
+    private var isStarting = false
     private var autoRestartAttempts = 0
     private static let maxAutoRestartAttempts = 5
     private var livenessWatchdogTask: Task<Void, Never>?
+    private var autoRestartTask: Task<Void, Never>?
+    private var forceKillTasks: [pid_t: Task<Void, Never>] = [:]
     private var consecutiveWatchdogFailures = 0
+
+    var hasRunningManagedProcess: Bool {
+        childProcess?.isRunning == true
+    }
 
     private let logTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -317,13 +325,22 @@ final class BackendProcessManager: ObservableObject {
     }
 
     func startBackend() async {
+        guard !isStarting else { return }
         if childProcess?.isRunning == true {
             runState = .runningManaged
             return
         }
 
+        isStarting = true
+        defer { isStarting = false }
+
+        autoRestartTask?.cancel()
+        autoRestartTask = nil
+        intentionallyStopped = false
+
         let fixedPort = preferredPort
         let probe = await probeBackendCompatibility(at: fixedPort)
+        guard !intentionallyStopped else { return }
         if probe.isEchoBean && !probe.shouldReplace {
             setActivePort(fixedPort)
             runState = .runningExternal
@@ -335,13 +352,16 @@ final class BackendProcessManager: ObservableObject {
 
         // Clean up any stale leftover `echobean-backend` or `python -m backend` processes squatting on 8765..8775
         await cleanupStaleEchoBeanProcesses(ports: 8765...8775)
+        guard !intentionallyStopped else { return }
 
         // Re-check fixed port off @MainActor; only fall back to 8766...8785 if held by an unrelated third-party app
         let targetPort = await selectAvailablePort(preferred: fixedPort)
+        guard !intentionallyStopped else { return }
         if targetPort != fixedPort {
             appendLog(stream: "SYS", text: "端口 \(fixedPort) 已被其他第三方进程占用，自动切换至空闲端口 \(targetPort)。")
         }
         setActivePort(targetPort)
+        onBackendReset?()
 
         let process = Process()
         var env = ProcessInfo.processInfo.environment
@@ -421,8 +441,11 @@ final class BackendProcessManager: ObservableObject {
         process.terminationHandler = { [weak self] proc in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                guard self.childProcess === proc else { return }
+                self.stopLivenessWatchdog()
                 self.cleanupPipes()
                 self.childProcess = nil
+                self.onBackendReset?()
                 if self.intentionallyStopped {
                     self.runState = .stopped
                     self.appendLog(stream: "SYS", text: "后端进程已停止 (exit \(proc.terminationStatus))")
@@ -435,9 +458,11 @@ final class BackendProcessManager: ObservableObject {
                         let attempt = self.autoRestartAttempts
                         let delaySec = min(15.0, 1.5 * pow(2.0, Double(attempt - 1)))
                         self.appendLog(stream: "SYS", text: String(format: "将在 %.1f 秒后尝试自动恢复后台服务（第 %d/%d 次）...", delaySec, attempt, Self.maxAutoRestartAttempts))
-                        Task { @MainActor [weak self] in
+                        self.autoRestartTask?.cancel()
+                        self.autoRestartTask = Task { @MainActor [weak self] in
                             try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
-                            guard let self, !self.intentionallyStopped else { return }
+                            guard let self, !Task.isCancelled, !self.intentionallyStopped else { return }
+                            self.autoRestartTask = nil
                             await self.startBackend()
                         }
                     }
@@ -452,8 +477,10 @@ final class BackendProcessManager: ObservableObject {
 
             // Wait up to 15 seconds for health endpoint (PyInstaller cold start can take a few seconds)
             for _ in 0..<30 {
+                guard self.childProcess === process, !self.intentionallyStopped else { return }
                 if process.isRunning == false { break }
                 if await probeHealthOnce() {
+                    guard self.childProcess === process, !self.intentionallyStopped else { return }
                     autoRestartAttempts = 0
                     consecutiveWatchdogFailures = 0
                     runState = .runningManaged
@@ -464,9 +491,11 @@ final class BackendProcessManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
 
+            guard self.childProcess === process, !self.intentionallyStopped else { return }
             if process.isRunning {
-                runState = .runningManaged
-                startLivenessWatchdog()
+                let msg = "后端进程启动超过 15 秒仍未响应健康检查，请查看日志或点击修复"
+                runState = .error(msg)
+                appendLog(stream: "ERR", text: msg)
             }
         } catch {
             cleanupPipes()
@@ -476,25 +505,45 @@ final class BackendProcessManager: ObservableObject {
         }
     }
 
+    func markManagedHealthyFromProbe() {
+        guard childProcess?.isRunning == true, !intentionallyStopped else { return }
+        autoRestartAttempts = 0
+        consecutiveWatchdogFailures = 0
+        if runState != .runningManaged {
+            runState = .runningManaged
+            appendLog(stream: "SYS", text: "后端已恢复响应：http://127.0.0.1:\(port)")
+        }
+        if livenessWatchdogTask == nil {
+            startLivenessWatchdog()
+        }
+    }
+
     func stopBackend() {
+        intentionallyStopped = true
+        autoRestartTask?.cancel()
+        autoRestartTask = nil
         stopLivenessWatchdog()
         guard let proc = childProcess else {
+            cancelAllForceKillTasks()
             if case .runningExternal = runState {
                 appendLog(stream: "SYS", text: "当前连接的是外部启动的后端进程，应用退出或停止时不会强行终止外部进程。")
             } else {
                 runState = .stopped
             }
+            onBackendReset?()
             return
         }
 
-        intentionallyStopped = true
         appendLog(stream: "SYS", text: "正在停止托管后端进程 PID \(proc.processIdentifier)...")
         if proc.isRunning {
             proc.terminate()
             // Wait briefly for graceful shutdown; escalate to SIGKILL if stuck
             let pid = proc.processIdentifier
-            Task { @MainActor in
+            forceKillTasks[pid]?.cancel()
+            forceKillTasks[pid] = Task { @MainActor [weak self] in
+                defer { self?.forceKillTasks.removeValue(forKey: pid) }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
                 if proc.isRunning {
                     Darwin.kill(pid, SIGKILL)
                 }
@@ -503,12 +552,20 @@ final class BackendProcessManager: ObservableObject {
         cleanupPipes()
         childProcess = nil
         runState = .stopped
+        onBackendReset?()
     }
 
     func stopBackendSyncOnQuit() {
-        stopLivenessWatchdog()
-        guard let proc = childProcess, proc.isRunning else { return }
         intentionallyStopped = true
+        autoRestartTask?.cancel()
+        autoRestartTask = nil
+        cancelAllForceKillTasks()
+        stopLivenessWatchdog()
+        guard let proc = childProcess, proc.isRunning else {
+            cleanupPipes()
+            childProcess = nil
+            return
+        }
         proc.terminate()
         let deadline = Date().addingTimeInterval(1.5)
         while proc.isRunning && Date() < deadline {
@@ -516,12 +573,25 @@ final class BackendProcessManager: ObservableObject {
         }
         if proc.isRunning {
             kill(proc.processIdentifier, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(0.5)
+            while proc.isRunning && Date() < killDeadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
         }
         cleanupPipes()
         childProcess = nil
     }
 
+    private func cancelAllForceKillTasks() {
+        for task in forceKillTasks.values {
+            task.cancel()
+        }
+        forceKillTasks.removeAll()
+    }
+
     func restartBackend() async {
+        autoRestartTask?.cancel()
+        autoRestartTask = nil
         if childProcess != nil {
             stopBackend()
             try? await Task.sleep(nanoseconds: 600_000_000)

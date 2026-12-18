@@ -11,6 +11,8 @@ struct EchoBeanApp: App {
     @StateObject private var watchRelay: WatchRelayManager
     @StateObject private var passportBLE: PassportBLERelayManager
     @State private var toastMessage: String?
+    @State private var toastClearTask: Task<Void, Never>?
+    @State private var pendingContentAction: ContentView.ExternalNavigationRequest?
 
     init() {
         let isUITestSeed: Bool
@@ -42,7 +44,7 @@ struct EchoBeanApp: App {
             sync.triggerSync()
         }
         let playback = AudioPlaybackController {
-            audio.state == .recording
+            audio.state == .recording || audio.state == .pausedByInterruption
         }
         let relay = WatchRelayManager(queueStore: queueStore) { _ in
             sync.reloadQueueState()
@@ -58,11 +60,15 @@ struct EchoBeanApp: App {
         _watchRelay = StateObject(wrappedValue: relay)
         _passportBLE = StateObject(wrappedValue: passport)
 
-        // Crash-recovery: purge stale `.tmp.m4a` fragments and recover any finalized unqueued `.m4a` files off main thread.
+        // Crash-recovery: purge stale `.tmp.m4a` fragments (NEVER active live recordings) and recover unqueued `.m4a` files.
         if !isUITestSeed {
             let resolvedDevice = deviceName.isEmpty ? "iPhone" : deviceName
             DispatchQueue.global(qos: .utility).async {
-                let recovery = queueStore.recoverOrphanedAudioFiles(deviceName: resolvedDevice)
+                let activeTemps = audio.activeTemporaryFileNames()
+                let recovery = queueStore.recoverOrphanedAudioFiles(
+                    deviceName: resolvedDevice,
+                    excludingTempFileNames: activeTemps
+                )
                 if recovery.recoveredCount > 0 {
                     Task { @MainActor in
                         sync.reloadQueueState()
@@ -74,23 +80,40 @@ struct EchoBeanApp: App {
     }
 
     private static func makeResilientQueueStore(storeURL: URL, audioDir: URL) -> SyncQueueStore {
-        if let primary = try? SyncQueueStore(storeFileURL: storeURL, audioDirectoryURL: audioDir) {
-            return primary
+        let candidates: [(URL, URL)] = [
+            (storeURL, audioDir),
+            (
+                FileManager.default.temporaryDirectory
+                    .appendingPathComponent("EchoBeanFallback-\(UUID().uuidString.prefix(8))", isDirectory: true)
+                    .appendingPathComponent("sync_queue.json"),
+                FileManager.default.temporaryDirectory
+                    .appendingPathComponent("EchoBeanFallback-\(UUID().uuidString.prefix(8))", isDirectory: true)
+                    .appendingPathComponent("audio_chunks", isDirectory: true)
+            ),
+            (
+                URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                    .appendingPathComponent("EchoBeanEmergency", isDirectory: true)
+                    .appendingPathComponent("sync_queue.json"),
+                URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                    .appendingPathComponent("EchoBeanEmergency", isDirectory: true)
+                    .appendingPathComponent("audio_chunks", isDirectory: true)
+            )
+        ]
+        for (sURL, aDir) in candidates {
+            if let store = try? SyncQueueStore(storeFileURL: sURL, audioDirectoryURL: aDir) {
+                return store
+            }
         }
-        let fallbackRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("EchoBeanFallback-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        if let fallback = try? SyncQueueStore(
-            storeFileURL: fallbackRoot.appendingPathComponent("sync_queue.json"),
-            audioDirectoryURL: fallbackRoot.appendingPathComponent("audio_chunks", isDirectory: true)
-        ) {
-            return fallback
+        // Final deterministic fallback using temp root directly (guaranteed writable in iOS app sandbox).
+        let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        do {
+            return try SyncQueueStore(
+                storeFileURL: tempRoot.appendingPathComponent("echobean_sync_queue.json"),
+                audioDirectoryURL: tempRoot.appendingPathComponent("echobean_audio_chunks", isDirectory: true)
+            )
+        } catch {
+            preconditionFailure("Unable to initialize SyncQueueStore in writable sandbox temp directory: \(error.localizedDescription)")
         }
-        // Final deterministic fallback inside temp root.
-        let emergencyRoot = FileManager.default.temporaryDirectory.appendingPathComponent("EchoBeanEmergency", isDirectory: true)
-        return try! SyncQueueStore(
-            storeFileURL: emergencyRoot.appendingPathComponent("sync_queue.json"),
-            audioDirectoryURL: emergencyRoot.appendingPathComponent("audio_chunks", isDirectory: true)
-        )
     }
 
     var body: some Scene {
@@ -101,8 +124,14 @@ struct EchoBeanApp: App {
                 playbackController: playbackController,
                 watchRelay: watchRelay,
                 passportBLE: passportBLE,
-                toastMessage: $toastMessage
+                toastMessage: $toastMessage,
+                externalAction: $pendingContentAction
             )
+            .onAppear {
+                EchoAppActionDispatcher.shared.attachHandler { route in
+                    executeRoute(route)
+                }
+            }
             .onOpenURL { url in
                 handleIncomingURL(url)
             }
@@ -111,43 +140,83 @@ struct EchoBeanApp: App {
                     syncManager.handleAppBecameActive()
                 }
             }
+            .onChange(of: recorder.state) { _, newState in
+                syncManager.publishSharedWidgetSnapshotIfEntitled(isRecording: newState == .recording)
+            }
         }
     }
 
     private func handleIncomingURL(_ url: URL) {
         do {
-            let route = try URLSchemeParser.parse(url)
-            switch route {
-            case .pair(let payload):
-                syncManager.applyPairing(payload)
-                presentToast("已配对电脑：\(payload.name)")
-
-            case .clip(let payload):
-                syncManager.enqueueClip(
-                    url: payload.url,
-                    sourceApp: payload.sourceApp,
-                    note: payload.note
-                )
-                presentToast("已收藏\(EchoBeanTheme.sourceDisplayName(payload.sourceApp))内容，正在整理")
-
-            case .highlight(let payload):
-                if recorder.state == .recording {
-                    recorder.markCurrentChunkHighlight(note: payload.note)
-                }
-                syncManager.enqueueHighlight(note: payload.note)
-                presentToast(payload.note.isEmpty ? "已标重点" : "已标重点：\(payload.note)")
-            }
+            let route = try EchoDeepLink.parse(url)
+            EchoAppActionDispatcher.shared.dispatch(route)
         } catch {
             presentToast("暂不支持该链接格式")
         }
     }
 
+    private func executeRoute(_ route: EchoActionRoute) {
+        switch route {
+        case .record:
+            pendingContentAction = .switchToRecord
+            if recorder.state == .recording {
+                presentToast("Echooooo 正在录音中")
+            } else if recorder.state == .pausedByUser || recorder.state == .pausedByInterruption {
+                recorder.resumeRecording()
+                presentToast("已恢复录音")
+            } else {
+                playbackController.stop()
+                recorder.startRecording()
+                presentToast("已开始录音")
+            }
+
+        case .stop:
+            if recorder.state == .recording || recorder.hasActiveSession {
+                recorder.stopAndFinishSession()
+                presentToast("已停止录音并保存")
+            } else {
+                presentToast("当前未在录音")
+            }
+
+        case .pair(let payload):
+            syncManager.applyPairing(payload)
+            presentToast("已配对电脑：\(payload.name)")
+
+        case .clip(let payload):
+            syncManager.enqueueClip(
+                url: payload.url,
+                sourceApp: payload.sourceApp,
+                note: payload.note
+            )
+            presentToast("已收藏\(EchoBeanTheme.sourceDisplayName(payload.sourceApp))内容，正在整理")
+
+        case .openClipComposer:
+            pendingContentAction = .openClipComposer
+
+        case .ask(let payload):
+            pendingContentAction = .openAsk(query: payload.query)
+
+        case .today:
+            pendingContentAction = .openTodaySummary
+
+        case .highlight(let payload):
+            if recorder.state == .recording || recorder.hasActiveSession {
+                recorder.markCurrentChunkHighlight(note: payload.note)
+            } else {
+                syncManager.enqueueHighlight(note: payload.note)
+            }
+            presentToast(payload.note.isEmpty ? "已标重点" : "已标重点：\(payload.note)")
+        }
+    }
+
     private func presentToast(_ message: String) {
+        toastClearTask?.cancel()
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
             toastMessage = message
         }
-        Task {
+        toastClearTask = Task {
             try? await Task.sleep(nanoseconds: 2_800_000_000)
+            guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.25)) {
                 if toastMessage == message {
                     toastMessage = nil

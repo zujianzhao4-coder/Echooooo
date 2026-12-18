@@ -31,6 +31,9 @@ final class SSEEventClient: ObservableObject {
         if isActive, currentBaseURL == baseURL, currentToken == token, streamTask != nil {
             return
         }
+        if currentBaseURL != baseURL {
+            lastEventId = nil
+        }
         currentBaseURL = baseURL
         currentToken = token
         isActive = true
@@ -39,6 +42,9 @@ final class SSEEventClient: ObservableObject {
 
     func updateEndpoint(baseURL: URL, token: String) {
         guard currentBaseURL != baseURL || currentToken != token else { return }
+        if currentBaseURL != baseURL {
+            lastEventId = nil
+        }
         currentBaseURL = baseURL
         currentToken = token
         if isActive {
@@ -46,8 +52,16 @@ final class SSEEventClient: ObservableObject {
         }
     }
 
+    func resetCursor(reconnect: Bool = false) {
+        lastEventId = nil
+        if reconnect, isActive {
+            restartStream()
+        }
+    }
+
     func stop() {
         isActive = false
+        lastEventId = nil
         streamTask?.cancel()
         streamTask = nil
         isConnected = false
@@ -91,7 +105,9 @@ final class SSEEventClient: ObservableObject {
 
                 do {
                     let (bytes, response) = try await self.session.bytes(for: req)
+                    guard !Task.isCancelled else { return }
                     guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                        guard !Task.isCancelled else { return }
                         self.isConnected = false
                         try? await Task.sleep(nanoseconds: UInt64(backoffSec * 1_000_000_000))
                         backoffSec = min(15.0, backoffSec * 1.8)
@@ -171,11 +187,11 @@ final class SSEEventClient: ObservableObject {
                         dispatchFrame()
                     }
                 } catch {
-                    if Task.isCancelled { break }
+                    if Task.isCancelled { return }
                 }
 
+                guard !Task.isCancelled, self.isActive else { return }
                 self.isConnected = false
-                guard !Task.isCancelled, self.isActive else { break }
                 try? await Task.sleep(nanoseconds: UInt64(backoffSec * 1_000_000_000))
                 backoffSec = min(15.0, backoffSec * 1.8)
             }

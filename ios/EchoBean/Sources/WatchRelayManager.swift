@@ -60,8 +60,11 @@ final class WatchRelayManager: NSObject, ObservableObject {
         isSupported = true
         let session = WCSession.default
         session.delegate = self
-        session.activate()
-        refreshSessionFlags(from: session)
+        if session.activationState == .activated {
+            refreshSessionFlags(from: session)
+        } else {
+            session.activate()
+        }
         #else
         isSupported = false
         #endif
@@ -110,6 +113,22 @@ final class WatchRelayManager: NSObject, ObservableObject {
         let fileName = "watch_\(chunkId.uuidString.lowercased()).\(fileExt)"
         let destinationURL = queueStore.audioDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
 
+        // Check deduplication BEFORE touching or overwriting disk files so a duplicate WatchConnectivity
+        // redelivery can never leave an orphan file or race an in-flight Bonjour upload.
+        if queueStore.hasAudioChunk(chunkId: chunkId) {
+            let duplicateStub = ChunkQueueItem(
+                chunkId: chunkId,
+                fileName: fileName,
+                recordedAt: Date(),
+                durationSec: 0,
+                savedSilenceSec: 0,
+                deviceName: "Apple Watch",
+                deviceType: "apple_watch",
+                transport: "watch_connectivity"
+            )
+            return (duplicateStub, false)
+        }
+
         let fm = FileManager.default
         try fm.createDirectory(at: queueStore.audioDirectoryURL, withIntermediateDirectories: true)
         if fm.fileExists(atPath: destinationURL.path) {
@@ -149,9 +168,10 @@ final class WatchRelayManager: NSObject, ObservableObject {
             resolvedNote = ""
         }
 
-        let deviceName = (metadata["device_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedDevice = (deviceName?.isEmpty == false) ? deviceName! : "Apple Watch"
+        let trimmedDevice = (metadata["device_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedDevice = trimmedDevice.isEmpty ? "Apple Watch" : trimmedDevice
         let sessionLabel = (metadata["session_label"] as? String) ?? "Apple Watch"
+        let sessionId = (metadata["session_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let item = ChunkQueueItem(
             chunkId: chunkId,
@@ -162,10 +182,16 @@ final class WatchRelayManager: NSObject, ObservableObject {
             isHighlight: resolvedHighlight,
             highlightNote: resolvedNote,
             deviceName: resolvedDevice,
+            deviceType: "apple_watch",
+            sessionId: (sessionId?.isEmpty == false) ? sessionId : nil,
             sessionLabel: sessionLabel,
-            forceTranscribe: true
+            forceTranscribe: true,
+            transport: "watch_connectivity"
         )
         let inserted = try queueStore.enqueueAudio(item)
+        if !inserted {
+            try? fm.removeItem(at: destinationURL)
+        }
         return (item, inserted)
     }
 
@@ -259,7 +285,9 @@ extension WatchRelayManager: WCSessionDelegate {
     }
 
     nonisolated func session(_ session: WCSession, didReceive file: WCSessionFile) {
-        // Copy synchronously before WatchConnectivity cleans up the temporary incoming file URL.
+        // Hold a short background assertion when woken in background so iPhone finishes persisting
+        // AND dispatches Bonjour upload to Mac before iOS suspends the process.
+        let bgTask = OneShotBackgroundTask(name: "EchoBeanWatchFileRelay")
         let metadata = file.metadata ?? [:]
         do {
             let result = try Self.persistIncomingWatchFile(
@@ -268,6 +296,13 @@ extension WatchRelayManager: WCSessionDelegate {
                 queueStore: queueStore
             )
             Task { @MainActor [weak self] in
+                defer {
+                    // Allow a brief grace window for URLSession upload kick-off before ending assertion.
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        bgTask.end()
+                    }
+                }
                 guard let self else { return }
                 if result.inserted {
                     self.receivedRecordingsCount += 1
@@ -281,6 +316,7 @@ extension WatchRelayManager: WCSessionDelegate {
         } catch {
             let msg = error.localizedDescription
             Task { @MainActor [weak self] in
+                defer { bgTask.end() }
                 self?.lastErrorMessage = "接收手表录音失败：\(msg)"
             }
         }
