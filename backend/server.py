@@ -12,7 +12,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -53,9 +52,11 @@ from backend.config import (
     SECRET_MASK,
     EchoBeanConfig,
     detect_cloud_dirs,
+    ensure_writable_tempdir,
     get_data_dir,
     load_config,
     resolve_path,
+    temporary_directory,
     update_config,
 )
 
@@ -1602,6 +1603,7 @@ def _requeue_recovered_task(task: dict[str, Any]) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    ensure_writable_tempdir()
     cfg = load_config()
     storage.init_db()
     event_bus.event_bus.startup()
@@ -1887,7 +1889,7 @@ def _ingest_audio_bytes(
     if clean_codec in ("pcm16", "opus", "adpcm"):
         dest_path = audio_dir / f"{stem}.wav"
         if not dest_path.exists():
-            with tempfile.TemporaryDirectory(prefix="echobean_ingest_") as tmpdir:
+            with temporary_directory(prefix="echobean_ingest_") as tmpdir:
                 tmp_ext = "pcm" if clean_codec == "pcm16" else clean_codec
                 tmp_in = Path(tmpdir) / f"in.{tmp_ext}"
                 tmp_out = Path(tmpdir) / "out.wav"
@@ -2668,7 +2670,9 @@ async def _handle_ws_ingest(
                         parsed_chunk_sec = _parse_float(str(ctrl.get("chunk_sec")))
                         if parsed_chunk_sec > 0:
                             chunk_sec = max(1.0, min(300.0, parsed_chunk_sec))
-                    sync_mode = bool(ctrl.get("sync", sync_mode))
+                    if "sync" in ctrl:
+                        raw_sync = ctrl.get("sync")
+                        sync_mode = _parse_bool(raw_sync) if isinstance(raw_sync, str) else bool(raw_sync)
                     if raw_dev_id:
                         eff_vendor = vendor or (device_type if device_type != "generic" else None)
                         await asyncio.to_thread(
@@ -2718,11 +2722,21 @@ async def _handle_ws_ingest(
                         )
                     await websocket.send_json({"ok": True, "event": "pong"})
                 elif mtype in ("flush", "commit"):
-                    out = await _flush_buffer("flush")
-                    await websocket.send_json(out or {"ok": True, "event": "empty"})
+                    try:
+                        out = await _flush_buffer("flush")
+                        await websocket.send_json(out or {"ok": True, "event": "empty"})
+                    except HTTPException as exc:
+                        await websocket.send_json({"ok": False, "event": "error", "error": _sanitize_error_message(exc.detail)})
+                    except Exception as exc:
+                        await websocket.send_json({"ok": False, "event": "error", "error": _sanitize_error_message(exc)})
                 elif mtype == "stop":
-                    out = await _flush_buffer("stop")
-                    await websocket.send_json(out or {"ok": True, "event": "stopped"})
+                    try:
+                        out = await _flush_buffer("stop")
+                        await websocket.send_json(out or {"ok": True, "event": "stopped"})
+                    except HTTPException as exc:
+                        await websocket.send_json({"ok": False, "event": "error", "error": _sanitize_error_message(exc.detail)})
+                    except Exception as exc:
+                        await websocket.send_json({"ok": False, "event": "error", "error": _sanitize_error_message(exc)})
                     break
             elif "bytes" in msg and msg["bytes"] is not None:
                 frame = msg["bytes"]
@@ -2741,9 +2755,14 @@ async def _handle_ws_ingest(
                 else:
                     max_bytes = _MAX_WS_BUFFER_BYTES
                 if len(buf) >= max_bytes:
-                    out = await _flush_buffer("chunk_sec")
-                    if out:
-                        await websocket.send_json(out)
+                    try:
+                        out = await _flush_buffer("chunk_sec")
+                        if out:
+                            await websocket.send_json(out)
+                    except HTTPException as exc:
+                        await websocket.send_json({"ok": False, "event": "error", "error": _sanitize_error_message(exc.detail)})
+                    except Exception as exc:
+                        await websocket.send_json({"ok": False, "event": "error", "error": _sanitize_error_message(exc)})
     except WebSocketDisconnect:
         pass
     finally:
@@ -4358,7 +4377,13 @@ def api_plaud_token(body: PlaudTokenRequest | None = Body(default=None)) -> dict
         }
 
     # Official Plaud Developer Portal / Embedded SDK uses 2-step Partner->User token exchange
-    if api_base.endswith("/developer/api") or "platform.plaud.ai" in api_base or "platform-us.plaud.ai" in api_base:
+    parsed_plaud_base = urlparse(api_base)
+    plaud_host = (parsed_plaud_base.hostname or "").lower().rstrip(".")
+    is_partner_gateway = (
+        api_base.endswith("/developer/api")
+        or plaud_host in ("platform.plaud.ai", "platform-us.plaud.ai", "platform-eu.plaud.ai", "platform.plaud.cn")
+    )
+    if is_partner_gateway:
         return plaud_integration.exchange_partner_user_token(
             client_id=client_id,
             secret_key=api_key,
@@ -4366,10 +4391,10 @@ def api_plaud_token(body: PlaudTokenRequest | None = Body(default=None)) -> dict
             user_id=user_id,
         )
 
-    # Custom/legacy OAuth token gateway compatibility (validate non-private URL)
+    # Custom/legacy OAuth token gateway compatibility (validate non-private URL + DNS)
     token_url = f"{api_base}/oauth/token"
     try:
-        video_clip.validate_clip_url(token_url, resolve_dns=False)
+        video_clip.validate_clip_url(token_url, resolve_dns=True)
     except video_clip.ClipError as exc:
         return {
             "ok": False,
@@ -4812,12 +4837,23 @@ def api_update_session(session_id: str, body: SessionUpdateRequest) -> dict[str,
     if not clean_sid:
         raise HTTPException(status_code=400, detail="session_id is required")
     existing = storage.get_session(clean_sid)
+    effective_date = (
+        (body.date_str or "").strip()
+        or str((existing or {}).get("date_str") or "").strip()
+        or session_service.extract_virtual_session_date(clean_sid)
+        or ""
+    )
+    if not effective_date:
+        cfg = load_config()
+        resolved_tasks = session_service.resolve_session_tasks(clean_sid, gap_minutes=cfg.session_gap_minutes)
+        if resolved_tasks:
+            effective_date = str(resolved_tasks[0].get("date_str") or "").strip()
     llm_backend = "manual" if (body.title is not None and (not existing or not existing.get("used_llm"))) else None
     updated = storage.upsert_session(
         clean_sid,
         title=body.title,
         todo_states=body.todo_states,
-        date_str=body.date_str,
+        date_str=effective_date or None,
         llm_backend=llm_backend,
     )
     return {"ok": True, "session": updated}

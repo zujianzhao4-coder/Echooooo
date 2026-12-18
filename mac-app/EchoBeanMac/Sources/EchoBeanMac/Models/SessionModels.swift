@@ -152,6 +152,14 @@ struct SessionGroup: Identifiable, Equatable {
         tasks.contains { $0.isProcessingActive }
     }
 
+    var errorCount: Int {
+        tasks.filter { $0.isError }.count
+    }
+
+    var retryableErrorTasks: [TaskItem] {
+        tasks.filter { $0.isError && ($0.hasAudio || $0.kind == "clip") }
+    }
+
     var primaryDeviceLabel: String? {
         tasks.first(where: { $0.displayDeviceType != nil })?.displayDeviceType
     }
@@ -529,9 +537,23 @@ enum SessionGrouper {
     }
 
     private static func sortChronologically(_ a: TaskItem, _ b: TaskItem) -> Bool {
+        // Total ordering matching backend/session_service.py::_task_sort_key:
+        // (hasSeqRank, seq, createdAt, id) — guarantees strict weak ordering.
+        let aHasSeq = a.seq != nil
+        let bHasSeq = b.seq != nil
+        if aHasSeq != bHasSeq {
+            return aHasSeq
+        }
         if let sa = a.seq, let sb = b.seq, sa != sb {
             return sa < sb
         }
+        let ca = a.createdAt ?? ""
+        let cb = b.createdAt ?? ""
+        if ca != cb { return ca < cb }
+        return a.id < b.id
+    }
+
+    private static func sortSessionlessChronologically(_ a: TaskItem, _ b: TaskItem) -> Bool {
         let ca = a.createdAt ?? ""
         let cb = b.createdAt ?? ""
         if ca != cb { return ca < cb }
@@ -589,24 +611,24 @@ enum SessionGrouper {
             }
         }
 
-        let sortedLoose = sessionlessAudio.sorted(by: sortChronologically)
+        let sortedLoose = sessionlessAudio.sorted(by: sortSessionlessChronologically)
         var clusters: [[TaskItem]] = []
+        var latestClusterIndexByDev: [String: Int] = [:]
         for task in sortedLoose {
-            guard var lastCluster = clusters.last, let prev = lastCluster.last else {
-                clusters.append([task])
-                continue
-            }
-            let sameDev = (prev.deviceType ?? "").lowercased() == (task.deviceType ?? "").lowercased()
-            if sameDev, let d1 = parseDate(prev.createdAt), let d2 = parseDate(task.createdAt) {
+            let devKey = (task.deviceType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let clusterIdx = latestClusterIndexByDev[devKey],
+               let prev = clusters[clusterIdx].last,
+               let d1 = parseDate(prev.createdAt),
+               let d2 = parseDate(task.createdAt) {
                 let prevEnd = d1.addingTimeInterval(max(0, prev.durationSec ?? 0))
                 let gap = d2.timeIntervalSince(prevEnd)
                 if gap >= -60 && gap <= gapSec {
-                    lastCluster.append(task)
-                    clusters[clusters.count - 1] = lastCluster
+                    clusters[clusterIdx].append(task)
                     continue
                 }
             }
             clusters.append([task])
+            latestClusterIndexByDev[devKey] = clusters.count - 1
         }
 
         for cluster in clusters {
@@ -615,7 +637,8 @@ enum SessionGrouper {
                 entries.append(.single(first))
             } else {
                 let dayPrefix = (first.createdAt?.prefix(10)).map(String.init) ?? "day"
-                let vid = "auto_\(dayPrefix)_\(String(first.id.prefix(8)))"
+                let idSuffix = first.id.hasPrefix("audio_") ? String(first.id.dropFirst(6)) : first.id
+                let vid = "auto_\(dayPrefix)_\(String(idSuffix.prefix(12)))"
                 entries.append(.session(SessionGroup(
                     id: vid,
                     isVirtual: true,

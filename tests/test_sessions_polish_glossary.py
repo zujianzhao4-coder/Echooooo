@@ -225,3 +225,31 @@ def test_split_and_merge_sessions(env: TestClient) -> None:
     assert mg.status_code == 200
     assert mg.json()["merged_count"] == 3
     assert storage.get_session("sess_m")["title"] == "合并后会议"
+
+
+def test_virtual_session_rename_persists_date_and_resolves_historical(env: TestClient) -> None:
+    # Historical sessionless recordings (>90 days ago) must resolve by date encoded in auto_YYYY-MM-DD_*
+    _make_audio_task("old1", "历史片段一", "2025-01-15T10:00:00+08:00", session_id="", duration_sec=45)
+    _make_audio_task("old2", "历史片段二", "2025-01-15T10:03:00+08:00", session_id="", duration_sec=45)
+
+    tasks_old = storage.list_tasks(date_str="2025-01-15", limit=50)
+    groups = session_service.group_tasks_into_sessions(tasks_old, gap_minutes=15)
+    assert len(groups) == 1
+    vid = groups[0]["session_id"]
+    assert vid.startswith("auto_2025-01-15_")
+
+    # Resolving without date_hint must still find the historical virtual session
+    resolved = session_service.resolve_session_tasks(vid)
+    assert len(resolved) == 2
+
+    # PATCH /api/sessions/{vid} without date_str must infer 2025-01-15 so GET /api/daily returns it
+    patch_resp = env.patch(f"/api/sessions/{vid}", json={"title": "历史复盘会议"})
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["session"]["date_str"] == "2025-01-15"
+
+    daily_resp = env.get("/api/daily", params={"date": "2025-01-15"})
+    assert daily_resp.status_code == 200
+    sessions_by_id = {s["session_id"]: s for s in daily_resp.json()["sessions"]}
+    assert vid in sessions_by_id
+    assert sessions_by_id[vid]["title"] == "历史复盘会议"
+

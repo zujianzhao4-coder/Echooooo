@@ -171,6 +171,7 @@ final class AppState: ObservableObject {
     @Published var sessionsById: [String: SessionRecord] = [:]
     @Published var summarizingSessionIds: Set<String> = []
     @Published var polishingSessionIds: Set<String> = []
+    @Published var retranscribingSessionIds: Set<String> = []
     @Published var polishingSegmentIds: Set<String> = []
     @Published var glossaryTerms: [GlossaryTerm] = []
     @Published var isLoadingGlossary: Bool = false
@@ -2182,6 +2183,50 @@ final class AppState: ObservableObject {
         } catch {
             showBanner("重新解析失败：\(error.localizedDescription)", isError: true)
         }
+    }
+
+    func retranscribeFailedInSession(_ group: SessionGroup) async {
+        guard !retranscribingSessionIds.contains(group.id) else { return }
+        let failedTasks = group.retryableErrorTasks
+        guard !failedTasks.isEmpty else {
+            showBanner("当前场次没有可重试的失败切片", isError: false)
+            return
+        }
+
+        retranscribingSessionIds.insert(group.id)
+        defer { retranscribingSessionIds.remove(group.id) }
+
+        var succeeded = 0
+        var stillFailed = 0
+        for item in failedTasks {
+            guard !retranscribingIds.contains(item.id) else { continue }
+            retranscribingIds.insert(item.id)
+            defer { retranscribingIds.remove(item.id) }
+            do {
+                let updated = try await apiClient.retranscribeSegment(
+                    segmentId: item.id,
+                    engine: nil,
+                    token: localPairingToken
+                )
+                replaceTaskInMemory(updated)
+                if updated.isError {
+                    stillFailed += 1
+                } else {
+                    succeeded += 1
+                }
+            } catch {
+                stillFailed += 1
+            }
+        }
+
+        if stillFailed == 0 {
+            showBanner("已重新转写全部 \(succeeded) 个失败切片", isError: false)
+        } else if succeeded > 0 {
+            showBanner("批量重试完成：成功 \(succeeded) 片，仍有 \(stillFailed) 片失败", isError: true)
+        } else {
+            showBanner("批量重试失败（共 \(stillFailed) 片），请检查本地 ASR 环境或日志", isError: true)
+        }
+        await refreshAll()
     }
 
     func deleteSegment(_ segmentId: String) async {

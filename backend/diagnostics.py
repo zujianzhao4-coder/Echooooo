@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -14,7 +13,13 @@ from urllib.parse import urlparse
 import httpx
 
 from backend import __version__, asr, environment, event_bus, models_manager, storage, summarizer, video_clip
-from backend.config import EchoBeanConfig, get_data_dir, load_config, resolve_path
+from backend.config import (
+    EchoBeanConfig,
+    ensure_writable_tempdir,
+    get_data_dir,
+    load_config,
+    resolve_path,
+)
 
 _LOCAL_LLM_CACHE_TTL_SEC = 30.0
 _LOCAL_LLM_CACHE_LOCK = threading.RLock()
@@ -226,25 +231,36 @@ def clean_temp_files(cfg: EchoBeanConfig | None = None) -> dict[str, Any]:
     removed_dirs = 0
     removed_files = 0
     now = time.time()
-    tmp_root = Path(tempfile.gettempdir())
-    try:
-        for entry in tmp_root.iterdir():
-            if not entry.name.startswith("echobean_"):
-                continue
-            try:
-                age = now - entry.stat().st_mtime
-                if age < 600:
+    tmp_roots: list[Path] = []
+    seen_tmp_roots: set[str] = set()
+    for candidate_root in (ensure_writable_tempdir(), get_data_dir() / "tmp"):
+        try:
+            key = str(candidate_root.resolve())
+        except OSError:
+            key = str(candidate_root)
+        if key not in seen_tmp_roots and candidate_root.is_dir():
+            seen_tmp_roots.add(key)
+            tmp_roots.append(candidate_root)
+
+    for tmp_root in tmp_roots:
+        try:
+            for entry in tmp_root.iterdir():
+                if not entry.name.startswith("echobean_"):
                     continue
-                if entry.is_dir():
-                    shutil.rmtree(entry, ignore_errors=True)
-                    removed_dirs += 1
-                elif entry.is_file():
-                    entry.unlink(missing_ok=True)
-                    removed_files += 1
-            except OSError:
-                continue
-    except OSError:
-        pass
+                try:
+                    age = now - entry.stat().st_mtime
+                    if age < 600:
+                        continue
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                        removed_dirs += 1
+                    elif entry.is_file():
+                        entry.unlink(missing_ok=True)
+                        removed_files += 1
+                except OSError:
+                    continue
+        except OSError:
+            pass
 
     audio_dir = get_data_dir() / "audio"
     if audio_dir.is_dir():

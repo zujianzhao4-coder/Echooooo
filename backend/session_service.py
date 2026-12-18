@@ -15,6 +15,16 @@ from backend.config import EchoBeanConfig, load_config
 _BOUNDARY_OVERLAP_CHARS = 28
 _FILLER_RE = re.compile(r"(?:(?:这个|那个|就是|嗯|啊|呃|额|唉)\s*){3,}")
 _ASCII_WORD_RE = re.compile(r"^[A-Za-z0-9_.\-+]+$")
+_VIRTUAL_SESSION_DATE_RE = re.compile(r"^auto_(\d{4}-\d{2}-\d{2})_")
+
+
+def extract_virtual_session_date(session_id: str) -> str | None:
+    """Extract YYYY-MM-DD from virtual session IDs like `auto_2026-12-18_<suffix>`."""
+    m = _VIRTUAL_SESSION_DATE_RE.match((session_id or "").strip())
+    if not m:
+        return None
+    cand = m.group(1)
+    return cand if storage._is_valid_ymd(cand) else None
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -140,11 +150,16 @@ def resolve_session_tasks(session_id: str, *, date_hint: str | None = None, gap_
     if direct:
         return direct
     if clean_id.startswith("auto_") or clean_id.startswith("single_"):
-        if date_hint:
-            pool = storage.list_tasks(date_str=date_hint, limit=5000)
-        else:
-            start_str = (datetime.now().astimezone().date() - timedelta(days=90)).strftime("%Y-%m-%d")
-            pool = storage.list_tasks_since(start_str, limit=3000)
+        effective_date = (date_hint or "").strip() or extract_virtual_session_date(clean_id)
+        if effective_date:
+            pool = storage.list_tasks(date_str=effective_date, limit=5000)
+            for g in group_tasks_into_sessions(pool, gap_minutes=gap_minutes):
+                if g["session_id"] == clean_id:
+                    return g["tasks"]
+            if date_hint:
+                return []
+        start_str = (datetime.now().astimezone().date() - timedelta(days=90)).strftime("%Y-%m-%d")
+        pool = storage.list_tasks_since(start_str, limit=3000)
         for g in group_tasks_into_sessions(pool, gap_minutes=gap_minutes):
             if g["session_id"] == clean_id:
                 return g["tasks"]
@@ -814,7 +829,7 @@ def merge_sessions(
         storage.delete_session(sid)
 
     if title.strip():
-        first_date = str(next(iter(uniq_tasks.values())).get("date_str") or "")
+        first_date = str(ordered_merged[0].get("date_str") or "")
         storage.upsert_session(target_sid, title=title.strip(), llm_backend="manual", date_str=first_date)
 
     return {

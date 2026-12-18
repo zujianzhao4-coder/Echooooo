@@ -16,7 +16,6 @@ import re
 import socket
 import subprocess
 import sys
-import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from html.parser import HTMLParser
@@ -27,7 +26,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 import httpx
 
 from backend import asr
-from backend.config import EchoBeanConfig, get_data_dir, load_config
+from backend.config import EchoBeanConfig, get_data_dir, load_config, temporary_directory
 
 SUBTITLE_LANGS = "zh-Hans,zh,zh-CN,ai-zh,zh-Hant,zh-TW,zh-HK,en"
 _MAX_DIRECT_MEDIA_BYTES = 150 * 1024 * 1024
@@ -881,7 +880,7 @@ def _run_ytdlp_extraction(
 
     _emit_progress(progress_cb, "fetching_metadata", "正在获取视频信息与字幕…", 25)
 
-    with tempfile.TemporaryDirectory(prefix="echobean_clip_") as tmpdir_str:
+    with temporary_directory(prefix="echobean_clip_") as tmpdir_str:
         tmpdir = Path(tmpdir_str)
 
         # Track 1: Zero-media subtitle fetch
@@ -1066,7 +1065,7 @@ def _run_ytdlp_python_extraction(
 
     _emit_progress(progress_cb, "fetching_metadata", "正在通过内置引擎获取视频信息与字幕…", 25)
 
-    with tempfile.TemporaryDirectory(prefix="echobean_clip_py_") as tmpdir_str:
+    with temporary_directory(prefix="echobean_clip_py_") as tmpdir_str:
         tmpdir = Path(tmpdir_str)
 
         # Track 1: In-process subtitles + metadata
@@ -1498,7 +1497,7 @@ def _extract_douyin_via_playwright(
             "抖音页面需要登录验证或 Cookies，或视频暂不可访问，未提取到可用视频流。可在卡片点击「重试」。"
         )
 
-    with tempfile.TemporaryDirectory(prefix="echobean_douyin_") as tmpdir_str:
+    with temporary_directory(prefix="echobean_douyin_") as tmpdir_str:
         mp4_path = Path(tmpdir_str) / "douyin_video.mp4"
         ok = _download_media_candidates(valid_srcs, mp4_path, referer="https://www.douyin.com/")
         if not ok:
@@ -1869,7 +1868,7 @@ def _extract_xiaohongshu(
     video_urls = parsed_note.get("video_urls") or []
 
     if video_urls:
-        with tempfile.TemporaryDirectory(prefix="echobean_xhs_") as tmpdir_str:
+        with temporary_directory(prefix="echobean_xhs_") as tmpdir_str:
             mp4_path = Path(tmpdir_str) / "xhs_video.mp4"
             if _download_media_candidates(video_urls, mp4_path, referer="https://www.xiaohongshu.com/"):
                 asr_res = asr.transcribe_audio(mp4_path, cfg=cfg)
@@ -2185,7 +2184,7 @@ def _extract_direct_media(
     title = caption_title or raw_stem or "直链音频剪藏"
 
     _emit_progress(progress_cb, "extracting_audio", "正在下载直链音视频…", 45, {"title": title})
-    with tempfile.TemporaryDirectory(prefix="echobean_direct_") as tmpdir_str:
+    with temporary_directory(prefix="echobean_direct_") as tmpdir_str:
         dest_path = Path(tmpdir_str) / f"media{ext}"
         ok = _download_media_candidates([target_url], dest_path, referer=target_url)
         if not ok:
@@ -2263,7 +2262,7 @@ def _extract_podcast(
     ext = Path(unquote(urlparse(audio_url).path or "")).suffix.lower()
     if ext not in _DIRECT_MEDIA_EXTS:
         ext = ".mp3"
-    with tempfile.TemporaryDirectory(prefix="echobean_podcast_") as tmpdir_str:
+    with temporary_directory(prefix="echobean_podcast_") as tmpdir_str:
         audio_path = Path(tmpdir_str) / f"episode{ext}"
         ok = _download_media_candidates([audio_url], audio_path, referer=final_url)
         if not ok:

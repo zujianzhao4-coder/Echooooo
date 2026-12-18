@@ -782,7 +782,7 @@ static void test_ble_audio_relay_protocol(void)
     /* Extended wireless sync & BLE provisioning commands */
     assert(echobean_ble_parse_control_cmd("{\"cmd\":\"wifi_mode\"}", 19) == ECHOBEAN_BLE_CMD_WIFI_MODE);
     assert(echobean_ble_parse_control_cmd("{\"cmd\":\"drain\"}", 15) == ECHOBEAN_BLE_CMD_DRAIN);
-    const char *set_cfg = "{\"cmd\":\"set_config\",\"ssid\":\"Office5G\",\"pass\":\"secret\",\"host\":\"10.128.100.27\",\"port\":8766}";
+    const char *set_cfg = "{\"cmd\":\"set_config\",\"ssid\":\"Office5G\",\"pass\":\"secret\",\"host\":\"192.168.1.42\",\"port\":8766}";
     assert(echobean_ble_parse_control_cmd(set_cfg, strlen(set_cfg)) == ECHOBEAN_BLE_CMD_SET_CONFIG);
     const char *set_cfg_reversed = "{\"ssid\":\"Lab\",\"cmd\":\"set_config\",\"port\":8766}";
     assert(echobean_ble_parse_control_cmd(set_cfg_reversed, strlen(set_cfg_reversed)) == ECHOBEAN_BLE_CMD_SET_CONFIG);

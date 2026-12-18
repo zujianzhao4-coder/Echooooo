@@ -10,6 +10,7 @@ import sys
 
 import uvicorn
 
+from backend.config import ensure_writable_tempdir
 from backend.server import app, get_server_port
 
 PORT_FALLBACK_SPAN = 20
@@ -48,6 +49,7 @@ def select_available_port(host: str, preferred_port: int, max_offset: int = PORT
 def main() -> None:
     if getattr(sys, "frozen", False):
         multiprocessing.freeze_support()
+    ensure_writable_tempdir()
     host = os.environ.get("ECHOBEAN_HOST", "0.0.0.0")
     preferred_port = get_server_port()
     port = select_available_port(host, preferred_port, max_offset=PORT_FALLBACK_SPAN)
