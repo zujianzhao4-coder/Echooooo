@@ -86,7 +86,10 @@ struct MarkEchoHighlightIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let trimmed = (note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         EchoAppActionDispatcher.shared.dispatch(.highlight(HighlightURLPayload(note: trimmed)))
-        return .result(dialog: trimmed.isEmpty ? "已在 Echooooo 标记高光" : "已标记高光：\(trimmed)")
+        let dialog: IntentDialog = trimmed.isEmpty
+            ? IntentDialog("已在 Echooooo 标记高光")
+            : IntentDialog("已标记高光：\(trimmed)")
+        return .result(dialog: dialog)
     }
 }
 

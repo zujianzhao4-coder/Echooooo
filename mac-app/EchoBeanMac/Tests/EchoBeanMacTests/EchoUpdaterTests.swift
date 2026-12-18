@@ -398,7 +398,7 @@ struct EchoUpdaterTests {
             "https://[fe80::1]/latest-mac.json",
             "https://[fc00::1]/latest-mac.json",
             "https://echo.local/latest-mac.json",
-            "https://user:pass@github.com/latest-mac.json"
+            "https://user:pass@example.com/latest-mac.json"
         ]
 
         for raw in blockedInProd {
