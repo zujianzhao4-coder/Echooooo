@@ -3394,13 +3394,14 @@ def test_ask_memories_obsidian_joint_search(
     with TestClient(server.app) as client:
         _configure_paths(client, isolated_env)
 
+        local_tz = datetime.now().astimezone().tzinfo
         t_voice = storage.create_simulated_audio_task(
             device_id="passport-obs-01",
             device_name="AI Passport",
             vendor="folotoy",
             transcript="刚才散步时想到声纹胶囊架构可以先在 macOS 本地完成检索融合。",
             duration_sec=28.0,
-            recorded_at=f"{d0}T14:15:00+08:00",
+            recorded_at=datetime(today.year, today.month, today.day, 14, 15, tzinfo=local_tz).isoformat(),
         )
         storage.save_daily_summary(
             date_str=d0,

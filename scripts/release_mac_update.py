@@ -23,6 +23,7 @@ import re
 import shutil
 import signal
 import socketserver
+import stat
 import subprocess
 import sys
 import tempfile
@@ -542,10 +543,16 @@ def package_app_zip(app_bundle: Path, zip_path: Path) -> None:
             check=True,
         )
     else:
-        # Portable fallback for non-macOS CI unit tests
+        # Portable fallback for non-macOS CI unit tests (preserving Unix symlinks)
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for item in sorted(app_bundle.rglob("*")):
                 arcname = Path(app_bundle.name) / item.relative_to(app_bundle)
+                if item.is_symlink():
+                    zi = zipfile.ZipInfo(arcname.as_posix())
+                    zi.create_system = 3  # Unix
+                    zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                    zf.writestr(zi, os.readlink(item))
+                    continue
                 if item.is_dir():
                     continue
                 zf.write(item, arcname.as_posix())
@@ -777,7 +784,14 @@ def verify_release_artifacts(
             subprocess.run(["/usr/bin/ditto", "-x", "-k", str(zip_path), str(extract_dir)], check=True)
         else:
             with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(extract_dir)
+                for info in zf.infolist():
+                    dest = extract_dir / info.filename
+                    if stat.S_ISLNK(info.external_attr >> 16):
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        link_target = zf.read(info).decode("utf-8")
+                        os.symlink(link_target, dest)
+                    else:
+                        zf.extract(info, extract_dir)
 
         # Verify no absolute or escaping symlinks exist inside the extracted archive
         root_str = str(extract_dir)

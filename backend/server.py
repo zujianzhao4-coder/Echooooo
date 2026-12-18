@@ -566,7 +566,6 @@ def _detect_tailscale_utun_ipv4() -> str | None:
             iface_match = re.match(r"^\d+:\s+([^:@\s]+)", line)
             if iface_match:
                 current_iface = iface_match.group(1).strip().lower()
-                continue
             if current_iface.startswith(("tailscale", "utun")):
                 m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)(?:/\d+)?\b", line)
                 if m and _is_tailscale_ipv4(m.group(1)):
