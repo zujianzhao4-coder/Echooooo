@@ -18,6 +18,7 @@ from abc import ABC, abstractmethod
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import numpy as np
@@ -122,13 +123,7 @@ def find_binary(name: str, extra_paths: tuple[str, ...] = ()) -> str | None:
                 bundled_dirs.append(Path(clean_part).expanduser())
 
     exe_parent = Path(sys.executable).parent
-    runtime_bin = _cache_models_dir().parent.parent / ".local" / "share" / "echooooo" / "runtime" / "bin"
-    try:
-        from backend.config import get_data_dir
-
-        runtime_bin = get_data_dir() / "runtime" / "bin"
-    except Exception:
-        pass
+    runtime_bin = get_data_dir() / "runtime" / "bin"
     bundled_dirs.extend([exe_parent / "bin", exe_parent, runtime_bin])
 
     for directory in bundled_dirs:
@@ -273,6 +268,12 @@ def _display_model_name(model_ref: str) -> str:
     return model_ref
 
 
+def _same_url_origin(a: str, b: str) -> bool:
+    pa = urlparse((a or "").strip())
+    pb = urlparse((b or "").strip())
+    return (pa.scheme or "").lower() == (pb.scheme or "").lower() and (pa.netloc or "").lower() == (pb.netloc or "").lower()
+
+
 def _resolve_cloud_settings(
     cfg: EchoBeanConfig,
     *,
@@ -284,12 +285,23 @@ def _resolve_cloud_settings(
     preset_key = (preset_override or cfg.asr_cloud_preset or "siliconflow").strip().lower()
     preset = CLOUD_ASR_PRESETS.get(preset_key, CLOUD_ASR_PRESETS["custom"])
 
-    base_url = (base_url_override or cfg.asr_cloud_base_url or preset["base_url"]).strip().rstrip("/")
+    saved_base_url = (cfg.asr_cloud_base_url or preset["base_url"]).strip().rstrip("/")
+    override_base = (base_url_override or "").strip().rstrip("/")
+    base_url = override_base or saved_base_url
     model = (model_override or cfg.asr_cloud_model or preset["model"]).strip()
 
-    key = (cfg.asr_cloud_api_key or "").strip() or os.environ.get("ECHOBEAN_ASR_API_KEY", "").strip()
-    if api_key_override is not None and api_key_override.strip() and api_key_override.strip() != SECRET_MASK:
-        key = api_key_override.strip()
+    explicit_key = (
+        api_key_override.strip()
+        if (api_key_override is not None and api_key_override.strip() and api_key_override.strip() != SECRET_MASK)
+        else ""
+    )
+    if explicit_key:
+        key = explicit_key
+    elif override_base and not _same_url_origin(override_base, saved_base_url):
+        # Never forward stored ASR API key to a different caller-supplied host
+        key = ""
+    else:
+        key = (cfg.asr_cloud_api_key or "").strip() or os.environ.get("ECHOBEAN_ASR_API_KEY", "").strip()
     return preset_key, base_url, model, key
 
 
@@ -307,7 +319,7 @@ class ASRProvider(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig, *, prompt: str | None = None) -> tuple[str, str]:
         """Return (raw_text, model_display_name) from an enhanced 16kHz mono WAV file."""
         raise NotImplementedError
 
@@ -373,7 +385,8 @@ class SenseVoiceLocalProvider(ASRProvider):
         sv = resolve_sensevoice_model(cfg.asr_model if explicit else "")
         return sv[0].parent.name if sv else ""
 
-    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig, *, prompt: str | None = None) -> tuple[str, str]:
+        del prompt  # SenseVoice ONNX does not consume text prompts; glossary applies post-ASR.
         explicit = normalize_engine_name(cfg.asr_engine) == "sensevoice"
         resolved = resolve_sensevoice_model(cfg.asr_model if explicit else "")
         if resolved is None:
@@ -666,7 +679,7 @@ def get_asr_status(cfg: EchoBeanConfig | None = None) -> dict[str, Any]:
     ffmpeg_bin = find_binary("ffmpeg", ("/opt/homebrew/bin/ffmpeg",))
     engine, model_name = select_asr_engine(cfg)
     provider = _PROVIDERS.get(engine)
-    ready = bool(provider and provider.is_available(cfg) and (engine == "cloud" or ffmpeg_bin))
+    ready = bool(provider and provider.is_available(cfg) and ffmpeg_bin)
     return {
         "asr_mode": cfg.asr_mode,
         "asr_engine": engine,
@@ -1017,10 +1030,7 @@ def transcribe_audio(
                 eff_hotwords = []
         prompt_text = _build_asr_prompt(cfg, eff_hotwords) if eff_hotwords else ""
         if prompt_text:
-            try:
-                raw_text, model_name = provider.transcribe_wav(enhanced_wav, cfg, prompt=prompt_text)  # type: ignore[call-arg]
-            except TypeError:
-                raw_text, model_name = provider.transcribe_wav(enhanced_wav, cfg)
+            raw_text, model_name = provider.transcribe_wav(enhanced_wav, cfg, prompt=prompt_text)
         else:
             raw_text, model_name = provider.transcribe_wav(enhanced_wav, cfg)
 

@@ -571,7 +571,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
             ("device_type", "esp32"),
             ("device_id", cleanDev),
             ("device_name", deviceName.isEmpty ? "FoloToy AI Passport" : deviceName),
-            ("firmware_version", firmwareVersion.isEmpty ? "1.5.0" : firmwareVersion),
+            ("firmware_version", firmwareVersion.isEmpty ? "1.6.1" : firmwareVersion),
             ("transport", transport),
             ("codec", "adpcm"),
             ("sample_rate", String(safeSr)),
@@ -599,7 +599,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
     func sendPassportHeartbeat(
         deviceId: String = "folotoy-passport-01",
         deviceName: String = "Echooooo-Passport",
-        firmwareVersion: String = "1.6.0",
+        firmwareVersion: String = "1.6.1",
         batteryPct: Int,
         transport: String = "ble_relay",
         offlinePending: Int? = nil,
@@ -628,7 +628,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         }
         let body = HeartbeatBody(
             battery_pct: max(0, min(100, batteryPct)),
-            firmware_version: firmwareVersion.isEmpty ? "1.6.0" : firmwareVersion,
+            firmware_version: firmwareVersion.isEmpty ? "1.6.1" : firmwareVersion,
             transport: transport,
             vendor: "folotoy",
             device_name: deviceName.isEmpty ? "Echooooo-Passport" : deviceName,
@@ -649,7 +649,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         highlightNote: String,
         deviceId: String = "folotoy-passport-01",
         deviceName: String = "Echooooo-Passport",
-        firmwareVersion: String = "1.6.0",
+        firmwareVersion: String = "1.6.1",
         batteryPct: Int? = nil,
         sessionId: String = "",
         sessionLabel: String = "",
@@ -685,7 +685,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
             ("device_type", "folotoy-ble"),
             ("device_id", cleanDev),
             ("device_name", deviceName.isEmpty ? "Echooooo-Passport (BLE)" : deviceName),
-            ("firmware_version", firmwareVersion.isEmpty ? "1.6.0" : firmwareVersion),
+            ("firmware_version", firmwareVersion.isEmpty ? "1.6.1" : firmwareVersion),
             ("transport", "ble_relay"),
             ("codec", "wav"),
             ("sample_rate", "16000"),
@@ -1035,9 +1035,9 @@ final class EchoBeanAPIClient: @unchecked Sendable {
                 case dateStr = "date_str"
             }
         }
-        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        let url = baseURL.appendingPathComponent("api").appendingPathComponent("sessions").appendingPathComponent(sessionId)
         let res: SessionResponseEnvelope = try await request(
-            path: "/api/sessions/\(encoded)",
+            url: url,
             method: "PATCH",
             token: token,
             body: Payload(title: title, todoStates: todoStates, dateStr: dateStr)
@@ -1055,9 +1055,9 @@ final class EchoBeanAPIClient: @unchecked Sendable {
             let force: Bool
             let date: String?
         }
-        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        let url = baseURL.appendingPathComponent("api").appendingPathComponent("sessions").appendingPathComponent(sessionId).appendingPathComponent("summarize")
         return try await request(
-            path: "/api/sessions/\(encoded)/summarize",
+            url: url,
             method: "POST",
             token: token,
             body: Payload(force: force, date: date),
@@ -1084,9 +1084,9 @@ final class EchoBeanAPIClient: @unchecked Sendable {
                 case saveSuggestions = "save_suggestions"
             }
         }
-        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        let url = baseURL.appendingPathComponent("api").appendingPathComponent("sessions").appendingPathComponent(sessionId).appendingPathComponent("polish")
         return try await request(
-            path: "/api/sessions/\(encoded)/polish",
+            url: url,
             method: "POST",
             token: token,
             body: Payload(force: force, applyGlossary: applyGlossary, saveSuggestions: saveSuggestions, date: date),
@@ -1108,9 +1108,9 @@ final class EchoBeanAPIClient: @unchecked Sendable {
                 case splitTaskId = "split_task_id"
             }
         }
-        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        let url = baseURL.appendingPathComponent("api").appendingPathComponent("sessions").appendingPathComponent(sessionId).appendingPathComponent("split")
         return try await request(
-            path: "/api/sessions/\(encoded)/split",
+            url: url,
             method: "POST",
             token: token,
             body: Payload(splitTaskId: splitTaskId, date: date)
@@ -1154,9 +1154,9 @@ final class EchoBeanAPIClient: @unchecked Sendable {
                 case saveSuggestions = "save_suggestions"
             }
         }
-        let encoded = segmentId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? segmentId
+        let url = baseURL.appendingPathComponent("api").appendingPathComponent("segments").appendingPathComponent(segmentId).appendingPathComponent("polish")
         return try await request(
-            path: "/api/segments/\(encoded)/polish",
+            url: url,
             method: "POST",
             token: token,
             body: Payload(applyGlossary: applyGlossary, saveSuggestions: saveSuggestions),
@@ -1184,9 +1184,9 @@ final class EchoBeanAPIClient: @unchecked Sendable {
                 case learnCategory = "learn_category"
             }
         }
-        let encoded = segmentId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? segmentId
+        let url = baseURL.appendingPathComponent("api").appendingPathComponent("segments").appendingPathComponent(segmentId).appendingPathComponent("transcript")
         return try await request(
-            path: "/api/segments/\(encoded)/transcript",
+            url: url,
             method: "PATCH",
             token: token,
             body: Payload(
@@ -1273,9 +1273,9 @@ final class EchoBeanAPIClient: @unchecked Sendable {
             let note: String?
             let approved: Bool?
         }
-        let encoded = termId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? termId
+        let url = baseURL.appendingPathComponent("api").appendingPathComponent("glossary").appendingPathComponent(termId)
         let res: GlossaryTermResponse = try await request(
-            path: "/api/glossary/\(encoded)",
+            url: url,
             method: "PATCH",
             token: token,
             body: Payload(canonical: canonical, aliases: aliases, category: category, note: note, approved: approved)
@@ -1284,9 +1284,9 @@ final class EchoBeanAPIClient: @unchecked Sendable {
     }
 
     func deleteGlossaryTerm(termId: String, token: String = "") async throws {
-        let encoded = termId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? termId
+        let url = baseURL.appendingPathComponent("api").appendingPathComponent("glossary").appendingPathComponent(termId)
         let _: BasicOKResponse = try await request(
-            path: "/api/glossary/\(encoded)",
+            url: url,
             method: "DELETE",
             token: token,
             body: Optional<String>.none
@@ -1296,6 +1296,20 @@ final class EchoBeanAPIClient: @unchecked Sendable {
     // MARK: - Helpers
 
     private func request<Body: Encodable, Response: Decodable>(
+        url: URL,
+        method: String,
+        token: String,
+        body: Body?,
+        timeout: TimeInterval = 15
+    ) async throws -> Response {
+        var data: Data?
+        if let body {
+            data = try JSONEncoder().encode(body)
+        }
+        return try await perform(url: url, method: method, token: token, bodyData: data, timeout: timeout)
+    }
+
+    private func request<Body: Encodable, Response: Decodable>(
         path: String,
         method: String,
         token: String,
@@ -1303,11 +1317,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         timeout: TimeInterval = 15
     ) async throws -> Response {
         let url = baseURL.appendingPathComponent(path)
-        var data: Data?
-        if let body {
-            data = try JSONEncoder().encode(body)
-        }
-        return try await perform(url: url, method: method, token: token, bodyData: data, timeout: timeout)
+        return try await request(url: url, method: method, token: token, body: body, timeout: timeout)
     }
 
     private func perform<Response: Decodable>(

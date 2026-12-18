@@ -33,7 +33,7 @@
   #define ECHOBEAN_DEVICE_ID ""
 #endif
 #ifndef ECHOBEAN_FIRMWARE_VERSION
-  #define ECHOBEAN_FIRMWARE_VERSION "1.6.0"
+  #define ECHOBEAN_FIRMWARE_VERSION "1.6.1"
 #endif
 #ifndef ECHOBEAN_DEFAULT_CAPTURE_MODE
   #define ECHOBEAN_DEFAULT_CAPTURE_MODE 0
@@ -2011,21 +2011,42 @@ void handlePortalSave() {
   RuntimeConfig nextCfg = g_cfg;
   nextCfg.wifiSsid = g_portalServer->arg("ssid");
   nextCfg.wifiSsid.trim();
-  nextCfg.wifiPass = g_portalServer->arg("pass");
+  String submittedPass = g_portalServer->arg("pass");
+  if (submittedPass.length() > 0 || nextCfg.wifiSsid != g_cfg.wifiSsid) {
+    nextCfg.wifiPass = submittedPass;
+  }
 
   if (g_portalServer->hasArg("ssid1")) {
     nextCfg.wifiSsid1 = g_portalServer->arg("ssid1");
     nextCfg.wifiSsid1.trim();
   }
   if (g_portalServer->hasArg("pass1")) {
-    nextCfg.wifiPass1 = g_portalServer->arg("pass1");
+    String p1 = g_portalServer->arg("pass1");
+    if (p1.length() > 0 || nextCfg.wifiSsid1 != g_cfg.wifiSsid1) {
+      nextCfg.wifiPass1 = p1;
+    }
   }
   if (g_portalServer->hasArg("ssid2")) {
+    String prevSsid2 = g_cfg.wifiSsid2;
+    String prevSsid1 = g_cfg.wifiSsid1;
     nextCfg.wifiSsid2 = g_portalServer->arg("ssid2");
     nextCfg.wifiSsid2.trim();
-  }
-  if (g_portalServer->hasArg("pass2")) {
-    nextCfg.wifiPass2 = g_portalServer->arg("pass2");
+    if (g_portalServer->hasArg("pass2")) {
+      String p2 = g_portalServer->arg("pass2");
+      if (p2.length() > 0) {
+        nextCfg.wifiPass2 = p2;
+      } else if (nextCfg.wifiSsid2.length() == 0) {
+        nextCfg.wifiPass2 = "";
+      } else if (nextCfg.wifiSsid2 == prevSsid2) {
+        nextCfg.wifiPass2 = g_cfg.wifiPass2;
+      } else if (prevSsid2.length() == 0 && nextCfg.wifiSsid2 == prevSsid1) {
+        nextCfg.wifiPass2 = g_cfg.wifiPass1;
+        nextCfg.wifiSsid1 = "";
+        nextCfg.wifiPass1 = "";
+      } else {
+        nextCfg.wifiPass2 = "";
+      }
+    }
   }
 
   nextCfg.serverHost = g_portalServer->arg("host");

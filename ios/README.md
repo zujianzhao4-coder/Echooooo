@@ -30,9 +30,10 @@ Mac Echooooo -> SenseVoice / MLX Whisper 本地转写 -> Obsidian Daily Note
 ### 目录结构
 
 - `ios/EchoBean/`：iOS 17+ 主应用源码、资源与 `Info.plist`
-- `ios/EchoBeanWatch/`：watchOS 10+ 原生独立单 Target SwiftUI 表端源码、资源与 `Info.plist`
-- `ios/EchoBeanCore/`：纯 Swift 核心包（VAD 检测、URL Scheme 解析、音频中断恢复、JSON 离线队列 `SyncQueueStore`）
-- `ios/project.yml`：XcodeGen 工程描述文件（同时声明 `EchoBean` 与嵌入式 `EchoBeanWatch` Target）
+- `ios/EchoBeanWatch/`：watchOS 10+ 原生独立单 Target SwiftUI 表端源码、资源与 `Info.plist`（支持 Digital Crown 旋转标重点）
+- `ios/EchoBeanWidget/`：iOS 17+ 桌面/锁屏小组件、Control Center 控件与灵动岛/锁屏 Live Activity（`EchoRecordingLiveActivity`）
+- `ios/EchoBeanCore/`：纯 Swift 核心包（VAD 检测、URL Scheme 解析、Live Activity 共享模型、JSON 离线队列 `SyncQueueStore`）
+- `ios/project.yml`：XcodeGen 工程描述文件（同时声明 `EchoBean`、`EchoBeanWatch` 与 `EchoBeanWidget` 三个 Target）
 
 ---
 
@@ -113,13 +114,11 @@ Echooooo 刻意保持**零付费受限 Entitlements**（不使用 Push Notificat
 
 ## 方式四：未签名 IPA 自签安装（免付费账号 / 开源折腾）
 
-GitHub Releases 会通过 `.github/workflows/build-ios-ipa.yml` 自动构建未签名包 **`Echooooo-iOS-unsigned.ipa`**（含 `.sha256` 校验文件），可使用免费 Apple ID 配合以下工具安装：
+GitHub Releases 会通过 `.github/workflows/build-ios-ipa.yml` 自动构建两份未签名 IPA（均含 `.sha256` 校验文件）：
 
-1. **AltStore / SideStore**：导入 IPA 使用个人 Apple ID 签名，每 7 天局域网自动续签。
-2. **Sideloadly**：连接 iPhone 拖入 IPA 签名安装；如遇 Bundle ID 冲突可在高级选项中修改 Bundle ID。
-3. **TrollStore**（兼容系统版本）：直接导入永久安装。
-
-> 提示：免费 Apple ID 通常限制最多 3 个 App ID；如需在 Apple Watch 上同步安装 `EchoBeanWatch`，建议采用方式一（Xcode 直连编译）或方式三（TestFlight）。
+1. **`Echooooo-iOS-SideStore-unsigned.ipa`**（推荐 SideStore / AltStore 免费账号）：已剥离 Watch 与 Widget 扩展，仅占 **1 个免费 App ID**。也可在 SideStore 直接添加官方源 `https://raw.githubusercontent.com/zujianzhao4-coder/Echooooo/main/docs/sidestore-source.json`。
+2. **`Echooooo-iOS-Watch-unsigned.ipa`**（完整版）：包含 `EchoBeanWatch` 与 `EchoBeanWidget`，适合 TrollStore 或付费证书重签。
+3. **Sideloadly / Xcode USB 直连**：如遇 Bundle ID 冲突可在签名设置中改为个人前缀；免费 Apple ID 最多允许 3 个活跃 App ID（`EchoBean` + `EchoBeanWatch` + `EchoBeanWidget` 刚好 3/3）。
 
 ---
 

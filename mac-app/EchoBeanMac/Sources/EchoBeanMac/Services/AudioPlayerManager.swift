@@ -34,6 +34,16 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     private static let maxCachedSegments = 24
 
+    deinit {
+        progressTask?.cancel()
+        fetchTask?.cancel()
+        prefetchTask?.cancel()
+        player?.stop()
+        if let tmp = tempFileURL {
+            try? FileManager.default.removeItem(at: tmp)
+        }
+    }
+
     func togglePlayPause(
         segmentId: String,
         audioPath: String? = nil,
@@ -297,7 +307,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.player === player else { return }
             self.stopProgressLoop()
             self.isPlaying = false
             self.currentTime = 0
@@ -318,7 +328,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.player === player else { return }
             self.stopPlaybackOnly()
             let msg = error?.localizedDescription ?? "音频播放解码出错"
             self.lastError = msg

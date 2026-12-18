@@ -21,8 +21,8 @@
         {
           "version": "1.6.1",
           "buildVersion": "161",
-          "date": "2026-12-16",
-          "localizedDescription": "v1.6.0: Full-bleed 1024px AppIcon, Apple PrivacyInfo.xcprivacy compliance, stricter ATS local networking, streamlined 1-App-ID SideStore IPA, AI memory insights & per-memory chat, and zero-prompt PasteButton link capture.",
+          "date": "2026-12-18",
+          "localizedDescription": "v1.6.1: Recording session rollup, optional LLM transcript polish & personal glossary, Feishu & Apple Voice Memos integration, Dynamic Island / Lock Screen Live Activity fixes, strict pairing-token health check, and multi-format audio playback.",
           "downloadURL": "https://github.com/zujianzhao4-coder/Echooooo/releases/download/v1.6.1/Echooooo-iOS-SideStore-unsigned.ipa",
           "size": 8500000,
           "minOSVersion": "17.0"
@@ -41,10 +41,10 @@
   ],
   "news": [
     {
-      "identifier": "echooooo-v1-6-0-release",
-      "title": "Echooooo v1.6.0 — 1-App-ID SideStore Build",
-      "caption": "Streamlined iPhone IPA ready for SideStore & AltStore alongside macOS notarization and App Store compliance.",
-      "date": "2026-12-16",
+      "identifier": "echooooo-v1-6-1-release",
+      "title": "Echooooo v1.6.1 — Sessions, Glossary & Live Activity Fixes",
+      "caption": "Adds session grouping, glossary-aware search, Feishu & Voice Memos sync, and stricter pairing-token auth alongside the 1-App-ID SideStore IPA.",
+      "date": "2026-12-18",
       "tintColor": "#0D7A72",
       "notify": false,
       "url": "https://github.com/zujianzhao4-coder/Echooooo/releases/latest",

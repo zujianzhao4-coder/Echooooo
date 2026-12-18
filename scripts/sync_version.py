@@ -87,12 +87,30 @@ def sync_ios_pbxproj(version: str, build: str, check_only: bool, changed: list[s
     _apply_text(path, updated, check_only, changed)
 
 
-def sync_flasher_manifest(version: str, check_only: bool, changed: list[str]) -> None:
-    path = REPO_ROOT / "docs" / "flasher" / "manifest-folotoy.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["version"] = version
-    updated = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+def sync_pyproject_toml(version: str, check_only: bool, changed: list[str]) -> None:
+    path = REPO_ROOT / "pyproject.toml"
+    if not path.is_file():
+        return
+    text = path.read_text(encoding="utf-8")
+    updated, count = re.subn(
+        r'(^version\s*=\s*")[^"]+(")',
+        rf'\g<1>{version}\g<2>',
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if count == 0:
+        raise RuntimeError(f"Could not find version assignment in {path}")
     _apply_text(path, updated, check_only, changed)
+
+
+def sync_flasher_manifests(version: str, check_only: bool, changed: list[str]) -> None:
+    flasher_dir = REPO_ROOT / "docs" / "flasher"
+    for path in sorted(flasher_dir.glob("manifest-*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["version"] = version
+        updated = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        _apply_text(path, updated, check_only, changed)
 
 
 def sync_flasher_html(version: str, check_only: bool, changed: list[str]) -> None:
@@ -105,7 +123,104 @@ def sync_flasher_html(version: str, check_only: bool, changed: list[str]) -> Non
     )
     if count == 0:
         raise RuntimeError(f"Could not find firmware version badge in {path}")
+    updated = re.sub(
+        r'(\bversion:\s*")\d+\.\d+\.\d+(")',
+        rf'\g<1>{version}\g<2>',
+        updated,
+    )
+    updated = re.sub(
+        r'(h\.version\s*\|\|\s*")\d+\.\d+\.\d+(")',
+        rf'\g<1>{version}\g<2>',
+        updated,
+    )
     _apply_text(path, updated, check_only, changed)
+
+
+def sync_build_and_swift_fallbacks(version: str, build: str, check_only: bool, changed: list[str]) -> None:
+    build_app = REPO_ROOT / "mac-app" / "build_app.sh"
+    if build_app.is_file():
+        text = build_app.read_text(encoding="utf-8")
+        updated = re.sub(r'(APP_VERSION=")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>', text, count=1)
+        updated = re.sub(r"(fallback )\d+\.\d+\.\d+\)", rf"\g<1>{version})", updated, count=1)
+        _apply_text(build_app, updated, check_only, changed)
+
+    update_engine = REPO_ROOT / "mac-app" / "EchoBeanMac" / "Sources" / "EchoUpdater" / "UpdateEngine.swift"
+    if update_engine.is_file():
+        text = update_engine.read_text(encoding="utf-8")
+        updated = re.sub(r'(\?\?\s*")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>', text)
+        updated = re.sub(r'(resolvedVer\.isEmpty \? ")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>', updated)
+        updated = re.sub(r'(\?\?\s*)\d{3,5}(\n\s*let resolvedBundleID)', rf'\g<1>{build}\g<2>', updated)
+        _apply_text(update_engine, updated, check_only, changed)
+
+    swift_targets = [
+        (
+            REPO_ROOT / "mac-app" / "EchoBeanMac" / "Sources" / "EchoBeanMac" / "Views" / "HardwareEcosystemView.swift",
+            [(r'(v\.isEmpty \? ")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>')],
+        ),
+        (
+            REPO_ROOT / "mac-app" / "EchoBeanMac" / "Sources" / "EchoBeanMac" / "Services" / "AppState.swift",
+            [(r'(firmwareVersion \?\? ")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>')],
+        ),
+        (
+            REPO_ROOT / "mac-app" / "EchoBeanMac" / "Sources" / "EchoBeanMac" / "Services" / "EchoBeanAPIClient.swift",
+            [
+                (r'(firmwareVersion: String = ")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>'),
+                (r'(firmwareVersion\.isEmpty \? ")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>'),
+            ],
+        ),
+        (
+            REPO_ROOT / "ios" / "EchoBean" / "Sources" / "SettingsView.swift",
+            [
+                (r'(env\.version\.isEmpty \? ")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>'),
+                (r'(\.trimmingCharacters\(in: \.whitespacesAndNewlines\) \?\? ")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>'),
+            ],
+        ),
+    ]
+    for path, patterns in swift_targets:
+        if not path.is_file():
+            continue
+        updated = path.read_text(encoding="utf-8")
+        for pat, rep in patterns:
+            updated = re.sub(pat, rep, updated)
+        _apply_text(path, updated, check_only, changed)
+
+
+def sync_firmware_versions(version: str, check_only: bool, changed: list[str]) -> None:
+    fw_targets = [
+        (
+            REPO_ROOT / "firmware" / "folotoy-ai-passport" / "main" / "main_example.c",
+            [(r'(#define\s+ECHOBEAN_FW_VERSION\s+")[^"]+(")', rf'\g<1>{version}\g<2>')],
+        ),
+        (
+            REPO_ROOT / "firmware" / "folotoy-ai-passport" / "main" / "echobean_provisioning.c",
+            [
+                (r'(\?\s*firmware_version\s*:\s*")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>'),
+                (r'(s_serial_fw_ver\[32\]\s*=\s*")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>'),
+            ],
+        ),
+        (
+            REPO_ROOT / "firmware" / "folotoy-ai-passport" / "main" / "echobean_ble_audio.c",
+            [
+                (r'(\?\s*fw_ver\s*:\s*")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>'),
+                (r'(\?\s*fw_version\s*:\s*")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>'),
+            ],
+        ),
+        (
+            REPO_ROOT / "firmware" / "esp32" / "src" / "main.cpp",
+            [(r'(#define\s+ECHOBEAN_FIRMWARE_VERSION\s+")[^"]+(")', rf'\g<1>{version}\g<2>')],
+        ),
+        (
+            REPO_ROOT / "firmware" / "esp32" / "include" / "config.example.h",
+            [(r'(#define\s+ECHOBEAN_FIRMWARE_VERSION\s+")[^"]+(")', rf'\g<1>{version}\g<2>')],
+        ),
+    ]
+    for path, patterns in fw_targets:
+        if not path.is_file():
+            continue
+        updated = path.read_text(encoding="utf-8")
+        for pat, rep in patterns:
+            updated = re.sub(pat, rep, updated)
+        _apply_text(path, updated, check_only, changed)
 
 
 def sync_sidestore_source(version: str, build: str, check_only: bool, changed: list[str]) -> None:
@@ -164,12 +279,15 @@ def main() -> int:
 
     if not args.skip_backend:
         sync_backend_init(version, args.check, changed)
+        sync_pyproject_toml(version, args.check, changed)
     sync_ios_project_yml(version, build, args.check, changed)
     sync_ios_pbxproj(version, build, args.check, changed)
-    sync_flasher_manifest(version, args.check, changed)
+    sync_flasher_manifests(version, args.check, changed)
     sync_flasher_html(version, args.check, changed)
     sync_sidestore_source(version, build, args.check, changed)
     sync_homebrew_cask(version, args.check, changed)
+    sync_build_and_swift_fallbacks(version, build, args.check, changed)
+    sync_firmware_versions(version, args.check, changed)
 
     if args.check:
         if changed:

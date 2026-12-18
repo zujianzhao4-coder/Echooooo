@@ -27,7 +27,7 @@ Echooooo 发布目标
 └── macOS (`Echooooo.app`)
     ├── [路线 A：官网 / GitHub Direct Distribution（强烈推荐）]
     │   └── Developer ID Application 内向外签名 + Hardened Runtime + `notarytool` 苹果公证 + Stapling
-    │       + Sparkle 2 无感自动更新 + Homebrew Cask (`brew install --cask echooooo`) + 自包含 DMG
+    │       + 原生 EchoUpdater (Ed25519 签名 OTA) + 自包含 DMG + 本地 Homebrew Cask 配方
     │       • 完整保留本地 Python/ASR 守护进程、USB 串口烧录/配网、全局音频与任意 Obsidian Vault 读写能力
     │       • 用户双击 DMG 拖入 Applications 零 Gatekeeper 警告，真正「开箱即用」
     ├── [路线 B：Mac App Store（受限备选）]
@@ -63,7 +63,7 @@ python3 scripts/verify_release_readiness.py
    - iOS WidgetKit Extension：`com.echobean.ios.widget`（含主屏小/中号 + 锁屏 + iOS 18+ 控制中心控件；付费账号可与主 App 共用 App Groups `group.com.echobean.shared`）
    - macOS Direct Distribution：`com.echobean.mac`
 3. **申请证书**：
-   - iOS / Watch：**Apple Distribution** 证书 + 对应 App Store Provisioning Profiles（iOS 与 Watch 各一份）
+   - iOS / Watch / Widget：**Apple Distribution** 证书 + 3 份 App Store Provisioning Profiles（`IOS_PROVISION_PROFILE_BASE64`、`WATCH_PROVISION_PROFILE_BASE64`、`WIDGET_PROVISION_PROFILE_BASE64`，在 CI 中自动映射到 `com.echobean.ios` / `.watchkitapp` / `.widget`）
    - macOS Direct：**Developer ID Application** 证书（用于签名 `.app` 与 `.dmg`）
 4. **创建 App Store Connect API Key**（Users and Access → Integrations → App Store Connect API）：
    - 下载 `.p8` 私钥，记录 `Key ID` 与 `Issuer ID`（用于 CI 全自动上传 TestFlight 与 `notarytool` 公证）。
@@ -115,7 +115,7 @@ xcodebuild -exportArchive \
 
 ---
 
-### 3.3 macOS Direct Distribution 上线闭环（Developer ID + 公证 + Sparkle + Homebrew）
+### 3.3 macOS Direct Distribution 上线闭环（Developer ID + 公证 + 原生 EchoUpdater OTA）
 
 #### 为什么首选 Direct Distribution（路线 A）？
 macOS 版 `Echooooo.app` 内置本地离线 ASR/视频解析守护进程（`backend-runtime`）、USB 串口硬件配网（`/dev/cu.*`）、Bonjour 局域网广播及用户自选 Obsidian Vault 自由读写。走 **Developer ID 公证直发** 可让用户双击即用、无需繁琐沙盒授权弹窗，并天然兼容 Homebrew 与自动更新。
@@ -146,8 +146,8 @@ spctl -a -vv -t open --context context:primary-signature dist/Echooooo-macOS-arm
 ```
 
 #### 自动更新与包管理接入
-- **Homebrew Cask**：仓库已提供标准公式 [`packaging/homebrew/echooooo.rb`](../packaging/homebrew/echooooo.rb)，发布公证 DMG 后填入 SHA-256 推送至 `homebrew-echooooo` tap，用户一行 `brew install --cask echooooo` 即可安装与升级。
-- **Sparkle 2 无感自动更新演进**：在商业发布首个公开版本后，将 `Sparkle` SPM 依赖接入 `mac-app/EchoBeanMac/Package.swift`，把 `SUPublicEDKey` 与 `SUFeedURL` 写入 `build_app.sh` 的 `Info.plist` 模板，并由 `release-macos.yml` 自动生成 EdDSA 签名的 `appcast.xml` 发布到 GitHub Pages。
+- **Homebrew Cask**：仓库已提供标准配方 [`packaging/homebrew/echooooo.rb`](../packaging/homebrew/echooooo.rb)（标注 `depends_on arch: :arm64`），发布公证 DMG 后填入 SHA-256 推送至个人 Homebrew tap 后即可用 `brew install --cask` 安装与升级。
+- **内置 Ed25519 签名 OTA 自动更新（`EchoUpdater`）**：已内置纯 Swift OTA 引擎（`mac-app/EchoBeanMac/Sources/EchoUpdater`），通过 `scripts/release_mac_update.py` 生成 Ed25519 签名的 `latest-mac.json` 与 `appcast.xml`，无第三方框架或 XPC 签名冲突；详细操作见 [`docs/MAC_AUTO_UPDATE_RELEASE_GUIDE.md`](./MAC_AUTO_UPDATE_RELEASE_GUIDE.md)。
 
 #### 路线 B：Mac App Store 沙盒裁剪对照（仅备查）
 若未来发布纯轻量化 Mac App Store 版本，必须执行以下裁剪：

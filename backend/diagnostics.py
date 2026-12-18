@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 
@@ -418,10 +419,8 @@ def collect_diagnostics(
     # 4. LLM configuration
     provider = (cfg.llm_provider or "auto").strip().lower()
     has_api_key = bool(summarizer._resolve_openai_api_key(cfg))
-    is_local_url = any(
-        host in (cfg.llm_base_url or "").lower()
-        for host in ("127.0.0.1", "localhost", "::1")
-    )
+    llm_host = (urlparse((cfg.llm_base_url or "").strip()).hostname or "").lower()
+    is_local_url = llm_host in ("127.0.0.1", "localhost", "::1")
     if provider == "offline":
         checks.append(
             {

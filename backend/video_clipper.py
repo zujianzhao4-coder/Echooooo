@@ -314,6 +314,9 @@ def validate_clip_url(url: str, *, resolve_dns: bool = False) -> None:
             pass
 
 
+_REAL_HTTPX_CLIENT = httpx.Client
+
+
 def _safe_http_get(
     url: str,
     *,
@@ -327,29 +330,65 @@ def _safe_http_get(
     validate_clip_url(current_url, resolve_dns=True)
     req_headers = headers if headers is not None else _DEFAULT_HEADERS
     with httpx.Client(follow_redirects=False, timeout=timeout, headers=req_headers) as client:
+        use_stream = isinstance(client, _REAL_HTTPX_CLIENT)
         for _ in range(max_hops + 1):
-            resp = client.get(current_url)
-            status = int(getattr(resp, "status_code", 200))
-            resp_headers = getattr(resp, "headers", None) or {}
-            location = str(resp_headers.get("location") or "").strip() if hasattr(resp_headers, "get") else ""
-            if status in _REDIRECT_STATUS_CODES and location:
-                next_url = urljoin(current_url, location)
-                validate_clip_url(next_url, resolve_dns=True)
-                current_url = next_url
-                continue
-            final_url = str(getattr(resp, "url", "") or current_url).strip() or current_url
-            validate_clip_url(final_url, resolve_dns=True)
-            if hasattr(resp, "raise_for_status"):
-                resp.raise_for_status()
-            ctype = str(resp_headers.get("content-type") or "").lower() if hasattr(resp_headers, "get") else ""
-            clen = str(resp_headers.get("content-length") or "").strip() if hasattr(resp_headers, "get") else ""
-            if clen.isdigit() and int(clen) > max_bytes:
-                raise ClipError(f"目标页面体积超过安全上限 ({max_bytes // (1024 * 1024)} MB)")
-            text = str(getattr(resp, "text", "") or "")
-            if len(text.encode("utf-8", errors="ignore")) > max_bytes:
-                text = text[:max_bytes]
-            return final_url, ctype, text, status
+            if use_stream:
+                with client.stream("GET", current_url) as resp:
+                    status = int(getattr(resp, "status_code", 200))
+                    resp_headers = getattr(resp, "headers", None) or {}
+                    location = str(resp_headers.get("location") or "").strip() if hasattr(resp_headers, "get") else ""
+                    if status in _REDIRECT_STATUS_CODES and location:
+                        next_url = urljoin(current_url, location)
+                        validate_clip_url(next_url, resolve_dns=True)
+                        current_url = next_url
+                        continue
+                    final_url = str(getattr(resp, "url", "") or current_url).strip() or current_url
+                    validate_clip_url(final_url, resolve_dns=True)
+                    if hasattr(resp, "raise_for_status"):
+                        resp.raise_for_status()
+                    ctype = str(resp_headers.get("content-type") or "").lower() if hasattr(resp_headers, "get") else ""
+                    clen = str(resp_headers.get("content-length") or "").strip() if hasattr(resp_headers, "get") else ""
+                    if clen.isdigit() and int(clen) > max_bytes:
+                        raise ClipError(f"目标页面体积超过安全上限 ({max_bytes // (1024 * 1024)} MB)")
+                    raw_buf = bytearray()
+                    for chunk in resp.iter_bytes():
+                        remaining = max_bytes - len(raw_buf)
+                        if remaining <= 0:
+                            break
+                        raw_buf.extend(chunk[:remaining])
+                        if len(raw_buf) >= max_bytes:
+                            break
+                    encoding = getattr(resp, "encoding", None) or "utf-8"
+                    text = bytes(raw_buf).decode(encoding, errors="replace")
+                    return final_url, ctype, text, status
+            else:
+                resp = client.get(current_url)
+                status = int(getattr(resp, "status_code", 200))
+                resp_headers = getattr(resp, "headers", None) or {}
+                location = str(resp_headers.get("location") or "").strip() if hasattr(resp_headers, "get") else ""
+                if status in _REDIRECT_STATUS_CODES and location:
+                    next_url = urljoin(current_url, location)
+                    validate_clip_url(next_url, resolve_dns=True)
+                    current_url = next_url
+                    continue
+                final_url = str(getattr(resp, "url", "") or current_url).strip() or current_url
+                validate_clip_url(final_url, resolve_dns=True)
+                if hasattr(resp, "raise_for_status"):
+                    resp.raise_for_status()
+                ctype = str(resp_headers.get("content-type") or "").lower() if hasattr(resp_headers, "get") else ""
+                clen = str(resp_headers.get("content-length") or "").strip() if hasattr(resp_headers, "get") else ""
+                if clen.isdigit() and int(clen) > max_bytes:
+                    raise ClipError(f"目标页面体积超过安全上限 ({max_bytes // (1024 * 1024)} MB)")
+                text = str(getattr(resp, "text", "") or "")
+                if len(text.encode("utf-8", errors="ignore")) > max_bytes:
+                    text = text[:max_bytes]
+                return final_url, ctype, text, status
     raise ClipError(f"链接重定向次数过多（超过 {max_hops} 次）: {url}")
+
+
+def _host_matches(host: str, domains: tuple[str, ...]) -> bool:
+    clean = (host or "").strip().lower().rstrip(".")
+    return any(clean == d or clean.endswith("." + d) for d in domains)
 
 
 def is_direct_media_url(url: str) -> bool:
@@ -365,7 +404,7 @@ def is_podcast_url(url: str) -> bool:
     if (parsed.scheme or "").lower() not in ("http", "https"):
         return False
     host = (parsed.hostname or "").lower()
-    if any(p_host in host for p_host in _PODCAST_HOSTS):
+    if _host_matches(host, _PODCAST_HOSTS):
         return True
     path_low = (parsed.path or "").lower()
     return any(path_low.endswith(suf) for suf in _PODCAST_FEED_SUFFIXES)
@@ -390,17 +429,17 @@ _CLIENT_APP_NAMES = (
 
 def detect_platform(url: str, source_app: str = "") -> str:
     host = (urlparse(url).hostname or "").lower()
-    if "youtube.com" in host or "youtu.be" in host:
+    if _host_matches(host, ("youtube.com", "youtu.be")):
         return "youtube"
-    if "bilibili.com" in host or "b23.tv" in host:
+    if _host_matches(host, ("bilibili.com", "b23.tv")):
         return "bilibili"
-    if "douyin.com" in host or "iesdouyin.com" in host:
+    if _host_matches(host, ("douyin.com", "iesdouyin.com")):
         return "douyin"
-    if "xiaohongshu.com" in host or "xhslink.com" in host:
+    if _host_matches(host, ("xiaohongshu.com", "xhslink.com")):
         return "xiaohongshu"
-    if "plaud.ai" in host:
+    if _host_matches(host, ("plaud.ai",)):
         return "plaud"
-    if host.endswith("feishu.cn") or host.endswith("larksuite.com") or host.endswith("larkoffice.com"):
+    if _host_matches(host, ("feishu.cn", "larksuite.com", "larkoffice.com")):
         return "feishu"
     if is_podcast_url(url):
         return "podcast"
@@ -1358,6 +1397,17 @@ def _extract_douyin_via_playwright(
                     except Exception:
                         pass
 
+                def _ssrf_route_guard(route: Any) -> None:
+                    req_url = str(getattr(route.request, "url", "") or "")
+                    if req_url.startswith(("http://", "https://")):
+                        try:
+                            validate_clip_url(req_url, resolve_dns=True)
+                        except ClipError:
+                            route.abort("blockedbyclient")
+                            return
+                    route.continue_()
+
+                context.route("**/*", _ssrf_route_guard)
                 page.on("response", _on_response)
                 page.goto(normalized_target, wait_until="domcontentloaded", timeout=22000)
                 for _ in range(10):

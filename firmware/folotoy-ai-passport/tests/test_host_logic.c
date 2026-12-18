@@ -939,6 +939,15 @@ static void test_mac_device_id_and_ble_reassembly(void)
     assert(echobean_ble_ctrl_reasm_feed(&r, huge + 400, 400U, 10020, out_json, sizeof(out_json), &out_len) == -1);
     rc = echobean_ble_ctrl_reasm_feed(&r, "{\"cmd\":\"status\"}", 16U, 10040, out_json, sizeof(out_json), &out_len);
     assert(rc == 1 && strcmp(out_json, "{\"cmd\":\"status\"}") == 0);
+
+    /* Non-NUL-terminated slice parsing without stack buffer copy */
+    const char sliced_cmd[] = "{\"cmd\":\"highlight\"}EXTRA_TRAILING_GARBAGE";
+    assert(echobean_ble_parse_control_cmd(sliced_cmd, 19U) == ECHOBEAN_BLE_CMD_HIGHLIGHT);
+
+    /* HTML escaping handles single quotes (e.g. iPhone hotspot SSID "Alice's iPhone") and XSS chars */
+    char esc_out[96] = {0};
+    echobean_prov_html_escape("Alice's \"Hotspot\" <A&B>", esc_out, sizeof(esc_out));
+    assert(strcmp(esc_out, "Alice&#39;s &quot;Hotspot&quot; &lt;A&amp;B&gt;") == 0);
 }
 
 int main(void)

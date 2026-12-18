@@ -46,6 +46,9 @@ cc -std=c11 -Wall -Wextra -Werror -Ifirmware/folotoy-ai-passport/main \
   firmware/folotoy-ai-passport/tests/test_host_logic.c \
   firmware/folotoy-ai-passport/main/echobean_streamer.c \
   firmware/folotoy-ai-passport/main/echobean_provisioning.c \
+  firmware/folotoy-ai-passport/main/echobean_blufi.c \
+  firmware/folotoy-ai-passport/main/echobean_ble_audio.c \
+  firmware/folotoy-ai-passport/main/echobean_offline_store.c \
   firmware/folotoy-ai-passport/main/passport_ui.c \
   -lm -o /tmp/test_passport_host && /tmp/test_passport_host
 ```

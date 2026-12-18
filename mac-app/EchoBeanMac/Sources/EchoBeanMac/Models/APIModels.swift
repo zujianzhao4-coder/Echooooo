@@ -7,6 +7,8 @@ struct HealthResponse: Codable, Equatable {
     let ok: Bool
     let service: String
     let version: String
+    let tokenRequired: Bool
+    let authOk: Bool
     let port: Int
     let lanIP: String
     let tailscaleIP: String?
@@ -41,9 +43,12 @@ struct HealthResponse: Codable, Equatable {
     let ytDlpMode: String?
     let stuckTasksCount: Int?
     let localLLMDetected: String?
+    let localLLMProvider: String?
 
     enum CodingKeys: String, CodingKey {
         case ok, service, version, port, hostname
+        case tokenRequired = "token_required"
+        case authOk = "auth_ok"
         case lanIP = "lan_ip"
         case tailscaleIP = "tailscale_ip"
         case tailscaleDNSName = "tailscale_dns_name"
@@ -76,6 +81,7 @@ struct HealthResponse: Codable, Equatable {
         case ytDlpMode = "yt_dlp_mode"
         case stuckTasksCount = "stuck_tasks_count"
         case localLLMDetected = "local_llm_detected"
+        case localLLMProvider = "local_llm_provider"
     }
 
     init(from decoder: Decoder) throws {
@@ -83,6 +89,8 @@ struct HealthResponse: Codable, Equatable {
         ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
         service = try c.decodeIfPresent(String.self, forKey: .service) ?? "echobean-backend"
         version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1.0.0"
+        tokenRequired = try c.decodeIfPresent(Bool.self, forKey: .tokenRequired) ?? false
+        authOk = try c.decodeIfPresent(Bool.self, forKey: .authOk) ?? true
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 8765
         lanIP = try c.decodeIfPresent(String.self, forKey: .lanIP) ?? "127.0.0.1"
         let rawTSIP = try c.decodeIfPresent(String.self, forKey: .tailscaleIP)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -121,10 +129,12 @@ struct HealthResponse: Codable, Equatable {
         autoSummarizeStatus = try c.decodeIfPresent(AutoSummarizeStatus.self, forKey: .autoSummarizeStatus)
         ytDlpMode = try c.decodeIfPresent(String.self, forKey: .ytDlpMode)
         stuckTasksCount = try c.decodeIfPresent(Int.self, forKey: .stuckTasksCount)
+        let providerFromField = try? c.decodeIfPresent(String.self, forKey: .localLLMProvider)
+        localLLMProvider = providerFromField
         if let providerStr = try? c.decodeIfPresent(String.self, forKey: .localLLMDetected) {
             localLLMDetected = providerStr
         } else if let detectedBool = try? c.decodeIfPresent(Bool.self, forKey: .localLLMDetected), detectedBool {
-            localLLMDetected = "local"
+            localLLMDetected = providerFromField ?? "local"
         } else {
             localLLMDetected = nil
         }
@@ -1355,6 +1365,7 @@ struct ConfigPatchPayload: Encodable {
 }
 
 struct BackendConfig: Codable, Equatable {
+    var obsidianEnabled: Bool?
     var obsidianVaultDir: String
     var syncDirs: [String]
     var notebooklmDir: String
@@ -1410,6 +1421,7 @@ struct BackendConfig: Codable, Equatable {
     var recognitionLanguage: String?
 
     enum CodingKeys: String, CodingKey {
+        case obsidianEnabled = "obsidian_enabled"
         case obsidianVaultDir = "obsidian_vault_dir"
         case syncDirs = "sync_dirs"
         case notebooklmDir = "notebooklm_dir"
@@ -1466,6 +1478,7 @@ struct BackendConfig: Codable, Equatable {
     }
 
     static let `default` = BackendConfig(
+        obsidianEnabled: true,
         obsidianVaultDir: "~/Documents/Obsidian Vault/Echooooo",
         syncDirs: [],
         notebooklmDir: "~/Documents/Echooooo/NotebookLM",
@@ -1522,6 +1535,7 @@ struct BackendConfig: Codable, Equatable {
     )
 
     init(
+        obsidianEnabled: Bool? = true,
         obsidianVaultDir: String,
         syncDirs: [String],
         notebooklmDir: String,
@@ -1576,6 +1590,7 @@ struct BackendConfig: Codable, Equatable {
         glossaryEnabled: Bool? = true,
         recognitionLanguage: String? = "auto"
     ) {
+        self.obsidianEnabled = obsidianEnabled
         self.obsidianVaultDir = obsidianVaultDir
         self.syncDirs = syncDirs
         self.notebooklmDir = notebooklmDir
@@ -1633,6 +1648,7 @@ struct BackendConfig: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        obsidianEnabled = try c.decodeIfPresent(Bool.self, forKey: .obsidianEnabled)
         obsidianVaultDir = try c.decodeIfPresent(String.self, forKey: .obsidianVaultDir) ?? "~/Documents/Obsidian Vault/Echooooo"
         syncDirs = try c.decodeIfPresent([String].self, forKey: .syncDirs) ?? []
         notebooklmDir = try c.decodeIfPresent(String.self, forKey: .notebooklmDir) ?? "~/Documents/Echooooo/NotebookLM"
@@ -1837,17 +1853,32 @@ struct WatchFolderFileItem: Codable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case filename, path, status
+        case fileName = "file_name"
+        case filePath = "file_path"
         case taskId = "task_id"
         case ingestedAt = "ingested_at"
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        filename = try c.decodeIfPresent(String.self, forKey: .filename) ?? ""
-        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        filename = try c.decodeIfPresent(String.self, forKey: .fileName)
+            ?? c.decodeIfPresent(String.self, forKey: .filename)
+            ?? ""
+        path = try c.decodeIfPresent(String.self, forKey: .filePath)
+            ?? c.decodeIfPresent(String.self, forKey: .path)
+            ?? ""
         taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "queued"
         ingestedAt = try c.decodeIfPresent(String.self, forKey: .ingestedAt)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(filename, forKey: .fileName)
+        try c.encode(path, forKey: .filePath)
+        try c.encodeIfPresent(taskId, forKey: .taskId)
+        try c.encode(status, forKey: .status)
+        try c.encodeIfPresent(ingestedAt, forKey: .ingestedAt)
     }
 
     var displayStatusLabel: String {
@@ -2209,12 +2240,16 @@ struct VoiceMemoItem: Codable, Identifiable, Equatable {
         case fileExt = "file_ext"
         case folderName = "folder_name"
         case recordedAt = "recorded_at"
-        case epochTs = "epoch_ts"
+        case epochTs = "recorded_epoch"
+        case legacyEpochTs = "epoch_ts"
         case durationSec = "duration_sec"
-        case sizeBytes = "size_bytes"
+        case sizeBytes = "file_size"
+        case legacySizeBytes = "size_bytes"
         case alreadySynced = "already_synced"
-        case hasTranscript = "has_transcript"
-        case transcriptPreview = "transcript_preview"
+        case hasTranscript = "has_apple_transcript"
+        case legacyHasTranscript = "has_transcript"
+        case transcriptPreview = "apple_transcript_preview"
+        case legacyTranscriptPreview = "transcript_preview"
     }
 
     init(from decoder: Decoder) throws {
@@ -2226,12 +2261,37 @@ struct VoiceMemoItem: Codable, Identifiable, Equatable {
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "语音备忘录"
         folderName = try c.decodeIfPresent(String.self, forKey: .folderName) ?? ""
         recordedAt = try c.decodeIfPresent(String.self, forKey: .recordedAt) ?? ""
-        epochTs = try c.decodeIfPresent(Double.self, forKey: .epochTs) ?? 0
+        epochTs = try c.decodeIfPresent(Double.self, forKey: .epochTs)
+            ?? c.decodeIfPresent(Double.self, forKey: .legacyEpochTs)
+            ?? 0
         durationSec = try c.decodeIfPresent(Double.self, forKey: .durationSec) ?? 0
-        sizeBytes = try c.decodeIfPresent(Int.self, forKey: .sizeBytes) ?? 0
+        sizeBytes = try c.decodeIfPresent(Int.self, forKey: .sizeBytes)
+            ?? c.decodeIfPresent(Int.self, forKey: .legacySizeBytes)
+            ?? 0
         alreadySynced = try c.decodeIfPresent(Bool.self, forKey: .alreadySynced) ?? false
-        hasTranscript = try c.decodeIfPresent(Bool.self, forKey: .hasTranscript) ?? false
-        transcriptPreview = try c.decodeIfPresent(String.self, forKey: .transcriptPreview) ?? ""
+        hasTranscript = try c.decodeIfPresent(Bool.self, forKey: .hasTranscript)
+            ?? c.decodeIfPresent(Bool.self, forKey: .legacyHasTranscript)
+            ?? false
+        transcriptPreview = try c.decodeIfPresent(String.self, forKey: .transcriptPreview)
+            ?? c.decodeIfPresent(String.self, forKey: .legacyTranscriptPreview)
+            ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(uniqueId, forKey: .uniqueId)
+        try c.encode(hardwareFileId, forKey: .hardwareFileId)
+        try c.encode(filename, forKey: .filename)
+        try c.encode(fileExt, forKey: .fileExt)
+        try c.encode(title, forKey: .title)
+        try c.encode(folderName, forKey: .folderName)
+        try c.encode(recordedAt, forKey: .recordedAt)
+        try c.encode(epochTs, forKey: .epochTs)
+        try c.encode(durationSec, forKey: .durationSec)
+        try c.encode(sizeBytes, forKey: .sizeBytes)
+        try c.encode(alreadySynced, forKey: .alreadySynced)
+        try c.encode(hasTranscript, forKey: .hasTranscript)
+        try c.encode(transcriptPreview, forKey: .transcriptPreview)
     }
 }
 

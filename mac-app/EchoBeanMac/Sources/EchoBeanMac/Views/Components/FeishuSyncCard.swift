@@ -18,6 +18,7 @@ struct FeishuSyncCard: View {
     @State private var minuteLinkInput: String = ""
     @State private var showOpenAPIDrawer: Bool = false
     @State private var didSyncDraft = false
+    @State private var isHydratingDraft = false
 
     private var statusBadge: (String, Color) {
         if let st = appState.feishuStatus {
@@ -60,6 +61,7 @@ struct FeishuSyncCard: View {
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .onChange(of: feishuEnabled) { _, newValue in
+                                guard !isHydratingDraft else { return }
                                 Task { await saveFeishuPatch(enabledOverride: newValue) }
                             }
                     }
@@ -181,6 +183,10 @@ struct FeishuSyncCard: View {
                                     .frame(width: 150)
                             }
 
+                            TextField("飞书云文档目标文件夹 Folder Token（可选，留空保存到根目录）", text: $docFolderToken)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+
                             HStack(spacing: 8) {
                                 TextField("通用 Webhook（Notion / n8n / 钉钉 / 企微 JSON 推送，可选）", text: $genericWebhookURL)
                                     .textFieldStyle(.roundedBorder)
@@ -287,18 +293,23 @@ struct FeishuSyncCard: View {
     }
 
     private func syncDraftFromConfig() {
+        isHydratingDraft = true
+        defer { isHydratingDraft = false }
         let cfg = appState.config
         feishuEnabled = cfg.feishuEnabled ?? false
         webhookURL = cfg.feishuWebhookUrl ?? ""
         autoPushDaily = cfg.feishuAutoPushDaily ?? false
         appId = cfg.feishuAppId ?? ""
-        feishuDomain = (cfg.feishuDomain ?? "").isEmpty ? "feishu" : (cfg.feishuDomain ?? "feishu")
+        let rawDomain = (cfg.feishuDomain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        feishuDomain = rawDomain.contains("lark") ? "lark" : "feishu"
         docFolderToken = cfg.feishuDocFolderToken ?? ""
         bitableAppToken = cfg.feishuBitableAppToken ?? ""
         bitableTableId = cfg.feishuBitableTableId ?? ""
         useLarkCli = cfg.feishuUseLarkCli ?? true
         genericWebhookURL = cfg.genericWebhookUrl ?? ""
-        didSyncDraft = true
+        if appState.hasLoadedInitialConfig {
+            didSyncDraft = true
+        }
     }
 
     private func saveFeishuPatch(enabledOverride: Bool? = nil) async {

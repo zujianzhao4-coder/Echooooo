@@ -87,13 +87,13 @@ Echooooo 在 [`adapters/plaud/`](../adapters/plaud/) 中提供了干净的开源
 
 ## 路线 4：极客 CLI 桥接器 `scripts/plaud_bridge.py`（三合一全能桥）
 
-[`scripts/plaud_bridge.py`](../scripts/plaud_bridge.py) 兼容纯 Python 标准库（如已安装 `httpx` 则自动优先使用，否则平滑回退 `urllib`），自带 **SQLite / JSON 双模式 SHA-256 持久化去重状态**，支持 3 种模式：
+[`scripts/plaud_bridge.py`](../scripts/plaud_bridge.py) 是三合一独立 CLI 桥接器（兼容纯 Python 标准库，已安装 `httpx` 时优先使用），支持 `watch`、`plaud-api` 和 `webhook-relay` 三种模式；如需使用基于清单文件的 Track A 批量回执上传器，可参阅 [`adapters/plaud/plaud_bridge.py`](../adapters/plaud/README.md)。
 
 ### 4.1 `--mode watch`：多目录监听（Plaud 导出 / OpenPlod / Sony / 讯飞 USB 录音笔）
 
 ```bash
 # 先试跑 --dry-run 预览待同步文件（不上传、不写状态）
-~/miniforge3/bin/python scripts/plaud_bridge.py \
+python3 scripts/plaud_bridge.py \
   --mode watch \
   --dir ~/Documents/PlaudExports \
   --dir /Volumes/RECORDER/RECORD \
@@ -101,14 +101,14 @@ Echooooo 在 [`adapters/plaud/`](../adapters/plaud/) 中提供了干净的开源
   --dry-run
 
 # 持续后台监听并直推 Echooooo 本地 SenseVoice
-~/miniforge3/bin/python scripts/plaud_bridge.py \
+python3 scripts/plaud_bridge.py \
   --mode watch \
   --dir ~/Documents/OpenPlodDump \
   --vendor plaud \
   --poll-sec 5
 
 # 索尼 / 讯飞录音笔单次扫描同步（--vendor sony | iflytek | wearable）
-~/miniforge3/bin/python scripts/plaud_bridge.py \
+python3 scripts/plaud_bridge.py \
   --mode watch \
   --dir /Volumes/IC_RECORDER/REC_FILE \
   --vendor sony \
@@ -116,9 +116,9 @@ Echooooo 在 [`adapters/plaud/`](../adapters/plaud/) 中提供了干净的开源
   --sync
 ```
 
-### 4.2 `--mode plaud-api`：拉取 Plaud 云端原始音频 → 走本地 ¥0 SenseVoice（省掉付费转写时长）
+### 4.2 `--mode plaud-api`：拉取 Plaud 云端原始音频 → 走本地 SenseVoice
 
-通过环境变量提供你自己的个人 `PLAUD_ACCESS_TOKEN`（脚本绝不硬编码任何凭据），直接把原始录音下载到 Mac 并喂给 Echooooo 本地 SenseVoice + Obsidian 流水线：
+通过环境变量提供你自己的个人 `PLAUD_ACCESS_TOKEN`（脚本不硬编码任何凭据），直接把原始录音下载到 Mac 并送入 Echooooo 本地 SenseVoice + Obsidian 导出流程：
 
 ```bash
 export PLAUD_ACCESS_TOKEN="你的个人_Plaud_Token"
@@ -126,13 +126,13 @@ export PLAUD_ACCESS_TOKEN="你的个人_Plaud_Token"
 # export PLAUD_API_BASE="https://api.plaud.ai"
 
 # 1) 预览最近 20 条云端录音（不下载、不上传）
-~/miniforge3/bin/python scripts/plaud_bridge.py \
+python3 scripts/plaud_bridge.py \
   --mode plaud-api \
   --limit 20 \
   --dry-run
 
 # 2) 单次拉取并同步到本地 Echooooo（可选 --save-audio-dir 顺手归档一份原始音频）
-~/miniforge3/bin/python scripts/plaud_bridge.py \
+python3 scripts/plaud_bridge.py \
   --mode plaud-api \
   --limit 20 \
   --since 2026-01-01 \
@@ -140,18 +140,18 @@ export PLAUD_ACCESS_TOKEN="你的个人_Plaud_Token"
   --once
 
 # 3) 持续定时拉取（每 60 秒轮询一次新增录音，已拉取的 remote_id 自动跳过零下载）
-~/miniforge3/bin/python scripts/plaud_bridge.py \
+python3 scripts/plaud_bridge.py \
   --mode plaud-api \
   --poll-sec 60
 ```
 
 ### 4.3 `--mode webhook-relay`：穿戴硬件 Webhook 中继（Omi / Friend / OpenGlass / 自定义 ESP32）
 
-启动一个超轻量本地 HTTP 中继服务，自动接收 Omi 实时音频字节流（含原始 PCM16 `?sample_rate=16000` 自动封装 RIFF WAV 头）、`multipart/form-data` 文件上传或 JSON `audio_base64` / `audio_url` 推送，去重后转发至 Echooooo `/api/ingest/file`：
+启动轻量本地 HTTP 中继服务，接收 Omi 实时音频字节流（含原始 PCM16 `?sample_rate=16000` 自动封装 RIFF WAV 头）、`multipart/form-data` 文件上传或 JSON `audio_base64` / `audio_url` 推送，去重后转发至 Echooooo `/api/ingest/file`：
 
 ```bash
 # 启动中继服务（默认监听 http://127.0.0.1:8789/webhook）
-~/miniforge3/bin/python scripts/plaud_bridge.py \
+python3 scripts/plaud_bridge.py \
   --mode webhook-relay \
   --bind 127.0.0.1 \
   --port 8789 \
@@ -181,9 +181,9 @@ export PLAUD_ACCESS_TOKEN="你的个人_Plaud_Token"
 
 ```bash
 # 运行 Plaud & Wearable Bridge 完整单元测试
-~/miniforge3/bin/python -m pytest -v tests/test_plaud_bridge.py
+python3 -m pytest -v tests/test_plaud_bridge.py
 
 # 端到端后端模拟验证
-~/miniforge3/bin/python scripts/simulate_hardware.py --mode plaud
-~/miniforge3/bin/python scripts/simulate_hardware.py --mode watch_folder
+python3 scripts/simulate_hardware.py --mode plaud
+python3 scripts/simulate_hardware.py --mode watch_folder
 ```

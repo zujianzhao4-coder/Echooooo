@@ -1,6 +1,6 @@
 .PHONY: install install-standalone check-dupes sync-version test release-check
 
-PYTHON := $(shell [ -x ./.venv/bin/python ] && echo ./.venv/bin/python || echo $$HOME/miniforge3/bin/python)
+PYTHON := $(shell if [ -x ./.venv/bin/python ]; then echo ./.venv/bin/python; elif [ -x "$$HOME/miniforge3/bin/python" ]; then echo "$$HOME/miniforge3/bin/python"; else command -v python3 || echo python; fi)
 
 install:
 	bash scripts/install_local.sh

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -181,7 +182,7 @@ def get_gdrive_status(cfg: EchoBeanConfig) -> dict[str, Any]:
         rclone_remotes = [configured_remote] + rclone_remotes
     rclone_usable = rclone_available and len(rclone_remotes) > 0
 
-    remote_folder = (cfg.gdrive_remote_folder or "Echooooo").strip().strip("/") or "Echooooo"
+    remote_folder = _sanitize_remote_folder(cfg.gdrive_remote_folder or "Echooooo")
     mode = (cfg.gdrive_mode or "auto").strip().lower()
 
     if not cfg.gdrive_enabled or mode == "disabled":
@@ -269,6 +270,19 @@ def _collect_sync_items(cfg: EchoBeanConfig, date_str: str | None = None) -> lis
     return items
 
 
+def _sanitize_remote_folder(raw: str) -> str:
+    cleaned = (raw or "").strip().replace("\\", "/")
+    parts = [p.strip() for p in cleaned.split("/") if p.strip() and p.strip() not in (".", "..")]
+    return "/".join(parts) or "Echooooo"
+
+
+def _is_safe_rclone_remote(remote: str) -> bool:
+    clean = (remote or "").strip()
+    if not clean or clean.startswith("-"):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9_.-]+:", clean))
+
+
 def _sync_desktop(
     items: list[tuple[Path, str]],
     desktop_dir: str,
@@ -276,9 +290,16 @@ def _sync_desktop(
 ) -> tuple[list[str], list[str]]:
     synced: list[str] = []
     errors: list[str] = []
-    base = Path(desktop_dir) / remote_folder
+    safe_folder = _sanitize_remote_folder(remote_folder)
+    desktop_root = Path(desktop_dir).resolve()
+    base = (desktop_root / safe_folder).resolve()
+    if not base.is_relative_to(desktop_root):
+        return [], [f"invalid remote folder: {remote_folder}"]
     for src_path, rel_subpath in items:
-        dest = base / rel_subpath
+        dest = (base / rel_subpath).resolve()
+        if not dest.is_relative_to(base):
+            errors.append(f"invalid relative path: {rel_subpath}")
+            continue
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_path, dest)
@@ -298,6 +319,9 @@ def _sync_rclone(
     rclone_bin = _find_rclone_binary()
     if not rclone_bin:
         return [], ["rclone binary not found"]
+    if not _is_safe_rclone_remote(remote):
+        return [], [f"invalid rclone remote: {remote}"]
+    safe_folder = _sanitize_remote_folder(remote_folder)
 
     synced: list[str] = []
     errors: list[str] = []
@@ -316,7 +340,7 @@ def _sync_rclone(
         src_dir = nlm_dir if subdir == "NotebookLM_Sources" else (vault_dir / subdir)
         if not src_dir.is_dir():
             continue
-        dest_remote = f"{remote}{remote_folder}/{subdir}"
+        dest_remote = f"{remote}{safe_folder}/{subdir}"
         cmd = [rclone_bin, "copy", str(src_dir), dest_remote]
         if date_str and subdir in _OBSIDIAN_SUBDIRS:
             pattern = f"{date_str}.md" if subdir == "Daily" else (

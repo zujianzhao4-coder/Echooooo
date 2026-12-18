@@ -72,6 +72,7 @@ class WatchFolderService:
         self._recent_files: list[dict[str, Any]] = []
         self._last_error: str | None = None
         self._pending_sizes: dict[str, tuple[int, int]] = {}
+        self._seen_file_sigs: dict[str, tuple[int, int]] = {}
         self._has_pending_files: bool = False
 
     @staticmethod
@@ -267,9 +268,23 @@ class WatchFolderService:
 
                 scanned_files += 1
                 try:
+                    file_sig = (st.st_size, st.st_mtime_ns)
+                    if self._seen_file_sigs.get(file_key) == file_sig or (
+                        self._is_seen_callback is None
+                        and storage.is_watch_file_stat_seen(file_key, st.st_size, st.st_mtime_ns)
+                    ):
+                        self._seen_file_sigs[file_key] = file_sig
+                        skipped_count += 1
+                        continue
+
+                    if st.st_size > 200 * 1024 * 1024:
+                        errors.append(f"{file_path.name}: 文件超过 200 MB 安全上限，已跳过")
+                        continue
+
                     sha256 = compute_file_sha256(file_path)
                     chunk_id = f"watch_{sha256[:24]}"
                     if self._is_already_seen(sha256, chunk_id):
+                        self._seen_file_sigs[file_key] = file_sig
                         skipped_count += 1
                         continue
 
@@ -299,6 +314,7 @@ class WatchFolderService:
                         chunk_id=chunk_id,
                         task_id=task_id,
                     )
+                    self._seen_file_sigs[file_key] = file_sig
 
                     if res.get("duplicate"):
                         skipped_count += 1

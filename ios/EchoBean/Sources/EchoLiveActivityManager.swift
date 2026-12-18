@@ -25,6 +25,8 @@ final class EchoLiveActivityManager: ObservableObject {
     private var transientDismissTask: Task<Void, Never>?
     private var hasSessionActivity: Bool = false
     private var meterCancellable: AnyCancellable?
+    private var passportMeterCancellable: AnyCancellable?
+    private var lastPassportMeterUptime: TimeInterval = 0
     #endif
 
     init() {
@@ -45,6 +47,36 @@ final class EchoLiveActivityManager: ObservableObject {
                     waveformSamples: samples,
                     isSpeechActive: recorder.liveMeter.isSpeechActive,
                     elapsedSeconds: recorder.liveMeter.sessionElapsedSeconds
+                )
+            }
+        #endif
+    }
+
+    /// Subscribes to FoloToy AI Passport BLE level & elapsed updates so Dynamic Island animates smoothly.
+    func bindPassportMeter(
+        to passportBLE: PassportBLERelayManager,
+        isMacConnected: @escaping () -> Bool,
+        asrEngineLabel: @escaping () -> String,
+        isPhoneRecording: @escaping () -> Bool
+    ) {
+        #if os(iOS) && canImport(ActivityKit)
+        guard passportMeterCancellable == nil else { return }
+        passportMeterCancellable = passportBLE.$liveAudioLevel
+            .combineLatest(passportBLE.$activeSessionDurationSec)
+            .dropFirst()
+            .sink { [weak self, weak passportBLE] level, duration in
+                guard let self, let passportBLE, passportBLE.isRemoteRecording else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                guard (now - self.lastPassportMeterUptime) >= 0.95 else { return }
+                self.lastPassportMeterUptime = now
+                self.syncPassportRemoteRecording(
+                    isRemoteRecording: true,
+                    deviceName: passportBLE.deviceName,
+                    durationSec: duration,
+                    liveLevel: level,
+                    isMacConnected: isMacConnected(),
+                    asrEngineLabel: asrEngineLabel(),
+                    iPhoneIsRecording: isPhoneRecording()
                 )
             }
         #endif
@@ -255,22 +287,28 @@ final class EchoLiveActivityManager: ObservableObject {
                 engineBadge: isMacConnected ? "AI Passport · \(asrEngineLabel)" : "AI Passport 蓝牙串流中",
                 sourceLabel: deviceName,
                 detailLine: "每 60 秒自动切片同步",
-                isMacConnected: isMacConnected
+                isMacConnected: isMacConnected,
+                sourceKind: "passport_ble"
             )
             startOrUpdate(sessionId: "passport_\(deviceName)", state: state, force: false)
-        } else if hasSessionActivity, let current = activeActivity, lastPushedState?.sourceLabel == deviceName {
+        } else if hasSessionActivity, let current = activeActivity, lastPushedState?.isRemotePassport == true {
             hasSessionActivity = false
+            let resolvedFinalSec = max(
+                max(0, Int(durationSec.rounded())),
+                lastPushedState?.frozenElapsedSeconds ?? 0
+            )
             let finalState = EchoRecordingActivityAttributes.ContentState(
                 phase: .completed,
                 timerAnchorDate: Date(),
-                frozenElapsedSeconds: max(0, Int(durationSec.rounded())),
+                frozenElapsedSeconds: resolvedFinalSec,
                 highlightCount: 0,
                 levelBars: [0.35, 0.60, 0.82, 0.90, 0.82, 0.60, 0.35],
                 isSpeechActive: false,
                 engineBadge: "AI Passport 录音已归档",
                 sourceLabel: deviceName,
                 detailLine: "正在后台同步至电脑整理",
-                isMacConnected: isMacConnected
+                isMacConnected: isMacConnected,
+                sourceKind: "passport_ble"
             )
             finishAndDismiss(activity: current, finalState: finalState, lingerSeconds: 4.0)
         }
@@ -302,7 +340,8 @@ final class EchoLiveActivityManager: ObservableObject {
             engineBadge: engineBadge,
             sourceLabel: sourceLabel,
             detailLine: detailLine,
-            isMacConnected: isMacConnected
+            isMacConnected: isMacConnected,
+            sourceKind: "transient"
         )
         startOrUpdate(sessionId: "transient_\(Int(Date().timeIntervalSince1970))", state: state, force: true)
 

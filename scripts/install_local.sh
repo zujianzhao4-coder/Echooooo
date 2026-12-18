@@ -118,18 +118,20 @@ bash "$REPO_ROOT/mac-app/build_app.sh" "${BUILD_ARGS[@]}" "$STAGE_APP"
 echo "==> [4/6] Stopping running Echooooo app and local backend..."
 pkill -TERM -f 'Echooooo\.app/Contents/MacOS/EchoBeanMac' 2>/dev/null || true
 pkill -TERM -f 'EchoBeanMac$' 2>/dev/null || true
-pkill -TERM -f 'python.* -m backend(\s|$)' 2>/dev/null || true
+pkill -TERM -f 'python.* -m backend([[:space:]]|$)' 2>/dev/null || true
 pkill -TERM -f 'backend-runtime/echobean-backend' 2>/dev/null || true
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   if ! pgrep -f 'Echooooo\.app/Contents/MacOS/EchoBeanMac' >/dev/null 2>&1 \
-     && ! pgrep -f 'python.* -m backend(\s|$)' >/dev/null 2>&1 \
+     && ! pgrep -f 'EchoBeanMac$' >/dev/null 2>&1 \
+     && ! pgrep -f 'python.* -m backend([[:space:]]|$)' >/dev/null 2>&1 \
      && ! pgrep -f 'backend-runtime/echobean-backend' >/dev/null 2>&1; then
     break
   fi
   sleep 0.3
 done
 pkill -KILL -f 'Echooooo\.app/Contents/MacOS/EchoBeanMac' 2>/dev/null || true
-pkill -KILL -f 'python.* -m backend(\s|$)' 2>/dev/null || true
+pkill -KILL -f 'EchoBeanMac$' 2>/dev/null || true
+pkill -KILL -f 'python.* -m backend([[:space:]]|$)' 2>/dev/null || true
 pkill -KILL -f 'backend-runtime/echobean-backend' 2>/dev/null || true
 
 echo "==> [5/6] Installing to $CANONICAL_APP and removing duplicate copies..."
@@ -218,7 +220,7 @@ if [[ "$LAUNCH" -eq 1 ]]; then
     sleep 0.5
   done
   if [[ "$HEALTH_OK" -eq 0 ]]; then
-    echo "    Note: backend did not respond on 8765-8767 within 15s (it may still be initializing)."
+    echo "    Note: backend did not respond on 8765-8769 within 15s (it may still be initializing)."
   fi
 else
   echo "==> [6/6] Skipping launch (--no-launch)."

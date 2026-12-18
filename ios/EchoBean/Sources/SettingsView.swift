@@ -283,9 +283,21 @@ struct SettingsView: View {
         guard let raw = items.first?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return
         }
+        let looksLikeHostOrURL = raw.contains("://")
+            || raw.contains("/")
+            || raw.contains(":")
+            || raw.contains(".")
+            || raw.lowercased() == "localhost"
         if raw.lowercased().hasPrefix("echobean://") {
             onScannedPairingURL(raw)
             syncFromManager()
+        } else if !looksLikeHostOrURL, let svc = syncManager.pendingTokenProtectedService {
+            syncManager.pairDiscoveredService(svc, token: raw)
+            syncFromManager()
+            onShowToast("已使用粘贴口令尝试配对 \(svc.displayName)…")
+        } else if !looksLikeHostOrURL, syncManager.needsPairingAuthPrompt, !syncManager.configuredHost.isEmpty {
+            tokenPromptDraft = raw
+            submitTokenPrompt()
         } else if let resolved = EndpointURLResolver.resolve(host: raw, port: nil, explicitPort: false) {
             hostInput = resolved.scheme == "https" ? "\(resolved.scheme)://\(resolved.host)\(resolved.basePath)" : resolved.host
             portInput = resolved.port.map(String.init) ?? ""
@@ -361,7 +373,7 @@ struct SettingsView: View {
                         Image(systemName: env.missingRequiredComponents.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(env.missingRequiredComponents.isEmpty ? .green : EchoBeanTheme.amber)
-                        Text("Mac 本地工作台环境（\(env.runtimeMode == "bundled" ? "独立包" : "源码") · v\(env.version.isEmpty ? "1.6.0" : env.version)）")
+                        Text("Mac 本地工作台环境（\(env.runtimeMode == "bundled" ? "独立包" : "源码") · v\(env.version.isEmpty ? "1.6.1" : env.version)）")
                             .font(.caption.weight(.semibold))
                     }
                     HStack(spacing: 8) {
@@ -408,9 +420,9 @@ struct SettingsView: View {
 
                     Button {
                         UIPasteboard.general.string = WorkbenchDeploymentSpec.homebrewInstallCommand
-                        onShowToast("已复制：\(WorkbenchDeploymentSpec.homebrewInstallCommand)")
+                        onShowToast("已复制下载安装命令")
                     } label: {
-                        Label("复制 Brew 命令", systemImage: "terminal")
+                        Label("复制终端命令", systemImage: "terminal")
                             .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.bordered)
@@ -647,7 +659,7 @@ struct SettingsView: View {
 
     private var appVersionDisplay: String {
         let short = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.6.0"
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.6.1"
         let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return build.isEmpty ? "v\(short)" : "v\(short) (\(build))"

@@ -839,10 +839,8 @@ struct SessionDetailCanvasView: View {
         var attr = AttributedString(text)
         let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return attr }
-        let lowerText = text.lowercased()
-        let lowerTerm = clean.lowercased()
-        var start = lowerText.startIndex
-        while let range = lowerText.range(of: lowerTerm, range: start..<lowerText.endIndex) {
+        var start = text.startIndex
+        while let range = text.range(of: clean, options: [.caseInsensitive], range: start..<text.endIndex) {
             if let attrRange = Range(range, in: attr) {
                 attr[attrRange].backgroundColor = DesignTokens.Colors.amber.opacity(0.35)
             }

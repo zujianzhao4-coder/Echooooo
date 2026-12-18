@@ -654,6 +654,8 @@ typedef struct {
     esp_codec_dev_handle_t codec_dev;
 
     char ws_rx_buf[768];
+    size_t ws_rx_len;
+    bool ws_rx_text_active;
 } echobean_ctx_t;
 
 static echobean_ctx_t s_ctx;
@@ -1060,24 +1062,53 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
+        s_ctx.ws_rx_len = 0;
+        s_ctx.ws_rx_text_active = false;
         xEventGroupSetBits(s_ctx.ws_events, WS_CONNECTED_BIT);
         xEventGroupClearBits(s_ctx.ws_events, WS_CLOSED_BIT);
         ESP_LOGI(TAG, "WebSocket connected");
         break;
     case WEBSOCKET_EVENT_DISCONNECTED:
     case WEBSOCKET_EVENT_CLOSED:
+        s_ctx.ws_rx_len = 0;
+        s_ctx.ws_rx_text_active = false;
         xEventGroupClearBits(s_ctx.ws_events, WS_CONNECTED_BIT);
         xEventGroupSetBits(s_ctx.ws_events, WS_CLOSED_BIT);
         break;
     case WEBSOCKET_EVENT_DATA:
-        if (data && data->op_code == 0x01 && data->data_ptr && data->data_len > 0) {
-            size_t copy_len = (size_t)data->data_len;
-            if (copy_len >= sizeof(s_ctx.ws_rx_buf)) {
-                copy_len = sizeof(s_ctx.ws_rx_buf) - 1U;
+        if (data && data->data_ptr && data->data_len > 0) {
+            if (data->op_code == 0x01) {
+                if (data->payload_offset == 0) {
+                    s_ctx.ws_rx_len = 0;
+                    s_ctx.ws_rx_text_active = true;
+                }
+            } else if (data->op_code != 0x00) {
+                s_ctx.ws_rx_len = 0;
+                s_ctx.ws_rx_text_active = false;
+                break;
             }
-            memcpy(s_ctx.ws_rx_buf, data->data_ptr, copy_len);
-            s_ctx.ws_rx_buf[copy_len] = '\0';
-            handle_ws_text_message(s_ctx.ws_rx_buf);
+            if (!s_ctx.ws_rx_text_active) {
+                break;
+            }
+            size_t avail = (sizeof(s_ctx.ws_rx_buf) - 1U > s_ctx.ws_rx_len)
+                ? (sizeof(s_ctx.ws_rx_buf) - 1U - s_ctx.ws_rx_len)
+                : 0U;
+            size_t copy_len = (size_t)data->data_len;
+            if (copy_len > avail) {
+                copy_len = avail;
+            }
+            if (copy_len > 0) {
+                memcpy(s_ctx.ws_rx_buf + s_ctx.ws_rx_len, data->data_ptr, copy_len);
+                s_ctx.ws_rx_len += copy_len;
+            }
+            size_t end_off = (size_t)data->payload_offset + (size_t)data->data_len;
+            bool payload_done = (data->payload_len <= 0) || (end_off >= (size_t)data->payload_len);
+            if (payload_done && data->fin) {
+                s_ctx.ws_rx_buf[s_ctx.ws_rx_len] = '\0';
+                s_ctx.ws_rx_len = 0;
+                s_ctx.ws_rx_text_active = false;
+                handle_ws_text_message(s_ctx.ws_rx_buf);
+            }
         }
         break;
     default:
@@ -1271,19 +1302,30 @@ static void audio_capture_task_fn(void *arg)
             continue;
         }
 
-        size_t copy_samples = read_samples;
-        if (s_ctx.pcm_fill + copy_samples > ECHOBEAN_STREAMER_FRAME_SAMPLES) {
-            copy_samples = ECHOBEAN_STREAMER_FRAME_SAMPLES - s_ctx.pcm_fill;
+        size_t sample_offset = 0;
+        while (sample_offset < read_samples) {
+            size_t space = ECHOBEAN_STREAMER_FRAME_SAMPLES - s_ctx.pcm_fill;
+            size_t copy_samples = read_samples - sample_offset;
+            if (copy_samples > space) {
+                copy_samples = space;
+            }
+            memcpy(
+                s_ctx.pcm_frame + s_ctx.pcm_fill,
+                sub_buf + sample_offset,
+                copy_samples * sizeof(int16_t));
+            s_ctx.pcm_fill += copy_samples;
+            sample_offset += copy_samples;
+            if (s_ctx.pcm_fill >= ECHOBEAN_STREAMER_FRAME_SAMPLES) {
+                encode_and_queue_pcm_frame(false);
+            }
         }
-        memcpy(s_ctx.pcm_frame + s_ctx.pcm_fill, sub_buf, copy_samples * sizeof(int16_t));
-        s_ctx.pcm_fill += copy_samples;
 
         bool do_flush = s_ctx.flush_requested;
         if (do_flush) {
             s_ctx.flush_requested = false;
         }
-        if (s_ctx.pcm_fill >= ECHOBEAN_STREAMER_FRAME_SAMPLES || (do_flush && s_ctx.pcm_fill > 0)) {
-            encode_and_queue_pcm_frame(do_flush);
+        if (do_flush && s_ctx.pcm_fill > 0) {
+            encode_and_queue_pcm_frame(true);
         }
         if (do_flush) {
             echobean_ima_adpcm_reset(&s_ctx.adpcm_state);

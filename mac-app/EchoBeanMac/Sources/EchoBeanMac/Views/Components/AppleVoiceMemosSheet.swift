@@ -17,6 +17,7 @@ struct AppleVoiceMemosSheet: View {
     @State private var preferAppleTranscriptDraft: Bool = true
     @State private var baselineChoice: SyncBaselineChoice = .todayOnly
     @State private var didInit = false
+    @State private var isHydratingDraft = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -30,11 +31,16 @@ struct AppleVoiceMemosSheet: View {
         .frame(width: 590)
         .onAppear {
             if !didInit {
+                isHydratingDraft = true
+                defer { isHydratingDraft = false }
                 didInit = true
                 enabledDraft = appState.config.voiceMemosEnabled ?? false
                 preferAppleTranscriptDraft = appState.config.voiceMemosPreferAppleTranscript ?? true
                 let ts = appState.config.voiceMemosSinceTs ?? 0
+                let todayStart = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970
                 if ts <= 0 {
+                    baselineChoice = .allRecent
+                } else if ts >= todayStart - 3600 {
                     baselineChoice = .todayOnly
                 } else {
                     baselineChoice = .last7Days
@@ -153,6 +159,7 @@ struct AppleVoiceMemosSheet: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .onChange(of: enabledDraft) { _, newValue in
+                        guard !isHydratingDraft else { return }
                         let sinceVal: Double? = (baselineChoice == .todayOnly && (appState.config.voiceMemosSinceTs ?? 0) <= 0)
                             ? Date().timeIntervalSince1970 - 3600
                             : nil
@@ -167,6 +174,7 @@ struct AppleVoiceMemosSheet: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .onChange(of: preferAppleTranscriptDraft) { _, newValue in
+                        guard !isHydratingDraft else { return }
                         Task { await appState.updateVoiceMemosSettings(preferAppleTranscript: newValue) }
                     }
                 Spacer()
@@ -184,6 +192,7 @@ struct AppleVoiceMemosSheet: View {
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 320)
                 .onChange(of: baselineChoice) { _, choice in
+                    guard !isHydratingDraft else { return }
                     let epoch: Double
                     switch choice {
                     case .todayOnly:

@@ -10,6 +10,8 @@ struct WatchHomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulseExpanded = false
     @State private var crownDetent: Double = 0
+    @State private var lastCrownHighlightStep: Int = 0
+    @State private var lastCrownHighlightUptime: TimeInterval = 0
 
     // Echooooo Watch OLED Palette
     private let obsidianBg = Color(red: 6.0 / 255.0, green: 9.0 / 255.0, blue: 15.0 / 255.0)
@@ -62,7 +64,21 @@ struct WatchHomeView: View {
             isContinuous: false,
             isHapticFeedbackEnabled: true
         )
+        .onChange(of: crownDetent) { _, newValue in
+            guard recorder.isRecording else { return }
+            let step = Int(newValue.rounded())
+            let now = ProcessInfo.processInfo.systemUptime
+            if abs(step - lastCrownHighlightStep) >= 2 && (now - lastCrownHighlightUptime) >= 1.2 {
+                lastCrownHighlightStep = step
+                lastCrownHighlightUptime = now
+                recorder.markHighlight()
+                WKInterfaceDevice.current().play(.click)
+            }
+        }
         .onChange(of: recorder.isRecording) { _, recording in
+            if recording {
+                lastCrownHighlightStep = Int(crownDetent.rounded())
+            }
             updatePulse(recording: recording)
         }
         .onChange(of: isLuminanceReduced) { _, reduced in

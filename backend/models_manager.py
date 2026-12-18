@@ -26,6 +26,8 @@ SENSEVOICE_MIRRORS: tuple[str, ...] = (
 
 _STATE_LOCK = threading.RLock()
 _DOWNLOAD_THREAD: threading.Thread | None = None
+_DOWNLOAD_DONE_EVENT = threading.Event()
+_DOWNLOAD_DONE_EVENT.set()
 _STATE: dict[str, Any] = {
     "sensevoice_dir": "",
     "downloading": False,
@@ -255,6 +257,10 @@ def _run_download(sensevoice_dir: Path) -> None:
             )
         except Exception:
             pass
+    finally:
+        with _STATE_LOCK:
+            _STATE["downloading"] = False
+            _DOWNLOAD_DONE_EVENT.set()
 
 
 def start_sensevoice_download(*, force: bool = False, sync: bool = False) -> dict[str, Any]:
@@ -273,8 +279,13 @@ def start_sensevoice_download(*, force: bool = False, sync: bool = False) -> dic
         }
 
     thread_to_join: threading.Thread | None = None
+    wait_event: threading.Event | None = None
     with _STATE_LOCK:
-        if _STATE["downloading"] and _DOWNLOAD_THREAD is not None and _DOWNLOAD_THREAD.is_alive():
+        active_download = bool(_STATE["downloading"]) and (
+            not _DOWNLOAD_DONE_EVENT.is_set()
+            or (_DOWNLOAD_THREAD is not None and _DOWNLOAD_THREAD.is_alive())
+        )
+        if active_download:
             if not sync:
                 return {
                     "ok": True,
@@ -283,7 +294,9 @@ def start_sensevoice_download(*, force: bool = False, sync: bool = False) -> dic
                     "status": get_models_status(),
                 }
             thread_to_join = _DOWNLOAD_THREAD
+            wait_event = _DOWNLOAD_DONE_EVENT
         else:
+            _DOWNLOAD_DONE_EVENT.clear()
             _STATE["sensevoice_dir"] = str(sensevoice_dir)
             _STATE["downloading"] = True
             _STATE["progress_pct"] = 0.0
@@ -310,8 +323,11 @@ def start_sensevoice_download(*, force: bool = False, sync: bool = False) -> dic
                     "status": snapshot,
                 }
 
-    if thread_to_join is not None:
-        thread_to_join.join(timeout=600)
+    if thread_to_join is not None or wait_event is not None:
+        if thread_to_join is not None and thread_to_join.is_alive():
+            thread_to_join.join(timeout=600)
+        elif wait_event is not None:
+            wait_event.wait(timeout=600)
         status = get_models_status()
         res: dict[str, Any] = {
             "ok": bool(status["sensevoice_ready"] and not status["error"]),

@@ -1,7 +1,7 @@
 # Echooooo Privacy Policy / 隐私政策
 
-**Effective Date / 生效日期**: 2026-12-16  
-**Applies to / 适用范围**: Echooooo for iOS (`com.echobean.ios`), Echooooo for watchOS (`com.echobean.ios.watchkitapp`), and Echooooo for macOS (`com.echobean.mac`)
+**Effective Date / 生效日期**: 2026-12-18  
+**Applies to / 适用范围**: Echooooo for iOS (`com.echobean.ios`), Echooooo for watchOS (`com.echobean.ios.watchkitapp`), Echooooo Widget & Live Activity (`com.echobean.ios.widget`), and Echooooo for macOS (`com.echobean.mac`)
 
 ---
 
@@ -31,7 +31,7 @@ By default, Echooooo runs offline using local on-device transcription (SenseVoic
 - Please review the privacy policy of any external AI or cloud storage provider you choose to configure.
 
 ### 4. Required Reason APIs (`PrivacyInfo.xcprivacy`)
-All three Apple targets ship verified `PrivacyInfo.xcprivacy` manifests declaring only first-party on-device functionality:
+All four Apple targets (`EchoBean`, `EchoBeanWatch`, `EchoBeanWidget`, and `EchoBeanMac`) ship verified `PrivacyInfo.xcprivacy` manifests declaring only first-party on-device functionality:
 - `UserDefaults` (`CA92.1`): persist local app settings, pairing preferences, and queue state.
 - `FileTimestamp` (`C617.1`): display recording timestamps, order daily memories, and detect watch-folder / Obsidian file updates.
 - `SystemBootTime` (`35F9.1`, iOS): compute monotonic elapsed durations during active recording sessions.
@@ -72,7 +72,7 @@ Echooooo 是一款开源、本地优先（Local-First）的个人语音与记忆
 - 请查阅并遵循您所选第三方服务商各自的隐私条款。
 
 ### 四、Apple 隐私清单声明（`PrivacyInfo.xcprivacy`）
-iOS、watchOS 与 macOS 三端均内置标准 `PrivacyInfo.xcprivacy` 清单，仅声明应用自身必需的端侧 API：
+iOS、watchOS、WidgetKit 扩展（`EchoBeanWidget`）与 macOS 四端均内置标准 `PrivacyInfo.xcprivacy` 清单，仅声明应用自身必需的端侧 API：
 - `UserDefaults`（`CA92.1`）：保存本地偏好设置、配对信息与离线同步队列状态；
 - `FileTimestamp`（`C617.1`）：展示录音时间、按日排序记忆以及检测监控目录与 Obsidian 笔记增量变化；
 - `SystemBootTime`（`35F9.1`，仅 iOS）：计算单次录音会话的单调递增时长。

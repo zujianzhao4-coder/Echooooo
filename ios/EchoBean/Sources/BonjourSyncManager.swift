@@ -37,6 +37,8 @@ struct ServerHealthInfo: Decodable, Equatable {
     let ytDlpReady: Bool?
     let ffmpegReady: Bool?
     let runtimeMode: String?
+    let tokenRequired: Bool?
+    let authOk: Bool?
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -55,6 +57,8 @@ struct ServerHealthInfo: Decodable, Equatable {
         case ytDlpReady = "yt_dlp_ready"
         case ffmpegReady = "ffmpeg_ready"
         case runtimeMode = "runtime_mode"
+        case tokenRequired = "token_required"
+        case authOk = "auth_ok"
     }
 }
 
@@ -1397,6 +1401,17 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             }
             let resolvedMacName = decoded?.hostname ?? displayName
             configuredName = resolvedMacName
+            if decoded?.tokenRequired == true && decoded?.authOk == false {
+                let reason = "需要配对口令 (Token 未填写或无效)"
+                lastError = "电脑端已启用配对口令保护，请扫码或在设置中填写正确口令"
+                connectionState = .offline(
+                    macName: resolvedMacName,
+                    host: configuredHost,
+                    port: configuredPort,
+                    reason: reason
+                )
+                return false
+            }
             connectionState = .connected(macName: resolvedMacName, host: configuredHost, port: configuredPort)
             consecutiveSyncFailures = 0
             nextAutoRetryAt = .distantPast
@@ -1958,14 +1973,29 @@ final class BonjourSyncManager: NSObject, ObservableObject {
 
     @discardableResult
     func setSegmentHighlight(segmentId: String, highlighted: Bool) async -> Bool {
-        if let idx = remoteTasks.firstIndex(where: { $0.id == segmentId }) {
+        let taskIdx = remoteTasks.firstIndex(where: { $0.id == segmentId })
+        let prevTaskHighlight = taskIdx.flatMap { remoteTasks[$0].highlighted }
+        let historyIdx = remoteHistoryTasks.firstIndex(where: { $0.id == segmentId })
+        let prevHistoryHighlight = historyIdx.flatMap { remoteHistoryTasks[$0].highlighted }
+
+        let rollback = {
+            if let idx = self.remoteTasks.firstIndex(where: { $0.id == segmentId }) {
+                self.remoteTasks[idx].highlighted = prevTaskHighlight
+            }
+            if let idx = self.remoteHistoryTasks.firstIndex(where: { $0.id == segmentId }) {
+                self.remoteHistoryTasks[idx].highlighted = prevHistoryHighlight
+            }
+        }
+
+        if let idx = taskIdx {
             remoteTasks[idx].highlighted = highlighted
         }
-        if let idx = remoteHistoryTasks.firstIndex(where: { $0.id == segmentId }) {
+        if let idx = historyIdx {
             remoteHistoryTasks[idx].highlighted = highlighted
         }
         guard connectionState.isConnected,
               let url = buildURL(path: "/api/segments/\(segmentId)/highlight") else {
+            rollback()
             return false
         }
         var request = URLRequest(url: url)
@@ -1980,8 +2010,10 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                 return true
             }
+            rollback()
             return false
         } catch {
+            rollback()
             return false
         }
     }
@@ -2088,9 +2120,31 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             )
         }
 
+        let contentDisposition = httpResponse.value(forHTTPHeaderField: "Content-Disposition") ?? ""
         let contentType = (httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-        let ext = contentType.contains("wav") ? "wav" : "m4a"
+        let ext = Self.inferAudioExtension(contentType: contentType, contentDisposition: contentDisposition)
         return (data, ext)
+    }
+
+    private static func inferAudioExtension(contentType: String, contentDisposition: String) -> String {
+        let supported: Set<String> = ["m4a", "wav", "mp3", "qta", "aac", "ogg", "opus", "flac", "caf", "aiff"]
+        if let range = contentDisposition.range(of: #"filename="?([^";\r\n]+)"?"#, options: [.regularExpression, .caseInsensitive]) {
+            let token = String(contentDisposition[range])
+            let ext = URL(fileURLWithPath: token.replacingOccurrences(of: "\"", with: "")).pathExtension.lowercased()
+            if supported.contains(ext) {
+                return ext
+            }
+        }
+        if contentType.contains("wav") { return "wav" }
+        if contentType.contains("mpeg") || contentType.contains("mp3") { return "mp3" }
+        if contentType.contains("quicktime") { return "qta" }
+        if contentType.contains("aac") { return "aac" }
+        if contentType.contains("opus") { return "opus" }
+        if contentType.contains("ogg") { return "ogg" }
+        if contentType.contains("flac") { return "flac" }
+        if contentType.contains("x-caf") || contentType.contains("audio/caf") { return "caf" }
+        if contentType.contains("aiff") { return "aiff" }
+        return "m4a"
     }
 
     // MARK: - Ask My Echoes (Mac + Obsidian Online / Local Offline Fallback)

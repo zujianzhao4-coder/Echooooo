@@ -267,6 +267,7 @@ struct AskEchoesSheet: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .disabled(isAsking)
                 }
 
                 Rectangle()
@@ -308,6 +309,7 @@ struct AskEchoesSheet: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .disabled(isAsking)
                 .help(includeObsidian ? "已开启 Obsidian 知识库联合检索，点击关闭" : "点击开启 Obsidian 知识库联合检索")
 
                 Spacer(minLength: 6)

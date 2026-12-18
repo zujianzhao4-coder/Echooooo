@@ -1,6 +1,6 @@
 [project]
 name = "echooooo-backend"
-version = "1.6.0"
+version = "1.6.1"
 description = "Echooooo local-first AI voice & video memory hub backend"
 requires-python = ">=3.10"
 

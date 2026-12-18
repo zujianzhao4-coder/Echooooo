@@ -50,6 +50,12 @@ public struct EchoRecordingActivityAttributes: ActivityAttributes {
         public var detailLine: String
         /// Indicates whether Mac local backend is actively connected.
         public var isMacConnected: Bool
+        /// Capture origin type ("iphone", "passport_ble", or "transient") so Live Activity controls match capabilities.
+        public var sourceKind: String
+
+        public var isRemotePassport: Bool {
+            sourceKind == "passport_ble"
+        }
 
         public init(
             phase: EchoLiveActivityPhase,
@@ -61,7 +67,8 @@ public struct EchoRecordingActivityAttributes: ActivityAttributes {
             engineBadge: String = "本地录制 · 静音自动跳过",
             sourceLabel: String = "iPhone 录音",
             detailLine: String = "",
-            isMacConnected: Bool = false
+            isMacConnected: Bool = false,
+            sourceKind: String = "iphone"
         ) {
             self.phase = phase
             self.timerAnchorDate = timerAnchorDate
@@ -73,6 +80,27 @@ public struct EchoRecordingActivityAttributes: ActivityAttributes {
             self.sourceLabel = sourceLabel
             self.detailLine = detailLine
             self.isMacConnected = isMacConnected
+            self.sourceKind = sourceKind
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case phase, timerAnchorDate, frozenElapsedSeconds, highlightCount, levelBars
+            case isSpeechActive, engineBadge, sourceLabel, detailLine, isMacConnected, sourceKind
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            phase = try c.decode(EchoLiveActivityPhase.self, forKey: .phase)
+            timerAnchorDate = try c.decode(Date.self, forKey: .timerAnchorDate)
+            frozenElapsedSeconds = try c.decode(Int.self, forKey: .frozenElapsedSeconds)
+            highlightCount = try c.decode(Int.self, forKey: .highlightCount)
+            levelBars = try c.decode([Double].self, forKey: .levelBars)
+            isSpeechActive = try c.decode(Bool.self, forKey: .isSpeechActive)
+            engineBadge = try c.decode(String.self, forKey: .engineBadge)
+            sourceLabel = try c.decode(String.self, forKey: .sourceLabel)
+            detailLine = try c.decode(String.self, forKey: .detailLine)
+            isMacConnected = try c.decode(Bool.self, forKey: .isMacConnected)
+            sourceKind = try c.decodeIfPresent(String.self, forKey: .sourceKind) ?? "iphone"
         }
     }
 

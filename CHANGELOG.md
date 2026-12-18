@@ -9,8 +9,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Planned
-- Sparkle 2 EdDSA-signed `appcast.xml` auto-updates for notarized macOS direct releases
 - Additional open-source hardware presets and expanded multi-language ASR tuning
+
+---
+
+## [1.6.1] - 2026-12-18
+
+### Added
+- **Recording Sessions, Optional LLM Polish & Personal Glossary**:
+  - Automatic session grouping (`backend/session_service.py`), session chapter summarization (`POST /api/sessions/{id}/summarize`), manual split/merge (`POST /api/sessions/{id}/split`, `POST /api/sessions/merge`), optional LLM transcript polish (`POST /api/segments/{id}/polish`), inline editing (`PATCH /api/segments/{id}/transcript`), and personal glossary management (`/api/glossary`) with alias-expanded search (`GET /api/search`).
+- **Feishu / Lark, Apple Voice Memos & Plaud OAuth**:
+  - Added Feishu / Lark webhook card push, OpenAPI Docx/Bitable export, and Minutes import (`/api/integrations/feishu/*`).
+  - Added incremental Apple Voice Memos sync (`/api/integrations/voice-memos/*`) with `.qta` / `.m4a` support, native `tsrp` transcript reuse, and zero-FDA `Echooooo_VoiceMemo_Inbox.shortcut`.
+  - Added Plaud OAuth PKCE browser login and cloud sync (`/api/integrations/plaud/oauth/*`, `/api/integrations/plaud/sync`).
+- **Native Ed25519 macOS OTA Updates & WidgetKit Live Activity**:
+  - Shipped built-in `EchoUpdater` (`mac-app/EchoBeanMac/Sources/EchoUpdater`) with pinned Ed25519 signature verification and atomic replacement via `scripts/release_mac_update.py` (`latest-mac.json` + `appcast.xml`).
+  - Added `EchoBeanWidget` iOS 17+ Dynamic Island & Lock Screen Live Activity (`EchoRecordingLiveActivity`) and macOS Floating Capsule HUD (`FloatingCapsuleHUDView`).
+
+### Fixed
+- **Backend & Security Hardening**:
+  - Fixed Plaud OAuth local callback server shutdown deadlock, Feishu `/open-apis` URL doubling, Feishu Minutes export `TypeError`, strict `YYYY-MM-DD` path-traversal guards, SSRF validation for webhooks/Playwright/Plaud presigned URLs, cross-origin secret exfiltration checks on LLM/ASR/Plaud overrides, `0600` config file permissions, unauthenticated `/api/health` path redaction, and local Ollama/LM Studio support without an API key.
+  - Fixed `storage.py` idempotent clip creation, duplicate glossary canonical conflict detection (HTTP 409), empty `session_ids` filtering, FTS5 `polished_transcript` backfill, and watch-folder file-stat fast path.
+  - Fixed `environment.py` / `models_manager.py` deploy and download concurrency races, `voice_memos.py` 200 MB cap and `ZPATH` indexing, `plaud_bridge.py` SQLite descriptor leaks and `SIGTERM` shutdown, and `release_mac_update.py` ZIP symlink extraction guard.
+- **macOS, iOS, watchOS & Firmware**:
+  - Fixed macOS SSE stream blocking `@MainActor`, URL path encoding, `AppState` high-frequency redraws, settings draft auto-save loops, `VoiceMemo` / `WatchFolder` Codable keys, `ReleaseDownloadSession` task cancellation, dynamic Homebrew `ffmpeg` resolution, and standalone bundle packaging (`shortcuts/` + `docs/flasher/` + full `otool -L` dylib scan).
+  - Fixed iOS `verifyHealth` pairing-token enforcement (`token_required` / `auth_ok`), multi-format audio playback caching, Live Activity `.widgetURL` & AI Passport BLE controls/live meter, `SettingsView` bare token pasting, and Apple Watch Digital Crown highlight trigger.
+  - Fixed FoloToy AI Passport NimBLE host task stack usage (moved 1.5 KB GATT control buffers off stack + `CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=6144`), BLE-to-offline-flash sample drop loop, fragmented WebSocket RX reassembly, SoftAP HTML apostrophe escaping (`&#39;`), and blank-password preservation across Passport and DIY ESP32 portals.
+  - Removed duplicate GitHub Release tag trigger in `build-folotoy-firmware.yml`, added `EchoBeanWidget` provisioning profile support to `build-ios-ipa.yml`, and expanded `scripts/sync_version.py` & `scripts/verify_release_readiness.py` across all manifests, `pyproject.toml`, and firmware/Swift fallbacks.
 
 ---
 

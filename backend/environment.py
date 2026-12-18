@@ -459,7 +459,8 @@ class PythonRuntimeEnvironmentProvider:
         pkg_map = {
             "sherpa_onnx": "sherpa-onnx",
         }
-        to_install = [pkg_map.get(m, m) for m in (missing if (missing and not force) else list(CORE_PYTHON_MODULES))]
+        target_mods = list(CORE_PYTHON_MODULES) if force else missing
+        to_install = [pkg_map.get(m, m) for m in target_mods]
         if not to_install:
             return {"ok": True, "installed": []}
         _install_python_packages(to_install, progress_cb=progress_cb)
@@ -1293,17 +1294,33 @@ def deploy_environment_target(
 
     # SenseVoice delegates to models_manager's dedicated async downloader
     if clean_target == "sensevoice_model" and not sync:
-        models_manager.start_sensevoice_download(force=force, sync=False)
+        dl_res = models_manager.start_sensevoice_download(force=force, sync=False)
         return {
-            "ok": True,
+            "ok": bool(dl_res.get("ok", True)),
             "target": clean_target,
             "method": "mirror_download" if clean_method == "auto" else clean_method,
-            "started": True,
+            "started": bool(dl_res.get("started", False)),
             "environment": collect_environment_status(cfg=eff_cfg),
         }
 
     if sync:
-        _run_deploy_job(provider, clean_method, eff_cfg, force)
+        join_thread: threading.Thread | None = None
+        with _DEPLOY_LOCK:
+            existing_thread = _DEPLOY_THREADS.get(clean_target)
+            existing_state = _DEPLOY_STATES.get(clean_target)
+            if existing_thread is not None and existing_thread.is_alive() and existing_state and existing_state.deploying:
+                join_thread = existing_thread
+            else:
+                _DEPLOY_STATES[clean_target] = _DeployJobState(
+                    deploying=True,
+                    progress_pct=5.0,
+                    method=clean_method,
+                    message=f"正在准备部署 {provider.name}…",
+                )
+        if join_thread is not None:
+            join_thread.join(timeout=600)
+        else:
+            _run_deploy_job(provider, clean_method, eff_cfg, force)
         with _DEPLOY_LOCK:
             job = _DEPLOY_STATES.get(clean_target)
             err = job.error if job else ""

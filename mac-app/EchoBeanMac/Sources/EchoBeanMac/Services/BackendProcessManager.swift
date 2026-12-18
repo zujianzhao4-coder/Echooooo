@@ -165,6 +165,9 @@ final class BackendProcessManager: ObservableObject {
             url = parent
         }
 
+        // Current working directory (helpful when running from source checkout)
+        candidates.append(FileManager.default.currentDirectoryPath)
+
         // Standard workspace path
         candidates.append((("~/Workspace/echo-bean") as NSString).expandingTildeInPath)
 
@@ -190,6 +193,13 @@ final class BackendProcessManager: ObservableObject {
 
     func resolvePythonExecutable(repoRoot: String) -> String? {
         let fm = FileManager.default
+        if let envPython = ProcessInfo.processInfo.environment["ECHOBEAN_PYTHON"],
+           !envPython.isEmpty {
+            let expanded = (envPython as NSString).expandingTildeInPath
+            if fm.isExecutableFile(atPath: expanded) {
+                return expanded
+            }
+        }
         let venvPython = (repoRoot as NSString).appendingPathComponent(".venv/bin/python")
         if fm.isExecutableFile(atPath: venvPython) {
             return venvPython
@@ -197,6 +207,11 @@ final class BackendProcessManager: ObservableObject {
         let miniforgePython = ("~/miniforge3/bin/python" as NSString).expandingTildeInPath
         if fm.isExecutableFile(atPath: miniforgePython) {
             return miniforgePython
+        }
+        for candidate in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
+            if fm.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
         }
         return nil
     }
@@ -735,7 +750,7 @@ final class BackendProcessManager: ObservableObject {
         proc.arguments = arguments
         let outPipe = Pipe()
         proc.standardOutput = outPipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
             let data = outPipe.fileHandleForReading.readDataToEndOfFile()

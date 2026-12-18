@@ -39,7 +39,8 @@ USAGE
   esac
 done
 
-RAW_DMG="${POSITIONAL_DMG:-${ECHOBEAN_DMG_OUTPUT:-$REPO_ROOT/dist/Echooooo-macOS-arm64.dmg}}"
+HOST_ARCH="$(uname -m)"
+RAW_DMG="${POSITIONAL_DMG:-${ECHOBEAN_DMG_OUTPUT:-$REPO_ROOT/dist/Echooooo-macOS-${HOST_ARCH}.dmg}}"
 mkdir -p "$(dirname "$RAW_DMG")"
 OUTPUT_DMG_DIR="$(cd "$(dirname "$RAW_DMG")" && pwd)"
 OUTPUT_DMG="$OUTPUT_DMG_DIR/$(basename "$RAW_DMG")"

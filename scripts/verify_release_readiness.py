@@ -142,23 +142,59 @@ class ReadinessChecker:
                     f"expected {version}/{build}, found MARKETING_VERSION={mk_vals}, CURRENT_PROJECT_VERSION={bv_vals}",
                 )
 
-        # docs/flasher/manifest-folotoy.json
-        manifest = REPO_ROOT / "docs" / "flasher" / "manifest-folotoy.json"
-        if not manifest.is_file():
-            self.fail("Version parity (manifest-folotoy.json)", "file missing")
-        else:
-            try:
-                m_ver = json.loads(manifest.read_text(encoding="utf-8")).get("version")
-            except Exception as exc:
-                self.fail("Version parity (manifest-folotoy.json)", f"invalid JSON: {exc}")
+        # pyproject.toml
+        pyproject = REPO_ROOT / "pyproject.toml"
+        if pyproject.is_file():
+            m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"), re.MULTILINE)
+            actual = m.group(1) if m else "<missing>"
+            if actual == version:
+                self.ok("Version parity (pyproject.toml)", actual)
             else:
-                if m_ver == version:
-                    self.ok("Version parity (manifest-folotoy.json)", m_ver)
+                self.fail("Version parity (pyproject.toml)", f"expected {version}, found {actual}")
+
+        # docs/flasher/manifest-*.json (FoloToy + all DIY boards)
+        flasher_manifests = sorted((REPO_ROOT / "docs" / "flasher").glob("manifest-*.json"))
+        if not flasher_manifests:
+            self.fail("Version parity (docs/flasher/manifest-*.json)", "no manifests found")
+        else:
+            mismatched = []
+            for mf in flasher_manifests:
+                try:
+                    m_ver = json.loads(mf.read_text(encoding="utf-8")).get("version")
+                except Exception as exc:
+                    mismatched.append(f"{mf.name}: invalid JSON ({exc})")
+                    continue
+                if m_ver != version:
+                    mismatched.append(f"{mf.name}={m_ver!r}")
+            if not mismatched:
+                self.ok("Version parity (docs/flasher/manifest-*.json)", f"{version} ({len(flasher_manifests)} manifests)")
+            else:
+                self.fail("Version parity (docs/flasher/manifest-*.json)", f"expected {version}, mismatched: {', '.join(mismatched)}")
+
+        # docs/sidestore-source.json
+        sidestore = REPO_ROOT / "docs" / "sidestore-source.json"
+        if sidestore.is_file():
+            try:
+                ss = json.loads(sidestore.read_text(encoding="utf-8"))
+                v0 = ss["apps"][0]["versions"][0]
+                ss_ver, ss_build = v0.get("version"), v0.get("buildVersion")
+            except Exception as exc:
+                self.fail("Version parity (docs/sidestore-source.json)", f"invalid JSON: {exc}")
+            else:
+                if ss_ver == version and str(ss_build) == build:
+                    self.ok("Version parity (docs/sidestore-source.json)", f"{ss_ver} / {ss_build}")
                 else:
-                    self.fail(
-                        "Version parity (manifest-folotoy.json)",
-                        f"expected {version}, found {m_ver!r}",
-                    )
+                    self.fail("Version parity (docs/sidestore-source.json)", f"expected {version}/{build}, found {ss_ver}/{ss_build}")
+
+        # packaging/homebrew/echooooo.rb
+        cask = REPO_ROOT / "packaging" / "homebrew" / "echooooo.rb"
+        if cask.is_file():
+            m = re.search(r'\bversion\s+"([^"]+)"', cask.read_text(encoding="utf-8"))
+            actual = m.group(1) if m else "<missing>"
+            if actual == version:
+                self.ok("Version parity (packaging/homebrew/echooooo.rb)", actual)
+            else:
+                self.fail("Version parity (packaging/homebrew/echooooo.rb)", f"expected {version}, found {actual}")
 
         # docs/flasher/index.html
         flasher_html = REPO_ROOT / "docs" / "flasher" / "index.html"

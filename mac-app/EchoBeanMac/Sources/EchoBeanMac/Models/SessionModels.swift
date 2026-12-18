@@ -33,7 +33,7 @@ struct SessionChapter: Codable, Equatable, Identifiable {
     let sliceCount: Int
     let bullets: [String]
 
-    var id: String { "\(startTaskId)_\(title)" }
+    var id: String { "\(startTaskId)_\(endTaskId)_\(startTime)_\(title)" }
 
     enum CodingKeys: String, CodingKey {
         case title, bullets
@@ -244,7 +244,7 @@ struct GroupedSearchMatch: Codable, Equatable, Identifiable {
     let seq: Int?
     let positionRatio: Double
 
-    var id: String { "\(taskId)_\(sourceField)_\(matchedTerm)" }
+    var id: String { "\(taskId)_\(sourceField)_\(matchedTerm)_\(seq ?? -1)_\(snippet.prefix(24))" }
 
     init(
         taskId: String,

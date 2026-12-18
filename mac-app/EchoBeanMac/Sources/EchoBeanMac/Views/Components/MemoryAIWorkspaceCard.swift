@@ -775,6 +775,7 @@ struct MemoryAIWorkspaceCard: View {
         let q = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !isSendingChat else { return }
 
+        let targetTaskId = task.id
         let historySnapshot = chatMessages
         chatMessages.append(ChatHistoryMessage(role: "user", content: q))
         chatInput = ""
@@ -782,13 +783,19 @@ struct MemoryAIWorkspaceCard: View {
         isSendingChat = true
 
         Task {
-            defer { isSendingChat = false }
+            defer {
+                if task.id == targetTaskId {
+                    isSendingChat = false
+                }
+            }
             do {
-                let res = try await appState.chatWithSegment(task.id, question: q, history: historySnapshot)
+                let res = try await appState.chatWithSegment(targetTaskId, question: q, history: historySnapshot)
+                guard task.id == targetTaskId else { return }
                 chatModeLabel = res.mode
                 chatMessages.append(ChatHistoryMessage(role: "assistant", content: res.answer))
                 suggestedFollowups = res.suggestedFollowups
             } catch {
+                guard task.id == targetTaskId else { return }
                 chatError = error.localizedDescription
             }
         }
@@ -802,5 +809,6 @@ struct MemoryAIWorkspaceCard: View {
         chatError = nil
         chatModeLabel = nil
         suggestedFollowups = []
+        isSendingChat = false
     }
 }

@@ -55,8 +55,8 @@ if [[ "$OUTPUT_APP" != /* ]]; then
 fi
 OUTPUT_DIR="$(dirname "$OUTPUT_APP")"
 
-# Read single version truth from root VERSION (fallback 1.6.0)
-APP_VERSION="1.6.0"
+# Read single version truth from root VERSION (fallback 1.6.1)
+APP_VERSION="1.6.1"
 if [[ -f "$REPO_ROOT/VERSION" ]]; then
   RAW_VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
   if [[ -n "$RAW_VERSION" ]]; then
@@ -146,9 +146,19 @@ fi
 BIN_DIR="$(dirname "$BIN_PATH")"
 for spm_bundle in "$BIN_DIR"/*.bundle; do
   if [[ -d "$spm_bundle" ]]; then
-    ditto "$spm_bundle" "$OUTPUT_APP/Contents/Resources/$(basename "$spm_bundle")"
+    bundle_name="$(basename "$spm_bundle")"
+    if [[ "$bundle_name" == "EchoBeanMac_EchoBeanMac.bundle" && -d "$OUTPUT_APP/Contents/Resources/Assets" ]]; then
+      continue
+    fi
+    ditto "$spm_bundle" "$OUTPUT_APP/Contents/Resources/$bundle_name"
   fi
 done
+
+VOICE_MEMO_SHORTCUT="$REPO_ROOT/shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"
+if [[ -f "$VOICE_MEMO_SHORTCUT" ]]; then
+  mkdir -p "$OUTPUT_APP/Contents/Resources/shortcuts"
+  cp "$VOICE_MEMO_SHORTCUT" "$OUTPUT_APP/Contents/Resources/shortcuts/"
+fi
 
 PRIVACY_MANIFEST="$PKG_DIR/Resources/PrivacyInfo.xcprivacy"
 if [[ -f "$PRIVACY_MANIFEST" ]]; then
@@ -167,6 +177,9 @@ if [[ "$EMBED_RUNTIME" -eq 1 ]]; then
   if [[ -d "$REPO_ROOT/docs" ]]; then
     mkdir -p "$OUTPUT_APP/Contents/Resources/docs"
     cp "$REPO_ROOT/docs/"*.md "$OUTPUT_APP/Contents/Resources/docs/" 2>/dev/null || true
+    if [[ -d "$REPO_ROOT/docs/flasher" ]]; then
+      ditto "$REPO_ROOT/docs/flasher" "$OUTPUT_APP/Contents/Resources/docs/flasher"
+    fi
   fi
   REPO_PLIST_BLOCK=""
 else

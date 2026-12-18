@@ -215,8 +215,16 @@ struct SyncKnowledgeView: View {
             Toggle("", isOn: Binding(
                 get: { appState.obsidianEnabled },
                 set: { newValue in
+                    let previous = appState.obsidianEnabled
                     appState.obsidianEnabled = newValue
-                    flashSavedBadge()
+                    Task {
+                        let ok = await appState.updateConfigPatch(obsidianEnabled: newValue)
+                        if ok {
+                            flashSavedBadge()
+                        } else {
+                            appState.obsidianEnabled = previous
+                        }
+                    }
                 }
             ))
             .labelsHidden()
@@ -591,7 +599,9 @@ struct SyncKnowledgeView: View {
         gdriveRcloneRemote = cfg.gdriveRcloneRemote ?? ""
         let rawFolder = (cfg.gdriveRemoteFolder ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         gdriveRemoteFolder = (rawFolder.isEmpty || rawFolder == "EchoBean") ? "Echooooo" : rawFolder
-        didSyncGDriveDraft = true
+        if appState.hasLoadedInitialConfig {
+            didSyncGDriveDraft = true
+        }
     }
 
     private func saveGDriveConfigAuto() async {

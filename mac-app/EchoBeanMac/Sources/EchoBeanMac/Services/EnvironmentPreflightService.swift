@@ -25,12 +25,22 @@ struct HostToolingSnapshot: Equatable, Sendable {
 // MARK: - Download Progress Helper
 
 private final class ReleaseDownloadSession: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let lock = NSLock()
     private var continuation: CheckedContinuation<URL, Error>?
+    private weak var activeTask: URLSessionDownloadTask?
     private let onProgress: @Sendable (Double, String) -> Void
     private var lastReportedPct: Int = -1
 
     init(onProgress: @escaping @Sendable (Double, String) -> Void) {
         self.onProgress = onProgress
+    }
+
+    private func takeContinuation() -> CheckedContinuation<URL, Error>? {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        return cont
     }
 
     func download(from url: URL) async throws -> URL {
@@ -40,10 +50,28 @@ private final class ReleaseDownloadSession: NSObject, URLSessionDownloadDelegate
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        return try await withCheckedThrowingContinuation { cont in
-            self.continuation = cont
-            let task = session.downloadTask(with: url)
-            task.resume()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                let task = session.downloadTask(with: url)
+                lock.lock()
+                self.continuation = cont
+                self.activeTask = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            lock.lock()
+            let task = self.activeTask
+            let cont = self.continuation
+            self.continuation = nil
+            self.activeTask = nil
+            lock.unlock()
+            task?.cancel()
+            cont?.resume(throwing: CancellationError())
         }
     }
 
@@ -80,18 +108,19 @@ private final class ReleaseDownloadSession: NSObject, URLSessionDownloadDelegate
                 try FileManager.default.removeItem(at: tmpDest)
             }
             try FileManager.default.moveItem(at: location, to: tmpDest)
-            continuation?.resume(returning: tmpDest)
-            continuation = nil
+            if let cont = takeContinuation() {
+                cont.resume(returning: tmpDest)
+            } else {
+                try? FileManager.default.removeItem(at: tmpDest)
+            }
         } catch {
-            continuation?.resume(throwing: error)
-            continuation = nil
+            takeContinuation()?.resume(throwing: error)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
-            continuation?.resume(throwing: error)
-            continuation = nil
+            takeContinuation()?.resume(throwing: error)
         }
     }
 }
@@ -742,8 +771,24 @@ struct FFmpegNativeProvider: EnvironmentDeploymentProviding {
         }
         onProgress(20.0, "正在通过 Homebrew 安装 ffmpeg…")
         _ = try await NativeProcessRunner.runChecked(executable: brew, arguments: ["install", "ffmpeg"])
+        let brewPrefix = (try? await NativeProcessRunner.runChecked(executable: brew, arguments: ["--prefix"]))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedFFmpeg: String = {
+            if let prefix = brewPrefix, !prefix.isEmpty {
+                let candidate = "\(prefix)/bin/ffmpeg"
+                if FileManager.default.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+            for fallback in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+                if FileManager.default.isExecutableFile(atPath: fallback) {
+                    return fallback
+                }
+            }
+            return "/opt/homebrew/bin/ffmpeg"
+        }()
         onProgress(100.0, "FFmpeg 安装完成")
-        return "/opt/homebrew/bin/ffmpeg"
+        return resolvedFFmpeg
     }
 }
 
@@ -876,8 +921,8 @@ final class EnvironmentPreflightService: ObservableObject {
     @Published private(set) var deployLogs: [String] = []
 
     private var providers: [any EnvironmentDeploymentProviding] = []
-    private var nativeDeployStates: [String: EnvironmentDeployJobState] = [:]
-    private var sseDeployStates: [String: EnvironmentDeployJobState] = [:]
+    @Published private var nativeDeployStates: [String: EnvironmentDeployJobState] = [:]
+    @Published private var sseDeployStates: [String: EnvironmentDeployJobState] = [:]
     private var pollingTask: Task<Void, Never>?
 
     init() {
@@ -898,7 +943,7 @@ final class EnvironmentPreflightService: ObservableObject {
     var mergedItems: [EnvironmentComponentStatus] {
         var result: [EnvironmentComponentStatus] = []
         let backendItems = backendEnvironment?.items ?? []
-        let backendMap = Dictionary(uniqueKeysWithValues: backendItems.map { ($0.id, $0) })
+        let backendMap = Dictionary(backendItems.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
         let applySSEOverlay: (EnvironmentComponentStatus) -> EnvironmentComponentStatus = { item in
             guard let live = self.sseDeployStates[item.id] else { return item }

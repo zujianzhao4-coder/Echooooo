@@ -162,16 +162,18 @@ jobs:
 
       - name: Validate commercial Apple Developer secrets
         env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
           IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
           IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
           WATCH_PROVISION_PROFILE_BASE64: ${{ secrets.WATCH_PROVISION_PROFILE_BASE64 }}
+          WIDGET_PROVISION_PROFILE_BASE64: ${{ secrets.WIDGET_PROVISION_PROFILE_BASE64 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
         run: |
           set -euo pipefail
-          for var in IOS_DIST_CERT_P12_BASE64 IOS_DIST_CERT_PASSWORD IOS_PROVISION_PROFILE_BASE64 WATCH_PROVISION_PROFILE_BASE64 ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_BASE64; do
+          for var in APPLE_TEAM_ID IOS_DIST_CERT_P12_BASE64 IOS_DIST_CERT_PASSWORD IOS_PROVISION_PROFILE_BASE64 WATCH_PROVISION_PROFILE_BASE64 WIDGET_PROVISION_PROFILE_BASE64 ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_BASE64; do
             if [[ -z "${!var:-}" ]]; then
               echo "Error: required App Store secret '${var}' is not configured." >&2
               exit 1
@@ -184,6 +186,7 @@ jobs:
           IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
           IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
           WATCH_PROVISION_PROFILE_BASE64: ${{ secrets.WATCH_PROVISION_PROFILE_BASE64 }}
+          WIDGET_PROVISION_PROFILE_BASE64: ${{ secrets.WIDGET_PROVISION_PROFILE_BASE64 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
@@ -206,15 +209,30 @@ jobs:
           mkdir -p "$PROFILES_DIR"
           echo "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode > "${RUNNER_TEMP}/ios.mobileprovision"
           echo "$WATCH_PROVISION_PROFILE_BASE64" | base64 --decode > "${RUNNER_TEMP}/watch.mobileprovision"
+          echo "$WIDGET_PROVISION_PROFILE_BASE64" | base64 --decode > "${RUNNER_TEMP}/widget.mobileprovision"
 
-          IOS_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "${RUNNER_TEMP}/ios.mobileprovision")")"
-          WATCH_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "${RUNNER_TEMP}/watch.mobileprovision")")"
+          IOS_PLIST="$(security cms -D -i "${RUNNER_TEMP}/ios.mobileprovision")"
+          WATCH_PLIST="$(security cms -D -i "${RUNNER_TEMP}/watch.mobileprovision")"
+          WIDGET_PLIST="$(security cms -D -i "${RUNNER_TEMP}/widget.mobileprovision")"
+
+          IOS_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$IOS_PLIST")"
+          WATCH_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$WATCH_PLIST")"
+          WIDGET_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$WIDGET_PLIST")"
+          IOS_PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$IOS_PLIST")"
+          WATCH_PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$WATCH_PLIST")"
+          WIDGET_PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$WIDGET_PLIST")"
+
           cp "${RUNNER_TEMP}/ios.mobileprovision" "${PROFILES_DIR}/${IOS_UUID}.mobileprovision"
           cp "${RUNNER_TEMP}/watch.mobileprovision" "${PROFILES_DIR}/${WATCH_UUID}.mobileprovision"
+          cp "${RUNNER_TEMP}/widget.mobileprovision" "${PROFILES_DIR}/${WIDGET_UUID}.mobileprovision"
           echo "IOS_PROFILE_UUID=${IOS_UUID}" >> "$GITHUB_ENV"
           echo "WATCH_PROFILE_UUID=${WATCH_UUID}" >> "$GITHUB_ENV"
+          echo "WIDGET_PROFILE_UUID=${WIDGET_UUID}" >> "$GITHUB_ENV"
+          echo "IOS_PROFILE_NAME=${IOS_PROFILE_NAME}" >> "$GITHUB_ENV"
+          echo "WATCH_PROFILE_NAME=${WATCH_PROFILE_NAME}" >> "$GITHUB_ENV"
+          echo "WIDGET_PROFILE_NAME=${WIDGET_PROFILE_NAME}" >> "$GITHUB_ENV"
 
-      - name: Archive signed iOS + watchOS app and upload to TestFlight
+      - name: Archive signed iOS + watchOS + WidgetKit app and upload to TestFlight
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -229,12 +247,40 @@ jobs:
 
           ARCHIVE_PATH="${RUNNER_TEMP}/EchoBean-AppStore.xcarchive"
           EXPORT_PATH="${RUNNER_TEMP}/export"
-          rm -rf "$ARCHIVE_PATH" "$EXPORT_PATH"
+          EXPORT_PLIST="${RUNNER_TEMP}/ExportOptions-AppStore.plist"
+          rm -rf "$ARCHIVE_PATH" "$EXPORT_PATH" "$EXPORT_PLIST"
 
-          XCODE_SIGN_ARGS=()
-          if [[ -n "${APPLE_TEAM_ID:-}" ]]; then
-            XCODE_SIGN_ARGS+=(DEVELOPMENT_TEAM="$APPLE_TEAM_ID")
-          fi
+          cat > "$EXPORT_PLIST" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>destination</key>
+            <string>export</string>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.echobean.ios</key>
+              <string>${IOS_PROFILE_NAME}</string>
+              <key>com.echobean.ios.watchkitapp</key>
+              <string>${WATCH_PROFILE_NAME}</string>
+              <key>com.echobean.ios.widget</key>
+              <string>${WIDGET_PROFILE_NAME}</string>
+            </dict>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>uploadSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
 
           xcodebuild \
             -project ios/EchoBean.xcodeproj \
@@ -242,13 +288,15 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$ARCHIVE_PATH" \
-            "${XCODE_SIGN_ARGS[@]}" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
             archive
 
           xcodebuild -exportArchive \
             -archivePath "$ARCHIVE_PATH" \
             -exportPath "$EXPORT_PATH" \
-            -exportOptionsPlist ios/ExportOptions-AppStore.plist
+            -exportOptionsPlist "$EXPORT_PLIST"
 
           IPA_FILE="$(find "$EXPORT_PATH" -maxdepth 1 -name '*.ipa' | head -n 1)"
           if [[ -z "$IPA_FILE" || ! -f "$IPA_FILE" ]]; then
@@ -283,4 +331,7 @@ jobs:
           fi
           if [[ -n "${WATCH_PROFILE_UUID:-}" ]]; then
             rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${WATCH_PROFILE_UUID}.mobileprovision"
+          fi
+          if [[ -n "${WIDGET_PROFILE_UUID:-}" ]]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${WIDGET_PROFILE_UUID}.mobileprovision"
           fi

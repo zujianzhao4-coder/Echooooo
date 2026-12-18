@@ -7,8 +7,6 @@ on:
     paths:
       - "firmware/folotoy-ai-passport/**"
       - ".github/workflows/build-folotoy-firmware.yml"
-    tags:
-      - "v*"
   pull_request:
     paths:
       - "firmware/folotoy-ai-passport/**"
@@ -20,7 +18,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -155,12 +153,3 @@ jobs:
             dist/Echooooo-AI-Passport-full.bin.sha256
             firmware/folotoy-ai-passport/main/echooooo_font_16.c
           if-no-files-found: error
-
-      - name: Attach firmware to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/Echooooo-AI-Passport-full.bin
-            dist/Echooooo-AI-Passport-full.bin.sha256

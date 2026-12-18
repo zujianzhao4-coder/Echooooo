@@ -53,6 +53,7 @@ final class PassportBLERelayManager: ObservableObject {
     @Published private(set) var isHighlightActive: Bool = false
     @Published private(set) var liveAudioLevel: Float = 0
     @Published private(set) var activeSessionDurationSec: TimeInterval = 0
+    @Published private(set) var lastCompletedSessionDurationSec: TimeInterval = 0
     @Published private(set) var receivedSegmentsCount: Int = 0
     @Published private(set) var discoveredDevices: [DiscoveredPassport] = []
     @Published private(set) var lastEventSummary: String?
@@ -226,6 +227,9 @@ final class PassportBLERelayManager: ObservableObject {
                 deviceName = name
             }
             if !state.isConnected {
+                if activeSessionDurationSec > 0 {
+                    lastCompletedSessionDurationSec = activeSessionDurationSec
+                }
                 isRemoteRecording = false
                 isReceivingOfflineSlot = false
                 isHighlightActive = false
@@ -257,6 +261,9 @@ final class PassportBLERelayManager: ObservableObject {
             }
 
         case .recordingStateChanged(let recording, let highlightActive):
+            if !recording && activeSessionDurationSec > 0 {
+                lastCompletedSessionDurationSec = activeSessionDurationSec
+            }
             isRemoteRecording = recording
             isHighlightActive = highlightActive
             if !recording {
