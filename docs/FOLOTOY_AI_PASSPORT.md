@@ -119,6 +119,9 @@ cc -std=c11 -Wall -Wextra -Werror -Ifirmware/folotoy-ai-passport/main \
   firmware/folotoy-ai-passport/tests/test_host_logic.c \
   firmware/folotoy-ai-passport/main/echobean_streamer.c \
   firmware/folotoy-ai-passport/main/echobean_provisioning.c \
+  firmware/folotoy-ai-passport/main/echobean_blufi.c \
+  firmware/folotoy-ai-passport/main/echobean_ble_audio.c \
+  firmware/folotoy-ai-passport/main/echobean_offline_store.c \
   firmware/folotoy-ai-passport/main/passport_ui.c \
   -lm -o /tmp/test_passport_host && /tmp/test_passport_host
 ```
@@ -129,7 +132,7 @@ cc -std=c11 -Wall -Wextra -Werror -Ifirmware/folotoy-ai-passport/main \
 
 ```bash
 # 1. 先确保 Echooooo 后端或 Echooooo.app 已在 8765 端口运行
-~/miniforge3/bin/python -m backend
+python3 -m backend
 
 # 2. 运行 FoloToy AI Passport 硬件模拟验收
 python3 scripts/simulate_hardware.py --mode folotoy

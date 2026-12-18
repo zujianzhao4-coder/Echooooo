@@ -11,10 +11,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -28,11 +31,15 @@ import httpx
 from backend import exporter, memory_ai, storage
 from backend.config import EchoBeanConfig, load_config, resolve_path
 
+logger = logging.getLogger(__name__)
+
 _FEISHU_HOSTS_SUFFIXES = (".feishu.cn", ".larksuite.com", ".larkoffice.com")
 _FEISHU_API_HOSTS = {"open.feishu.cn", "open.larksuite.com"}
+_FEISHU_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,80}$")
+_FEISHU_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _FEISHU_URL_RE = re.compile(
     r"https?://(?:[a-zA-Z0-9-]+\.)*(?:feishu\.cn|larksuite\.com|larkoffice\.com)/"
-    r"(minutes|docx|wiki)/([A-Za-z0-9_-]{6,64})",
+    r"(minutes|docx|wiki)/([A-Za-z0-9][A-Za-z0-9_-]{5,63})",
     re.IGNORECASE,
 )
 
@@ -52,6 +59,37 @@ def _find_lark_cli_binary() -> str | None:
     return None
 
 
+def _is_disallowed_webhook_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _validate_strict_date_str(date_str: str | None) -> str:
+    raw = (date_str or "").strip()
+    if not raw:
+        return date.today().isoformat()
+    if not _FEISHU_DATE_RE.fullmatch(raw):
+        raise ValueError(f"日期格式无效（应为 YYYY-MM-DD）: {raw}")
+    try:
+        datetime.strptime(raw, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"日期无效: {raw}") from exc
+    return raw
+
+
+def _validate_feishu_identifier(value: str, label: str) -> str:
+    clean = (value or "").strip()
+    if not _FEISHU_TOKEN_RE.fullmatch(clean):
+        raise ValueError(f"{label} 格式无效")
+    return clean
+
+
 def validate_webhook_url(raw_url: str, *, require_feishu_host: bool = False) -> str:
     url = (raw_url or "").strip()
     if not url:
@@ -61,14 +99,34 @@ def validate_webhook_url(raw_url: str, *, require_feishu_host: bool = False) -> 
         raise ValueError("Webhook URL 必须以 https:// 或 http:// 开头")
     if parsed.username or parsed.password:
         raise ValueError("Webhook URL 不能包含内嵌账号密码")
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
         raise ValueError("Webhook URL 缺少域名")
+    allow_localhost = os.environ.get("ECHOBEAN_ALLOW_LOCALHOST_WEBHOOK", "") == "1"
     if host.startswith("169.254.") or host in ("metadata.google.internal", "0.0.0.0"):
         raise ValueError("Webhook URL 不允许访问内网元数据地址")
-    if parsed.scheme != "https" and os.environ.get("ECHOBEAN_ALLOW_LOCALHOST_WEBHOOK", "") != "1":
-        if host not in ("127.0.0.1", "localhost"):
+    if not allow_localhost:
+        if parsed.scheme != "https":
             raise ValueError("外部 Webhook 请使用 https://")
+        if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+            raise ValueError("Webhook URL 不允许访问本机或局域网保留地址")
+        try:
+            ip_obj = ipaddress.ip_address(host)
+        except ValueError:
+            ip_obj = None
+        if ip_obj is not None and _is_disallowed_webhook_ip(ip_obj):
+            raise ValueError("Webhook URL 不允许访问内网或回环地址")
+        if ip_obj is None:
+            try:
+                infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+                for info in infos:
+                    sockaddr = info[4]
+                    if sockaddr:
+                        resolved_ip = ipaddress.ip_address(sockaddr[0])
+                        if _is_disallowed_webhook_ip(resolved_ip):
+                            raise ValueError("Webhook URL 解析到受限的内网或回环地址")
+            except socket.gaierror:
+                pass
     if require_feishu_host:
         is_feishu = host in _FEISHU_API_HOSTS or any(host.endswith(suf) for suf in _FEISHU_HOSTS_SUFFIXES)
         if not is_feishu:
@@ -270,7 +328,7 @@ def push_daily_to_feishu_webhook(
     include_generic: bool = True,
 ) -> dict[str, Any]:
     cfg = cfg or load_config()
-    target_date = (date_str or "").strip() or date.today().isoformat()
+    target_date = _validate_strict_date_str(date_str)
     summary = storage.get_daily_summary(target_date)
     tasks = storage.list_tasks(date_str=target_date, limit=120)
 
@@ -318,10 +376,21 @@ def push_daily_to_feishu_webhook(
 
 
 def _feishu_api_base(domain: str) -> str:
-    clean = (domain or "feishu").strip().lower()
-    if clean.startswith("http://") or clean.startswith("https://"):
-        return clean.rstrip("/")
-    if clean in ("lark", "larksuite", "intl"):
+    clean = (domain or "feishu").strip()
+    low = clean.lower()
+    if low.startswith("http://") or low.startswith("https://"):
+        parsed = urlparse(clean)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        allow_custom = os.environ.get("ECHOBEAN_ALLOW_CUSTOM_FEISHU_DOMAIN", "") == "1"
+        if not allow_custom:
+            if scheme != "https" or host not in _FEISHU_API_HOSTS:
+                raise ValueError("飞书 OpenAPI 域名仅支持 https://open.feishu.cn 或 https://open.larksuite.com")
+        path = (parsed.path or "").rstrip("/")
+        if not path.endswith("/open-apis"):
+            path = f"{path}/open-apis" if path else "/open-apis"
+        return f"{scheme}://{parsed.netloc}{path}"
+    if low in ("lark", "larksuite", "intl"):
         return "https://open.larksuite.com/open-apis"
     return "https://open.feishu.cn/open-apis"
 
@@ -484,16 +553,18 @@ class FeishuOpenAPIClient:
         table_id: str,
         fields: dict[str, Any],
     ) -> dict[str, Any]:
+        safe_app = _validate_feishu_identifier(app_token, "多维表格 App Token")
+        safe_table = _validate_feishu_identifier(table_id, "多维表格 Table ID")
         res = self._request(
             "POST",
-            f"/bitable/v1/apps/{app_token.strip()}/tables/{table_id.strip()}/records",
+            f"/bitable/v1/apps/{safe_app}/tables/{safe_table}/records",
             json_body={"fields": fields},
         )
         record = res.get("record") if isinstance(res, dict) and isinstance(res.get("record"), dict) else res
         return {
             "ok": True,
             "record_id": str((record or {}).get("record_id") or ""),
-            "url": f"{_feishu_web_origin(self.domain)}/base/{app_token.strip()}",
+            "url": f"{_feishu_web_origin(self.domain)}/base/{safe_app}",
         }
 
 
@@ -589,7 +660,12 @@ def lark_cli_list_minutes(query: str = "", count: int = 12) -> list[dict[str, An
         data = _run_lark_cli_json(args, timeout=12.0)
     except Exception:
         return []
-    items = data.get("minutes") or data.get("items") or (data if isinstance(data, list) else [])
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data.get("minutes") or data.get("items") or []
+    else:
+        items = []
     results: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
@@ -618,7 +694,7 @@ def fetch_feishu_url_content(url: str, cfg: EchoBeanConfig | None = None) -> dic
     if not parsed:
         raise ValueError("无法识别的飞书链接（支持 feishu.cn / larksuite.com 下的 minutes、docx、wiki 链接）")
     kind = parsed["kind"]
-    token = parsed["token"]
+    token = _validate_feishu_identifier(parsed["token"], "飞书文档/妙记 Token")
     domain = cfg.feishu_domain or parsed["domain"]
 
     if cfg.feishu_app_id.strip() and cfg.feishu_app_secret.strip():
@@ -628,7 +704,7 @@ def fetch_feishu_url_content(url: str, cfg: EchoBeanConfig | None = None) -> dic
             transcript = client.get_minute_transcript(token)
             title = str(info.get("title") or f"飞书妙记 {token[:8]}").strip()
             dur_ms = float(info.get("duration") or 0.0)
-            dur_sec = dur_ms / 1000.0 if dur_ms > 86400 else dur_ms
+            dur_sec = max(0.0, dur_ms / 1000.0)
             if not transcript:
                 transcript = f"飞书妙记《{title}》（暂未返回转写正文，请确认应用已开通 minutes:minutes.transcript:export 权限）。"
             return {
@@ -644,7 +720,7 @@ def fetch_feishu_url_content(url: str, cfg: EchoBeanConfig | None = None) -> dic
             obj_type = str(node.get("obj_type") or "").lower()
             obj_token = str(node.get("obj_token") or "").strip()
             if obj_type == "docx" and obj_token:
-                doc = client.get_docx_content(obj_token)
+                doc = client.get_docx_content(_validate_feishu_identifier(obj_token, "飞书云文档 ID"))
                 return {
                     "title": str(node.get("title") or doc["title"]).strip(),
                     "author": "飞书知识库",
@@ -653,6 +729,7 @@ def fetch_feishu_url_content(url: str, cfg: EchoBeanConfig | None = None) -> dic
                     "duration_sec": 0.0,
                     "metadata": {"feishu_kind": "wiki", "feishu_token": token, "via": "openapi"},
                 }
+            raise RuntimeError(f"暂不支持导入飞书知识库节点类型：{obj_type or 'unknown'}（目前仅支持云文档 docx）")
         if kind == "docx":
             doc = client.get_docx_content(token)
             return {
@@ -665,6 +742,7 @@ def fetch_feishu_url_content(url: str, cfg: EchoBeanConfig | None = None) -> dic
             }
 
     if cfg.feishu_use_lark_cli and _find_lark_cli_binary():
+        canonical_url = f"{_feishu_web_origin(parsed['domain'])}/{kind}/{token}"
         if kind == "minutes":
             res = _run_lark_cli_json(["minutes", "+detail", token, "--transcript", "--format", "json"], timeout=18.0)
             title = str(res.get("title") or f"飞书妙记 {token[:8]}").strip() if isinstance(res, dict) else f"飞书妙记 {token[:8]}"
@@ -680,7 +758,7 @@ def fetch_feishu_url_content(url: str, cfg: EchoBeanConfig | None = None) -> dic
                 "metadata": {"feishu_kind": "minutes", "feishu_token": token, "via": "lark-cli"},
             }
         if kind in ("docx", "wiki"):
-            res = _run_lark_cli_json(["docs", "+fetch", "--doc", url, "--format", "json"], timeout=18.0)
+            res = _run_lark_cli_json(["docs", "+fetch", "--doc", canonical_url, "--format", "json"], timeout=18.0)
             title = str(res.get("title") or f"飞书文档 {token[:8]}").strip() if isinstance(res, dict) else f"飞书文档 {token[:8]}"
             content = str(res.get("content") or res.get("markdown") or res.get("raw_text") or "").strip() if isinstance(res, dict) else str(res)
             return {
@@ -748,15 +826,17 @@ def sync_feishu_minute(
     try:
         exporter.export_clip_note(updated, cfg=cfg)
         tasks_day = storage.list_tasks(date_str=updated["date_str"], limit=200)
+        stats_day = storage.get_daily_stats(updated["date_str"], tasks=tasks_day)
         summary_rec = storage.get_daily_summary(updated["date_str"])
         exporter.export_daily_obsidian(
             date_str=updated["date_str"],
             tasks=tasks_day,
-            summary_markdown=(summary_rec or {}).get("summary_markdown"),
+            stats=stats_day,
+            summary_markdown=str((summary_rec or {}).get("summary_markdown") or ""),
             cfg=cfg,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to refresh Obsidian export after syncing Feishu minute %s: %s", token, exc)
     return {"ok": True, "duplicate": False, "task": updated, "minute_token": token}
 
 
@@ -765,13 +845,14 @@ def export_daily_to_feishu_doc(
     cfg: EchoBeanConfig | None = None,
 ) -> dict[str, Any]:
     cfg = cfg or load_config()
-    target_date = (date_str or "").strip() or date.today().isoformat()
+    target_date = _validate_strict_date_str(date_str)
     summary = storage.get_daily_summary(target_date)
     tasks = storage.list_tasks(date_str=target_date, limit=120)
     md = (summary or {}).get("summary_markdown") or ""
     if not md.strip():
-        daily_file = resolve_path(cfg.obsidian_vault_dir) / "Daily" / f"{target_date}.md"
-        if daily_file.is_file():
+        daily_dir = (resolve_path(cfg.obsidian_vault_dir) / "Daily").resolve()
+        daily_file = (daily_dir / f"{target_date}.md").resolve()
+        if daily_file.is_relative_to(daily_dir) and daily_file.is_file():
             md = daily_file.read_text(encoding="utf-8")
         else:
             md = exporter.build_transcript_markdown(target_date, tasks)
@@ -790,7 +871,7 @@ def export_daily_to_feishu_bitable(
     cfg = cfg or load_config()
     if not cfg.feishu_bitable_app_token.strip() or not cfg.feishu_bitable_table_id.strip():
         raise ValueError("请先配置飞书多维表格 App Token 和 Table ID")
-    target_date = (date_str or "").strip() or date.today().isoformat()
+    target_date = _validate_strict_date_str(date_str)
     summary = storage.get_daily_summary(target_date)
     tasks = storage.list_tasks(date_str=target_date, limit=120)
     speech_sec = sum(float(t.get("duration_sec") or 0.0) for t in tasks if t.get("kind") != "clip")

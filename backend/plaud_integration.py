@@ -25,8 +25,38 @@ from typing import Any, Callable
 
 import httpx
 
-from backend import storage
+from backend import __version__, storage, video_clipper
 from backend.config import EchoBeanConfig, get_config_path, load_config
+
+_MAX_PLAUD_AUDIO_BYTES = 200 * 1024 * 1024
+_ALLOWED_PLAUD_HOSTS = (
+    "plaud.ai",
+    "plaud.cn",
+)
+
+
+def _is_allowed_plaud_host(host: str) -> bool:
+    clean = (host or "").strip().lower().rstrip(".")
+    return any(clean == d or clean.endswith("." + d) for d in _ALLOWED_PLAUD_HOSTS)
+
+
+def _validate_plaud_service_url(raw_url: str, *, label: str = "Plaud URL") -> str:
+    clean = (raw_url or "").strip()
+    if not clean:
+        raise ValueError(f"{label} 不能为空")
+    parsed = urllib.parse.urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme != "https":
+        if os.environ.get("ECHOBEAN_ALLOW_INSECURE_PLAUD_URL", "") != "1":
+            raise ValueError(f"{label} 必须使用 https://")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{label} 不能包含内嵌账号密码")
+    if not host:
+        raise ValueError(f"{label} 缺少域名")
+    if os.environ.get("ECHOBEAN_ALLOW_CUSTOM_PLAUD_HOST", "") != "1" and not _is_allowed_plaud_host(host):
+        raise ValueError(f"{label} 必须指向官方 plaud.ai / plaud.cn 域名")
+    return clean
 
 DEFAULT_PLAUD_OAUTH_ISSUER = "https://mcp.plaud.ai"
 DEFAULT_PLAUD_MCP_URL = "https://mcp.plaud.ai/mcp"
@@ -118,7 +148,8 @@ def normalize_partner_api_base(raw_base: str) -> str:
     path = parsed.path.rstrip("/")
     if path in ("", "/api"):
         path = "/developer/api"
-    return f"{parsed.scheme}://{parsed.netloc}{path}"
+    normalized = f"{parsed.scheme}://{parsed.netloc}{path}"
+    return _validate_plaud_service_url(normalized, label="Plaud Partner API 地址")
 
 
 def exchange_partner_user_token(
@@ -231,6 +262,7 @@ _PENDING_OAUTH_FLOW: dict[str, Any] = {
     "auth_url": "",
     "started_at": 0.0,
     "server": None,
+    "cancel_event": None,
 }
 
 
@@ -242,7 +274,7 @@ def _issuer_from_mcp_url(mcp_url: str) -> str:
 
 
 def _discover_oauth_metadata(issuer: str, client: httpx.Client) -> dict[str, str]:
-    base = issuer.rstrip("/")
+    base = _validate_plaud_service_url(issuer.rstrip("/"), label="Plaud OAuth Issuer")
     fallback = {
         "issuer": base + "/",
         "authorization_endpoint": f"{base}/authorize",
@@ -255,7 +287,21 @@ def _discover_oauth_metadata(issuer: str, client: httpx.Client) -> dict[str, str
         if resp.status_code == 200:
             data = resp.json()
             if isinstance(data, dict) and data.get("authorization_endpoint") and data.get("token_endpoint"):
-                return {**fallback, **{k: str(v) for k, v in data.items() if isinstance(v, str)}}
+                merged = dict(fallback)
+                for key in (
+                    "issuer",
+                    "authorization_endpoint",
+                    "token_endpoint",
+                    "revocation_endpoint",
+                    "registration_endpoint",
+                ):
+                    val = data.get(key)
+                    if isinstance(val, str) and val.strip():
+                        try:
+                            merged[key] = _validate_plaud_service_url(val.strip(), label=f"Plaud OAuth {key}")
+                        except ValueError:
+                            pass
+                return merged
     except Exception:
         pass
     return fallback
@@ -307,6 +353,7 @@ def _save_oauth_tokens(
         "refresh_token": str(token_payload.get("refresh_token") or existing.get("refresh_token") or ""),
         "token_type": str(token_payload.get("token_type") or "Bearer"),
         "scope": str(token_payload.get("scope") or DEFAULT_PLAUD_SCOPES),
+        "scopes": str(token_payload.get("scope") or token_payload.get("scopes") or DEFAULT_PLAUD_SCOPES),
         "expires_at": now + expires_in,
         "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "user": user_info if user_info is not None else existing.get("user"),
@@ -351,7 +398,7 @@ def get_plaud_oauth_status() -> dict[str, Any]:
         "user": user,
         "expires_at": expires_at,
         "expired": bool(connected and expires_at > 0 and time.time() >= expires_at),
-        "scopes": str(data.get("scopes") or ""),
+        "scopes": str(data.get("scopes") or data.get("scope") or ""),
         "updated_at": str(data.get("updated_at") or ""),
     }
 
@@ -375,13 +422,12 @@ def disconnect_plaud_oauth() -> dict[str, Any]:
     except OSError:
         pass
     with _OAUTH_STATE_LOCK:
-        srv = _PENDING_OAUTH_FLOW.get("server")
-        if srv is not None:
-            try:
-                srv.shutdown()
-            except Exception:
-                pass
-        _PENDING_OAUTH_FLOW.update({"status": "idle", "error": "", "auth_url": "", "server": None})
+        cancel_ev = _PENDING_OAUTH_FLOW.get("cancel_event")
+        if isinstance(cancel_ev, threading.Event):
+            cancel_ev.set()
+        _PENDING_OAUTH_FLOW.update(
+            {"status": "idle", "error": "", "auth_url": "", "server": None, "cancel_event": None}
+        )
     return {"ok": True, "connected": False}
 
 
@@ -449,17 +495,18 @@ def start_plaud_oauth_login(
 ) -> dict[str, Any]:
     """Start RFC 7591 DCR + OAuth 2.0 PKCE login in the user's browser for official Plaud MCP."""
     cfg = cfg or load_config()
-    mcp_url = (cfg.plaud_mcp_url or DEFAULT_PLAUD_MCP_URL).strip()
+    mcp_url = _validate_plaud_service_url((cfg.plaud_mcp_url or DEFAULT_PLAUD_MCP_URL).strip(), label="Plaud MCP URL")
     issuer = _issuer_from_mcp_url(mcp_url)
 
     with _OAUTH_STATE_LOCK:
-        old_srv = _PENDING_OAUTH_FLOW.get("server")
-        if old_srv is not None:
-            try:
-                old_srv.shutdown()
-            except Exception:
-                pass
-            _PENDING_OAUTH_FLOW["server"] = None
+        old_cancel = _PENDING_OAUTH_FLOW.get("cancel_event")
+        if isinstance(old_cancel, threading.Event):
+            old_cancel.set()
+        _PENDING_OAUTH_FLOW["server"] = None
+        _PENDING_OAUTH_FLOW["cancel_event"] = None
+
+    done_event = threading.Event()
+    cancel_event = threading.Event()
 
     class _CallbackHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -490,7 +537,7 @@ def start_plaud_oauth_login(
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
                 self.wfile.write(html_body)
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                done_event.set()
                 return
 
             if not code or state_got != expected_state:
@@ -498,7 +545,7 @@ def start_plaud_oauth_login(
                     _PENDING_OAUTH_FLOW.update({"status": "error", "error": "OAuth 状态校验不匹配，请重新发起授权"})
                 self.send_response(400)
                 self.end_headers()
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                done_event.set()
                 return
 
             setattr(self.server, "auth_code", code)
@@ -513,7 +560,7 @@ def start_plaud_oauth_login(
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(html_body)
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            done_event.set()
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CallbackHandler)
     port = server.server_address[1]
@@ -523,11 +570,18 @@ def start_plaud_oauth_login(
     setattr(server, "expected_state", state)
     setattr(server, "auth_code", "")
 
-    with httpx.Client(timeout=12.0) as client:
-        meta = _discover_oauth_metadata(issuer, client)
-        reg = _register_dynamic_client(meta["registration_endpoint"], redirect_uri, client)
-        client_id = str(reg["client_id"])
-        client_secret = str(reg.get("client_secret") or "")
+    try:
+        with httpx.Client(timeout=12.0) as client:
+            meta = _discover_oauth_metadata(issuer, client)
+            reg = _register_dynamic_client(meta["registration_endpoint"], redirect_uri, client)
+            client_id = str(reg["client_id"])
+            client_secret = str(reg.get("client_secret") or "")
+    except Exception:
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        raise
 
     params = urllib.parse.urlencode(
         {
@@ -551,18 +605,21 @@ def start_plaud_oauth_login(
                 "auth_url": auth_url,
                 "started_at": time.time(),
                 "server": server,
+                "cancel_event": cancel_event,
             }
         )
 
     def _wait_and_exchange() -> None:
         try:
-            server.timeout = max(30, timeout_sec)
-            deadline = time.monotonic() + max(30, timeout_sec)
-            while not getattr(server, "auth_code", "") and time.monotonic() < deadline:
+            server.timeout = 0.5
+            deadline = time.monotonic() + max(5, timeout_sec)
+            while not done_event.is_set() and not cancel_event.is_set() and time.monotonic() < deadline:
                 with _OAUTH_STATE_LOCK:
                     if _PENDING_OAUTH_FLOW.get("status") != "awaiting_browser":
                         break
                 server.handle_request()
+            if cancel_event.is_set():
+                return
             code = str(getattr(server, "auth_code", "") or "")
             if not code:
                 with _OAUTH_STATE_LOCK:
@@ -620,6 +677,7 @@ def start_plaud_oauth_login(
             with _OAUTH_STATE_LOCK:
                 if _PENDING_OAUTH_FLOW.get("server") is server:
                     _PENDING_OAUTH_FLOW["server"] = None
+                    _PENDING_OAUTH_FLOW["cancel_event"] = None
 
     threading.Thread(target=_wait_and_exchange, name="echobean-plaud-oauth", daemon=True).start()
     if open_browser:
@@ -772,7 +830,7 @@ class PlaudMCPClient:
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "Echooooo", "version": "1.6.0"},
+                "clientInfo": {"name": "Echooooo", "version": __version__},
             },
         )
         try:
@@ -964,11 +1022,21 @@ def sync_plaud_recordings(
                 filename = f"{fid}.mp3"
                 codec = "mp3"
                 if audio_obj and audio_obj.get("download_url"):
-                    # Important: download presigned audio URL WITHOUT forwarding Plaud OAuth credentials
-                    dl_resp = dl_client.get(str(audio_obj["download_url"]))
-                    dl_resp.raise_for_status()
-                    raw_audio = dl_resp.content
-                    mime = str(audio_obj.get("mime_type") or dl_resp.headers.get("content-type") or "").split(";")[0].lower()
+                    # Important: validate SSRF & download presigned audio URL WITHOUT forwarding Plaud OAuth credentials
+                    dl_url = str(audio_obj["download_url"]).strip()
+                    video_clipper.validate_clip_url(dl_url, resolve_dns=True)
+                    with dl_client.stream("GET", dl_url) as dl_resp:
+                        dl_resp.raise_for_status()
+                        clen = str(dl_resp.headers.get("content-length") or "").strip()
+                        if clen.isdigit() and int(clen) > _MAX_PLAUD_AUDIO_BYTES:
+                            raise RuntimeError("Plaud 音频文件超过安全大小限制 (200 MB)")
+                        buf = bytearray()
+                        for chunk in dl_resp.iter_bytes():
+                            buf.extend(chunk)
+                            if len(buf) > _MAX_PLAUD_AUDIO_BYTES:
+                                raise RuntimeError("Plaud 音频文件超过安全大小限制 (200 MB)")
+                        raw_audio = bytes(buf)
+                        mime = str(audio_obj.get("mime_type") or dl_resp.headers.get("content-type") or "").split(";")[0].lower()
                     codec = _EXT_BY_AUDIO_MIME.get(mime, "mp3")
                     filename = f"{re.sub(r'[^A-Za-z0-9._-]+', '_', title)[:40] or fid}.{codec}"
 

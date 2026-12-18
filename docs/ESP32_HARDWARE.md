@@ -1,16 +1,18 @@
 # Echooooo ESP32 开源参考硬件指南
 
-Echooooo 提供开箱即用的开源参考固件（[`firmware/esp32/`](../firmware/esp32/)），支持 **ESP32-S3 + INMP441**、**Seeed Studio XIAO ESP32S3 Sense（板载 PDM）** 以及 **通用 ESP32 + INMP441** 三种硬件方案，整套 BOM 成本仅 **¥25 – ¥60**。
+Echooooo 提供开箱即用的开源参考固件（[`firmware/esp32/`](../firmware/esp32/)），支持 **ESP32-C3 SuperMini + INMP441**、**M5Stack Atom Echo**、**ESP32-S3 + INMP441**、**Seeed Studio XIAO ESP32S3 Sense（板载 PDM）** 以及 **通用 ESP32 WROOM-32 + INMP441** 五种硬件方案，整套 BOM 成本 **¥18 – ¥89**（同时支持 [Web Flasher](flasher/index.html) 浏览器刷机或 PlatformIO 编译）。
 
 ---
 
-## 1. 硬件 BOM 选型（¥25 – ¥60）
+## 1. 硬件 BOM 选型（¥18 – ¥89）
 
-| 方案 | 主控开发板 | 麦克风 | 预估成本 | 适用场景 | 推荐度 |
+| 方案 | PlatformIO 环境 | 主控开发板 | 麦克风 | 预估成本 | 适用场景 |
 |---|---|---|---|---|---|
-| **方案 A（推荐桌面/工位）** | ESP32-S3-DevKitC-1（建议 N8R8 / N16R8 含 PSRAM） | INMP441 I2S MEMS 模块 | ~¥35 – ¥50 | 桌面全天候拾音、15–30s 完整大缓存、会议拾音 | ★★★★★ |
-| **方案 B（穿戴/免焊接）** | Seeed Studio XIAO ESP32S3 Sense | 板载 MSM261D3526H1CPM PDM 麦克风 | ~¥50 – ¥60 | 领夹/吊坠随身录音、自带 8MB PSRAM 与充电管理 | ★★★★★ |
-| **方案 C（极简低成本）** | 通用 ESP32 DevKit v1（WROOM-32） | INMP441 I2S MEMS 模块 | ~¥25 – ¥32 | 入门实验、固定工位拾音（无 PSRAM 自动适配短分片） | ★★★★☆ |
+| **方案 1（超低成本拇指板）** | `esp32c3_supermini_inmp441` | ESP32-C3 SuperMini（0 PSRAM） | INMP441 I2S | ~¥18 | 随身极简、USB-C 串口/SoftAP 配网 |
+| **方案 2（零焊接方糖）** | `m5stack_atom_echo` | M5Stack Atom Echo（ESP32-PICO-D4） | 内置 SPM1423 PDM | ~¥45 – ¥68 | 成品外壳、零焊接即刷即用 |
+| **方案 3（桌面主力）** | `esp32s3_inmp441` | ESP32-S3-DevKitC-1（N8R8 / N16R8 含 PSRAM） | INMP441 I2S | ~¥28 – ¥50 | 桌面全天候拾音、15s 连续大缓存 |
+| **方案 4（穿戴免焊）** | `xiao_esp32s3_sense` | Seeed Studio XIAO ESP32S3 Sense | 板载 MSM261 PDM | ~¥60 – ¥89 | 领夹/吊坠随身录音、8MB PSRAM + 电池管理 |
+| **方案 5（经典入门）** | `esp32_inmp441` | 通用 ESP32 DevKit v1（WROOM-32） | INMP441 I2S | ~¥22 – ¥32 | 盘活存量开发板、自动适配 DRAM 分片 |
 
 可选配件：
 - 3.7V 400–800mAh LiPo 软包电池 + JST PH 2.0 线束（~¥8，XIAO ESP32S3 自带充电电路）

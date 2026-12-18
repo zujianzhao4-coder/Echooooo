@@ -386,8 +386,9 @@ struct MenuBarPopoverView: View {
                         .controlSize(.small)
                         .tint(.white)
                 }
+                let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode ?? "local").lowercased() == "cloud"
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text("SenseVoice 正在本地转写…")
+                    Text(isCloudASR ? "云端 ASR 正在转写…" : "SenseVoice 正在本地转写…")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
                     Text("完成后将自动写入 \(appState.primaryDestinationLabel)")
@@ -560,11 +561,12 @@ struct MenuBarPopoverView: View {
                             .foregroundStyle(.white)
                     }
 
+                    let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode ?? "local").lowercased() == "cloud"
                     VStack(alignment: .leading, spacing: 2) {
                         Text("开始语音记录")
                             .font(.system(size: 13.5, weight: .bold))
                             .foregroundStyle(.white)
-                        Text("SenseVoice 本地静音过滤 · ¥0 费用")
+                        Text(isCloudASR ? "云端转写增强 · 静音自动过滤" : "SenseVoice 本地转写 · 离线可用")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.white.opacity(0.86))
                     }

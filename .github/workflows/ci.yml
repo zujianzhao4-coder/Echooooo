@@ -139,14 +139,40 @@ jobs:
               print(f"YAML OK: {wf}")
 
           cfg = json.loads(pathlib.Path("config.example.json").read_text(encoding="utf-8"))
-          for secret_key in ("llm_api_key", "asr_cloud_api_key", "plaud_api_key", "pairing_token"):
+          for secret_key in (
+              "llm_api_key",
+              "asr_cloud_api_key",
+              "plaud_api_key",
+              "pairing_token",
+              "feishu_app_secret",
+              "feishu_webhook_secret",
+              "feishu_webhook_url",
+              "generic_webhook_url",
+          ):
               assert cfg.get(secret_key, "") == "", f"{secret_key} must be empty in config.example.json"
           print("config.example.json OK")
           PY
           python -m compileall -q backend adapters scripts tests
 
+      - name: Verify version parity across all platforms
+        run: python3 scripts/sync_version.py --check
+
       - name: Verify multi-platform release readiness
         run: python3 scripts/verify_release_readiness.py
+
+      - name: Run FoloToy Passport pure-C host logic tests
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror \
+            -Ifirmware/folotoy-ai-passport/main \
+            firmware/folotoy-ai-passport/tests/test_host_logic.c \
+            firmware/folotoy-ai-passport/main/echobean_streamer.c \
+            firmware/folotoy-ai-passport/main/echobean_provisioning.c \
+            firmware/folotoy-ai-passport/main/echobean_blufi.c \
+            firmware/folotoy-ai-passport/main/echobean_ble_audio.c \
+            firmware/folotoy-ai-passport/main/echobean_offline_store.c \
+            firmware/folotoy-ai-passport/main/passport_ui.c \
+            -o "${RUNNER_TEMP}/test_host_logic" -lm
+          "${RUNNER_TEMP}/test_host_logic"
 
   python-tests:
     name: Python Backend Portable Tests (Ubuntu)

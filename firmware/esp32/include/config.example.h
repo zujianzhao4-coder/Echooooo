@@ -63,7 +63,7 @@
 
 // Firmware version reported during /api/devices/register & ECHOBEAN_INFO_ACK
 #ifndef ECHOBEAN_FIRMWARE_VERSION
-#define ECHOBEAN_FIRMWARE_VERSION "1.6.0"
+#define ECHOBEAN_FIRMWARE_VERSION "1.6.1"
 #endif
 
 // Hacker Capture Mode (can also be toggled anytime by DOUBLE-CLICKING the button,

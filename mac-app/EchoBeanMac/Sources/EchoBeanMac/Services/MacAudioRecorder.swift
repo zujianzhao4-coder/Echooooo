@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import EchoBeanCore
 import Foundation
+import UniformTypeIdentifiers
 
 struct AudioInputDevice: Identifiable, Hashable {
     let id: String
@@ -169,6 +170,8 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
     }
 
     deinit {
+        timerTask?.cancel()
+        finishTimeoutTask?.cancel()
         for token in deviceObservers {
             NotificationCenter.default.removeObserver(token)
         }
@@ -490,7 +493,8 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
 
         let supportedTypes = AVCaptureAudioFileOutput.availableOutputFileTypes()
         let fileType: AVFileType = supportedTypes.contains(.m4a) ? .m4a : (supportedTypes.first ?? .m4a)
-        let targetURL = fileType == .m4a ? url : url.deletingPathExtension().appendingPathExtension("wav")
+        let ext = UTType(fileType.rawValue)?.preferredFilenameExtension ?? "m4a"
+        let targetURL = fileType == .m4a ? url : url.deletingPathExtension().appendingPathExtension(ext)
         if fileType == .m4a {
             output.audioSettings = [
                 AVFormatIDKey: Int(kAudioFormatMPEG4AAC),

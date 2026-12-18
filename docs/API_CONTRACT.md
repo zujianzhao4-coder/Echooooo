@@ -16,6 +16,12 @@
   `echobean://clip?url=<percent_encoded_url>&note=<optional_encoded_note>&source=<optional_source>`
 - **Quick Highlight**:
   `echobean://highlight?note=<optional_encoded_note>`
+- **Recording & Workspace Controls** (iOS Widgets / Live Activity / Control Center / Shortcuts):
+  - `echobean://record?source=<source>` (start/open recording; `_inspect` suffix opens tab without auto-starting mic)
+  - `echobean://pause` (toggle pause/resume)
+  - `echobean://stop` (stop active iPhone or AI Passport BLE recording)
+  - `echobean://ask?q=<optional_encoded_query>` (open Ask My Echoes)
+  - `echobean://today` (open today's summary & records)
 
 ## 3. Authentication
 - Optional local pairing / device token via any of:
@@ -35,11 +41,17 @@ Returns server & engine readiness (exposes `Access-Control-Allow-Origin: *` and 
 {
   "ok": true,
   "service": "echobean-backend",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "port": 8765,
   "lan_ip": "192.168.x.x",
   "hostname": "MacBookPro.local",
+  "token_required": false,
+  "auth_ok": true,
   "pairing_url": "echobean://pair?host=192.168.x.x&port=8765&token=...&name=...",
+  "tailscale_ip": null,
+  "tailscale_dns_name": null,
+  "tailscale_https_url": null,
+  "tailscale_pairing_url": null,
   "asr_mode": "local",
   "asr_engine": "sensevoice",
   "asr_ready": true,
@@ -51,6 +63,7 @@ Returns server & engine readiness (exposes `Access-Control-Allow-Origin: *` and 
   "runtime_mode": "bundled",
   "stuck_tasks_count": 0,
   "local_llm_detected": false,
+  "local_llm_provider": null,
   "obsidian_dir": "~/Documents/Obsidian Vault/Echooooo",
   "notebooklm_dir": "~/Documents/Echooooo/NotebookLM",
   "cloud_dirs_detected": [],
@@ -70,6 +83,7 @@ Returns server & engine readiness (exposes `Access-Control-Allow-Origin: *` and 
   }
 }
 ```
+When `pairing_token` is configured and the request is unauthenticated or originates from a non-loopback `Origin`, `obsidian_dir`, `notebooklm_dir`, `cloud_dirs_detected`, and `sync_dirs` are redacted (`""` / `[]`), `pairing_url` masks `token=***`, and `token_required: true, auth_ok: false` signals clients to prompt for credentials.
 
 ### `GET /api/events` (Server-Sent Events)
 Real-time SSE stream (`text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`) emitting 15s `event: ping` heartbeats and live workspace events:
@@ -118,9 +132,15 @@ Fields:
 - `watch_folder_poll_sec` (int, default `5`, valid range `2..300`)
 - `plaud_client_id` (string, default `""`)
 - `plaud_api_key` (string, default `""`, masked as `"***"` on GET if set)
-- `plaud_api_base` (string, default `"https://platform.plaud.cn/api"`)
+- `plaud_api_base` (string, default `"https://platform.plaud.ai/developer/api"`)
+- `plaud_user_id` (string, default `"echobean-user"`), `plaud_mcp_url` (string, default `"https://mcp.plaud.ai/mcp"`), `plaud_auto_sync_enabled` (bool, default `false`), `plaud_prefer_local_asr` (bool, default `false`)
+- `voice_memos_enabled` (bool, default `false`), `voice_memos_dir` (string), `voice_memos_since_ts` (float), `voice_memos_prefer_apple_transcript` (bool, default `true`), `voice_memos_poll_sec` (int, default `15`)
+- `feishu_enabled` (bool, default `false`), `feishu_webhook_url` (string), `feishu_webhook_secret` (string, masked `"***"`), `feishu_auto_push_daily` (bool), `feishu_app_id` (string), `feishu_app_secret` (string, masked `"***"`), `feishu_domain` (`"feishu"` | `"lark"` | custom URL), `feishu_bitable_app_token` (string), `feishu_bitable_table_id` (string), `feishu_doc_folder_token` (string), `feishu_use_lark_cli` (bool, default `true`), `generic_webhook_url` (string)
 - `auto_summarize_enabled` (bool, default `true`)
 - `auto_summarize_debounce_sec` (int, default `45`, valid range `1..1800`)
+- `auto_polish_after_transcribe` (bool, default `false`)
+- `session_gap_minutes` (int, default `15`, valid range `1..240`)
+- `glossary_enabled` (bool, default `true`)
 
 ### `GET /api/models/status`
 Returns local SenseVoice model readiness, on-disk size, download progress, and runtime packaging metadata (used by bundled `.app`/`.dmg` first-launch model setup):
@@ -681,7 +701,7 @@ Returns daily recording/clip/highlight counts, speech duration, intensity `level
 
 ### `POST /api/ask` (`application/json`)
 Cross-source memory Q&A over SQLite FTS5 voice/clip memories, daily summaries, and mtime-cached Obsidian Vault Markdown notes:
-Request: `{"question": "...", "days": 90, "limit": 8, "include_obsidian": true, "history": [], "task_id": null}`
+Request: `{"question": "...", "days": 90, "limit": 8, "include_obsidian": true, "history": [], "task_id": null, "session_id": null}`
 Response (`200`): `{"ok": true, "question": "...", "answer": "...", "mode": "llm|local", "citations": [...], "suggested_followups": ["..."], "obsidian_matched": 1, "obsidian_scanned": 12}`
 
 ### `GET /api/daily?date=YYYY-MM-DD`
@@ -752,3 +772,44 @@ Response (`200`):
   "files": ["..."]
 }
 ```
+
+---
+
+## 9. Sessions, Transcript Polish, Personal Glossary & Grouped Search (v1.6.1+)
+
+- `GET /api/sessions?date=YYYY-MM-DD`: Lists persisted recording sessions for a date.
+- `GET /api/sessions/{session_id}`: Fetches a single session record and its segments.
+- `PATCH /api/sessions/{session_id}`: Updates session title or persists checkbox states (`todo_states`).
+- `POST /api/sessions/{session_id}/summarize`: Generates (or refreshes with `{"force": true}`) chaptered AI session summaries, topics, and action items.
+- `POST /api/sessions/{session_id}/polish`: Batch-polishes segments within a session via LLM.
+- `POST /api/sessions/{session_id}/split`: Splits a session starting from a given `task_id` into a new session.
+- `POST /api/sessions/merge`: Merges multiple `session_ids` chronologically and renumbers segment `seq`.
+- `POST /api/segments/{segment_id}/polish`: Runs optional LLM transcript polish (preserving raw `transcript` and saving `polished_transcript` + suggested glossary terms).
+- `PATCH /api/segments/{segment_id}/transcript`: Saves user-edited `polished_transcript`, refreshes Obsidian exports, broadcasts SSE `task.done`, and optionally teaches a glossary alias.
+- `GET /api/glossary`, `POST /api/glossary`, `PATCH /api/glossary/{term_id}`, `DELETE /api/glossary/{term_id}`: CRUD for personal terminology & pronunciation aliases (duplicate canonical names return HTTP `409`).
+- `GET /api/search?q=...&scope=day|all&date=YYYY-MM-DD`: Glossary-expanded search returning session-grouped matches and boundary snippets.
+
+---
+
+## 10. Third-Party Ecosystem Integrations (v1.6.1+)
+
+### Plaud OAuth & Cloud Sync
+- `POST /api/integrations/plaud/token` & `POST /api/integrations/plaud/partner-token`: Exchanges Partner credentials for an access token.
+- `GET /api/integrations/plaud/oauth/status`: Returns OAuth connection status and granted scopes.
+- `POST /api/integrations/plaud/oauth/start`: Starts local loopback PKCE OAuth authorization flow and returns `authorize_url`.
+- `POST /api/integrations/plaud/oauth/disconnect`: Clears stored Plaud OAuth tokens.
+- `GET /api/integrations/plaud/recordings`: Lists recent Plaud cloud recordings.
+- `POST /api/integrations/plaud/sync`: Pulls Plaud recordings/transcripts into Echooooo (with SSRF validation and 200 MB streaming cap).
+
+### Apple Voice Memos
+- `GET /api/integrations/voice-memos/status`: Reports permission/directory status, iCloud/local `.qta`/`.m4a` discovery, and inbox shortcut readiness.
+- `GET /api/integrations/voice-memos/list?limit=50`: Lists detected Voice Memos with duration, timestamp, and Apple native transcript availability.
+- `POST /api/integrations/voice-memos/sync`: Triggers incremental scan/import of Voice Memo files (optional specific `file_paths`).
+
+### Feishu / Lark
+- `GET /api/integrations/feishu/status`: Reports Webhook, OpenAPI app, and `lark-cli` availability.
+- `POST /api/integrations/feishu/test`: Validates webhook URL (SSRF-checked) and sends a test card / checks OpenAPI credentials.
+- `POST /api/integrations/feishu/push-daily`: Pushes a `YYYY-MM-DD` daily summary card to Feishu/Lark webhook.
+- `POST /api/integrations/feishu/export-doc`: Exports a `YYYY-MM-DD` daily summary to a Feishu Docx document.
+- `POST /api/integrations/feishu/export-bitable`: Appends daily summary / action items to a Feishu Bitable table.
+- `GET /api/integrations/feishu/minutes` & `POST /api/integrations/feishu/sync-minute`: Lists and imports Feishu Minutes transcripts into Echooooo.

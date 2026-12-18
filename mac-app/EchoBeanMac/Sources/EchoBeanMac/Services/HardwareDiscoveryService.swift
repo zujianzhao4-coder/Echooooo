@@ -141,6 +141,17 @@ final class HardwareDiscoveryService: ObservableObject {
 
     private static let lastProvisionedSSIDKey = "echobean.lastProvisionedSSID"
 
+    deinit {
+        serialPollTask?.cancel()
+        let nc = NSWorkspace.shared.notificationCenter
+        if let obs = mountObserver {
+            nc.removeObserver(obs)
+        }
+        if let obs = unmountObserver {
+            nc.removeObserver(obs)
+        }
+    }
+
     nonisolated private static let supportedAudioExtensions: Set<String> = [
         "m4a", "qta", "mp3", "wav", "opus", "ogg", "aac", "flac"
     ]
@@ -313,16 +324,16 @@ final class HardwareDiscoveryService: ObservableObject {
         proc.arguments = arguments
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return "" }
+            return String(data: data, encoding: .utf8) ?? ""
         } catch {
             return ""
         }
-        guard proc.terminationStatus == 0 else { return "" }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8) ?? ""
     }
 
     nonisolated private static func detectWiFiInterfaceName() -> String {

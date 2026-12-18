@@ -74,13 +74,17 @@ final class SSEEventClient: ObservableObject {
 
         guard let baseURL = currentBaseURL else { return }
         let token = currentToken
+        let initialLastId = lastEventId
+        let urlSession = session
 
-        streamTask = Task { [weak self] in
+        streamTask = Task.detached(priority: .utility) { [weak self] in
             var backoffSec: Double = 1.0
+            var cursorId: String? = initialLastId
             let decoder = JSONDecoder()
 
             while !Task.isCancelled {
-                guard let self, self.isActive else { break }
+                let stillActive = await MainActor.run { self?.isActive ?? false }
+                guard stillActive else { break }
 
                 var components = URLComponents(
                     url: baseURL.appendingPathComponent("api").appendingPathComponent("events"),
@@ -99,22 +103,22 @@ final class SSEEventClient: ObservableObject {
                 if !cleanToken.isEmpty {
                     req.setValue(cleanToken, forHTTPHeaderField: "X-EchoBean-Token")
                 }
-                if let lastId = self.lastEventId, !lastId.isEmpty {
+                if let lastId = cursorId, !lastId.isEmpty {
                     req.setValue(lastId, forHTTPHeaderField: "Last-Event-ID")
                 }
 
                 do {
-                    let (bytes, response) = try await self.session.bytes(for: req)
+                    let (bytes, response) = try await urlSession.bytes(for: req)
                     guard !Task.isCancelled else { return }
                     guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                         guard !Task.isCancelled else { return }
-                        self.isConnected = false
+                        await MainActor.run { self?.isConnected = false }
                         try? await Task.sleep(nanoseconds: UInt64(backoffSec * 1_000_000_000))
                         backoffSec = min(15.0, backoffSec * 1.8)
                         continue
                     }
 
-                    self.isConnected = true
+                    await MainActor.run { self?.isConnected = true }
                     backoffSec = 1.0
 
                     var currentEventName = "message"
@@ -124,26 +128,43 @@ final class SSEEventClient: ObservableObject {
                     lineBuffer.reserveCapacity(1024)
                     let maxFrameBytes = 256 * 1024
 
-                    let dispatchFrame: () -> Void = {
+                    let dispatchFrame: () async -> Void = {
                         defer {
                             dataLines.removeAll(keepingCapacity: true)
                             currentEventName = "message"
                             currentEventId = nil
                         }
-                        if let eid = currentEventId, !eid.isEmpty {
-                            self.lastEventId = eid
+                        let eid = currentEventId
+                        if let eid, !eid.isEmpty {
+                            cursorId = eid
                         }
-                        guard !dataLines.isEmpty else { return }
+                        guard !dataLines.isEmpty else {
+                            if let eid, !eid.isEmpty {
+                                await MainActor.run { self?.lastEventId = eid }
+                            }
+                            return
+                        }
                         let joined = dataLines.joined(separator: "\n")
                         let evName = currentEventName
+                        let parsedMessage: SSEEventMessage?
                         if evName != "ping",
                            let rawData = joined.data(using: .utf8),
                            let payload = try? decoder.decode(SSETaskPayload.self, from: rawData) {
-                            self.onEvent?(SSEEventMessage(eventName: evName, payload: payload))
+                            parsedMessage = SSEEventMessage(eventName: evName, payload: payload)
+                        } else {
+                            parsedMessage = nil
+                        }
+                        await MainActor.run {
+                            if let eid, !eid.isEmpty {
+                                self?.lastEventId = eid
+                            }
+                            if let msg = parsedMessage {
+                                self?.onEvent?(msg)
+                            }
                         }
                     }
 
-                    // Parse raw UTF-8 bytes line-by-line instead of `bytes.lines`:
+                    // Parse raw UTF-8 bytes off MainActor line-by-line instead of `bytes.lines`:
                     // Foundation's `AsyncLineSequence` skips empty lines (`\n\n`), which breaks SSE framing.
                     for try await byte in bytes {
                         if Task.isCancelled { break }
@@ -152,7 +173,7 @@ final class SSEEventClient: ObservableObject {
                                 lineBuffer.removeLast()
                             }
                             if lineBuffer.isEmpty {
-                                dispatchFrame()
+                                await dispatchFrame()
                                 continue
                             }
                             let line = String(decoding: lineBuffer, as: UTF8.self)
@@ -184,14 +205,15 @@ final class SSEEventClient: ObservableObject {
                         }
                     }
                     if !dataLines.isEmpty && !Task.isCancelled {
-                        dispatchFrame()
+                        await dispatchFrame()
                     }
                 } catch {
                     if Task.isCancelled { return }
                 }
 
-                guard !Task.isCancelled, self.isActive else { return }
-                self.isConnected = false
+                let activeAfter = await MainActor.run { self?.isActive ?? false }
+                guard !Task.isCancelled, activeAfter else { return }
+                await MainActor.run { self?.isConnected = false }
                 try? await Task.sleep(nanoseconds: UInt64(backoffSec * 1_000_000_000))
                 backoffSec = min(15.0, backoffSec * 1.8)
             }

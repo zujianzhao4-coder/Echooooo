@@ -250,7 +250,7 @@ final class AudioPlaybackController: NSObject, ObservableObject {
     }
 
     private func existingCachedFile(for segmentId: String) -> URL? {
-        for ext in ["m4a", "wav"] {
+        for ext in ["m4a", "wav", "mp3", "qta", "aac", "ogg", "opus", "flac", "caf", "aiff"] {
             let url = cacheFileURL(for: segmentId, extension: ext)
             if FileManager.default.fileExists(atPath: url.path) {
                 return url
@@ -263,7 +263,7 @@ final class AudioPlaybackController: NSObject, ObservableObject {
 extension AudioPlaybackController: AVAudioPlayerDelegate {
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.audioPlayer === player else { return }
             self.stopProgressTimer()
             self.isPlaying = false
             self.currentTime = 0
@@ -273,7 +273,7 @@ extension AudioPlaybackController: AVAudioPlayerDelegate {
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.audioPlayer === player else { return }
             self.stopProgressTimer()
             self.isPlaying = false
             self.activeSource = nil

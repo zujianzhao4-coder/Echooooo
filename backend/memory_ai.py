@@ -9,7 +9,7 @@ import threading
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -74,6 +74,11 @@ def get_obsidian_cache_stats() -> dict[str, int]:
         }
 
 
+def _is_loopback_base_url(base_url: str) -> bool:
+    host = (urlparse((base_url or "").strip()).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
 def _resolve_llm_target(cfg: EchoBeanConfig) -> tuple[str, str, str] | None:
     """Return (base_url, model, api_key) if a remote or local OpenAI-compatible LLM is usable."""
     provider = (cfg.llm_provider or "auto").strip().lower()
@@ -87,9 +92,7 @@ def _resolve_llm_target(cfg: EchoBeanConfig) -> tuple[str, str, str] | None:
     if provider in ("auto", "openai_compat") and api_key:
         return (base_url, model, api_key)
 
-    if provider in ("auto", "openai_compat") and any(
-        h in base_url.lower() for h in ("127.0.0.1", "localhost", "::1")
-    ):
+    if provider in ("auto", "openai_compat") and _is_loopback_base_url(base_url):
         return (base_url, model or "llama3.2", api_key or "local-llm")
 
     if provider == "auto":

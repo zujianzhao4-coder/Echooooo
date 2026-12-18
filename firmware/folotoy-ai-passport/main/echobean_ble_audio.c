@@ -182,15 +182,15 @@ echobean_ble_ctrl_cmd_t echobean_ble_parse_control_cmd(const char *data, size_t 
     if (!data || len == 0) {
         return ECHOBEAN_BLE_CMD_UNKNOWN;
     }
-    char buf[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
-    size_t copy_len = (len < sizeof(buf) - 1U) ? len : (sizeof(buf) - 1U);
-    memcpy(buf, data, copy_len);
-    buf[copy_len] = '\0';
+    if (len > ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES) {
+        len = ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES;
+    }
 
-    /* Find "cmd" key at top level */
+    /* Scan directly over [data, end) without stack-allocating a 769 B buffer on NimBLE host task */
     int depth = 0;
-    const char *p = buf;
-    while (*p != '\0') {
+    const char *p = data;
+    const char *end = data + len;
+    while (p < end && *p != '\0') {
         if (*p == '{' || *p == '[') {
             depth++;
             p++;
@@ -203,8 +203,8 @@ echobean_ble_ctrl_cmd_t echobean_ble_parse_control_cmd(const char *data, size_t 
             p++;
             const char *key_start = p;
             bool has_escape = false;
-            while (*p != '\0' && *p != '"') {
-                if (*p == '\\' && p[1] != '\0') {
+            while (p < end && *p != '\0' && *p != '"') {
+                if (*p == '\\' && (p + 1) < end && p[1] != '\0') {
                     has_escape = true;
                     p += 2;
                 } else {
@@ -212,26 +212,26 @@ echobean_ble_ctrl_cmd_t echobean_ble_parse_control_cmd(const char *data, size_t 
                 }
             }
             size_t klen = (size_t)(p - key_start);
-            if (*p == '"') {
+            if (p < end && *p == '"') {
                 p++;
             }
             if (depth == 1 && !has_escape && klen == 3U && strncmp(key_start, "cmd", 3) == 0) {
                 const char *q = p;
-                while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') {
+                while (q < end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) {
                     q++;
                 }
-                if (*q == ':') {
+                if (q < end && *q == ':') {
                     q++;
-                    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') {
+                    while (q < end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) {
                         q++;
                     }
-                    if (*q == '"') {
+                    if (q < end && *q == '"') {
                         q++;
                         const char *val_start = q;
-                        while (*q != '\0' && *q != '"') {
+                        while (q < end && *q != '\0' && *q != '"') {
                             q++;
                         }
-                        if (*q == '"') {
+                        if (q < end && *q == '"') {
                             size_t vlen = (size_t)(q - val_start);
                             if (vlen == 5 && strncmp(val_start, "start", 5) == 0) {
                                 return ECHOBEAN_BLE_CMD_START;
@@ -368,7 +368,7 @@ int echobean_ble_build_session_start_json(char *buf, size_t buf_size, const char
     if (!buf || buf_size == 0) {
         return -1;
     }
-    const char *fw = (fw_ver && fw_ver[0] != '\0') ? fw_ver : "1.6.0";
+    const char *fw = (fw_ver && fw_ver[0] != '\0') ? fw_ver : "1.6.1";
     int n = snprintf(buf, buf_size, "{\"sr\":16000,\"codec\":\"adpcm\",\"fw\":\"%s\"}", fw);
     return (n > 0 && (size_t)n < buf_size) ? n : -1;
 }
@@ -383,7 +383,7 @@ int echobean_ble_build_offline_start_json(
     if (!buf || buf_size == 0) {
         return -1;
     }
-    const char *fw = (fw_ver && fw_ver[0] != '\0') ? fw_ver : "1.6.0";
+    const char *fw = (fw_ver && fw_ver[0] != '\0') ? fw_ver : "1.6.1";
     int n = snprintf(
         buf,
         buf_size,
@@ -441,7 +441,7 @@ int echobean_ble_build_telemetry_json(
     } else if (bat > 100) {
         bat = 100;
     }
-    const char *fw = (fw_ver && fw_ver[0] != '\0') ? fw_ver : "1.5.0";
+    const char *fw = (fw_ver && fw_ver[0] != '\0') ? fw_ver : "1.6.1";
     int n = snprintf(
         buf,
         buf_size,
@@ -521,6 +521,8 @@ typedef struct {
     char fw_ver[24];
     char telem_json[128];
     char pending_cfg_json[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
+    char ctrl_chunk_buf[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
+    char ctrl_full_json[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
     echobean_ble_ctrl_reasm_t ctrl_reasm;
     volatile bool pending_cfg_ready;
 
@@ -599,25 +601,27 @@ static int gatt_chr_access_cb(
                 return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             }
 
-            char chunk_buf[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
             uint16_t copied = 0;
-            int rc = ble_hs_mbuf_to_flat(ctxt->om, chunk_buf, sizeof(chunk_buf) - 1U, &copied);
+            int rc = ble_hs_mbuf_to_flat(
+                ctxt->om,
+                s_ble.ctrl_chunk_buf,
+                sizeof(s_ble.ctrl_chunk_buf) - 1U,
+                &copied);
             if (rc != 0) {
                 echobean_ble_ctrl_reasm_reset(&s_ble.ctrl_reasm);
                 return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             }
-            chunk_buf[copied] = '\0';
+            s_ble.ctrl_chunk_buf[copied] = '\0';
 
-            char full_json[ECHOBEAN_BLE_CTRL_MAX_PAYLOAD_BYTES + 1U];
             size_t full_len = 0;
             int64_t now_ms = esp_timer_get_time() / 1000LL;
             int rrc = echobean_ble_ctrl_reasm_feed(
                 &s_ble.ctrl_reasm,
-                chunk_buf,
+                s_ble.ctrl_chunk_buf,
                 copied,
                 now_ms,
-                full_json,
-                sizeof(full_json),
+                s_ble.ctrl_full_json,
+                sizeof(s_ble.ctrl_full_json),
                 &full_len);
             if (rrc < 0) {
                 ESP_LOGW(TAG, "BLE Control JSON reassembly overflow/error (%u B chunk)", (unsigned)copied);
@@ -629,15 +633,15 @@ static int gatt_chr_access_cb(
                 return 0;
             }
 
-            echobean_ble_ctrl_cmd_t cmd = echobean_ble_parse_control_cmd(full_json, full_len);
+            echobean_ble_ctrl_cmd_t cmd = echobean_ble_parse_control_cmd(s_ble.ctrl_full_json, full_len);
             ESP_LOGI(TAG, "BLE Control write (%u B reassembled): cmd=%d", (unsigned)full_len, (int)cmd);
             if (cmd == ECHOBEAN_BLE_CMD_SET_CONFIG) {
                 if (s_ble.telem_lock && xSemaphoreTake(s_ble.telem_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-                    snprintf(s_ble.pending_cfg_json, sizeof(s_ble.pending_cfg_json), "%s", full_json);
+                    snprintf(s_ble.pending_cfg_json, sizeof(s_ble.pending_cfg_json), "%s", s_ble.ctrl_full_json);
                     s_ble.pending_cfg_ready = true;
                     xSemaphoreGive(s_ble.telem_lock);
                 } else {
-                    snprintf(s_ble.pending_cfg_json, sizeof(s_ble.pending_cfg_json), "%s", full_json);
+                    snprintf(s_ble.pending_cfg_json, sizeof(s_ble.pending_cfg_json), "%s", s_ble.ctrl_full_json);
                     s_ble.pending_cfg_ready = true;
                 }
             }
@@ -872,7 +876,7 @@ int echobean_ble_audio_start(
     s_ble.ctrl_cb = ctrl_cb;
     s_ble.user_ctx = user_ctx;
     snprintf(s_ble.fw_ver, sizeof(s_ble.fw_ver), "%s",
-             (fw_version && fw_version[0] != '\0') ? fw_version : "1.6.0");
+             (fw_version && fw_version[0] != '\0') ? fw_version : "1.6.1");
     echobean_ble_build_telemetry_json(s_ble.telem_json, sizeof(s_ble.telem_json), 100, false, 0, s_ble.fw_ver);
 
     s_ble.host_stopped = xSemaphoreCreateBinary();

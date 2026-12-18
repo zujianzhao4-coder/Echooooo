@@ -16,9 +16,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote as url_quote
 
 from backend import storage
 from backend.config import EchoBeanConfig, load_config, resolve_path
+
+_MAX_VOICE_MEMO_BYTES = 200 * 1024 * 1024
 
 COREDATA_EPOCH_OFFSET = 978307200.0
 VOICE_MEMOS_AUDIO_EXTENSIONS = (".m4a", ".qta", ".mp4", ".caf", ".aac", ".wav", ".mp3")
@@ -338,7 +341,8 @@ def _read_cloud_recordings_db(db_path: Path) -> dict[str, dict[str, Any]]:
             sidecar = Path(f"{db_path}{suffix}")
             if sidecar.is_file():
                 shutil.copy2(sidecar, Path(f"{tmp_db}{suffix}"))
-        conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True)
+        db_uri = f"file:{url_quote(str(tmp_db), safe='/:')}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True)
         conn.row_factory = sqlite3.Row
         try:
             folder_names: dict[int, str] = {}
@@ -372,13 +376,17 @@ def _read_cloud_recordings_db(db_path: Path) -> dict[str, dict[str, Any]]:
                     title = _clean_title_candidate(row["ZCUSTOMLABEL"], fallback_title)
                 folder_pk = row["ZFOLDER"]
                 folder_name = folder_names.get(int(folder_pk), "") if folder_pk is not None else ""
-                meta_by_rel[rel_path] = {
+                entry_meta = {
                     "unique_id": str(row["ZUNIQUEID"] or "").strip(),
                     "epoch": epoch,
                     "duration_sec": max(0.0, dur),
                     "title": title or fallback_title,
                     "folder_name": folder_name,
                 }
+                meta_by_rel[rel_path] = entry_meta
+                base_name = Path(rel_path).name
+                if base_name and base_name not in meta_by_rel:
+                    meta_by_rel[base_name] = entry_meta
         finally:
             conn.close()
     return meta_by_rel
@@ -405,7 +413,8 @@ def probe_voice_memos_access(cfg: EchoBeanConfig | None = None) -> dict[str, Any
 
     if exists:
         try:
-            entries = list(os.scandir(root))
+            with os.scandir(root) as it:
+                entries = list(it)
             readable = True
             for entry in entries:
                 name = entry.name
@@ -588,6 +597,10 @@ def sync_voice_memos(
         if not file_path.is_file():
             continue
         try:
+            st_size = file_path.stat().st_size
+            if st_size > _MAX_VOICE_MEMO_BYTES:
+                errors.append(f"{item['filename']}: 文件超过 200 MB 安全上限，已跳过")
+                continue
             raw_bytes = file_path.read_bytes()
         except OSError as exc:
             errors.append(f"{item['filename']}: {exc}")

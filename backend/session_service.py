@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import math
 import re
 import uuid
 from collections import defaultdict
@@ -90,35 +90,38 @@ def group_tasks_into_sessions(
         ordered = sorted(items, key=_task_sort_key)
         groups.append({"session_id": sid, "is_virtual": False, "tasks": ordered})
 
-    # Cluster sessionless audio tasks chronologically
+    # Cluster sessionless audio tasks chronologically per device so interleaved devices don't split sessions
     sessionless_sorted = sorted(
         sessionless,
         key=lambda t: (str(t.get("created_at") or ""), str(t.get("id") or "")),
     )
     virtual_clusters: list[list[dict[str, Any]]] = []
+    latest_cluster_by_dev: dict[str, list[dict[str, Any]]] = {}
     for t in sessionless_sorted:
-        if not virtual_clusters:
-            virtual_clusters.append([t])
-            continue
-        prev_cluster = virtual_clusters[-1]
-        prev = prev_cluster[-1]
-        same_dev = _task_device_key(prev) == _task_device_key(t)
-        t_cur = _parse_iso(t.get("created_at"))
-        t_prev = _parse_iso(prev.get("created_at"))
-        if same_dev and t_cur is not None and t_prev is not None:
-            prev_end = t_prev + timedelta(seconds=float(prev.get("duration_sec") or 0.0))
-            gap_sec = (t_cur - prev_end).total_seconds()
-            if -60.0 <= gap_sec <= eff_gap:
-                prev_cluster.append(t)
-                continue
-        virtual_clusters.append([t])
+        dev_key = _task_device_key(t)
+        prev_cluster = latest_cluster_by_dev.get(dev_key)
+        if prev_cluster is not None:
+            prev = prev_cluster[-1]
+            t_cur = _parse_iso(t.get("created_at"))
+            t_prev = _parse_iso(prev.get("created_at"))
+            if t_cur is not None and t_prev is not None:
+                prev_end = t_prev + timedelta(seconds=float(prev.get("duration_sec") or 0.0))
+                gap_sec = (t_cur - prev_end).total_seconds()
+                if -60.0 <= gap_sec <= eff_gap:
+                    prev_cluster.append(t)
+                    continue
+        new_cluster = [t]
+        virtual_clusters.append(new_cluster)
+        latest_cluster_by_dev[dev_key] = new_cluster
 
     for cluster in virtual_clusters:
         first = cluster[0]
         if len(cluster) == 1:
             vid = f"single_{first['id']}"
         else:
-            vid = f"auto_{first.get('date_str') or 'day'}_{str(first['id'])[:8]}"
+            raw_id = str(first["id"])
+            id_suffix = raw_id[6:] if raw_id.startswith("audio_") else raw_id
+            vid = f"auto_{first.get('date_str') or 'day'}_{id_suffix[:12]}"
         groups.append({"session_id": vid, "is_virtual": True, "tasks": cluster})
 
     groups.sort(
@@ -203,7 +206,7 @@ def apply_glossary_replacements(
             pat = re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", flags=re.IGNORECASE)
         else:
             pat = re.compile(escaped)
-        new_out, count = pat.subn(canon, out)
+        new_out, count = pat.subn(lambda _m, rep=canon: rep, out)
         if count > 0:
             out = new_out
             key = (alias.lower(), canon.lower())
@@ -665,8 +668,12 @@ def summarize_session(
                 continue
             si = ch.get("start_index")
             ei = ch.get("end_index")
-            s_idx = max(0, min(len(tasks) - 1, int(si))) if isinstance(si, (int, float)) else 0
-            e_idx = max(s_idx, min(len(tasks) - 1, int(ei))) if isinstance(ei, (int, float)) else s_idx
+            s_idx = 0
+            if isinstance(si, (int, float)) and not isinstance(si, bool) and math.isfinite(float(si)):
+                s_idx = max(0, min(len(tasks) - 1, int(si)))
+            e_idx = s_idx
+            if isinstance(ei, (int, float)) and not isinstance(ei, bool) and math.isfinite(float(ei)):
+                e_idx = max(s_idx, min(len(tasks) - 1, int(ei)))
             bullets = [
                 str(b).strip()
                 for b in (ch.get("bullets") or [])
@@ -794,9 +801,15 @@ def merge_sessions(
     if target_sid.startswith("auto_") or target_sid.startswith("single_"):
         target_sid = f"merged_{uuid.uuid4().hex[:8]}"
 
-    # Dedupe tasks by id
+    # Dedupe tasks by id and sort chronologically so merged slices never interleave by stale seq
     uniq_tasks: dict[str, dict[str, Any]] = {t["id"]: t for t in all_tasks}
-    storage.assign_tasks_session(list(uniq_tasks.keys()), target_sid)
+    ordered_merged = sorted(
+        uniq_tasks.values(),
+        key=lambda t: (str(t.get("created_at") or ""), str(t.get("id") or "")),
+    )
+    storage.assign_tasks_session([t["id"] for t in ordered_merged], target_sid)
+    for new_seq, t in enumerate(ordered_merged, start=1):
+        storage.update_task_metadata(t["id"], {"seq": new_seq})
     for sid in clean_ids:
         storage.delete_session(sid)
 

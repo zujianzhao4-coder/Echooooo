@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import email.utils
 import functools
 import hashlib
 import http.server
@@ -25,7 +26,6 @@ import signal
 import socketserver
 import stat
 import subprocess
-import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
@@ -139,6 +139,12 @@ def extract_release_notes(
             m = sec_re.search(text)
             if m:
                 notes_markdown = m.group(1).strip()
+                for raw in notes_markdown.splitlines():
+                    s = raw.strip()
+                    if s.startswith(("- ", "* ", "• ")):
+                        cleaned = _sanitize_highlight_line(s)
+                        if cleaned:
+                            highlights.append(cleaned)
 
     if explicit_highlights:
         highlights = [_sanitize_highlight_line(item) for item in explicit_highlights if _sanitize_highlight_line(item)]
@@ -191,7 +197,7 @@ def _has_cryptography_ed25519() -> bool:
         return False
 
 
-def _pem_wrap(label: str, der_bytes: bytes) -> bytes:
+def _pem_wrap(label: str, der_bytes: bytes) -> str:
     b64 = base64.b64encode(der_bytes).decode("ascii")
     lines = [b64[i : i + 64] for i in range(0, len(b64), 64)]
     return f"-----BEGIN {label}-----\n" + "\n".join(lines) + f"\n-----END {label}-----\n"
@@ -444,9 +450,11 @@ def _build_appcast_xml(manifest: dict[str, Any], repo_slug: str) -> str:
 
     try:
         parsed_dt = dt.datetime.fromisoformat(pub_iso.replace("Z", "+00:00"))
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
     except ValueError:
         parsed_dt = dt.datetime.now(dt.timezone.utc)
-    rfc2822_date = parsed_dt.strftime("%a, %d %b %Y %H:%M:%S +0000")
+    rfc2822_date = email.utils.format_datetime(parsed_dt.astimezone(dt.timezone.utc))
 
     def esc(val: str) -> str:
         return (
@@ -770,12 +778,20 @@ def verify_release_artifacts(
     if not verify_ed25519(pub_raw, actual_sha_bytes, asset_sig_bytes):
         raise ValueError("Archive Ed25519 signature verification FAILED!")
 
-    # 3. Validate ZIP entry paths before extraction, then extract & validate symlinks, Info.plist & codesign
+    # 3. Validate ZIP entry paths AND symlinks BEFORE extraction (prevent symlink-escape write outside temp dir)
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             name = info.filename
             if name.startswith(("/", "\\")) or "\x00" in name or ".." in Path(name).parts:
                 raise ValueError(f"Unsafe archive entry path detected: {name!r}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                link_target = zf.read(info).decode("utf-8", errors="replace")
+                if os.path.isabs(link_target) or link_target.startswith("\\"):
+                    raise ValueError(f"Absolute symlink rejected in archive: {name} -> {link_target}")
+                virtual_root = Path("/__ota_root__")
+                resolved_virtual = Path(os.path.normpath(str((virtual_root / Path(name).parent / link_target))))
+                if resolved_virtual != virtual_root and virtual_root not in resolved_virtual.parents:
+                    raise ValueError(f"Escaping symlink rejected in archive: {name} -> {link_target}")
 
     with tempfile.TemporaryDirectory(prefix="echobean-ota-verify-") as td:
         os.chmod(td, 0o700)

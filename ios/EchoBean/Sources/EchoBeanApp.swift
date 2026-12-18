@@ -81,15 +81,13 @@ struct EchoBeanApp: App {
     }
 
     private static func makeResilientQueueStore(storeURL: URL, audioDir: URL) -> SyncQueueStore {
+        let fallbackRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EchoBeanFallback-\(UUID().uuidString.prefix(8))", isDirectory: true)
         let candidates: [(URL, URL)] = [
             (storeURL, audioDir),
             (
-                FileManager.default.temporaryDirectory
-                    .appendingPathComponent("EchoBeanFallback-\(UUID().uuidString.prefix(8))", isDirectory: true)
-                    .appendingPathComponent("sync_queue.json"),
-                FileManager.default.temporaryDirectory
-                    .appendingPathComponent("EchoBeanFallback-\(UUID().uuidString.prefix(8))", isDirectory: true)
-                    .appendingPathComponent("audio_chunks", isDirectory: true)
+                fallbackRoot.appendingPathComponent("sync_queue.json"),
+                fallbackRoot.appendingPathComponent("audio_chunks", isDirectory: true)
             ),
             (
                 URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
@@ -133,7 +131,7 @@ struct EchoBeanApp: App {
                 EchoAppActionDispatcher.shared.attachHandler { route in
                     executeRoute(route)
                 }
-                liveActivityManager.bindMeter(to: recorder)
+                configureLiveActivityBindings()
                 syncLiveActivityFromRecorder()
             }
             .onOpenURL { url in
@@ -185,7 +183,7 @@ struct EchoBeanApp: App {
                 liveActivityManager.syncPassportRemoteRecording(
                     isRemoteRecording: isRemote,
                     deviceName: passportBLE.deviceName,
-                    durationSec: passportBLE.activeSessionDurationSec,
+                    durationSec: isRemote ? passportBLE.activeSessionDurationSec : passportBLE.lastCompletedSessionDurationSec,
                     liveLevel: passportBLE.liveAudioLevel,
                     isMacConnected: syncManager.connectionState.isConnected,
                     asrEngineLabel: syncManager.activeASREngineDisplayName,
@@ -219,13 +217,18 @@ struct EchoBeanApp: App {
 
     private func executeRoute(_ route: EchoActionRoute) {
         switch route {
-        case .record:
+        case .record(let payload):
             pendingContentAction = .switchToRecord
+            if payload.source.hasSuffix("_inspect") {
+                return
+            }
             if recorder.state == .recording {
                 presentToast("Echooooo 正在录音中")
             } else if recorder.state == .pausedByUser || recorder.state == .pausedByInterruption {
                 recorder.resumeRecording()
                 presentToast("已恢复录音")
+            } else if passportBLE.isRemoteRecording && (payload.source.hasPrefix("dynamic_island") || payload.source.hasPrefix("lockscreen_live")) {
+                return
             } else {
                 playbackController.stop()
                 recorder.startRecording()
@@ -246,6 +249,9 @@ struct EchoBeanApp: App {
             if recorder.state == .recording || recorder.hasActiveSession {
                 recorder.stopAndFinishSession()
                 presentToast("已停止录音并保存")
+            } else if passportBLE.isRemoteRecording {
+                passportBLE.stopRemoteRecording()
+                presentToast("已停止 AI Passport 录音")
             } else {
                 presentToast("当前未在录音")
             }
@@ -286,11 +292,25 @@ struct EchoBeanApp: App {
         case .highlight(let payload):
             if recorder.state == .recording || recorder.hasActiveSession {
                 recorder.markCurrentChunkHighlight(note: payload.note)
+            } else if passportBLE.isRemoteRecording {
+                passportBLE.markRemoteHighlight()
             } else {
                 syncManager.enqueueHighlight(note: payload.note)
             }
             presentToast(payload.note.isEmpty ? "已标重点" : "已标重点：\(payload.note)")
         }
+    }
+
+    private func configureLiveActivityBindings() {
+        let sync = syncManager
+        let rec = recorder
+        liveActivityManager.bindMeter(to: rec)
+        liveActivityManager.bindPassportMeter(
+            to: passportBLE,
+            isMacConnected: { [weak sync] in sync?.connectionState.isConnected ?? false },
+            asrEngineLabel: { [weak sync] in sync?.activeASREngineDisplayName ?? "SenseVoice" },
+            isPhoneRecording: { [weak rec] in rec?.state == .recording }
+        )
     }
 
     private func syncLiveActivityFromRecorder() {

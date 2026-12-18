@@ -6,12 +6,13 @@
 
 ## 一、快速导入内置 `.shortcut` 文件（推荐）
 
-仓库已预置两个标准的苹果快捷指令工作流文件（均由 `shortcuts/build_shortcuts.py` 可复现生成，默认以**未签名二进制 plist**存放于仓库，避免泄漏个人证书）：
+仓库已预置三个标准的苹果快捷指令工作流文件（均由 `shortcuts/build_shortcuts.py` 可复现生成，默认以**未签名二进制 plist**存放于仓库，避免泄漏个人证书）：
 
-| 文件 | 功能 | URL Scheme |
+| 文件 | 功能 | URL Scheme / 路径 |
 | --- | --- | --- |
 | `shortcuts/Echooooo_Clip.shortcut` | 系统共享表单接收任意链接/口令，自动 URL 编码后一键存入 Echooooo | `echobean://clip?url=...` |
 | `shortcuts/Echooooo_Highlight.shortcut` | 快速输入备注并触发实时高光打标（适合行动按钮 / 锁屏小组件） | `echobean://highlight?note=...` |
+| `shortcuts/Echooooo_VoiceMemo_Inbox.shortcut` | 从苹果「语音备忘录」共享菜单发送录音到 iCloud 收件箱，免全盘权限 | `iCloud Drive/Echooooo Inbox` |
 
 ### 导入到 iPhone 的两种方式
 

@@ -14,7 +14,7 @@ EchoBean supports **Plaud Note / NotePin** and generic hardware recorders via a 
 4. **Idempotent Full-File Sync & Safe Cleanup**:
    - Upload pulled files via `POST /api/ingest/file` with `hardware_file_id`, `device_id`, `vendor=plaud`, and `capture_mode` (`ambient` | `call`).
    - EchoBean returns `"safe_to_delete": true` **only after** the audio file is durably written to disk and committed to SQLite.
-   - [`plaud_bridge.py`](plaud_bridge.py) automates batch upload from a manifest JSON or local folder and records cleanup acknowledgement receipts (`--cleanup-out`).
+   - [`plaud_bridge.py`](plaud_bridge.py) is the Track A manifest/folder uploader that emits cleanup acknowledgement receipts (`--cleanup-out`). For continuous directory watching, Plaud cloud token pulling (`--mode plaud-api`), or Omi/wearable webhook relaying (`--mode webhook-relay`), use the standalone CLI at [`scripts/plaud_bridge.py`](../../scripts/plaud_bridge.py) (documented in [`docs/PLAUD_ADAPTER.md`](../../docs/PLAUD_ADAPTER.md)).
 
 Example CLI usage:
 

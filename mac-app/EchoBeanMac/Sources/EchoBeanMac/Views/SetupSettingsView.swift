@@ -168,10 +168,16 @@ struct SetupSettingsView: View {
             GlossaryManagerSheet(appState: appState)
         }
         .onChange(of: appState.config) { _, newVal in
-            if !didSyncDraft {
+            if !didSyncDraft && appState.hasLoadedInitialConfig {
                 draftConfig = newVal
                 llmPreset = inferLLMPreset(from: newVal)
                 didSyncDraft = true
+            } else {
+                // Keep independently patched session/polish/glossary fields in sync so autoSaveConfig never reverts them.
+                draftConfig.autoPolishAfterTranscribe = newVal.autoPolishAfterTranscribe
+                draftConfig.glossaryEnabled = newVal.glossaryEnabled
+                draftConfig.sessionGapMinutes = newVal.sessionGapMinutes
+                draftConfig.obsidianEnabled = newVal.obsidianEnabled
             }
         }
         .onChange(of: appState.expandPairingInSettings) { _, expand in
@@ -457,6 +463,7 @@ struct SetupSettingsView: View {
                         Toggle(isOn: Binding(
                             get: { appState.config.autoPolishAfterTranscribe ?? false },
                             set: { val in
+                                draftConfig.autoPolishAfterTranscribe = val
                                 Task { await appState.updateConfigPatch(autoPolishAfterTranscribe: val) }
                             }
                         )) {
@@ -474,6 +481,7 @@ struct SetupSettingsView: View {
                         Toggle(isOn: Binding(
                             get: { appState.config.glossaryEnabled ?? true },
                             set: { val in
+                                draftConfig.glossaryEnabled = val
                                 Task { await appState.updateConfigPatch(glossaryEnabled: val) }
                             }
                         )) {
@@ -495,6 +503,7 @@ struct SetupSettingsView: View {
                             Picker("", selection: Binding(
                                 get: { appState.config.sessionGapMinutes ?? 15 },
                                 set: { val in
+                                    draftConfig.sessionGapMinutes = val
                                     Task { await appState.updateConfigPatch(sessionGapMinutes: val) }
                                 }
                             )) {
@@ -1032,7 +1041,9 @@ struct SetupSettingsView: View {
     private func syncDraftFromAppState() {
         draftConfig = appState.config
         llmPreset = inferLLMPreset(from: appState.config)
-        didSyncDraft = true
+        if appState.hasLoadedInitialConfig {
+            didSyncDraft = true
+        }
     }
 
     private func autoSaveConfig(newLLMKey: String? = nil, newASRKey: String? = nil) {

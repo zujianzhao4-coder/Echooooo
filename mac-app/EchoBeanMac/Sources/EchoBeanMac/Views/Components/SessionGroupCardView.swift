@@ -538,10 +538,8 @@ struct SessionGroupCardView: View {
         var attr = AttributedString(text)
         let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return attr }
-        let lowerText = text.lowercased()
-        let lowerTerm = clean.lowercased()
-        var searchStart = lowerText.startIndex
-        while let range = lowerText.range(of: lowerTerm, range: searchStart..<lowerText.endIndex) {
+        var searchStart = text.startIndex
+        while let range = text.range(of: clean, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
             if let attrRange = Range(range, in: attr) {
                 attr[attrRange].backgroundColor = DesignTokens.Colors.amber.opacity(0.32)
                 attr[attrRange].font = .system(size: 11, weight: .semibold)

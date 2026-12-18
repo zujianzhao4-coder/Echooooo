@@ -30,7 +30,7 @@
 #include "echobean_streamer.h"
 #include "passport_ui.h"
 
-#define ECHOBEAN_FW_VERSION     "1.6.0"
+#define ECHOBEAN_FW_VERSION     "1.6.1"
 #define SETUP_BOOT_MAGIC        0xE5B00701UL
 #define BLE_RELAY_BOOT_MAGIC    0xE5B1E002UL
 #define BLE_AUTO_FAILOVER_MAGIC 0xE5B1E003UL

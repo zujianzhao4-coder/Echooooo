@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import threading
@@ -161,7 +162,7 @@ class EchoBeanConfig:
     feishu_auto_push_daily: bool = False
     feishu_app_id: str = ""
     feishu_app_secret: str = ""
-    feishu_domain: str = "https://open.feishu.cn"
+    feishu_domain: str = "feishu"
     feishu_bitable_app_token: str = ""
     feishu_bitable_table_id: str = ""
     feishu_doc_folder_token: str = ""
@@ -242,9 +243,22 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
 
     vm_since_raw = raw.get("voice_memos_since_ts", defaults.voice_memos_since_ts)
     try:
-        vm_since_ts = max(0.0, float(vm_since_raw or 0.0))
+        parsed_since = float(vm_since_raw or 0.0)
+        vm_since_ts = max(0.0, parsed_since) if math.isfinite(parsed_since) else 0.0
     except (TypeError, ValueError):
         vm_since_ts = 0.0
+
+    raw_gap = raw.get("session_gap_minutes", defaults.session_gap_minutes)
+    try:
+        if isinstance(raw_gap, bool):
+            session_gap = defaults.session_gap_minutes
+        elif isinstance(raw_gap, (int, float)):
+            session_gap = int(raw_gap) if math.isfinite(float(raw_gap)) else defaults.session_gap_minutes
+        else:
+            session_gap = int(str(raw_gap).strip())
+    except (TypeError, ValueError, OverflowError):
+        session_gap = defaults.session_gap_minutes
+    session_gap = max(2, min(180, session_gap))
 
     return EchoBeanConfig(
         obsidian_enabled=_coerce_bool(raw.get("obsidian_enabled"), defaults.obsidian_enabled),
@@ -379,20 +393,7 @@ def _coerce_config(raw: dict[str, Any]) -> EchoBeanConfig:
         auto_polish_after_transcribe=_coerce_bool(
             raw.get("auto_polish_after_transcribe"), defaults.auto_polish_after_transcribe
         ),
-        session_gap_minutes=max(
-            2,
-            min(
-                180,
-                int(raw.get("session_gap_minutes"))
-                if isinstance(raw.get("session_gap_minutes"), (int, float))
-                and not isinstance(raw.get("session_gap_minutes"), bool)
-                else (
-                    int(str(raw.get("session_gap_minutes")).strip())
-                    if str(raw.get("session_gap_minutes") or "").strip().isdigit()
-                    else defaults.session_gap_minutes
-                ),
-            ),
-        ),
+        session_gap_minutes=session_gap,
         glossary_enabled=_coerce_bool(
             raw.get("glossary_enabled"), defaults.glossary_enabled
         ),
@@ -600,7 +601,7 @@ def load_config() -> EchoBeanConfig:
 
 
 def save_config(cfg: EchoBeanConfig) -> None:
-    """Persist config atomically to disk."""
+    """Persist config atomically to disk with owner-only permissions (0600)."""
     with _CONFIG_LOCK:
         cfg_path = get_config_path()
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -609,6 +610,10 @@ def save_config(cfg: EchoBeanConfig) -> None:
             json.dumps(asdict(cfg), ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
         tmp_path.replace(cfg_path)
 
 

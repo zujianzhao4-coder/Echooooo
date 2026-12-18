@@ -378,28 +378,30 @@ private struct EchoLockScreenLiveBannerView: View {
                     }
                     .buttonStyle(.plain)
 
-                    Button(intent: ToggleLiveActivityPauseIntent()) {
-                        HStack(spacing: 4) {
-                            Image(systemName: state.phase == .recording ? "pause.fill" : "play.fill")
-                                .font(.system(size: 11, weight: .bold))
-                            Text(state.phase == .recording ? "暂停" : "继续")
-                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                    if !state.isRemotePassport {
+                        Button(intent: ToggleLiveActivityPauseIntent()) {
+                            HStack(spacing: 4) {
+                                Image(systemName: state.phase == .recording ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 11, weight: .bold))
+                                Text(state.phase == .recording ? "暂停" : "继续")
+                                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                            }
+                            .foregroundStyle(EchoLivePalette.inkPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.92), in: Capsule())
+                            .overlay(
+                                Capsule().strokeBorder(EchoLivePalette.hairlineLight, lineWidth: 0.9)
+                            )
                         }
-                        .foregroundStyle(EchoLivePalette.inkPrimary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(Color.white.opacity(0.92), in: Capsule())
-                        .overlay(
-                            Capsule().strokeBorder(EchoLivePalette.hairlineLight, lineWidth: 0.9)
-                        )
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
 
                     Button(intent: StopLiveActivityRecordingIntent()) {
                         HStack(spacing: 4) {
                             Image(systemName: "stop.fill")
                                 .font(.system(size: 10.5, weight: .bold))
-                            Text("停止归档")
+                            Text(state.isRemotePassport ? "停止工牌" : "停止归档")
                                 .font(.system(size: 12, weight: .bold, design: .rounded))
                         }
                         .foregroundStyle(.white)
@@ -471,7 +473,7 @@ struct EchoRecordingLiveActivity: Widget {
             EchoLockScreenLiveBannerView(state: context.state)
                 .activityBackgroundTint(EchoLivePalette.ceramicTint.opacity(0.92))
                 .activitySystemActionForegroundColor(EchoLivePalette.inkPrimary)
-                .widgetURL(EchoDeepLink.recordURL(source: "lockscreen_live"))
+                .widgetURL(liveActivityURL(for: context.state, source: "lockscreen_live"))
         } dynamicIsland: { context in
             let state = context.state
             let accent = EchoLivePalette.accent(for: state.phase, onDarkCutout: true)
@@ -597,25 +599,27 @@ struct EchoRecordingLiveActivity: Widget {
                             }
                             .buttonStyle(.plain)
 
-                            Button(intent: ToggleLiveActivityPauseIntent()) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: state.phase == .recording ? "pause.fill" : "play.fill")
-                                        .font(.system(size: 11, weight: .bold))
-                                    Text(state.phase == .recording ? "暂停" : "继续")
-                                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                            if !state.isRemotePassport {
+                                Button(intent: ToggleLiveActivityPauseIntent()) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: state.phase == .recording ? "pause.fill" : "play.fill")
+                                            .font(.system(size: 11, weight: .bold))
+                                        Text(state.phase == .recording ? "暂停" : "继续")
+                                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(Color.white.opacity(0.16), in: Capsule())
                                 }
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(Color.white.opacity(0.16), in: Capsule())
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
 
                             Button(intent: StopLiveActivityRecordingIntent()) {
                                 HStack(spacing: 4) {
                                     Image(systemName: "stop.fill")
                                         .font(.system(size: 10, weight: .bold))
-                                    Text("停止归档")
+                                    Text(state.isRemotePassport ? "停止工牌" : "停止归档")
                                         .font(.system(size: 12, weight: .bold, design: .rounded))
                                 }
                                 .foregroundStyle(.white)
@@ -707,8 +711,21 @@ struct EchoRecordingLiveActivity: Widget {
                         .foregroundStyle(accent)
                 }
             }
-            .widgetURL(EchoDeepLink.recordURL(source: "dynamic_island"))
+            .widgetURL(liveActivityURL(for: state, source: "dynamic_island"))
             .keylineTint(accent)
+        }
+    }
+
+    private func liveActivityURL(for state: EchoRecordingActivityAttributes.ContentState, source: String) -> URL {
+        switch state.phase {
+        case .completed, .transcribing, .syncing:
+            return EchoDeepLink.todayURL
+        case .paused:
+            return EchoDeepLink.recordURL(source: "\(source)_inspect")
+        case .recording:
+            return state.isRemotePassport
+                ? EchoDeepLink.recordURL(source: "\(source)_inspect")
+                : EchoDeepLink.recordURL(source: source)
         }
     }
 

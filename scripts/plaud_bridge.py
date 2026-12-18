@@ -22,14 +22,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
+import hmac
 import http.server
 import io
+import ipaddress
 import json
 import mimetypes
 import os
 import re
 import signal
+import socket
 import sqlite3
 import struct
 import sys
@@ -270,24 +274,24 @@ class DedupStore:
             self._init_sqlite()
 
     def _init_sqlite(self) -> None:
-        with sqlite3.connect(self.path) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS synced_files (
-                    sha256 TEXT PRIMARY KEY,
-                    remote_id TEXT,
-                    hardware_file_id TEXT,
-                    vendor TEXT,
-                    source_ref TEXT,
-                    task_id TEXT,
-                    uploaded_at TEXT
+        with contextlib.closing(sqlite3.connect(self.path)) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS synced_files (
+                        sha256 TEXT PRIMARY KEY,
+                        remote_id TEXT,
+                        hardware_file_id TEXT,
+                        vendor TEXT,
+                        source_ref TEXT,
+                        task_id TEXT,
+                        uploaded_at TEXT
+                    )
+                    """
                 )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_synced_remote_id ON synced_files (remote_id)"
-            )
-            conn.commit()
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_synced_remote_id ON synced_files (remote_id)"
+                )
 
     def _load_json(self) -> None:
         if self.path.is_file():
@@ -315,7 +319,7 @@ class DedupStore:
         with self._lock:
             if self._is_json:
                 return sha256 in self._json_data["by_sha256"]
-            with sqlite3.connect(self.path) as conn:
+            with contextlib.closing(sqlite3.connect(self.path)) as conn:
                 row = conn.execute(
                     "SELECT 1 FROM synced_files WHERE sha256 = ? LIMIT 1",
                     (sha256,),
@@ -328,7 +332,7 @@ class DedupStore:
         with self._lock:
             if self._is_json:
                 return remote_id in self._json_data["by_remote_id"]
-            with sqlite3.connect(self.path) as conn:
+            with contextlib.closing(sqlite3.connect(self.path)) as conn:
                 row = conn.execute(
                     "SELECT 1 FROM synced_files WHERE remote_id = ? LIMIT 1",
                     (remote_id,),
@@ -362,22 +366,22 @@ class DedupStore:
                     self._json_data["by_remote_id"][remote_id] = sha256
                 self._save_json()
                 return
-            with sqlite3.connect(self.path) as conn:
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO synced_files
-                        (sha256, remote_id, hardware_file_id, vendor, source_ref, task_id, uploaded_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (sha256, remote_id or None, hardware_file_id, vendor, source_ref, task_id, now),
-                )
-                conn.commit()
+            with contextlib.closing(sqlite3.connect(self.path)) as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO synced_files
+                            (sha256, remote_id, hardware_file_id, vendor, source_ref, task_id, uploaded_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (sha256, remote_id or None, hardware_file_id, vendor, source_ref, task_id, now),
+                    )
 
     def count(self) -> int:
         with self._lock:
             if self._is_json:
                 return len(self._json_data["by_sha256"])
-            with sqlite3.connect(self.path) as conn:
+            with contextlib.closing(sqlite3.connect(self.path)) as conn:
                 row = conn.execute("SELECT COUNT(*) FROM synced_files").fetchone()
                 return int(row[0]) if row else 0
 
@@ -526,7 +530,13 @@ class WatchBridge:
                     continue
                 seen.add(key)
                 found.append(item)
-        found.sort(key=lambda p: (p.stat().st_mtime, str(p)))
+        def _safe_mtime(path: Path) -> float:
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        found.sort(key=lambda p: (_safe_mtime(p), str(p)))
         return found
 
     def scan_once(
@@ -885,9 +895,14 @@ class PlaudCloudBridge:
         return resolved
 
     def download_audio(self, url: str) -> bytes:
-        # Signed S3/OSS URLs reject extraneous Authorization headers; only attach auth on same origin.
+        # Signed S3/OSS URLs reject extraneous Authorization headers; only attach auth on exact same origin.
         headers: dict[str, str] = {}
-        if url.startswith(self.api_base):
+        p_url = urllib.parse.urlsplit(url)
+        p_base = urllib.parse.urlsplit(self.api_base)
+        if (
+            (p_url.scheme or "").lower() == (p_base.scheme or "").lower()
+            and (p_url.netloc or "").lower() == (p_base.netloc or "").lower()
+        ):
             headers = self._auth_headers()
         resp = self.transport("GET", url, headers, None, max(self.timeout, 120.0))
         if resp.status_code < 200 or resp.status_code >= 300:
@@ -1073,13 +1088,13 @@ def create_webhook_relay_server(
                 return True
             for hdr in ("X-Relay-Token", "X-EchoBean-Token"):
                 val = (self.headers.get(hdr) or "").strip()
-                if val == clean_relay_token:
+                if val and hmac.compare_digest(val, clean_relay_token):
                     return True
             auth = (self.headers.get("Authorization") or "").strip()
-            if auth.lower().startswith("bearer ") and auth[7:].strip() == clean_relay_token:
+            if auth.lower().startswith("bearer ") and hmac.compare_digest(auth[7:].strip(), clean_relay_token):
                 return True
             qtok = (query.get("token") or [""])[0].strip()
-            return qtok == clean_relay_token
+            return bool(qtok) and hmac.compare_digest(qtok, clean_relay_token)
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlsplit(self.path)
@@ -1110,7 +1125,10 @@ def create_webhook_relay_server(
                 return
 
             path_vendor = path_parts[1] if len(path_parts) >= 2 else ""
-            content_length = int(self.headers.get("Content-Length") or 0)
+            try:
+                content_length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                content_length = 0
             if content_length <= 0 or content_length > 100 * 1024 * 1024:
                 self._send_json(400, {"ok": False, "error": "invalid_content_length"})
                 return
@@ -1176,16 +1194,56 @@ def create_webhook_relay_server(
                         audio_bytes = base64.b64decode(str(data["audio_base64"]))
                     elif data.get("audio_url"):
                         dl_url = str(data["audio_url"]).strip()
-                        if not dl_url.startswith(("http://", "https://")):
+                        parsed_dl = urllib.parse.urlsplit(dl_url)
+                        dl_host = (parsed_dl.hostname or "").lower().rstrip(".")
+                        if parsed_dl.scheme.lower() not in ("http", "https") or not dl_host:
                             self._send_json(400, {"ok": False, "error": "invalid_audio_url_scheme"})
                             return
+                        if os.environ.get("ECHOBEAN_ALLOW_LOCALHOST_WEBHOOK", "") != "1":
+                            if dl_host in ("localhost", "localhost.localdomain", "metadata.google.internal") or dl_host.endswith(".local"):
+                                self._send_json(400, {"ok": False, "error": "blocked_audio_url_host"})
+                                return
+                            try:
+                                ip_obj = ipaddress.ip_address(dl_host)
+                            except ValueError:
+                                ip_obj = None
+                            if ip_obj is not None and (
+                                ip_obj.is_private
+                                or ip_obj.is_loopback
+                                or ip_obj.is_link_local
+                                or ip_obj.is_reserved
+                                or ip_obj.is_multicast
+                                or ip_obj.is_unspecified
+                            ):
+                                self._send_json(400, {"ok": False, "error": "blocked_audio_url_ip"})
+                                return
+                            if ip_obj is None:
+                                try:
+                                    for info in socket.getaddrinfo(dl_host, parsed_dl.port or 443, type=socket.SOCK_STREAM):
+                                        if info[4]:
+                                            r_ip = ipaddress.ip_address(info[4][0])
+                                            if (
+                                                r_ip.is_private
+                                                or r_ip.is_loopback
+                                                or r_ip.is_link_local
+                                                or r_ip.is_reserved
+                                                or r_ip.is_multicast
+                                                or r_ip.is_unspecified
+                                            ):
+                                                self._send_json(400, {"ok": False, "error": "blocked_audio_url_ip"})
+                                                return
+                                except socket.gaierror:
+                                    pass
                         dl_resp = fetcher("GET", dl_url, {}, None, 60.0)
                         if dl_resp.status_code < 200 or dl_resp.status_code >= 300:
                             self._send_json(502, {"ok": False, "error": f"audio_url_fetch_http_{dl_resp.status_code}"})
                             return
+                        if len(dl_resp.body) > 100 * 1024 * 1024:
+                            self._send_json(413, {"ok": False, "error": "audio_url_too_large"})
+                            return
                         audio_bytes = dl_resp.body
                         if not filename:
-                            filename = Path(urllib.parse.urlsplit(dl_url).path).name
+                            filename = Path(parsed_dl.path).name
                     else:
                         self._send_json(400, {"ok": False, "error": "json_requires_audio_base64_or_audio_url"})
                         return
@@ -1518,11 +1576,17 @@ def main(argv: list[str] | None = None) -> int:
             ),
             flush=True,
         )
+        def _watch_stop() -> None:
+            stop_event.wait()
+            server.shutdown()
+
+        threading.Thread(target=_watch_stop, daemon=True).start()
         try:
             server.serve_forever(poll_interval=0.5)
         except KeyboardInterrupt:
             pass
         finally:
+            stop_event.set()
             server.server_close()
         return 0
 

@@ -813,7 +813,7 @@ int echobean_prov_handle_serial_line(
         }
         json_escape_into(eff_id, esc_id, sizeof(esc_id));
         json_escape_into(
-            (firmware_version && firmware_version[0] != '\0') ? firmware_version : "1.6.0",
+            (firmware_version && firmware_version[0] != '\0') ? firmware_version : "1.6.1",
             esc_fw,
             sizeof(esc_fw));
         bool has_wifi = (io_cfg != NULL) && echobean_prov_has_wifi_creds(io_cfg);
@@ -931,6 +931,35 @@ int echobean_prov_handle_serial_line(
     return 0;
 }
 
+void echobean_prov_html_escape(const char *src, char *dst, size_t dst_size)
+{
+    if (!dst || dst_size == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t w = 0;
+    for (size_t i = 0; src[i] != '\0' && w + 1 < dst_size; ++i) {
+        const char *rep = NULL;
+        if (src[i] == '&') rep = "&amp;";
+        else if (src[i] == '<') rep = "&lt;";
+        else if (src[i] == '>') rep = "&gt;";
+        else if (src[i] == '"') rep = "&quot;";
+        else if (src[i] == '\'') rep = "&#39;";
+        if (rep) {
+            size_t rlen = strlen(rep);
+            if (w + rlen >= dst_size) break;
+            memcpy(dst + w, rep, rlen);
+            w += rlen;
+        } else {
+            dst[w++] = src[i];
+        }
+    }
+    dst[w] = '\0';
+}
+
 /* ============================================================================
  * ESP-IDF NVS + SoftAP Captive Portal + mDNS Discovery
  * ============================================================================ */
@@ -968,7 +997,7 @@ static TaskHandle_t s_dns_task = NULL;
 static echobean_prov_config_t s_portal_cfg;
 static TaskHandle_t s_serial_task = NULL;
 static char s_serial_device_id[48] = "";
-static char s_serial_fw_ver[32] = "1.6.0";
+static char s_serial_fw_ver[32] = "1.6.1";
 static echobean_prov_config_t s_serial_cfg;
 static echobean_serial_event_cb_t s_serial_evt_cb = NULL;
 static void *s_serial_evt_ctx = NULL;
@@ -1134,30 +1163,7 @@ int echobean_prov_save_config(const echobean_prov_config_t *cfg)
 
 static void html_escape(const char *src, char *dst, size_t dst_size)
 {
-    if (!dst || dst_size == 0) {
-        return;
-    }
-    if (!src) {
-        dst[0] = '\0';
-        return;
-    }
-    size_t w = 0;
-    for (size_t i = 0; src[i] != '\0' && w + 1 < dst_size; ++i) {
-        const char *rep = NULL;
-        if (src[i] == '&') rep = "&amp;";
-        else if (src[i] == '<') rep = "&lt;";
-        else if (src[i] == '>') rep = "&gt;";
-        else if (src[i] == '"') rep = "&quot;";
-        if (rep) {
-            size_t rlen = strlen(rep);
-            if (w + rlen >= dst_size) break;
-            memcpy(dst + w, rep, rlen);
-            w += rlen;
-        } else {
-            dst[w++] = src[i];
-        }
-    }
-    dst[w] = '\0';
+    echobean_prov_html_escape(src, dst, dst_size);
 }
 
 static esp_err_t portal_root_get_handler(httpd_req_t *req)
@@ -1201,15 +1207,15 @@ static esp_err_t portal_root_get_handler(httpd_req_t *req)
         "<label>Primary 2.4GHz Wi-Fi SSID *</label>"
         "<input name='ssid' required maxlength='32' value='%s' placeholder='HomeWiFi'>"
         "<label>Primary Wi-Fi Password</label>"
-        "<input name='pass' type='password' maxlength='64' placeholder='Leave blank if open Wi-Fi'>"
+        "<input name='pass' type='password' maxlength='64' placeholder='Leave blank to keep existing or open Wi-Fi'>"
         "<label>Backup Wi-Fi 1 SSID (optional)</label>"
         "<input name='ssid1' maxlength='32' value='%s' placeholder='OfficeWiFi'>"
         "<label>Backup Wi-Fi 1 Password</label>"
-        "<input name='pass1' type='password' maxlength='64' placeholder='Optional'>"
+        "<input name='pass1' type='password' maxlength='64' placeholder='Leave blank to keep existing'>"
         "<label>Backup Wi-Fi 2 SSID (optional)</label>"
         "<input name='ssid2' maxlength='32' value='%s' placeholder='iPhone Hotspot'>"
         "<label>Backup Wi-Fi 2 Password</label>"
-        "<input name='pass2' type='password' maxlength='64' placeholder='Optional'>"
+        "<input name='pass2' type='password' maxlength='64' placeholder='Leave blank to keep existing'>"
         "<label>Mac LAN IP / Remote Tunnel URL (optional)</label>"
         "<input name='host' maxlength='95' value='%s' placeholder='auto or https://mac.example.com'>"
         "<div class='hint'>Leave blank for LAN mDNS (_echobean._tcp), or enter IP / Tailscale / https:// tunnel.</div>"
@@ -1282,6 +1288,28 @@ static esp_err_t portal_save_post_handler(httpd_req_t *req)
     echobean_prov_parse_form_field(body, "token", next_cfg.pairing_token, sizeof(next_cfg.pairing_token));
     echobean_prov_parse_form_field(body, "device_id", next_cfg.device_id, sizeof(next_cfg.device_id));
     echobean_prov_parse_form_field(body, "name", next_cfg.device_name, sizeof(next_cfg.device_name));
+
+    /* Preserve saved passwords/token when submitted blank for the same SSID */
+    if (next_cfg.wifi_pass[0] == '\0' &&
+        s_portal_cfg.wifi_pass[0] != '\0' &&
+        strcmp(next_cfg.wifi_ssid, s_portal_cfg.wifi_ssid) == 0) {
+        snprintf(next_cfg.wifi_pass, sizeof(next_cfg.wifi_pass), "%s", s_portal_cfg.wifi_pass);
+    }
+    for (int i = 0; i < ECHOBEAN_PROV_BACKUP_WIFI_COUNT; ++i) {
+        if (next_cfg.wifi_backup_pass[i][0] == '\0' &&
+            s_portal_cfg.wifi_backup_pass[i][0] != '\0' &&
+            next_cfg.wifi_backup_ssid[i][0] != '\0' &&
+            strcmp(next_cfg.wifi_backup_ssid[i], s_portal_cfg.wifi_backup_ssid[i]) == 0) {
+            snprintf(
+                next_cfg.wifi_backup_pass[i],
+                sizeof(next_cfg.wifi_backup_pass[i]),
+                "%s",
+                s_portal_cfg.wifi_backup_pass[i]);
+        }
+    }
+    if (next_cfg.pairing_token[0] == '\0' && s_portal_cfg.pairing_token[0] != '\0') {
+        snprintf(next_cfg.pairing_token, sizeof(next_cfg.pairing_token), "%s", s_portal_cfg.pairing_token);
+    }
 
     char port_buf[16] = {0};
     echobean_prov_parse_form_field(body, "port", port_buf, sizeof(port_buf));

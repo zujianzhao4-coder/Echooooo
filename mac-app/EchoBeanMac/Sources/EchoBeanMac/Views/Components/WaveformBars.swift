@@ -28,41 +28,6 @@ struct RecordingMicroWaveformBars: View {
     }
 }
 
-struct PlaybackPulseBars: View {
-    let isPlaying: Bool
-    var color: Color = DesignTokens.Colors.accent
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        if isPlaying {
-            if reduceMotion {
-                barRow(heights: [6, 10, 7])
-            } else {
-                TimelineView(.animation(minimumInterval: 0.12, paused: !isPlaying)) { context in
-                    let t = context.date.timeIntervalSinceReferenceDate * 7.2
-                    let h1 = 4.0 + 7.5 * (0.5 + 0.5 * sin(t))
-                    let h2 = 4.0 + 8.8 * (0.5 + 0.5 * sin(t + 1.8))
-                    let h3 = 4.0 + 7.0 * (0.5 + 0.5 * sin(t + 3.4))
-                    barRow(heights: [h1, h2, h3])
-                }
-            }
-        }
-    }
-
-    private func barRow(heights: [Double]) -> some View {
-        HStack(spacing: 2) {
-            ForEach(Array(heights.enumerated()), id: \.offset) { _, h in
-                Capsule(style: .continuous)
-                    .fill(color)
-                    .frame(width: 2.5, height: max(3.5, min(13, h)))
-            }
-        }
-        .frame(height: 14)
-        .accessibilityHidden(true)
-    }
-}
-
 /// Smooth 7-bar acoustic waveform tailored for the Mac Top-Center Island and MenuBar live card.
 /// Combines real microphone input metering with subtle organic phase modulation while recording,
 /// and settles cleanly to calm hairline ticks when paused.

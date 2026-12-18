@@ -438,7 +438,8 @@ struct FloatingCapsuleHUDView: View {
                     .tint(DesignTokens.CeramicGlass.emerald)
             }
 
-            Text("SenseVoice 本地转写中…")
+            let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode ?? "local").lowercased() == "cloud"
+            Text(isCloudASR ? "云端语音转写中…" : "SenseVoice 本地转写中…")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
                 .lineLimit(1)
@@ -840,10 +841,15 @@ struct FloatingCapsuleHUDView: View {
             if let recent = appState.latestCapturePreviewSnippet, !recent.isEmpty {
                 return "最近记录：\(recent)"
             }
+            let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode ?? "local").lowercased() == "cloud"
             if isPaused {
-                return "已暂停录制，点击继续恢复声纹采集，点击停止立即本地转写。"
+                return isCloudASR
+                    ? "已暂停录制，点击继续恢复录音，点击停止立即上传转写。"
+                    : "已暂停录制，点击继续恢复录音，点击停止立即本地转写。"
             }
-            return "SenseVoice 本地引擎实时待命 · 静音自动过滤 · 停止后自动写入 \(appState.primaryDestinationLabel)"
+            return isCloudASR
+                ? "云端语音转写已就绪 · 静音自动过滤 · 停止后自动写入 \(appState.primaryDestinationLabel)"
+                : "SenseVoice 本地引擎就绪 · 静音自动过滤 · 停止后自动写入 \(appState.primaryDestinationLabel)"
         }()
 
         return VStack(alignment: .leading, spacing: 7) {

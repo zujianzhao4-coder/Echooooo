@@ -215,7 +215,7 @@ final class ClipboardLinkMonitor: ObservableObject {
     func inspectCurrentClipboardAnyURL() -> DetectedClipboardLink? {
         let pb = NSPasteboard.general
         guard pb.availableType(from: [.string, .URL]) != nil,
-              let raw = pb.string(forType: .string)?
+              let raw = (pb.string(forType: .string) ?? pb.string(forType: .URL))?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               raw.count <= 8000,
@@ -242,7 +242,7 @@ final class ClipboardLinkMonitor: ObservableObject {
             return
         }
 
-        guard let raw = pb.string(forType: .string)?
+        guard let raw = (pb.string(forType: .string) ?? pb.string(forType: .URL))?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               raw.count <= 4000,

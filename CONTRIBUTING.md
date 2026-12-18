@@ -10,9 +10,9 @@ Before opening a pull request, please review our [Architecture Overview](docs/AR
 
 ### Prerequisites
 - **macOS 14+ (Apple Silicon recommended)** for native Mac app builds (`CommandLineTools` or Xcode 15+, Swift 5.10+)
-- **Python 3.12+** (project `.venv/` or `~/miniforge3/bin/python`)
+- **Python 3.12+** (project `.venv/` or system `python3`)
 - **ffmpeg** (`brew install ffmpeg` on macOS, `apt-get install ffmpeg` on Ubuntu)
-- *(Optional)* **PlatformIO** or **ESP-IDF v5.2+** for ESP32 / FoloToy AI Passport firmware builds
+- *(Optional)* **PlatformIO** or **ESP-IDF v5.5.3** for ESP32 / FoloToy AI Passport firmware builds
 
 ### 1. Python Backend & Dependencies
 
@@ -20,8 +20,7 @@ Before opening a pull request, please review our [Architecture Overview](docs/AR
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-pip install fastapi uvicorn httpx numpy sherpa-onnx onnxruntime \
-  pydantic python-multipart websockets yt-dlp pytest pillow
+pip install -r backend/requirements.txt cryptography
 ```
 
 Start the local FastAPI backend (listens on `127.0.0.1:8765` with Bonjour `_echobean._tcp` discovery):
@@ -33,14 +32,15 @@ python -m backend
 ### 2. Native macOS App (`Echooooo.app`) & iOS Core Package
 
 ```bash
-# Build EchoooooMac SwiftPM target
+# Build & test macOS SwiftPM package (EchoBeanMac + EchoUpdater)
 swift build --package-path mac-app/EchoBeanMac
+swift test --package-path mac-app/EchoBeanMac
 
 # Run EchoBeanCore unit tests (VAD, URL scheme parsing, offline queue)
 swift test --package-path ios/EchoBeanCore
 
-# Assemble development .app bundle
-bash mac-app/build_app.sh && open dist/Echooooo.app
+# Build and install single canonical /Applications/Echooooo.app copy
+make install
 
 # Assemble full standalone DMG (bundles PyInstaller runtime + ffmpeg)
 bash mac-app/build_dmg.sh
@@ -63,18 +63,31 @@ python3 scripts/simulate_hardware.py --mode folotoy
 Run the automated test suite and syntax checks locally before pushing:
 
 ```bash
-# Backend end-to-end tests
-python -m pytest -v tests/test_backend_e2e.py
+# Full Python test suite & cross-platform release checks
+make test
+make release-check
 
-# Swift core unit tests
+# Swift unit tests (iOS Core + macOS EchoUpdater)
 swift test --package-path ios/EchoBeanCore
+swift test --package-path mac-app/EchoBeanMac
 
-# Python bytecode check
+# FoloToy Passport pure-C host logic tests
+cc -std=c11 -Wall -Wextra -Werror -Ifirmware/folotoy-ai-passport/main \
+  firmware/folotoy-ai-passport/tests/test_host_logic.c \
+  firmware/folotoy-ai-passport/main/echobean_streamer.c \
+  firmware/folotoy-ai-passport/main/echobean_provisioning.c \
+  firmware/folotoy-ai-passport/main/echobean_blufi.c \
+  firmware/folotoy-ai-passport/main/echobean_ble_audio.c \
+  firmware/folotoy-ai-passport/main/echobean_offline_store.c \
+  firmware/folotoy-ai-passport/main/passport_ui.c \
+  -lm -o /tmp/test_host_logic && /tmp/test_host_logic
+
+# Python bytecode & JSON config check
 python -m compileall -q backend adapters scripts tests
-
-# JSON config schema sanity check
 python -m json.tool config.example.json >/dev/null
 ```
+
+When bumping `VERSION`, run `make sync-version` so `backend/__init__.py`, `pyproject.toml`, Xcode project files, flasher manifests, SideStore source, Homebrew cask, and firmware/Swift fallback strings stay in sync.
 
 If you are developing on Linux where macOS `say` / `dns-sd` are unavailable, CI runs the portable subset automatically (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 

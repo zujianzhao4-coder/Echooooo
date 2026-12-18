@@ -1,6 +1,6 @@
 {
   "name": "Echooooo DIY — Generic ESP32 + INMP441",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "new_install_prompt_erase": true,
   "funding_url": "https://github.com/zujianzhao4-coder/Echooooo",
   "builds": [

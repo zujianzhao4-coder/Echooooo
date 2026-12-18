@@ -22,6 +22,7 @@ struct PlaudIntegrationSheet: View {
     @State private var apiBaseInput: String = "https://platform.plaud.ai/developer/api"
     @State private var userIdInput: String = "echobean-user"
     @State private var didInitFields = false
+    @State private var isHydratingFields = false
 
     private var bridgeCommand: String {
         let port = appState.health?.port ?? appState.processManager.port
@@ -52,6 +53,8 @@ struct PlaudIntegrationSheet: View {
         .frame(width: 580)
         .onAppear {
             if !didInitFields {
+                isHydratingFields = true
+                defer { isHydratingFields = false }
                 didInitFields = true
                 preferLocalASR = appState.config.plaudPreferLocalAsr ?? false
                 clientIdInput = appState.config.plaudClientId ?? ""
@@ -163,6 +166,7 @@ struct PlaudIntegrationSheet: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .onChange(of: preferLocalASR) { _, newValue in
+                        guard !isHydratingFields else { return }
                         Task {
                             var patch = ConfigPatchPayload()
                             patch.plaudPreferLocalAsr = newValue

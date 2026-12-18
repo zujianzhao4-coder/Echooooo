@@ -47,7 +47,7 @@ public struct WorkbenchEnvironmentSnapshot: Equatable, Sendable {
 public enum WorkbenchDeploymentSpec {
     public static let releasesPageURL = URL(string: "https://github.com/zujianzhao4-coder/Echooooo/releases/latest")!
     public static let macDmgDownloadURL = URL(string: "https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-macOS-arm64.dmg")!
-    public static let homebrewInstallCommand = "brew install --cask echooooo"
+    public static let homebrewInstallCommand = "curl -fL https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-macOS-arm64.dmg -o ~/Downloads/Echooooo.dmg && open ~/Downloads/Echooooo.dmg"
     public static let sourceDeployCommand =
         "git clone https://github.com/zujianzhao4-coder/Echooooo.git && cd Echooooo && python3 -m venv .venv && ./.venv/bin/pip install -r backend/requirements.txt && ./.venv/bin/python -m backend"
 

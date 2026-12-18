@@ -43,7 +43,7 @@ struct CalendarMonthPopoverView: View {
     }
 
     private var activityByDate: [String: ActivityDayItem] {
-        Dictionary(uniqueKeysWithValues: (appState.activity?.items ?? []).map { ($0.date, $0) })
+        Dictionary((appState.activity?.items ?? []).map { ($0.date, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
     private var todayStr: String {

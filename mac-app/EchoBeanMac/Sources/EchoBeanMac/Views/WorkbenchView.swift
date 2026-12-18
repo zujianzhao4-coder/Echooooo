@@ -18,10 +18,6 @@ enum WorkbenchCanvasMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private enum WorkbenchFocusField: Hashable {
-    case search
-}
-
 struct WorkbenchView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var audioPlayer: AudioPlayerManager
@@ -49,6 +45,7 @@ struct WorkbenchView: View {
     @State private var askSheetInitialQuestion: String? = nil
     @State private var showDateCalendarPopover: Bool = false
     @State private var pendingJumpTaskId: String? = nil
+    @State private var pendingJumpIsSession: Bool = false
     @State private var clipSheetInput: String = ""
     @State private var clipSheetNote: String = ""
     @State private var recordingPulse: Bool = false
@@ -441,15 +438,21 @@ struct WorkbenchView: View {
         }
         .onDisappear {
             removePasteKeyMonitor()
+            searchDebounceTask?.cancel()
+            searchDebounceTask = nil
+            audioPlayer.onQueueAdvance = nil
         }
         .onChange(of: appState.selectedDate) { _, _ in
             selectedSessionFilter = nil
             if let jumpTaskId = pendingJumpTaskId {
+                let jumpAsSession = pendingJumpIsSession
                 pendingJumpTaskId = nil
+                pendingJumpIsSession = false
                 appState.selectedTaskId = jumpTaskId
                 hasUserToggledMode = true
-                canvasMode = .singleRead
+                canvasMode = jumpAsSession ? .sessionRead : .singleRead
             } else {
+                pendingJumpIsSession = false
                 hasUserToggledMode = false
                 applyAutoCanvasModeIfNeeded()
             }
@@ -539,45 +542,6 @@ struct WorkbenchView: View {
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
         .help("粘贴视频、播客或网页链接并 AI 提炼 (⌘⇧V)")
-    }
-
-    private var askEchoesTriggerButton: some View {
-        Button {
-            showAskEchoesSheet = true
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(DesignTokens.Colors.accent)
-                Text("问问过去的自己...")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 6)
-                Text("⌘J")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(DesignTokens.Colors.subtleSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            }
-            .padding(.horizontal, 13)
-            .frame(maxWidth: .infinity)
-            .frame(height: DesignTokens.Layout.controlHeight)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(DesignTokens.Colors.cardBackground)
-                    .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 5, y: 1.5)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .help("跨天检索全部历史声纹与每日总结 (⌘J)")
-        .accessibilityLabel("问问过去的自己")
     }
 
     private var dateStepper: some View {
@@ -2629,7 +2593,12 @@ struct WorkbenchView: View {
                   event.charactersIgnoringModifiers?.lowercased() == "v" else {
                 return event
             }
-            guard appState.selectedTab == .records, !showClipSheet, !showAskEchoesSheet else {
+            guard appState.selectedTab == .records,
+                  !showClipSheet,
+                  !showAskEchoesSheet,
+                  !appState.showOnboardingSheet,
+                  !appState.showEnvironmentSetupSheet,
+                  !appState.showGlossarySheet else {
                 return event
             }
             if NSApp.keyWindow?.firstResponder is NSTextView {
@@ -2874,7 +2843,8 @@ struct WorkbenchView: View {
             canvasMode = group.isSingle ? .singleRead : .sessionRead
         } else if !targetDate.isEmpty {
             pendingJumpTaskId = match.taskId
-            appState.selectedDate = targetDate
+            pendingJumpIsSession = !group.isSingle
+            appState.selectDate(targetDate, taskId: match.taskId)
         }
     }
 
@@ -2915,9 +2885,11 @@ struct WorkbenchView: View {
 
         if !targetTaskId.isEmpty {
             pendingJumpTaskId = targetTaskId
+            pendingJumpIsSession = false
             appState.selectDate(targetDate, taskId: targetTaskId)
         } else {
             pendingJumpTaskId = nil
+            pendingJumpIsSession = false
             appState.selectDate(targetDate)
         }
     }

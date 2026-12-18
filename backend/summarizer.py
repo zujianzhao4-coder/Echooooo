@@ -9,6 +9,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -462,11 +463,25 @@ def _format_error(exc: Exception, max_len: int = 220) -> str:
     return msg[:max_len]
 
 
+def _is_local_llm_url(base_url: str) -> bool:
+    host = (urlparse((base_url or "").strip()).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _same_url_origin(a: str, b: str) -> bool:
+    pa = urlparse((a or "").strip())
+    pb = urlparse((b or "").strip())
+    return (pa.scheme or "").lower() == (pb.scheme or "").lower() and (pa.netloc or "").lower() == (pb.netloc or "").lower()
+
+
 def _call_openai_compat(prompt: str, cfg: EchoBeanConfig) -> str:
+    base_url = (cfg.llm_base_url or "https://api.deepseek.com/v1").rstrip("/")
     api_key = _resolve_openai_api_key(cfg)
     if not api_key:
-        raise ValueError("llm_api_key and DEEPSEEK_API_KEY are empty")
-    base_url = (cfg.llm_base_url or "https://api.deepseek.com/v1").rstrip("/")
+        if _is_local_llm_url(base_url):
+            api_key = "local-llm"
+        else:
+            raise ValueError("llm_api_key and DEEPSEEK_API_KEY are empty")
     model = (cfg.llm_model or "deepseek-chat").strip()
     url = f"{base_url}/chat/completions"
     payload = {
@@ -595,9 +610,9 @@ def summarize_day(
                 "summary_markdown": offline_structured_summary(date_str, tasks, stats),
             }
 
-    # auto mode: openai_compat (if api_key configured) -> dsh (if installed & not disabled) -> offline-structured
+    # auto mode: openai_compat (if api_key or local LLM configured) -> detected local LLM -> dsh -> offline-structured
     errors: list[str] = []
-    if _resolve_openai_api_key(cfg):
+    if _resolve_openai_api_key(cfg) or _is_local_llm_url(cfg.llm_base_url):
         try:
             md = _call_openai_compat(prompt, cfg)
             return {
@@ -608,6 +623,25 @@ def summarize_day(
             }
         except Exception as exc:
             errors.append(f"openai_compat: {_format_error(exc)}")
+    else:
+        try:
+            from backend import diagnostics as _diagnostics
+
+            local_cands = _diagnostics.detect_local_llm_candidates()
+            for cand in local_cands:
+                c_url = str(cand.get("base_url") or "").strip().rstrip("/")
+                c_model = str(cand.get("default_model") or "").strip()
+                if c_url and c_model:
+                    local_cfg = replace(cfg, llm_base_url=c_url, llm_model=c_model, llm_api_key="local-llm")
+                    md = _call_openai_compat(prompt, local_cfg)
+                    return {
+                        "used_llm": True,
+                        "llm_backend": f"local_llm:{c_model}",
+                        "llm_error": "",
+                        "summary_markdown": md,
+                    }
+        except Exception as exc:
+            errors.append(f"local_llm: {_format_error(exc)}")
 
     if os.environ.get("ECHOBEAN_DISABLE_DSH", "") != "1":
         dsh_bin = _find_dsh_binary()
@@ -642,13 +676,25 @@ def test_llm_connection(
     api_key_override: str | None = None,
 ) -> dict[str, Any]:
     """Test configured or overridden LLM connectivity and measure latency."""
-    effective_api_key = cfg.llm_api_key
-    if api_key_override is not None and api_key_override.strip() and api_key_override.strip() != "***":
-        effective_api_key = api_key_override.strip()
+    saved_base_url = (cfg.llm_base_url or "https://api.deepseek.com/v1").strip().rstrip("/")
+    override_base = (base_url_override or "").strip().rstrip("/")
+    target_base_url = override_base or saved_base_url
+    explicit_key = (
+        api_key_override.strip()
+        if (api_key_override is not None and api_key_override.strip() and api_key_override.strip() != "***")
+        else ""
+    )
+    if explicit_key:
+        effective_api_key = explicit_key
+    elif override_base and not _same_url_origin(override_base, saved_base_url):
+        # Never forward a stored API key to a different caller-supplied host
+        effective_api_key = ""
+    else:
+        effective_api_key = cfg.llm_api_key
 
     effective_cfg = replace(
         cfg,
-        llm_base_url=(base_url_override or "").strip() or cfg.llm_base_url,
+        llm_base_url=target_base_url,
         llm_model=(model_override or "").strip() or cfg.llm_model,
         llm_api_key=effective_api_key,
     )
@@ -709,7 +755,7 @@ def test_llm_connection(
 
     # auto mode
     errors: list[str] = []
-    if _resolve_openai_api_key(effective_cfg):
+    if _resolve_openai_api_key(effective_cfg) or _is_local_llm_url(effective_cfg.llm_base_url):
         backend_name = f"openai_compat:{effective_cfg.llm_model}"
         try:
             reply = _call_openai_compat(test_prompt, effective_cfg).strip()

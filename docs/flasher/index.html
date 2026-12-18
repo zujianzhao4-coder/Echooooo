@@ -807,7 +807,7 @@
         <a id="wb-dmg-link" class="wb-btn primary" href="https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-macOS-arm64.dmg" target="_blank" rel="noopener">
           下载 Mac 工作台 (Echooooo-macOS-arm64.dmg)
         </a>
-        <button id="wb-copy-brew-btn" class="wb-btn" type="button">复制 Homebrew 安装命令</button>
+        <button id="wb-copy-brew-btn" class="wb-btn" type="button">复制终端下载命令</button>
         <button id="wb-copy-source-btn" class="wb-btn" type="button">复制源码 .venv 一键部署</button>
       </div>
     </section>
@@ -1218,7 +1218,7 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
       }
       const manifest = {
         name: title,
-        version: "1.6.0",
+        version: "1.6.1",
         new_install_prompt_erase: true,
         funding_url: `https://github.com/${REPO_SLUG}`,
         builds: [
@@ -1464,7 +1464,7 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
           throw new Error("非 Echooooo 服务");
         }
         badgeEl.className = "wb-badge ok";
-        badgeEl.textContent = `已运行 v${h.version || "1.6.0"} (${h.runtime_mode || "local"})`;
+        badgeEl.textContent = `已运行 v${h.version || "1.6.1"} (${h.runtime_mode || "local"})`;
 
         const missing = [];
         if (!h.asr_ready) missing.push("SenseVoice 离线语音模型");
@@ -1475,7 +1475,7 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
           : `已检测到本地工作台，但尚缺：${missing.join("、")}。请在 Echooooo.app 中点击「环境检测与部署」一键补全。`;
 
         const chipList = [
-          `版本: v${h.version || "1.6.0"}`,
+          `版本: v${h.version || "1.6.1"}`,
           `语音引擎: ${h.asr_engine || "sensevoice"} (${h.asr_ready ? "已就绪" : "待下载"})`,
           `FFmpeg: ${h.ffmpeg_ready ? "已就绪" : "缺失"}`,
           `yt-dlp: ${h.yt_dlp_ready ? "已就绪" : "未安装"}`
@@ -1495,11 +1495,11 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
     document.getElementById("wb-recheck-btn").addEventListener("click", probeLocalWorkbench);
     document.getElementById("wb-copy-brew-btn").addEventListener("click", async (ev) => {
       const btn = ev.currentTarget;
-      const cmd = "brew install --cask echooooo";
+      const cmd = "curl -fL https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-macOS-arm64.dmg -o ~/Downloads/Echooooo.dmg && open ~/Downloads/Echooooo.dmg";
       try {
         await navigator.clipboard.writeText(cmd);
-        btn.textContent = "已复制: brew install --cask echooooo";
-        setTimeout(() => { btn.textContent = "复制 Homebrew 安装命令"; }, 1800);
+        btn.textContent = "已复制终端下载命令";
+        setTimeout(() => { btn.textContent = "复制终端下载命令"; }, 1800);
       } catch {
         btn.textContent = cmd;
       }

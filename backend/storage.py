@@ -49,17 +49,30 @@ def _normalize_local_iso(iso_ts: str | None) -> str:
     return now_iso()
 
 
+_STRICT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _is_valid_ymd(candidate: str) -> bool:
+    if not _STRICT_DATE_RE.fullmatch(candidate):
+        return False
+    try:
+        datetime.strptime(candidate, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
 def parse_date_str(iso_ts: str | None) -> str:
     """Extract YYYY-MM-DD in local time from an ISO-8601 timestamp, or today."""
     if not iso_ts:
         return datetime.now().astimezone().strftime("%Y-%m-%d")
     raw = iso_ts.strip()
-    if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+    if _is_valid_ymd(raw):
         return raw
     dt = _parse_iso_to_local(raw)
     if dt is not None:
         return dt.strftime("%Y-%m-%d")
-    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+    if len(raw) >= 10 and _is_valid_ymd(raw[:10]):
         return raw[:10]
     return datetime.now().astimezone().strftime("%Y-%m-%d")
 
@@ -146,8 +159,10 @@ def _sync_task_fts_row(conn: sqlite3.Connection, row: sqlite3.Row | dict[str, An
                 str(row["source_url"] or ""),
             ),
         )
-    except sqlite3.OperationalError:
-        _FTS5_AVAILABLE[db_key] = False
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "no such table" in msg or "no such module" in msg:
+            _FTS5_AVAILABLE[db_key] = False
 
 
 def _delete_task_fts_row(conn: sqlite3.Connection, task_id: str, db_key: str) -> None:
@@ -155,8 +170,10 @@ def _delete_task_fts_row(conn: sqlite3.Connection, task_id: str, db_key: str) ->
         return
     try:
         conn.execute("DELETE FROM tasks_fts WHERE task_id = ?", (task_id,))
-    except sqlite3.OperationalError:
-        _FTS5_AVAILABLE[db_key] = False
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "no such table" in msg or "no such module" in msg:
+            _FTS5_AVAILABLE[db_key] = False
 
 
 def reset_init_cache() -> None:
@@ -301,23 +318,14 @@ def init_db(db_path: Path | None = None) -> None:
                 _FTS5_AVAILABLE[key] = True
                 missing_rows = conn.execute(
                     """
-                    SELECT t.id, t.title, t.transcript, t.platform, t.source_url
+                    SELECT t.id, t.title, t.transcript, t.platform, t.source_url, t.metadata_json
                     FROM tasks t
                     LEFT JOIN tasks_fts f ON f.task_id = t.id
                     WHERE f.task_id IS NULL
                     """
                 ).fetchall()
                 for row in missing_rows:
-                    conn.execute(
-                        "INSERT INTO tasks_fts (task_id, title, transcript, platform, source_url) VALUES (?, ?, ?, ?, ?)",
-                        (
-                            str(row["id"]),
-                            str(row["title"] or ""),
-                            str(row["transcript"] or ""),
-                            str(row["platform"] or ""),
-                            str(row["source_url"] or ""),
-                        ),
-                    )
+                    _sync_task_fts_row(conn, row, key)
             except sqlite3.OperationalError:
                 _FTS5_AVAILABLE[key] = False
 
@@ -515,6 +523,12 @@ def create_clip_task(
         eff_platform = (platform or "").strip() or source_app or "web"
         eff_chunk_id = (chunk_id or "").strip() or None
         with _connect() as conn:
+            if eff_chunk_id is not None:
+                existing = conn.execute(
+                    "SELECT * FROM tasks WHERE chunk_id = ?", (eff_chunk_id,)
+                ).fetchone()
+                if existing is not None:
+                    return _row_to_task(existing)
             conn.execute(
                 """
                 INSERT INTO tasks (
@@ -1177,6 +1191,21 @@ def is_watch_file_seen(file_sha256: str) -> bool:
             return row is not None
 
 
+def is_watch_file_stat_seen(file_path: str, file_size: int, mtime_ns: int) -> bool:
+    """Fast-path check whether an unchanged file (path, size, mtime_ns) is already seen."""
+    clean_path = (file_path or "").strip()
+    if not clean_path or file_size <= 0:
+        return False
+    init_db()
+    with _DB_LOCK:
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM watch_folder_seen WHERE file_path = ? AND file_size = ? AND mtime_ns = ? LIMIT 1",
+                (clean_path, int(file_size), int(mtime_ns)),
+            ).fetchone()
+            return row is not None
+
+
 def mark_watch_file_seen(
     *,
     file_sha256: str,
@@ -1587,8 +1616,10 @@ def list_sessions(
             if date_str:
                 clauses.append("date_str = ?")
                 params.append(parse_date_str(date_str))
-            if session_ids:
+            if session_ids is not None:
                 clean_ids = [s.strip() for s in session_ids if s and s.strip()]
+                if not clean_ids and not date_str:
+                    return []
                 if clean_ids:
                     placeholders = ",".join("?" for _ in clean_ids)
                     clauses.append(f"session_id IN ({placeholders})")
@@ -1909,6 +1940,12 @@ def update_glossary_term(
                 return None
             cur = _row_to_glossary(cur_row)
             eff_canon = canonical.strip() if canonical is not None and canonical.strip() else cur["canonical"]
+            conflict = conn.execute(
+                "SELECT id FROM glossary_terms WHERE lower(canonical) = lower(?) AND id != ?",
+                (eff_canon, clean_id),
+            ).fetchone()
+            if conflict is not None:
+                raise ValueError(f"术语 {eff_canon!r} 已存在")
             eff_aliases = _dedupe_aliases(eff_canon, aliases) if aliases is not None else cur["aliases"]
             eff_cat = category.strip() if category is not None else cur["category"]
             eff_note = note.strip() if note is not None else cur["note"]

@@ -66,6 +66,25 @@
           "url_template": "echobean://highlight?note={{optional_encoded_note}}"
         }
       ]
+    },
+    {
+      "id": "echobean_voicememo_inbox",
+      "display_name": "Echooooo 语音收件箱",
+      "shortcut_file": "shortcuts/Echooooo_VoiceMemo_Inbox.shortcut",
+      "description": "从苹果「语音备忘录」共享菜单把任意单条录音保存到 iCloud Drive/Echooooo Inbox，由 Mac 端自动监听并转写，无需全盘访问权限。",
+      "show_in_share_sheet": true,
+      "accepted_input_types": [
+        "Media",
+        "File"
+      ],
+      "actions": [
+        {
+          "step": 1,
+          "action": "is.workflow.actions.documentpicker.save",
+          "name": "Save File",
+          "destination": "iCloud Drive/Echooooo Inbox"
+        }
+      ]
     }
   ],
   "pairing_url_contract": "echobean://pair?host=<lan_ip>&port=<port>&token=<token>&name=<encoded_mac_name>"

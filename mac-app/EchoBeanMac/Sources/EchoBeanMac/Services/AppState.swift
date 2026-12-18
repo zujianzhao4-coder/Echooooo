@@ -303,13 +303,14 @@ final class AppState: ObservableObject {
 
     private var pollingTask: Task<Void, Never>?
     private var modelPollingTask: Task<Void, Never>?
+    private var plaudOAuthPollTask: Task<Void, Never>?
     private var bannerClearTask: Task<Void, Never>?
     private var islandClipClearTask: Task<Void, Never>?
     private var islandHardwareToastClearTask: Task<Void, Never>?
     private var sseRefreshDebounceTask: Task<Void, Never>?
     private var knownExternalCompletedTaskIds: Set<String> = []
     private var hasSeededExternalTaskIds: Bool = false
-    private var hasLoadedInitialConfig = false
+    @Published private(set) var hasLoadedInitialConfig = false
     private var didEvaluateAutoOnboarding = false
     private var isSyncingSerialOffline = false
     private var lastBLEHeartbeatAt: Date = .distantPast
@@ -376,16 +377,35 @@ final class AppState: ObservableObject {
         }
         self.pendingLocalUploadsCount = MacAudioRecorder.listPendingUploadFiles().count
 
-        // Single Source of Truth: forward nested ObservableObject updates to AppState
+        // Single Source of Truth: forward nested ObservableObject updates to AppState,
+        // filtering out ~12 Hz audio meter / timer ticks from recorder & BLE so the root tree isn't re-diffed continuously.
         let forwardChange: () -> Void = { [weak self] in
             self?.objectWillChange.send()
         }
         pm.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
         envPreflight.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
-        recorder.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        Publishers.MergeMany([
+            recorder.$availableDevices.map { _ in () }.eraseToAnyPublisher(),
+            recorder.$sessionPhase.map { _ in () }.eraseToAnyPublisher(),
+            recorder.$isRecording.map { _ in () }.eraseToAnyPublisher(),
+            recorder.$isPaused.map { _ in () }.eraseToAnyPublisher(),
+            recorder.$permissionDenied.map { _ in () }.eraseToAnyPublisher(),
+        ]).sink { _ in forwardChange() }.store(in: &cancellables)
         sse.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
         clipboard.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
-        ble.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        Publishers.MergeMany([
+            ble.$connectionState.map { _ in () }.eraseToAnyPublisher(),
+            ble.$isPassportConnected.map { _ in () }.eraseToAnyPublisher(),
+            ble.$isDeviceRecording.map { _ in () }.eraseToAnyPublisher(),
+            ble.$isReceivingOfflineSlot.map { _ in () }.eraseToAnyPublisher(),
+            ble.$telemetry.map { _ in () }.eraseToAnyPublisher(),
+            ble.$offlineSyncedCount.map { _ in () }.eraseToAnyPublisher(),
+            ble.$syncedLiveCount.map { _ in () }.eraseToAnyPublisher(),
+            ble.$statusMessage.map { _ in () }.eraseToAnyPublisher(),
+            ble.$lastError.map { _ in () }.eraseToAnyPublisher(),
+            ble.$nearbyPlaudDevices.map { _ in () }.eraseToAnyPublisher(),
+            ble.$isScanningPlaudNearby.map { _ in () }.eraseToAnyPublisher(),
+        ]).sink { _ in forwardChange() }.store(in: &cancellables)
         bonjour.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
         discovery.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
         updater.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
@@ -1756,6 +1776,9 @@ final class AppState: ObservableObject {
             if loadConfig || !hasLoadedInitialConfig {
                 if let cfg = try? await apiClient.fetchConfig(token: localPairingToken) {
                     config = cfg
+                    if let obsEnabled = cfg.obsidianEnabled {
+                        obsidianEnabled = obsEnabled
+                    }
                     if let lang = cfg.recognitionLanguage, !lang.isEmpty {
                         recognitionLanguage = Self.normalizedRecognitionLanguage(lang)
                     }
@@ -1872,12 +1895,23 @@ final class AppState: ObservableObject {
         }
     }
 
+    private var environmentCustomMirrorURL: String {
+        let raw = updateManager.customFeedURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "" }
+        let lower = raw.lowercased()
+        // Never pass an OTA JSON/XML manifest feed URL as an archive mirror download URL.
+        if lower.hasSuffix(".json") || lower.hasSuffix(".xml") {
+            return ""
+        }
+        return raw
+    }
+
     func refreshEnvironmentPreflight() async {
         await environmentPreflight.refreshAll(
             processManager: processManager,
             apiClient: apiClient,
             token: localPairingToken,
-            customMirrorURL: updateManager.customFeedURLString
+            customMirrorURL: environmentCustomMirrorURL
         )
     }
 
@@ -1888,7 +1922,7 @@ final class AppState: ObservableObject {
             processManager: processManager,
             apiClient: apiClient,
             token: localPairingToken,
-            customMirrorURL: updateManager.customFeedURLString
+            customMirrorURL: environmentCustomMirrorURL
         )
         if componentId == "microphone_permission" {
             audioRecorder.refreshInputDevices()
@@ -1906,7 +1940,7 @@ final class AppState: ObservableObject {
             processManager: processManager,
             apiClient: apiClient,
             token: localPairingToken,
-            customMirrorURL: updateManager.customFeedURLString
+            customMirrorURL: environmentCustomMirrorURL
         )
         audioRecorder.refreshInputDevices()
         if processManager.runState.isRunning {
@@ -2529,8 +2563,11 @@ final class AppState: ObservableObject {
             showBanner("保存配置失败：\(msg)", isError: true)
             return false
         } catch {
-            // Backend may still be booting or unreachable during offline UI tests; keep local draft applied
-            return true
+            if ProcessInfo.processInfo.environment["ECHOBEAN_OFFLINE_UI_TEST"] == "1" {
+                return true
+            }
+            showBanner("保存配置失败：\(error.localizedDescription)", isError: true)
+            return false
         }
     }
 
@@ -2708,7 +2745,7 @@ final class AppState: ObservableObject {
         try? await apiClient.sendPassportHeartbeat(
             deviceId: resolvedId,
             deviceName: deviceName,
-            firmwareVersion: telemetry.firmwareVersion ?? "1.6.0",
+            firmwareVersion: telemetry.firmwareVersion ?? "1.6.1",
             batteryPct: telemetry.batteryPercent ?? 100,
             transport: "ble_relay",
             offlinePending: telemetry.offlinePendingCount,
@@ -2731,7 +2768,7 @@ final class AppState: ObservableObject {
         let deviceId = metaDeviceId.isEmpty ? passportBLE.resolvedDeviceId : metaDeviceId
         let metaFirmware = metadata?.firmwareVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let fw = metaFirmware.isEmpty
-            ? (passportBLE.telemetry?.firmwareVersion ?? "1.6.0")
+            ? (passportBLE.telemetry?.firmwareVersion ?? "1.6.1")
             : metaFirmware
         do {
             let res = try await apiClient.ingestPassportBLEWAV(
@@ -2982,34 +3019,53 @@ final class AppState: ObservableObject {
     }
 
     func startPlaudOAuthLogin() async {
+        plaudOAuthPollTask?.cancel()
+        plaudOAuthPollTask = nil
         isStartingPlaudOAuth = true
-        defer { isStartingPlaudOAuth = false }
         do {
             let startRes = try await apiClient.startPlaudOAuth(openBrowser: true, token: localPairingToken)
             await refreshPlaudOAuthStatus()
             if !startRes.authUrl.isEmpty {
                 showBanner("已在浏览器打开 Plaud 官方授权页，完成确认后将自动接通", isError: false)
             }
-            for _ in 0..<60 {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                await refreshPlaudOAuthStatus()
-                if plaudOAuthStatus?.connected == true {
-                    showBanner("Plaud 官方账号已连接：\(plaudOAuthStatus?.userLabel ?? "")", isError: false)
-                    await loadPlaudRecordings()
-                    return
+            let pollTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    self.isStartingPlaudOAuth = false
+                    self.plaudOAuthPollTask = nil
                 }
-                if plaudOAuthStatus?.flowStatus == "error" {
-                    let msg = plaudOAuthStatus?.flowError ?? "授权未完成"
-                    showBanner(msg, isError: true)
-                    return
+                for _ in 0..<60 {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    await self.refreshPlaudOAuthStatus()
+                    if self.plaudOAuthStatus?.connected == true {
+                        self.showBanner("Plaud 官方账号已连接：\(self.plaudOAuthStatus?.userLabel ?? "")", isError: false)
+                        await self.loadPlaudRecordings()
+                        return
+                    }
+                    let flow = self.plaudOAuthStatus?.flowStatus ?? ""
+                    if flow == "error" {
+                        let msg = self.plaudOAuthStatus?.flowError ?? "授权未完成"
+                        self.showBanner(msg, isError: true)
+                        return
+                    }
+                    if flow != "awaiting_browser" && flow != "exchanging" {
+                        return
+                    }
                 }
             }
+            plaudOAuthPollTask = pollTask
+            await pollTask.value
         } catch {
+            isStartingPlaudOAuth = false
             showBanner("启动 Plaud 官方授权失败：\(error.localizedDescription)", isError: true)
         }
     }
 
     func disconnectPlaudOAuth() async {
+        plaudOAuthPollTask?.cancel()
+        plaudOAuthPollTask = nil
+        isStartingPlaudOAuth = false
         do {
             _ = try await apiClient.disconnectPlaudOAuth(token: localPairingToken)
             plaudRecordings = []
@@ -3118,10 +3174,13 @@ final class AppState: ObservableObject {
 
     func openVoiceMemosInboxShortcutFile() {
         let fm = FileManager.default
-        let candidates: [URL] = [
-            Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"),
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"),
-        ]
+        var candidates: [URL] = []
+        if let resURL = Bundle.main.resourceURL {
+            candidates.append(resURL.appendingPathComponent("shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"))
+            candidates.append(resURL.appendingPathComponent("Echooooo_VoiceMemo_Inbox.shortcut"))
+        }
+        candidates.append(Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"))
+        candidates.append(URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"))
         if let found = candidates.first(where: { fm.fileExists(atPath: $0.path) }) {
             NSWorkspace.shared.open(found)
         } else if let homeInbox = URL(string: "shortcuts://create-shortcut") {

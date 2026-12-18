@@ -19,7 +19,7 @@
 
 ---
 
-**Echooooo** (repository directory: `echo-bean`) is a local-first personal voice and media memory system for macOS. It brings together Mac microphone recordings, iPhone & Apple Watch captures, open-source ESP32 / FoloToy wearables, third-party audio exports, and web/video clips into one desktop studio — transcribing locally at zero subscription cost and syncing structured daily notes to **Obsidian**, **NotebookLM**, and **Google Drive**.
+**Echooooo** (repository directory: `echo-bean`) is a local-first personal voice and media memory system for macOS. It brings together Mac microphone recordings, iPhone & Apple Watch captures, Apple Voice Memos, open-source ESP32 / FoloToy wearables, Plaud audio sync, and web/video/podcast clips into one desktop workbench — transcribing locally, rolling up multi-segment sessions with an optional glossary, and syncing structured notes to **Obsidian**, **NotebookLM**, **Feishu / Lark**, and **Google Drive**.
 
 All recordings, transcripts, and Markdown notes stay on your own devices by default without requiring cloud accounts.
 
@@ -41,12 +41,12 @@ All recordings, transcripts, and Markdown notes stay on your own devices by defa
 
 | Source / Device | Capabilities & Transport | Docs & Code |
 |---|---|---|
-| **macOS Desktop Studio** (`Echooooo.app`) | Native SwiftUI + AppKit app for Apple Silicon. Live microphone recording, 34-bar interactive waveform playback, drag-and-drop audio import (`.m4a`/`.mp3`/`.wav`/`.opus`/`.ogg`/`.aac`/`.flac`), `⌘K` search, `⌘V` URL clipping, 12-week activity heatmap, and **Ask My Echoes (`⌘J`)** joint search across voice logs and Obsidian notes. | [`mac-app/`](mac-app/README.md) |
+| **macOS Desktop Studio** (`Echooooo.app`) | Native SwiftUI + AppKit app for Apple Silicon. Live microphone recording, floating capsule HUD, 34-bar waveform playback, session rollup & chapter digests, optional LLM transcript polish & personal glossary, drag-and-drop audio import (`.m4a`/`.qta`/`.mp3`/`.wav`/`.opus`/`.ogg`/`.aac`/`.flac`), `⌘K` glossary-aware search, `⌘V` URL clipping, 12-week heatmap, **Ask My Echoes (`⌘J`)**, environment preflight deployer, and built-in Ed25519-verified OTA updates (`EchoUpdater`). | [`mac-app/`](mac-app/README.md) |
 | **FoloToy AI Passport** (`ESP32-C3` · 0 PSRAM) | Ready-to-flash `Echooooo-AI-Passport-full.bin` ([Browser Web Flasher](docs/flasher/index.html) supported). Streams 120ms IMA-ADPCM frames (`< 40 KB` RAM), includes a **5 MB internal Flash offline buffer**, **BLE 5.0 direct-to-iPhone relay** (continuous recording without Wi-Fi, automatic fallback to offline store), 3-SSID Wi-Fi failover, USB / WeChat BLUFI / SoftAP provisioning, mDNS `_echobean._tcp` discovery, and full CJK UI display. | [`firmware/folotoy-ai-passport/`](firmware/folotoy-ai-passport/README.md) · [`Hardware Guide`](docs/FOLOTOY_AI_PASSPORT.md) |
 | **DIY ESP32 Wearables** (5 Board Presets) | PlatformIO firmware supporting ESP32-C3 SuperMini + INMP441, M5Stack Atom Echo, ESP32-S3 + INMP441, Seeed XIAO ESP32S3 Sense, and ESP32 WROOM-32 + INMP441. Features one-click Mac USB serial Wi-Fi provisioning, dual-Wi-Fi failover, and double-click switching between Auto-VAD and Push/Toggle recording. | [`firmware/esp32/`](firmware/esp32/README.md) · [`ESP32 Hardware`](docs/ESP32_HARDWARE.md) |
-| **iPhone & Apple Watch** (`ios/`) | Standalone local VAD recording, local playback, and highlight tagging. Receives FoloToy AI Passport BLE 5.0 audio streams in the background, syncs Apple Watch recordings via `WatchConnectivity`, imports Plaud / Voice Memos files, auto-syncs over LAN Bonjour (`_echobean._tcp`), and supports mobile Ask My Echoes search. Unsigned `Echooooo-iOS-unsigned.ipa` is published in Releases for sideloading. | [`ios/`](ios/README.md) |
-| **Plaud & Watch Folders** | Open Swift protocol bridge ([`scripts/plaud_bridge.py`](scripts/plaud_bridge.py) & [`adapters/plaud/`](adapters/plaud/README.md)) plus zero-credential `WatchFolderService` monitoring local or cloud-synced audio folders with stability checks and SHA-256 deduplication. | [`adapters/plaud/`](adapters/plaud/README.md) · [`Plaud Adapter`](docs/PLAUD_ADAPTER.md) |
-| **Video, Web Clips & Webhooks** | Supports `echobean://clip`, iOS Shortcuts, and `POST /api/ingest/webhook` for YouTube, Bilibili, Douyin, Xiaohongshu, and web articles (prefers captions/subtitles and falls back to local audio extraction + ASR). | [`shortcuts/`](shortcuts/EchoBean_Share_Guide.md) · [`API Contract`](docs/API_CONTRACT.md) |
+| **iPhone, Apple Watch & Live Activity** (`ios/`) | Standalone local VAD recording, multi-format playback, highlight tagging, and iOS 17+ Dynamic Island / Lock Screen Live Activity & Widgets (`EchoBeanWidget`). Receives FoloToy AI Passport BLE 5.0 audio streams in the background, syncs Apple Watch recordings via `WatchConnectivity`, auto-syncs over LAN Bonjour (`_echobean._tcp`) with pairing-token checks, and supports mobile Ask My Echoes search. Releases publish both `Echooooo-iOS-SideStore-unsigned.ipa` (1 free App ID) and `Echooooo-iOS-Watch-unsigned.ipa` (full bundle with Watch & Widget). | [`ios/`](ios/README.md) |
+| **Apple Voice Memos, Plaud & Watch Folders** | Incremental Apple Voice Memos iCloud sync (`.qta` / `.m4a` audio + native transcript reuse) plus a zero-FDA Shortcut inbox; Plaud OAuth sync, open CLI bridge ([`scripts/plaud_bridge.py`](scripts/plaud_bridge.py)), and zero-credential `WatchFolderService` folder monitoring with SHA-256 deduplication. | [`adapters/plaud/`](adapters/plaud/README.md) · [`Plaud Adapter`](docs/PLAUD_ADAPTER.md) |
+| **Video, Podcast & Web Clips / Webhooks** | Supports `echobean://clip`, iOS Shortcuts, and `POST /api/ingest/webhook` for YouTube, Bilibili, Douyin, Xiaohongshu, Xiaoyuzhou / RSS podcasts, and web articles (prefers captions/subtitles and falls back to local audio extraction + ASR). | [`shortcuts/`](shortcuts/EchoBean_Share_Guide.md) · [`API Contract`](docs/API_CONTRACT.md) |
 
 ---
 
@@ -55,8 +55,8 @@ All recordings, transcripts, and Markdown notes stay on your own devices by defa
 | Layer | Local Default (Zero Cost) | Optional BYOK / Cloud Sync |
 |---|---|---|
 | **Speech Recognition (ASR)** | **SenseVoiceSmall int8** (`~228.5 MB`, one-click in-app download with mirror fallback); also supports **`mlx-whisper`**, **`whisper-cli`** (`whisper.cpp`), and **`faster-whisper`** with `ffmpeg` vocal bandpass normalization and anti-hallucination filtering. | Any OpenAI-compatible `/audio/transcriptions` endpoint, with presets for **SiliconFlow**, **Groq**, and **OpenAI** plus built-in latency/connectivity checks. |
-| **Daily Summaries & Search** | Deterministic offline structured summary fallback when no LLM key is set; **`⌘J` Ask My Echoes** searches both local transcripts and your Obsidian Markdown vault. | Presets for **DeepSeek**, **OpenAI**, **Volcengine Ark**, **Qwen (DashScope)**, **Moonshot Kimi**, or any custom `/chat/completions` endpoint. |
-| **Knowledge Base Export** | **Obsidian Vault** (`Daily/`, `Clips/`, `Sources/`, capped `< 100 KB` per file) and **NotebookLM** single-file daily/weekly digests. | **Google Drive** dual-mode sync (auto-detected Desktop mount or `rclone` to `Echooooo/`) and custom local sync directories. |
+| **Summaries, Sessions & Search** | Deterministic offline structured summary fallback when no LLM key is set; session grouping, personal glossary, and **`⌘J` Ask My Echoes** searching both local transcripts and Obsidian Markdown notes. | Local **Ollama / LM Studio** (no API key required), **DeepSeek**, **OpenAI**, **Volcengine Ark**, **Qwen (DashScope)**, **Moonshot Kimi**, or any OpenAI-compatible `/chat/completions` endpoint. |
+| **Knowledge Base Export** | **Obsidian Vault** (`Daily/`, `Clips/`, `Sources/`, capped `< 100 KB` per file) and **NotebookLM** single-file daily/weekly digests. | **Feishu / Lark** (webhook cards, Docx/Bitable export, Minutes sync), **Google Drive** dual-mode sync (Desktop mount or `rclone`), and custom sync folders. |
 
 ---
 
@@ -66,7 +66,7 @@ All recordings, transcripts, and Markdown notes stay on your own devices by defa
 Download the latest release from [**GitHub Releases**](https://github.com/zujianzhao4-coder/Echooooo/releases/latest):
 - **`Echooooo-macOS-arm64.dmg`**: Self-contained Apple Silicon app bundle with embedded Python runtime and `ffmpeg` (no Homebrew or Conda required).
 - **`Echooooo-AI-Passport-full.bin`**: Merged `0x0` firmware image for FoloToy AI Passport (flashable via the browser [Web Flasher](docs/flasher/index.html) or `esptool`).
-- **`Echooooo-iOS-unsigned.ipa`**: Unsigned iOS + Apple Watch companion package for sideloading via AltStore / SideStore / Sideloadly / TrollStore.
+- **`Echooooo-iOS-SideStore-unsigned.ipa`** / **`Echooooo-iOS-Watch-unsigned.ipa`**: Unsigned iOS IPAs — the SideStore build strips Watch/Widget extensions to use only 1 free Apple ID; the full Watch build includes `EchoBeanWatch` and `EchoBeanWidget`. SideStore users can add `https://raw.githubusercontent.com/zujianzhao4-coder/Echooooo/main/docs/sidestore-source.json`.
 
 ### 2. First Launch on macOS (Gatekeeper)
 Release builds are ad-hoc signed. If macOS warns that the developer cannot be verified:
@@ -140,21 +140,28 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/API_CONTRACT.md`](doc
 ### Backend & macOS App
 
 ```bash
-# 1. Start the local FastAPI backend (default 127.0.0.1:8765 with Bonjour discovery)
-python3 -m backend
+# 1. Create a virtual environment and install backend dependencies
+python3 -m venv .venv
+./.venv/bin/pip install -r backend/requirements.txt
 
-# 2. Build and launch the development Echooooo.app
-bash mac-app/build_app.sh && open dist/Echooooo.app
+# 2. Start the local FastAPI backend (default 127.0.0.1:8765 with Bonjour discovery)
+./.venv/bin/python -m backend
 
-# 3. Package a standalone DMG (embeds PyInstaller runtime + ffmpeg)
+# 3. Build and install a single canonical /Applications/Echooooo.app copy
+make install
+
+# 4. Package a standalone DMG (embeds PyInstaller runtime + ffmpeg)
 bash mac-app/build_dmg.sh
 ```
 
 ### iOS / watchOS & Embedded Firmware
 
 ```bash
-# iOS & Apple Watch project generation and Core tests
+# iOS Core and macOS EchoUpdater unit tests
 swift test --package-path ios/EchoBeanCore
+swift test --package-path mac-app/EchoBeanMac
+
+# Regenerate or open the Xcode project (iPhone + Watch + Widget)
 cd ios && xcodegen generate && open EchoBean.xcodeproj
 
 # FoloToy AI Passport firmware (ESP-IDF v5.5.3)
@@ -164,11 +171,23 @@ cd firmware/folotoy-ai-passport && idf.py set-target esp32c3 && idf.py build
 cd firmware/esp32 && pio run -e esp32c3_supermini_inmp441 -t upload
 ```
 
-### Tests & Hardware Simulator
+### Tests, Release Checks & Hardware Simulator
 
 ```bash
-# Backend E2E test suite
-python3 -m pytest -v tests/test_backend_e2e.py
+# Full Python test suite and cross-platform readiness checks
+make test
+make release-check
+
+# Pure-C host unit tests for FoloToy AI Passport firmware (no ESP-IDF required)
+cc -std=c11 -Wall -Wextra -Werror -Ifirmware/folotoy-ai-passport/main \
+  firmware/folotoy-ai-passport/tests/test_host_logic.c \
+  firmware/folotoy-ai-passport/main/echobean_streamer.c \
+  firmware/folotoy-ai-passport/main/echobean_provisioning.c \
+  firmware/folotoy-ai-passport/main/echobean_blufi.c \
+  firmware/folotoy-ai-passport/main/echobean_ble_audio.c \
+  firmware/folotoy-ai-passport/main/echobean_offline_store.c \
+  firmware/folotoy-ai-passport/main/passport_ui.c \
+  -lm -o /tmp/test_host_logic && /tmp/test_host_logic
 
 # Hardware end-to-end simulator without physical boards
 python3 scripts/simulate_hardware.py --mode all
@@ -181,17 +200,20 @@ python3 scripts/simulate_hardware.py --mode folotoy
 
 ```text
 echo-bean/
-├── mac-app/                    # Native SwiftUI macOS studio app & DMG packaging scripts
-├── backend/                    # FastAPI server, Bonjour, local ASR, daily digests, Ask search & sync
-├── ios/                        # iPhone + Apple Watch companion app & EchoBeanCore SwiftPM package
+├── VERSION                     # Single version source of truth (synced via scripts/sync_version.py)
+├── Makefile                    # Common developer targets (install / test / sync-version / release-check)
+├── mac-app/                    # Native SwiftUI macOS workbench, EchoUpdater OTA engine & DMG scripts
+├── backend/                    # FastAPI server, SQLite FTS5, offline ASR, sessions, glossary, Feishu/Plaud/Voice Memos & exporters
+├── ios/                        # iPhone + Apple Watch + WidgetKit (Live Activity) & EchoBeanCore SwiftPM package
 ├── firmware/
-│   ├── folotoy-ai-passport/    # ESP32-C3 (0 PSRAM) firmware: BLE 5.0 + 5MB offline store + ADPCM + CJK UI
+│   ├── folotoy-ai-passport/    # ESP32-C3 (0 PSRAM) firmware: BLE 5.0 + 5MB offline store + ADPCM + CJK UI + C tests
 │   └── esp32/                  # PlatformIO firmware for 5 DIY ESP32 boards
 ├── adapters/                   # Plaud open protocol bridge & WatchFolderService
-├── scripts/                    # Hardware simulator & Plaud bridge CLI
-├── shortcuts/                  # iOS Shortcuts clipping guide
-├── docs/                       # Architecture, API contract, hardware guides & Web Flasher
-└── tests/                      # Backend and bridge automated tests
+├── packaging/                  # Homebrew Cask formula
+├── scripts/                    # Local installer, version sync, release checker, Ed25519 OTA publisher, hardware simulator & Plaud CLI
+├── shortcuts/                  # iOS Shortcuts (Clip / Highlight / Voice Memo Inbox) & generator
+├── docs/                       # Architecture, API contract, hardware guides, privacy policy, SideStore source & Web Flasher
+└── tests/                      # Backend, OTA signing, sessions/glossary & regression tests
 ```
 
 Released under the [**MIT License**](LICENSE). No closed-source partner SDK binaries (such as `.xcframework` or `.aar` files), API keys, or local user configs are tracked in this repository. See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CHANGELOG.md`](CHANGELOG.md), and [`SECURITY.md`](SECURITY.md).

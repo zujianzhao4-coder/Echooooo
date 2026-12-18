@@ -46,6 +46,7 @@ bool echobean_prov_parse_endpoint_url(
     uint16_t *out_port,
     bool *out_use_tls);
 void echobean_prov_url_decode(const char *src, char *dst, size_t dst_size);
+void echobean_prov_html_escape(const char *src, char *dst, size_t dst_size);
 bool echobean_prov_parse_form_field(
     const char *body,
     const char *key,

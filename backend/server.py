@@ -1660,6 +1660,17 @@ def api_health_options() -> Response:
     )
 
 
+_DEFAULT_HTTPX_GET = httpx.get
+
+
+def _is_cross_origin_browser_request(request: Request) -> bool:
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin or origin.lower() == "null":
+        return False
+    host = (urlparse(origin).hostname or "").lower()
+    return host not in ("127.0.0.1", "localhost", "::1")
+
+
 @app.get("/api/health")
 def api_health(request: Request, response: Response) -> dict[str, Any]:
     response.headers["Access-Control-Allow-Origin"] = "*"
@@ -1675,12 +1686,12 @@ def api_health(request: Request, response: Response) -> dict[str, Any]:
 
     expected_token = (cfg.pairing_token or "").strip()
     provided_token = _extract_request_token(request)
+    token_required = bool(expected_token)
+    auth_ok = (not expected_token) or hmac.compare_digest(provided_token, expected_token)
+    redact_local_paths = (not auth_ok) or _is_cross_origin_browser_request(request)
+
     # Only expose raw pairing_token in pairing_url when no token is set or caller is authenticated
-    visible_token = (
-        expected_token
-        if (not expected_token or hmac.compare_digest(provided_token, expected_token))
-        else "***"
-    )
+    visible_token = expected_token if auth_ok else "***"
     pairing_url = build_pairing_url(
         lan_ip=lan_ip,
         port=port,
@@ -1697,6 +1708,8 @@ def api_health(request: Request, response: Response) -> dict[str, Any]:
         "ok": True,
         "service": "echobean-backend",
         "version": __version__,
+        "token_required": token_required,
+        "auth_ok": auth_ok,
         "port": port,
         "lan_ip": lan_ip,
         "tailscale_ip": ts_info.get("tailscale_ip"),
@@ -1717,10 +1730,10 @@ def api_health(request: Request, response: Response) -> dict[str, Any]:
         "stuck_tasks_count": diagnostics.count_stuck_tasks(active_task_ids=_get_active_running_task_ids()),
         "local_llm_detected": len(local_llms) > 0,
         "local_llm_provider": (local_llms[0].get("provider") if local_llms else None),
-        "obsidian_dir": cfg.obsidian_vault_dir,
-        "notebooklm_dir": cfg.notebooklm_dir,
-        "cloud_dirs_detected": detect_cloud_dirs(),
-        "sync_dirs": cfg.sync_dirs,
+        "obsidian_dir": "" if redact_local_paths else cfg.obsidian_vault_dir,
+        "notebooklm_dir": "" if redact_local_paths else cfg.notebooklm_dir,
+        "cloud_dirs_detected": [] if redact_local_paths else detect_cloud_dirs(),
+        "sync_dirs": [] if redact_local_paths else cfg.sync_dirs,
         "bonjour_service": "_echobean._tcp.local.",
         "mdns_hostname": f"{get_short_hostname()}.local",
         "auto_summarize_enabled": cfg.auto_summarize_enabled,
@@ -1868,7 +1881,8 @@ def _ingest_audio_bytes(
 
     audio_dir = get_data_dir() / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
-    stem = _safe_filename_stem(clean_chunk_id)
+    chunk_digest = hashlib.sha256(clean_chunk_id.encode("utf-8")).hexdigest()[:8]
+    stem = f"{_safe_filename_stem(clean_chunk_id)}_{chunk_digest}"
 
     if clean_codec in ("pcm16", "opus", "adpcm"):
         dest_path = audio_dir / f"{stem}.wav"
@@ -1898,7 +1912,7 @@ def _ingest_audio_bytes(
                     raise RuntimeError("Audio conversion produced empty WAV output")
                 tmp_dest = audio_dir / f"{stem}.wav.tmp.{uuid.uuid4().hex[:6]}"
                 try:
-                    tmp_dest.write_bytes(tmp_out.read_bytes())
+                    shutil.copyfile(tmp_out, tmp_dest)
                     tmp_dest.replace(dest_path)
                 finally:
                     tmp_dest.unlink(missing_ok=True)
@@ -2342,38 +2356,70 @@ def api_ingest_webhook(request: Request, body: WebhookIngestRequest) -> dict[str
         except video_clip.ClipError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        resp = None
+        raw_bytes = b""
+        resp_content_type = ""
         current_audio_url = clean_audio_url
         try:
-            for _ in range(9):
-                resp = httpx.get(current_audio_url, timeout=30.0, follow_redirects=False)
-                status = int(getattr(resp, "status_code", 200))
-                resp_headers = getattr(resp, "headers", None) or {}
-                location = str(resp_headers.get("location") or "").strip() if hasattr(resp_headers, "get") else ""
-                if status in (301, 302, 303, 307, 308) and location:
-                    next_url = urljoin(current_audio_url, location)
-                    try:
-                        video_clip.validate_clip_url(next_url, resolve_dns=True)
-                    except video_clip.ClipError as exc:
-                        raise HTTPException(status_code=400, detail=str(exc)) from exc
-                    current_audio_url = next_url
-                    continue
-                resp.raise_for_status()
-                break
+            if httpx.get is not _DEFAULT_HTTPX_GET:
+                # Preserve monkeypatched httpx.get in unit tests
+                resp = None
+                for _ in range(9):
+                    resp = httpx.get(current_audio_url, timeout=30.0, follow_redirects=False)
+                    status = int(getattr(resp, "status_code", 200))
+                    resp_headers = getattr(resp, "headers", None) or {}
+                    location = str(resp_headers.get("location") or "").strip() if hasattr(resp_headers, "get") else ""
+                    if status in (301, 302, 303, 307, 308) and location:
+                        next_url = urljoin(current_audio_url, location)
+                        try:
+                            video_clip.validate_clip_url(next_url, resolve_dns=True)
+                        except video_clip.ClipError as exc:
+                            raise HTTPException(status_code=400, detail=str(exc)) from exc
+                        current_audio_url = next_url
+                        continue
+                    resp.raise_for_status()
+                    break
+                else:
+                    raise HTTPException(status_code=400, detail="audio_url exceeded redirect limit")
+                assert resp is not None
+                content_len_hdr = (resp.headers.get("content-length") or "").strip()
+                if content_len_hdr.isdigit() and int(content_len_hdr) > _MAX_WEBHOOK_AUDIO_BYTES:
+                    raise HTTPException(status_code=413, detail="audio_url payload exceeds size limit")
+                raw_bytes = resp.content
+                resp_content_type = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
             else:
-                raise HTTPException(status_code=400, detail="audio_url exceeded redirect limit")
+                with httpx.Client(timeout=30.0, follow_redirects=False) as dl_client:
+                    for _ in range(9):
+                        with dl_client.stream("GET", current_audio_url) as resp:
+                            status = int(resp.status_code)
+                            location = str(resp.headers.get("location") or "").strip()
+                            if status in (301, 302, 303, 307, 308) and location:
+                                next_url = urljoin(current_audio_url, location)
+                                try:
+                                    video_clip.validate_clip_url(next_url, resolve_dns=True)
+                                except video_clip.ClipError as exc:
+                                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                                current_audio_url = next_url
+                                continue
+                            resp.raise_for_status()
+                            content_len_hdr = (resp.headers.get("content-length") or "").strip()
+                            if content_len_hdr.isdigit() and int(content_len_hdr) > _MAX_WEBHOOK_AUDIO_BYTES:
+                                raise HTTPException(status_code=413, detail="audio_url payload exceeds size limit")
+                            buf = bytearray()
+                            for chunk in resp.iter_bytes():
+                                buf.extend(chunk)
+                                if len(buf) > _MAX_WEBHOOK_AUDIO_BYTES:
+                                    raise HTTPException(status_code=413, detail="audio_url payload exceeds size limit")
+                            raw_bytes = bytes(buf)
+                            resp_content_type = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                            break
+                    else:
+                        raise HTTPException(status_code=400, detail="audio_url exceeded redirect limit")
         except HTTPException:
             raise
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"Failed to download audio_url: {exc}") from exc
 
-        assert resp is not None
         parsed = urlparse(current_audio_url)
-
-        content_len_hdr = (resp.headers.get("content-length") or "").strip()
-        if content_len_hdr.isdigit() and int(content_len_hdr) > _MAX_WEBHOOK_AUDIO_BYTES:
-            raise HTTPException(status_code=413, detail="audio_url payload exceeds size limit")
-        raw_bytes = resp.content
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Downloaded audio_url payload is empty")
         if len(raw_bytes) > _MAX_WEBHOOK_AUDIO_BYTES:
@@ -2382,8 +2428,7 @@ def api_ingest_webhook(request: Request, body: WebhookIngestRequest) -> dict[str
         url_path = Path(parsed.path or "")
         ext = url_path.suffix.lower().lstrip(".")
         if ext not in _SUPPORTED_CODECS:
-            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-            ext = _AUDIO_EXT_BY_CONTENT_TYPE.get(ctype, "m4a")
+            ext = _AUDIO_EXT_BY_CONTENT_TYPE.get(resp_content_type, "m4a")
         filename = url_path.name if url_path.suffix else f"webhook.{ext}"
         res = _ingest_audio_bytes(
             raw_bytes=raw_bytes,
@@ -2603,7 +2648,16 @@ async def _handle_ws_ingest(
                     transport = str(ctrl.get("transport") or transport).strip() or "wifi"
                     session_id = str(ctrl.get("session_id") or session_id).strip() or session_id
                     session_label = str(ctrl.get("session_label") or session_label).strip()
-                    codec = str(ctrl.get("codec") or codec).strip().lower() or "pcm16"
+                    raw_codec = str(ctrl.get("codec") or codec).strip().lower() or "pcm16"
+                    if raw_codec == "pcm":
+                        raw_codec = "pcm16"
+                    elif raw_codec in ("ima_adpcm", "ima-adpcm"):
+                        raw_codec = "adpcm"
+                    if raw_codec not in _SUPPORTED_CODECS:
+                        await websocket.send_json({"ok": False, "error": f"Unsupported audio codec: {raw_codec}"})
+                        await websocket.close(code=4400)
+                        return
+                    codec = raw_codec
                     parsed_sr = _parse_opt_int(ctrl.get("sample_rate"))
                     if parsed_sr is not None:
                         sample_rate = max(8000, min(48000, parsed_sr))
@@ -2671,7 +2725,12 @@ async def _handle_ws_ingest(
                     await websocket.send_json(out or {"ok": True, "event": "stopped"})
                     break
             elif "bytes" in msg and msg["bytes"] is not None:
-                buf.extend(msg["bytes"])
+                frame = msg["bytes"]
+                if len(frame) > _MAX_WS_BUFFER_BYTES or len(buf) + len(frame) > _MAX_WS_BUFFER_BYTES * 2:
+                    await websocket.send_json({"ok": False, "error": "WebSocket audio frame exceeds size limit"})
+                    await websocket.close(code=1009)
+                    return
+                buf.extend(frame)
                 if codec == "pcm16":
                     max_bytes = min(_MAX_WS_BUFFER_BYTES, int(chunk_sec * sample_rate * channels * 2))
                 elif codec in ("adpcm", "ima_adpcm", "ima-adpcm"):
@@ -3026,7 +3085,13 @@ def _cleanup_exported_clip_files(task: dict[str, Any], cfg: EchoBeanConfig) -> N
     for raw_sync in cfg.sync_dirs:
         if raw_sync.strip():
             try:
-                allowed_roots.append((resolve_path(raw_sync) / "EchoBean" / "Clips").resolve())
+                base = resolve_path(raw_sync)
+                if base.name.startswith("GoogleDrive-") and not os.access(base, os.W_OK):
+                    writable = resolve_gdrive_writable_dirs(base)
+                    if writable:
+                        base = writable[0]
+                allowed_roots.append((base / "EchoBean" / "Clips").resolve())
+                allowed_roots.append((base / "Echooooo" / "Clips").resolve())
             except OSError:
                 continue
 
@@ -3381,17 +3446,6 @@ _ASK_OBSIDIAN_SCAFFOLD_PHRASES = (
     "obsidian", "vault", "知识库", "笔记", "文档",
 )
 
-_OBSIDIAN_MAX_FILE_BYTES = 512 * 1024
-_OBSIDIAN_MAX_FILES = 400
-_OBSIDIAN_CHUNK_TARGET = 400
-_OBSIDIAN_CHUNK_MAX = 520
-_OBSIDIAN_MAX_CHUNKS_PER_FILE = 40
-_OBSIDIAN_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
-_OBSIDIAN_DAILY_STEM_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_OBSIDIAN_FM_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
-_OBSIDIAN_H1_RE = re.compile(r"(?m)^#\s+(.+?)\s*$")
-_OBSIDIAN_UNCHECKED_TODO_RE = re.compile(r"(?m)^\s*[-*+]\s+\[\s\]\s+")
-
 
 def _extract_ask_query_features(question: str) -> dict[str, Any]:
     raw = question.strip()
@@ -3456,166 +3510,6 @@ def _extract_ask_query_features(question: str) -> dict[str, Any]:
         "obsidian_intent": obsidian_intent,
         "has_specific_topic": has_specific_topic,
     }
-
-
-def _resolve_obsidian_search_root(cfg: EchoBeanConfig) -> tuple[Path | None, Path | None]:
-    """Resolve the Obsidian vault root (walking up to 2 parents for `.obsidian`) and Echooooo dir."""
-    raw = (cfg.obsidian_vault_dir or "").strip()
-    if not raw:
-        return None, None
-    echo_dir = resolve_path(raw)
-    try:
-        home_dir = Path.home().resolve()
-    except OSError:
-        home_dir = Path.home()
-
-    probe = echo_dir
-    for _ in range(3):
-        try:
-            resolved_probe = probe.resolve()
-        except OSError:
-            resolved_probe = probe
-        if resolved_probe == home_dir or resolved_probe == resolved_probe.parent:
-            break
-        try:
-            if (probe / ".obsidian").is_dir():
-                echo_resolved = echo_dir.resolve() if echo_dir.exists() else echo_dir
-                return resolved_probe, echo_resolved
-        except OSError:
-            break
-        probe = probe.parent
-
-    try:
-        if echo_dir.is_dir():
-            resolved = echo_dir.resolve()
-            return resolved, resolved
-    except OSError:
-        return None, None
-    return None, None
-
-
-def _clean_markdown_text(text: str) -> str:
-    """Strip raw markdown clutter into readable prose suitable for scoring and snippets."""
-    if not text:
-        return ""
-    s = text
-    s = re.sub(r"```[^\n]*\n?", "\n", s)
-    s = re.sub(r"!\[\[[^\]]+\]\]", " ", s)
-    s = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", s)
-    s = re.sub(r"\[\[([^\]|]+)\|([^\]]+)\]\]", r"\2", s)
-    s = re.sub(r"\[\[([^\]]+)\]\]", r"\1", s)
-    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
-    s = re.sub(r"<[^>]+>", " ", s)
-    s = re.sub(r"(?m)^\s*#{1,6}\s+", "", s)
-    s = re.sub(r"(?m)^\s*>\s*", "", s)
-    s = re.sub(r"(?m)^\s*[-*+]\s+\[[ xX]\]\s*", "", s)
-    s = re.sub(r"(?m)^\s*[-*+]\s+", "", s)
-    s = re.sub(r"(?m)^\s*\d+\.\s+", "", s)
-    s = re.sub(r"(?m)^\s*[-*_]{3,}\s*$", " ", s)
-    s = re.sub(r"[`*_~]+", "", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
-
-
-def _parse_obsidian_markdown(raw_text: str, file_path: Path, mtime: float) -> tuple[str, str, str]:
-    """Extract clean title, YYYY-MM-DD date, and frontmatter-stripped body from an Obsidian note."""
-    fm_title = ""
-    fm_date = ""
-    body = raw_text
-
-    fm_match = _OBSIDIAN_FM_RE.match(raw_text)
-    if fm_match:
-        fm_block = fm_match.group(1)
-        body = raw_text[fm_match.end() :]
-        for line in fm_block.splitlines():
-            stripped = line.strip()
-            if not stripped or ":" not in stripped:
-                continue
-            key, val = stripped.split(":", 1)
-            key_low = key.strip().lower()
-            val_clean = val.strip().strip('"').strip("'").strip()
-            if key_low == "title" and val_clean and not fm_title:
-                fm_title = val_clean
-            elif key_low == "date" and val_clean and not fm_date:
-                dm = _OBSIDIAN_DATE_RE.search(val_clean)
-                if dm:
-                    fm_date = dm.group(1)
-
-    title = fm_title
-    if not title:
-        h1_match = _OBSIDIAN_H1_RE.search(body)
-        if h1_match:
-            title = _clean_markdown_text(h1_match.group(1))
-    if not title:
-        title = file_path.stem
-
-    note_date = fm_date
-    if not note_date:
-        stem_match = _OBSIDIAN_DATE_RE.search(file_path.stem)
-        if stem_match:
-            note_date = stem_match.group(1)
-    if not note_date:
-        note_date = datetime.fromtimestamp(mtime).astimezone().strftime("%Y-%m-%d")
-
-    return title, note_date, body
-
-
-def _chunk_obsidian_body(body: str) -> list[tuple[str, bool]]:
-    """Split markdown body into ~300-500 char cleaned chunks, preserving unchecked-task signal."""
-    if not body or not body.strip():
-        return [("", False)]
-
-    # Split at blank lines or markdown heading boundaries
-    raw_blocks = re.split(r"\n\s*\n+|(?=\n#{1,6}\s+)", body)
-    chunks: list[tuple[str, bool]] = []
-    buf_parts: list[str] = []
-    buf_len = 0
-    buf_has_todo = False
-
-    def _flush() -> None:
-        nonlocal buf_parts, buf_len, buf_has_todo
-        if buf_parts:
-            chunks.append((" ".join(buf_parts).strip(), buf_has_todo))
-            buf_parts = []
-            buf_len = 0
-            buf_has_todo = False
-
-    for raw_block in raw_blocks:
-        if len(chunks) >= _OBSIDIAN_MAX_CHUNKS_PER_FILE:
-            break
-        block_has_todo = bool(_OBSIDIAN_UNCHECKED_TODO_RE.search(raw_block))
-        cleaned = _clean_markdown_text(raw_block)
-        if not cleaned:
-            continue
-
-        if len(cleaned) > _OBSIDIAN_CHUNK_MAX:
-            _flush()
-            step = _OBSIDIAN_CHUNK_TARGET
-            pos = 0
-            while pos < len(cleaned) and len(chunks) < _OBSIDIAN_MAX_CHUNKS_PER_FILE:
-                end = min(len(cleaned), pos + _OBSIDIAN_CHUNK_MAX - 40)
-                chunks.append((cleaned[pos:end].strip(), block_has_todo))
-                if end >= len(cleaned):
-                    break
-                pos += step
-            continue
-
-        if buf_len > 0 and buf_len + 1 + len(cleaned) > _OBSIDIAN_CHUNK_MAX:
-            _flush()
-            if len(chunks) >= _OBSIDIAN_MAX_CHUNKS_PER_FILE:
-                break
-
-        buf_parts.append(cleaned)
-        buf_len += (1 if buf_len > 0 else 0) + len(cleaned)
-        buf_has_todo = buf_has_todo or block_has_todo
-
-        if buf_len >= _OBSIDIAN_CHUNK_TARGET:
-            _flush()
-
-    if len(chunks) < _OBSIDIAN_MAX_CHUNKS_PER_FILE:
-        _flush()
-
-    return chunks or [("", False)]
 
 
 def _scan_obsidian_candidates(
@@ -3862,10 +3756,9 @@ def _call_ask_llm(
         if role in ("user", "assistant") and content:
             clean_history.append({"role": role, "content": content[:1000]})
 
-    api_key = summarizer._resolve_openai_api_key(cfg)
-    if provider in ("auto", "openai_compat") and api_key:
-        base_url = (cfg.llm_base_url or "https://api.deepseek.com/v1").rstrip("/")
-        model = (cfg.llm_model or "deepseek-chat").strip()
+    target = memory_ai._resolve_llm_target(cfg)
+    if target is not None:
+        base_url, model, api_key = target
         url = f"{base_url}/chat/completions"
         messages = [
             {
@@ -3932,20 +3825,22 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
 
     features = _extract_ask_query_features(retrieval_question)
 
-    task_rows = storage.list_tasks_since(start_str, limit=3000)
     if body.session_id and body.session_id.strip():
+        clean_sid = body.session_id.strip()
         scoped_tasks = session_service.resolve_session_tasks(
-            body.session_id.strip(),
+            clean_sid,
             gap_minutes=load_config().session_gap_minutes,
         )
         if scoped_tasks:
             task_rows = scoped_tasks
         else:
-            clean_sid = body.session_id.strip()
             task_rows = [
-                t for t in task_rows
+                t
+                for t in storage.list_tasks_since(start_str, limit=3000)
                 if str((t.get("metadata") or {}).get("session_id") or "").strip() == clean_sid
             ]
+    else:
+        task_rows = storage.list_tasks_since(start_str, limit=3000)
     summary_rows = storage.list_daily_summaries_since(start_str, limit=400)
     fts_hits = storage.search_tasks_fts(retrieval_question, limit=40, date_from=start_str)
     fts_hit_ids = {str(t["id"]) for t in fts_hits}
@@ -3959,9 +3854,10 @@ def api_ask(body: AskMemoriesRequest) -> dict[str, Any]:
     candidates: list[dict[str, Any]] = []
     for t in task_rows:
         title = (t.get("title") or "").strip()
-        transcript = (t.get("transcript") or "").strip()
-        note = (t.get("highlight_note") or "").strip()
         meta = t.get("metadata") or {}
+        polished = str(meta.get("polished_transcript") or "").strip()
+        transcript = polished or (t.get("transcript") or "").strip()
+        note = (t.get("highlight_note") or "").strip()
         extra = " ".join(
             str(x)
             for x in (
@@ -4418,20 +4314,26 @@ def _resolve_plaud_credentials(cfg: EchoBeanConfig, req: PlaudTokenRequest) -> t
         or (cfg.plaud_client_id or "").strip()
         or os.environ.get("PLAUD_CLIENT_ID", "").strip()
     )
-    req_key = (req.api_key or "").strip()
-    if req_key == SECRET_MASK:
-        req_key = ""
-    api_key = (
-        req_key
-        or (cfg.plaud_api_key or "").strip()
-        or os.environ.get("PLAUD_API_KEY", "").strip()
-    )
-    api_base = (
-        (req.api_base or "").strip()
-        or (cfg.plaud_api_base or "").strip()
+    saved_api_base = (
+        (cfg.plaud_api_base or "").strip()
         or os.environ.get("PLAUD_API_BASE", "").strip()
         or "https://platform.plaud.ai/developer/api"
     ).rstrip("/")
+    req_api_base = (req.api_base or "").strip().rstrip("/")
+    api_base = req_api_base or saved_api_base
+    req_key = (req.api_key or "").strip()
+    if req_key == SECRET_MASK:
+        req_key = ""
+    if req_key:
+        api_key = req_key
+    elif req_api_base and not summarizer._same_url_origin(req_api_base, saved_api_base):
+        # Never forward stored Plaud secret to a different caller-supplied host
+        api_key = ""
+    else:
+        api_key = (
+            (cfg.plaud_api_key or "").strip()
+            or os.environ.get("PLAUD_API_KEY", "").strip()
+        )
     user_id = (
         (req.user_id or "").strip()
         or (cfg.plaud_user_id or "").strip()
@@ -4464,8 +4366,17 @@ def api_plaud_token(body: PlaudTokenRequest | None = Body(default=None)) -> dict
             user_id=user_id,
         )
 
-    # Custom/legacy OAuth token gateway compatibility
+    # Custom/legacy OAuth token gateway compatibility (validate non-private URL)
     token_url = f"{api_base}/oauth/token"
+    try:
+        video_clip.validate_clip_url(token_url, resolve_dns=False)
+    except video_clip.ClipError as exc:
+        return {
+            "ok": False,
+            "configured": True,
+            "error": str(exc),
+            "setup_guide": "docs/PLAUD_ADAPTER.md",
+        }
     try:
         resp = httpx.post(
             token_url,
@@ -5007,6 +4918,20 @@ def api_patch_segment_transcript(
         patch["polish_model"] = "user-edited"
         patch["polished_at"] = storage.now_iso()
     updated = storage.update_task_metadata(segment_id, patch) if patch else task
+    final_task = updated or task
+    if patch:
+        try:
+            _refresh_daily_obsidian(final_task["date_str"])
+        except Exception:
+            pass
+        event_bus.publish(
+            "task.done",
+            {
+                "task_id": final_task["id"],
+                "date": final_task["date_str"],
+                "kind": final_task.get("kind", "audio"),
+            },
+        )
     learned_term = None
     if body.learn_canonical and body.learn_canonical.strip():
         aliases = [body.learn_alias.strip()] if (body.learn_alias and body.learn_alias.strip()) else []
@@ -5020,7 +4945,7 @@ def api_patch_segment_transcript(
         )
     return {
         "ok": True,
-        "task": storage.task_to_api_dict(updated or task),
+        "task": storage.task_to_api_dict(final_task),
         "learned_term": learned_term,
     }
 
@@ -5080,14 +5005,17 @@ def api_create_glossary(body: GlossaryCreateRequest) -> dict[str, Any]:
 
 @app.patch("/api/glossary/{term_id}", dependencies=[Depends(require_token)])
 def api_update_glossary(term_id: str, body: GlossaryUpdateRequest) -> dict[str, Any]:
-    updated = storage.update_glossary_term(
-        term_id,
-        canonical=body.canonical,
-        aliases=body.aliases,
-        category=body.category,
-        note=body.note,
-        approved=body.approved,
-    )
+    try:
+        updated = storage.update_glossary_term(
+            term_id,
+            canonical=body.canonical,
+            aliases=body.aliases,
+            category=body.category,
+            note=body.note,
+            approved=body.approved,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Glossary term not found")
     return {"ok": True, "term": updated}

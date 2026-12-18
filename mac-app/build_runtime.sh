@@ -39,6 +39,10 @@ export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-300}"
 export PIP_DEFAULT_TIMEOUT="${PIP_DEFAULT_TIMEOUT:-300}"
 
 REQ_FILE="$REPO_ROOT/backend/requirements.txt"
+RUNTIME_REQ_FILE="$TMP_DIR/runtime-requirements.txt"
+if [[ -f "$REQ_FILE" ]]; then
+  grep -Ev '^[[:space:]]*(pytest|pillow)([[:space:]=<>!~]|$)' "$REQ_FILE" > "$RUNTIME_REQ_FILE" || true
+fi
 FALLBACK_DEPS=(
   fastapi
   uvicorn
@@ -55,9 +59,9 @@ FALLBACK_DEPS=(
 if command -v uv >/dev/null 2>&1; then
   uv venv --python "$PYTHON_BIN" "$VENV_DIR"
   echo "==> [2/5] Installing PyInstaller, imageio-ffmpeg, and backend deps into isolated venv..."
-  if [[ -f "$REQ_FILE" ]]; then
-    echo "    Using dependency manifest: $REQ_FILE"
-    uv pip install --python "$VENV_DIR/bin/python" pyinstaller imageio-ffmpeg -r "$REQ_FILE"
+  if [[ -s "$RUNTIME_REQ_FILE" ]]; then
+    echo "    Using dependency manifest (runtime-only): $REQ_FILE"
+    uv pip install --python "$VENV_DIR/bin/python" pyinstaller imageio-ffmpeg -r "$RUNTIME_REQ_FILE"
   else
     uv pip install --python "$VENV_DIR/bin/python" pyinstaller imageio-ffmpeg "${FALLBACK_DEPS[@]}"
   fi
@@ -65,9 +69,9 @@ else
   "$PYTHON_BIN" -m venv "$VENV_DIR"
   echo "==> [2/5] Installing PyInstaller, imageio-ffmpeg, and backend deps into isolated venv..."
   "$VENV_DIR/bin/python" -m pip install --upgrade pip
-  if [[ -f "$REQ_FILE" ]]; then
-    echo "    Using dependency manifest: $REQ_FILE"
-    "$VENV_DIR/bin/python" -m pip install pyinstaller imageio-ffmpeg -r "$REQ_FILE"
+  if [[ -s "$RUNTIME_REQ_FILE" ]]; then
+    echo "    Using dependency manifest (runtime-only): $REQ_FILE"
+    "$VENV_DIR/bin/python" -m pip install pyinstaller imageio-ffmpeg -r "$RUNTIME_REQ_FILE"
   else
     "$VENV_DIR/bin/python" -m pip install pyinstaller imageio-ffmpeg "${FALLBACK_DEPS[@]}"
   fi
@@ -85,6 +89,7 @@ echo "==> [3/5] Bundling echobean-backend with PyInstaller (--onedir)..."
   --paths "$REPO_ROOT" \
   --collect-all sherpa_onnx \
   --collect-all onnxruntime \
+  --collect-submodules backend \
   --collect-submodules yt_dlp \
   --hidden-import adapters.watch_folder.watcher \
   --hidden-import backend.server \
@@ -137,6 +142,18 @@ OTOOL_EXEC="$(otool -L "$OUTPUT_DIR/echobean-backend")"
 if echo "$OTOOL_EXEC" | grep -qE '/opt/homebrew|/usr/local/Cellar|/usr/local/opt'; then
   echo "Error: echobean-backend executable depends on Homebrew dylibs!" >&2
   echo "$OTOOL_EXEC" >&2
+  exit 1
+fi
+
+LEAKED_LIBS=()
+while IFS= read -r -d '' libfile; do
+  if otool -L "$libfile" 2>/dev/null | grep -qE '/opt/homebrew|/usr/local/Cellar|/usr/local/opt'; then
+    LEAKED_LIBS+=("$libfile")
+  fi
+done < <(find "$OUTPUT_DIR" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
+if [[ ${#LEAKED_LIBS[@]} -gt 0 ]]; then
+  echo "Error: bundled native libraries depend on Homebrew dylibs:" >&2
+  printf '  - %s\n' "${LEAKED_LIBS[@]}" >&2
   exit 1
 fi
 

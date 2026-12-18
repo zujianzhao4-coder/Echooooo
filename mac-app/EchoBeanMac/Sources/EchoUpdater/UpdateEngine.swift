@@ -31,15 +31,15 @@ public final class EchoUpdateEngine: @unchecked Sendable {
             let info = Bundle.main.infoDictionary ?? [:]
             let resolvedVer = currentVersion
                 ?? (info["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                ?? "1.6.0"
+                ?? "1.6.1"
             let resolvedBuild = currentBuild
                 ?? Int((info["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-                ?? 160
+                ?? 161
             let resolvedBundleID = bundleIdentifier
                 ?? Bundle.main.bundleIdentifier
                 ?? UpdateTrustAnchor.expectedBundleIdentifier
 
-            self.currentVersion = resolvedVer.isEmpty ? "1.6.0" : resolvedVer
+            self.currentVersion = resolvedVer.isEmpty ? "1.6.1" : resolvedVer
             self.currentBuild = resolvedBuild
             self.bundleIdentifier = resolvedBundleID
             self.currentBundleURL = currentBundleURL
