@@ -52,6 +52,8 @@ final class BackendProcessManager: ObservableObject {
     @Published var logs: [LogEntry] = []
     @Published var resolvedRepoPath: String?
     @Published private(set) var isBundledRuntimeAvailable: Bool = false
+    @Published private(set) var isUserDeployedRuntimeAvailable: Bool = false
+    @Published private(set) var resolvedPythonPath: String?
     @Published var customRepoPath: String {
         didSet {
             UserDefaults.standard.set(customRepoPath, forKey: Self.customRepoDefaultsKey)
@@ -95,9 +97,25 @@ final class BackendProcessManager: ObservableObject {
         refreshResolvedRepoPath()
     }
 
-    // MARK: - Bundled Runtime, Repo & Python Discovery
+    // MARK: - Bundled Runtime, User-Deployed Runtime, Repo & Python Discovery
+
+    static var userDeployedRuntimeDirectory: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: ("~/Library/Application Support" as NSString).expandingTildeInPath)
+        return appSupport
+            .appendingPathComponent("Echooooo", isDirectory: true)
+            .appendingPathComponent("runtime", isDirectory: true)
+            .appendingPathComponent("backend-runtime", isDirectory: true)
+    }
 
     func findBundledRuntimeExecutable() -> URL? {
+        if let execURL = findBundleEmbeddedRuntimeExecutable() {
+            return execURL
+        }
+        return findUserDeployedRuntimeExecutable()
+    }
+
+    func findBundleEmbeddedRuntimeExecutable() -> URL? {
         guard let resourceURL = Bundle.main.resourceURL else { return nil }
         let execURL = resourceURL
             .appendingPathComponent("backend-runtime", isDirectory: true)
@@ -108,9 +126,21 @@ final class BackendProcessManager: ObservableObject {
         return nil
     }
 
+    func findUserDeployedRuntimeExecutable() -> URL? {
+        let execURL = Self.userDeployedRuntimeDirectory
+            .appendingPathComponent("echobean-backend", isDirectory: false)
+        if FileManager.default.isExecutableFile(atPath: execURL.path) {
+            return execURL
+        }
+        return nil
+    }
+
     func refreshResolvedRepoPath() {
-        isBundledRuntimeAvailable = (findBundledRuntimeExecutable() != nil)
-        resolvedRepoPath = findRepoRoot()
+        isBundledRuntimeAvailable = (findBundleEmbeddedRuntimeExecutable() != nil)
+        isUserDeployedRuntimeAvailable = (findUserDeployedRuntimeExecutable() != nil)
+        let repo = findRepoRoot()
+        resolvedRepoPath = repo
+        resolvedPythonPath = repo.flatMap { resolvePythonExecutable(repoRoot: $0) }
     }
 
     func findRepoRoot() -> String? {

@@ -31,21 +31,21 @@ struct EchoWidgetProvider: TimelineProvider {
 // MARK: - Echooooo Studio Widget Palette
 
 private enum EchoWidgetPalette {
-    static let midnightIndigo = Color(red: 20.0 / 255.0, green: 31.0 / 255.0, blue: 61.0 / 255.0)
-    static let deepTeal = Color(red: 14.0 / 255.0, green: 138.0 / 255.0, blue: 126.0 / 255.0)
+    static let midnightIndigo = Color(red: 17.0 / 255.0, green: 24.0 / 255.0, blue: 39.0 / 255.0)
+    static let deepTeal = Color(red: 13.0 / 255.0, green: 148.0 / 255.0, blue: 136.0 / 255.0)
     static let luminousTeal = Color(red: 45.0 / 255.0, green: 212.0 / 255.0, blue: 191.0 / 255.0)
-    static let softIndigo = Color(red: 129.0 / 255.0, green: 140.0 / 255.0, blue: 248.0 / 255.0)
+    static let softIndigo = Color(red: 13.0 / 255.0, green: 148.0 / 255.0, blue: 136.0 / 255.0)
     static let studioCoral = Color(red: 229.0 / 255.0, green: 72.0 / 255.0, blue: 77.0 / 255.0)
 
-    static let lightCanvas = Color(red: 246.0 / 255.0, green: 245.0 / 255.0, blue: 241.0 / 255.0)
+    static let lightCanvas = Color(red: 246.0 / 255.0, green: 246.0 / 255.0, blue: 243.0 / 255.0)
     static let darkCanvas = Color(red: 14.0 / 255.0, green: 18.0 / 255.0, blue: 27.0 / 255.0)
     static let lightSurface = Color.white
     static let darkSurface = Color(red: 24.0 / 255.0, green: 32.0 / 255.0, blue: 49.0 / 255.0)
 
     static let recordHeroGradient = LinearGradient(
         colors: [
-            Color(red: 20.0 / 255.0, green: 31.0 / 255.0, blue: 61.0 / 255.0),
-            Color(red: 14.0 / 255.0, green: 118.0 / 255.0, blue: 112.0 / 255.0)
+            Color(red: 13.0 / 255.0, green: 148.0 / 255.0, blue: 136.0 / 255.0),
+            Color(red: 20.0 / 255.0, green: 184.0 / 255.0, blue: 166.0 / 255.0)
         ],
         startPoint: .topLeading,
         endPoint: .bottomTrailing

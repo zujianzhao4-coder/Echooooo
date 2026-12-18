@@ -30,7 +30,10 @@ let package = Package(
                 .product(name: "EchoBeanCore", package: "EchoBeanCore"),
                 "EchoUpdater"
             ],
-            path: "Sources/EchoBeanMac"
+            path: "Sources/EchoBeanMac",
+            resources: [
+                .copy("Resources/Assets")
+            ]
         ),
         .testTarget(
             name: "EchoBeanMacTests",

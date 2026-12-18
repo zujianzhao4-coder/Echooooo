@@ -7,6 +7,7 @@ struct SidebarSourceEntry: Identifiable, Equatable {
         case wirelessDevice(online: Bool, batteryPct: Int?, chunksIngested: Int)
         case usbVolume(volumePath: String, audioCount: Int)
         case watchFolders(count: Int, enabled: Bool)
+        case navigateToDevices
     }
 
     let id: String
@@ -133,7 +134,40 @@ struct SidebarDeviceHubCard: View {
             )
         }
 
-        // 4. Active Watch Folders (Plaud export, OpenPlod BLE dump, iCloud, Voice Memos...)
+        // 4. Plaud Official Cloud OAuth
+        if appState.plaudOAuthStatus?.connected == true {
+            list.append(
+                SidebarSourceEntry(
+                    id: "plaud:oauth",
+                    title: "Plaud 云端同步",
+                    subtitle: appState.plaudOAuthStatus?.userLabel.isEmpty == false ? (appState.plaudOAuthStatus?.userLabel ?? "已连接") : "官方账号已连接",
+                    icon: "creditcard.fill",
+                    tint: DesignTokens.Colors.accent,
+                    isActive: true,
+                    badgeText: "官方",
+                    kind: .navigateToDevices
+                )
+            )
+        }
+
+        // 5. Apple Voice Memos (iPhone / Watch Zero-App-Store Sync)
+        if appState.voiceMemosStatus?.enabled == true {
+            let count = appState.voiceMemosStatus?.audioCount ?? 0
+            list.append(
+                SidebarSourceEntry(
+                    id: "apple:voicememos",
+                    title: "Apple 语音备忘录",
+                    subtitle: count > 0 ? "iCloud 监听中 · \(count) 条" : "iPhone / Watch 增量监听",
+                    icon: "waveform",
+                    tint: DesignTokens.Colors.coral,
+                    isActive: appState.voiceMemosStatus?.running == true,
+                    badgeText: "免上架",
+                    kind: .navigateToDevices
+                )
+            )
+        }
+
+        // 6. Active Watch Folders (Plaud export, OpenPlod BLE dump, iCloud, Voice Memos...)
         let folders = appState.watchFolderStatus?.folders ?? appState.config.watchFolders ?? []
         let watchEnabled = appState.watchFolderStatus?.enabled ?? appState.config.watchFolderEnabled ?? false
         if !folders.isEmpty {
@@ -280,16 +314,23 @@ struct SidebarDeviceHubCard: View {
         } else {
             // Multi-device mode (2+ devices/channels): crisp stacked summary that expands cleanly!
             Button {
-                isExpanded.toggle()
+                if reduceMotion {
+                    isExpanded.toggle()
+                } else {
+                    withAnimation(MotionTokens.cardSpring) {
+                        isExpanded.toggle()
+                    }
+                }
             } label: {
                 HStack(spacing: 8) {
                     stackedDeviceIcons
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: 1.5) {
                         HStack(spacing: 5) {
-                            Text("已接 \(entries.count) 个声音源")
+                            Text("\(entries.count) 声音源")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
+                                .layoutPriority(1)
                             if activeCount > 0 {
                                 Text("\(activeCount) 活跃")
                                     .font(.system(size: 9, weight: .bold))
@@ -298,6 +339,7 @@ struct SidebarDeviceHubCard: View {
                                     .padding(.vertical, 1)
                                     .background(DesignTokens.Colors.accent.opacity(0.14))
                                     .clipShape(Capsule())
+                                    .fixedSize()
                             }
                         }
                         Text(entries.prefix(2).map(\.title).joined(separator: " · "))
@@ -305,7 +347,7 @@ struct SidebarDeviceHubCard: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 2)
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.up")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -574,6 +616,8 @@ struct SidebarDeviceHubCard: View {
             } else {
                 appState.selectedTab = .devices
             }
+        case .navigateToDevices:
+            appState.selectedTab = .devices
         }
     }
 }

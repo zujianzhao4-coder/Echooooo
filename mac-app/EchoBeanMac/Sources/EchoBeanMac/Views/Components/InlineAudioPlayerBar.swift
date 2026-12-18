@@ -188,6 +188,21 @@ struct InlineAudioPlayerBar: View {
                 )
             }
             .frame(height: 24)
+            .overlay(alignment: .topLeading) {
+                if let frac = hoverFraction, effectiveDuration > 0 {
+                    Text(EchoTheme.formatPlaybackTime(frac * effectiveDuration))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(DesignTokens.Colors.accent)
+                        .clipShape(Capsule())
+                        .offset(y: -22)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
 
             // Crisp Time Readout
             Text("\(EchoTheme.formatPlaybackTime(effectiveCurrentTime)) / \(EchoTheme.formatPlaybackTime(effectiveDuration))")

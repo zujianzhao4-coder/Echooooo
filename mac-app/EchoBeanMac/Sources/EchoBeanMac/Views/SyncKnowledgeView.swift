@@ -94,6 +94,7 @@ struct SyncKnowledgeView: View {
             VStack(alignment: .leading, spacing: 22) {
                 headerBar
                 autoSyncSection
+                FeishuSyncCard(appState: appState)
                 notebookLMSection
                 advancedSyncDisclosure
             }
@@ -178,14 +179,7 @@ struct SyncKnowledgeView: View {
 
     private var obsidianRow: some View {
         HStack(alignment: .center, spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(EchoTheme.indigoAccent.opacity(0.11))
-                    .frame(width: 38, height: 38)
-                Image(systemName: "books.vertical.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(EchoTheme.indigoAccent)
-            }
+            EchoAssetImage(.ecosystemObsidian, size: 38, cornerRadius: 9)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
@@ -233,14 +227,7 @@ struct SyncKnowledgeView: View {
 
     private var googleDriveRow: some View {
         HStack(alignment: .center, spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.blue.opacity(0.11))
-                    .frame(width: 38, height: 38)
-                Image(systemName: "externaldrive.badge.icloud")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.blue)
-            }
+            EchoAssetImage(.ecosystemGdrive, size: 38, cornerRadius: 9)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
@@ -408,14 +395,7 @@ struct SyncKnowledgeView: View {
             EchoCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .center, spacing: 14) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(EchoTheme.tealAccent.opacity(0.12))
-                                .frame(width: 38, height: 38)
-                            Image(systemName: "doc.zipper")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(EchoTheme.tealAccent)
-                        }
+                        EchoAssetImage(.ecosystemNotebooklm, size: 38, cornerRadius: 9)
 
                         VStack(alignment: .leading, spacing: 3) {
                             Text("整合近 7 天录音与笔记资料")

@@ -64,6 +64,10 @@
 	<string>Echooooo 可选访问本地网络以自动发现同一 Wi-Fi 下的 Mac 端（_echobean._tcp）进行私密转写与笔记同步；未连接 Mac 时仍可完全独立录音与本地回放。 / Echooooo optionally uses your local network to discover Echooooo on your Mac (_echobean._tcp) for private LAN transcription; recording, playback, and bookmarking work fully standalone offline.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Echooooo 需要使用麦克风进行独立本地语音录制与人声活动检测（VAD），自动剔除静音并支持离线回放与重点标记。 / Echooooo uses the microphone for standalone on-device voice recording with automatic silence removal (VAD), local playback, and highlight bookmarking.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

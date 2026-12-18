@@ -162,11 +162,61 @@ def build_highlight_shortcut() -> dict:
     }
 
 
+def build_voicememo_inbox_shortcut() -> dict:
+    save_uuid = _deterministic_uuid("echobean-voicememo-inbox-save")
+
+    return {
+        "WFWorkflowClientVersion": "2612.0.4",
+        "WFWorkflowMinimumClientVersion": 900,
+        "WFWorkflowMinimumClientVersionString": "900",
+        "WFWorkflowHasOutputFallback": False,
+        "WFWorkflowHasShortcutInputVariables": True,
+        "WFWorkflowIcon": {
+            "WFWorkflowIconStartColor": 4274264319,
+            "WFWorkflowIconGlyphNumber": 59761,
+        },
+        "WFWorkflowImportQuestions": [],
+        "WFWorkflowInputContentItemClasses": [
+            "WFAVAssetContentItem",
+            "WFAudioContentItem",
+            "WFGenericFileContentItem",
+        ],
+        "WFWorkflowNoInputBehavior": {
+            "Name": "WFWorkflowNoInputBehaviorAskForInput",
+            "Parameters": {
+                "ItemClass": "WFGenericFileContentItem",
+                "Prompt": "选择要同步到 Echooooo Mac 的语音备忘录或音频文件",
+            },
+        },
+        "WFWorkflowOutputContentItemClasses": [],
+        "WFWorkflowTypes": [
+            "WatchKit",
+            "ActionExtension",
+            "NCWidget",
+        ],
+        "WFWorkflowActions": [
+            {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.documentpicker.save",
+                "WFWorkflowActionParameters": {
+                    "UUID": save_uuid,
+                    "WFAskWhereToSave": False,
+                    "WFFileDestinationPath": "Echooooo Inbox",
+                    "WFInput": {
+                        "Value": {"Type": "ExtensionInput"},
+                        "WFSerializationType": "WFTextTokenAttachment",
+                    },
+                },
+            }
+        ],
+    }
+
+
 def write_shortcut_files(output_dir: pathlib.Path = SHORTCUTS_DIR) -> list[pathlib.Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     outputs = [
         (output_dir / "Echooooo_Clip.shortcut", build_clip_shortcut()),
         (output_dir / "Echooooo_Highlight.shortcut", build_highlight_shortcut()),
+        (output_dir / "Echooooo_VoiceMemo_Inbox.shortcut", build_voicememo_inbox_shortcut()),
     ]
     written: list[pathlib.Path] = []
     for path, workflow in outputs:

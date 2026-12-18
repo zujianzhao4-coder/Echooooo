@@ -32,6 +32,8 @@
 		EB0100180000000000000001 /* OneShotBackgroundTask.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200190000000000000001 /* OneShotBackgroundTask.swift */; };
 		EB0100190000000000000001 /* EchoAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB02001A0000000000000001 /* EchoAppIntents.swift */; };
 		EB01001B0000000000000001 /* EchoControlIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200370000000000000001 /* EchoControlIntents.swift */; };
+		EB01001C0000000000000001 /* EchoLiveActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB02001B0000000000000001 /* EchoLiveActivityManager.swift */; };
+		EB01001D0000000000000001 /* EchoLiveActivityIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200380000000000000001 /* EchoLiveActivityIntents.swift */; };
 		EB0100140000000000000001 /* EchoBeanWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = EB0200200000000000000001 /* EchoBeanWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		EB01001A0000000000000001 /* EchoBeanWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = EB0200300000000000000001 /* EchoBeanWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		EB0100210000000000000001 /* EchoBeanWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200210000000000000001 /* EchoBeanWatchApp.swift */; };
@@ -45,6 +47,8 @@
 		EB0100320000000000000001 /* EchoQuickLaunchWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200320000000000000001 /* EchoQuickLaunchWidget.swift */; };
 		EB0100330000000000000001 /* EchoControlWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200330000000000000001 /* EchoControlWidgets.swift */; };
 		EB0100370000000000000001 /* EchoControlIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200370000000000000001 /* EchoControlIntents.swift */; };
+		EB0100380000000000000001 /* EchoLiveActivityIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200380000000000000001 /* EchoLiveActivityIntents.swift */; };
+		EB0100390000000000000001 /* EchoRecordingLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0200390000000000000001 /* EchoRecordingLiveActivity.swift */; };
 		EB0100340000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = EB0200340000000000000001 /* Assets.xcassets */; };
 		EB0100350000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = EB0200360000000000000001 /* PrivacyInfo.xcprivacy */; };
 		EB0100360000000000000001 /* EchoBeanCore in Frameworks */ = {isa = PBXBuildFile; productRef = EB0800030000000000000001 /* EchoBeanCore */; };
@@ -120,6 +124,7 @@
 		EB0200180000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		EB0200190000000000000001 /* OneShotBackgroundTask.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OneShotBackgroundTask.swift; sourceTree = "<group>"; };
 		EB02001A0000000000000001 /* EchoAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoAppIntents.swift; sourceTree = "<group>"; };
+		EB02001B0000000000000001 /* EchoLiveActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoLiveActivityManager.swift; sourceTree = "<group>"; };
 		EB0200200000000000000001 /* EchoBeanWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EchoBeanWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		EB0200210000000000000001 /* EchoBeanWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoBeanWatchApp.swift; sourceTree = "<group>"; };
 		EB0200220000000000000001 /* WatchRecorderManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRecorderManager.swift; sourceTree = "<group>"; };
@@ -133,6 +138,8 @@
 		EB0200320000000000000001 /* EchoQuickLaunchWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoQuickLaunchWidget.swift; sourceTree = "<group>"; };
 		EB0200330000000000000001 /* EchoControlWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoControlWidgets.swift; sourceTree = "<group>"; };
 		EB0200370000000000000001 /* EchoControlIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoControlIntents.swift; sourceTree = "<group>"; };
+		EB0200380000000000000001 /* EchoLiveActivityIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoLiveActivityIntents.swift; sourceTree = "<group>"; };
+		EB0200390000000000000001 /* EchoRecordingLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EchoRecordingLiveActivity.swift; sourceTree = "<group>"; };
 		EB0200340000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		EB0200350000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		EB0200360000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -213,6 +220,7 @@
 				EB0200170000000000000001 /* AskEchoesMobileView.swift */,
 				EB0200190000000000000001 /* OneShotBackgroundTask.swift */,
 				EB02001A0000000000000001 /* EchoAppIntents.swift */,
+				EB02001B0000000000000001 /* EchoLiveActivityManager.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -267,6 +275,8 @@
 				EB0200320000000000000001 /* EchoQuickLaunchWidget.swift */,
 				EB0200330000000000000001 /* EchoControlWidgets.swift */,
 				EB0200370000000000000001 /* EchoControlIntents.swift */,
+				EB0200380000000000000001 /* EchoLiveActivityIntents.swift */,
+				EB0200390000000000000001 /* EchoRecordingLiveActivity.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -443,6 +453,8 @@
 				EB0100180000000000000001 /* OneShotBackgroundTask.swift in Sources */,
 				EB0100190000000000000001 /* EchoAppIntents.swift in Sources */,
 				EB01001B0000000000000001 /* EchoControlIntents.swift in Sources */,
+				EB01001C0000000000000001 /* EchoLiveActivityManager.swift in Sources */,
+				EB01001D0000000000000001 /* EchoLiveActivityIntents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -465,6 +477,8 @@
 				EB0100320000000000000001 /* EchoQuickLaunchWidget.swift in Sources */,
 				EB0100330000000000000001 /* EchoControlWidgets.swift in Sources */,
 				EB0100370000000000000001 /* EchoControlIntents.swift in Sources */,
+				EB0100380000000000000001 /* EchoLiveActivityIntents.swift in Sources */,
+				EB0100390000000000000001 /* EchoRecordingLiveActivity.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -592,7 +606,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = EchoBean/EchoBean.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 160;
+				CURRENT_PROJECT_VERSION = 161;
 				DEVELOPMENT_ASSET_PATHS = "";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -602,7 +616,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.6.0;
+				MARKETING_VERSION = 1.6.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -621,7 +635,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = EchoBean/EchoBean.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 160;
+				CURRENT_PROJECT_VERSION = 161;
 				DEVELOPMENT_ASSET_PATHS = "";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -631,7 +645,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.6.0;
+				MARKETING_VERSION = 1.6.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -649,7 +663,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 160;
+				CURRENT_PROJECT_VERSION = 161;
 				ECHO_COMPANION_BUNDLE_ID = "$(ECHO_IOS_BUNDLE_ID)";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -658,7 +672,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.6.0;
+				MARKETING_VERSION = 1.6.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID).watchkitapp";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -678,7 +692,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 160;
+				CURRENT_PROJECT_VERSION = 161;
 				ECHO_COMPANION_BUNDLE_ID = "$(ECHO_IOS_BUNDLE_ID)";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -687,7 +701,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.6.0;
+				MARKETING_VERSION = 1.6.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID).watchkitapp";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -708,7 +722,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 160;
+				CURRENT_PROJECT_VERSION = 161;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = EchoBeanWidget/Info.plist;
@@ -718,7 +732,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.6.0;
+				MARKETING_VERSION = 1.6.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID).widget";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -738,7 +752,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 160;
+				CURRENT_PROJECT_VERSION = 161;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = EchoBeanWidget/Info.plist;
@@ -748,7 +762,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.6.0;
+				MARKETING_VERSION = 1.6.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ECHO_IOS_BUNDLE_ID).widget";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

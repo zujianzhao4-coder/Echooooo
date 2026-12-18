@@ -16,6 +16,8 @@ import wave
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 import httpx
 import numpy as np
 import pytest
@@ -122,7 +124,8 @@ def test_version_recognition_language_and_port_fallback(
     v16_env: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert __version__ == "1.6.0"
+    expected_version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    assert __version__ == expected_version
 
     # Port fallback skips occupied port cleanly
     blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -149,7 +152,7 @@ def test_version_recognition_language_and_port_fallback(
         assert cfg_bad["recognition_language"] == "auto"
 
         health = client.get("/api/health").json()
-        assert health["version"] == "1.6.0"
+        assert health["version"] == (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
         assert health["yt_dlp_mode"] in ("cli", "python", "none")
         assert health["stuck_tasks_count"] == 0
         assert health["local_llm_detected"] is False
@@ -577,7 +580,7 @@ def test_diagnostics_local_llm_stuck_recovery_and_global_exception_handler(
         assert diag_r.status_code == 200, diag_r.text
         diag = diag_r.json()
         assert diag["ok"] is True
-        assert diag["version"] == "1.6.0"
+        assert diag["version"] == (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
         assert diag["stuck_tasks_count"] == 1
         assert diag["local_llm_detected"] is True
         assert len(diag["local_llm_candidates"]) == 2

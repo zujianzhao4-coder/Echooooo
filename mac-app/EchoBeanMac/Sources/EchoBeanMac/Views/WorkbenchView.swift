@@ -12,6 +12,7 @@ enum WorkbenchFilter: String, CaseIterable, Identifiable {
 
 enum WorkbenchCanvasMode: String, CaseIterable, Identifiable {
     case dailyReview = "今日总结"
+    case sessionRead = "场次详情"
     case singleRead = "单条详情"
 
     var id: String { rawValue }
@@ -31,7 +32,17 @@ struct WorkbenchView: View {
     @State private var activeFilter: WorkbenchFilter = .all
     @State private var selectedSessionFilter: String? = nil
     @State private var canvasMode: WorkbenchCanvasMode = .dailyReview
+    @Namespace private var filterPillNamespace
+    @Namespace private var canvasModeNamespace
     @State private var hasUserToggledMode: Bool = false
+    @State private var collapseSessions: Bool = true
+    @State private var selectedSessionId: String? = nil
+    @State private var sessionSubTab: SessionCanvasSubTab = .outline
+    @State private var sessionFocusTaskId: String? = nil
+    @State private var searchScopeAllHistory: Bool = false
+    @State private var searchDebounceTask: Task<Void, Never>? = nil
+    @State private var askScopedSessionId: String? = nil
+    @State private var askScopedSessionTitle: String? = nil
 
     @State private var showClipSheet: Bool = false
     @State private var showAskEchoesSheet: Bool = false
@@ -78,10 +89,13 @@ struct WorkbenchView: View {
         return result
     }
 
-    private var filteredTasks: [TaskItem] {
-        let isURLInOmnibox = ShareTextExtractor.extract(from: searchText) != nil
-        let query = isURLInOmnibox ? "" : searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return allTasks.filter { task in
+    private var activeSearchQuery: String {
+        guard ShareTextExtractor.extract(from: searchText) == nil else { return "" }
+        return searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var baseFilteredTasks: [TaskItem] {
+        allTasks.filter { task in
             let matchesFilter: Bool = {
                 switch activeFilter {
                 case .all: return true
@@ -91,16 +105,136 @@ struct WorkbenchView: View {
                 }
             }()
             guard matchesFilter else { return false }
-
             if let sessionFilter = selectedSessionFilter {
                 guard task.displaySessionLabel == sessionFilter else { return false }
             }
+            return true
+        }
+    }
 
-            guard !query.isEmpty else { return true }
+    private var allTimelineEntries: [TimelineEntry] {
+        SessionGrouper.buildEntries(
+            from: baseFilteredTasks,
+            recordsById: appState.sessionsById,
+            gapMinutes: appState.config.sessionGapMinutes ?? 15,
+            collapsed: collapseSessions
+        )
+    }
 
+    private var allSessionGroups: [SessionGroup] {
+        allTimelineEntries.compactMap { entry in
+            if case .session(let g) = entry { return g }
+            return nil
+        }
+    }
+
+    private var activeSessionGroup: SessionGroup? {
+        if let sid = selectedSessionId,
+           let matched = allSessionGroups.first(where: { $0.id == sid }) {
+            return matched
+        }
+        if let tid = appState.selectedTaskId,
+           let matched = allSessionGroups.first(where: { g in g.tasks.contains { $0.id == tid } }) {
+            return matched
+        }
+        return allSessionGroups.first
+    }
+
+    private var matchesBySessionId: [String: [GroupedSearchMatch]] {
+        guard !activeSearchQuery.isEmpty else { return [:] }
+        if let resp = appState.groupedSearchResponse,
+           resp.query.caseInsensitiveCompare(activeSearchQuery) == .orderedSame,
+           resp.scope == (searchScopeAllHistory ? "all" : "day") {
+            var map: [String: [GroupedSearchMatch]] = [:]
+            for g in resp.groups {
+                map[g.sessionId] = g.matches
+            }
+            return map
+        }
+        // Instant local fallback while backend search debounces
+        let q = activeSearchQuery.lowercased()
+        var map: [String: [GroupedSearchMatch]] = [:]
+        for g in allSessionGroups {
+            let n = max(1, g.tasks.count)
+            var hits: [GroupedSearchMatch] = []
+            for (idx, t) in g.tasks.enumerated() {
+                let text = t.effectiveTranscript(preferPolished: appState.preferPolishedTranscript)
+                let raw = t.transcript ?? ""
+                let hay = text.lowercased().contains(q) ? text : (raw.lowercased().contains(q) ? raw : "")
+                if !hay.isEmpty {
+                    let ratio = n > 1 ? Double(idx) / Double(n - 1) : 0
+                    hits.append(
+                        GroupedSearchMatch(
+                            taskId: t.id,
+                            localHhmm: t.displayLocalTime,
+                            dateStr: appState.selectedDate,
+                            snippet: String(hay.replacingOccurrences(of: "\n", with: " ").prefix(90)),
+                            matchedTerm: activeSearchQuery,
+                            viaAlias: nil,
+                            sourceField: "local",
+                            isBoundary: false,
+                            seq: t.seq,
+                            positionRatio: ratio
+                        )
+                    )
+                }
+            }
+            if !hits.isEmpty { map[g.id] = hits }
+        }
+        return map
+    }
+
+    private var visibleTimelineEntries: [TimelineEntry] {
+        let q = activeSearchQuery.lowercased()
+        guard !q.isEmpty else { return allTimelineEntries }
+        let matchMap = matchesBySessionId
+        return allTimelineEntries.filter { entry in
+            switch entry {
+            case .session(let g):
+                if !(matchMap[g.id]?.isEmpty ?? true) { return true }
+                return g.displayTitle.lowercased().contains(q) || g.displaySummary.lowercased().contains(q)
+            case .single(let task):
+                if !(matchMap["single_\(task.id)"]?.isEmpty ?? true) { return true }
+                let hay = [
+                    task.title,
+                    task.transcript ?? "",
+                    task.polishedTranscript ?? "",
+                    task.highlightNote ?? "",
+                    task.author ?? "",
+                    task.displayPlatform,
+                    task.displaySessionLabel ?? "",
+                    task.displayDeviceType ?? ""
+                ].joined(separator: " ").lowercased()
+                return hay.contains(q)
+            }
+        }
+    }
+
+    private var timelineCountLabel: String {
+        if !collapseSessions {
+            return "\(filteredTasks.count) 条"
+        }
+        let entries = visibleTimelineEntries
+        let sCount = entries.filter { if case .session = $0 { return true }; return false }.count
+        let singleCount = entries.count - sCount
+        if sCount > 0 && singleCount > 0 {
+            return "\(sCount) 场 · \(singleCount) 条"
+        } else if sCount > 0 {
+            return "\(sCount) 场 · \(filteredTasks.count) 片"
+        }
+        return "\(singleCount) 条"
+    }
+
+    private var filteredTasks: [TaskItem] {
+        let query = activeSearchQuery.lowercased()
+        guard !query.isEmpty else { return baseFilteredTasks }
+        let matchTaskIds = Set(matchesBySessionId.values.flatMap { $0.map(\.taskId) })
+        return baseFilteredTasks.filter { task in
+            if matchTaskIds.contains(task.id) { return true }
             let haystack = [
                 task.title,
                 task.transcript ?? "",
+                task.polishedTranscript ?? "",
                 task.highlightNote ?? "",
                 task.author ?? "",
                 task.displayPlatform,
@@ -227,6 +361,13 @@ struct WorkbenchView: View {
 
                 Button("") {
                     askSheetInitialQuestion = nil
+                    if canvasMode == .sessionRead, let g = activeSessionGroup {
+                        askScopedSessionId = g.id
+                        askScopedSessionTitle = g.displayTitle
+                    } else {
+                        askScopedSessionId = nil
+                        askScopedSessionTitle = nil
+                    }
                     showAskEchoesSheet = true
                 }
                 .keyboardShortcut("j", modifiers: .command)
@@ -243,15 +384,28 @@ struct WorkbenchView: View {
         }
         .sheet(isPresented: $showAskEchoesSheet, onDismiss: {
             askSheetInitialQuestion = nil
+            askScopedSessionId = nil
+            askScopedSessionTitle = nil
             appState.showAskSheetFromOmnibox = false
             appState.pendingAskQuestion = nil
         }) {
             AskEchoesSheet(
                 appState: appState,
-                initialQuestion: askSheetInitialQuestion
+                initialQuestion: askSheetInitialQuestion,
+                scopedSessionId: askScopedSessionId,
+                scopedSessionTitle: askScopedSessionTitle
             ) { citation in
                 jumpToCitation(citation)
             }
+        }
+        .sheet(isPresented: $appState.showGlossarySheet) {
+            GlossaryManagerSheet(appState: appState)
+        }
+        .onChange(of: searchText) { _, _ in
+            scheduleGroupedSearch()
+        }
+        .onChange(of: searchScopeAllHistory) { _, _ in
+            scheduleGroupedSearch()
         }
         .onChange(of: appState.requestedSingleReadTaskId) { _, newTaskId in
             guard let newTaskId, !newTaskId.isEmpty else { return }
@@ -274,6 +428,10 @@ struct WorkbenchView: View {
         .onAppear {
             applyAutoCanvasModeIfNeeded()
             installPasteKeyMonitor()
+            audioPlayer.onQueueAdvance = { nextId in
+                sessionFocusTaskId = nextId
+                appState.selectedTaskId = nextId
+            }
             if appState.showAskSheetFromOmnibox {
                 askSheetInitialQuestion = appState.pendingAskQuestion
                 showAskEchoesSheet = true
@@ -781,10 +939,55 @@ struct WorkbenchView: View {
                         }
                     }
                     Spacer(minLength: 4)
-                    Text("\(filteredTasks.count) 条")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 6) {
+                        Button {
+                            appState.showGlossarySheet = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "character.book.closed")
+                                    .font(.system(size: 10))
+                                if appState.pendingGlossaryCount > 0 {
+                                    Text("\(appState.pendingGlossaryCount)")
+                                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .background(DesignTokens.Colors.amber)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(DesignTokens.Colors.cardBackground)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help("个人词库与语义学习")
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                collapseSessions.toggle()
+                            }
+                        } label: {
+                            Label(collapseSessions ? "折叠" : "平铺", systemImage: collapseSessions ? "rectangle.stack" : "list.bullet")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(DesignTokens.Colors.cardBackground)
+                                .clipShape(Capsule())
+                                .overlay(Capsule().strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help(collapseSessions ? "当前按场次收纳，点击切换平铺全部切片" : "点击按场次折叠收纳")
+
+                        Text(timelineCountLabel)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .contentTransition(.numericText())
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
 
                 if availableSessionLabels.count > 1 {
@@ -796,6 +999,10 @@ struct WorkbenchView: View {
                             }
                         }
                     }
+                }
+
+                if !activeSearchQuery.isEmpty {
+                    searchScopeBar
                 }
 
                 if appState.hasActiveProcessingTasks {
@@ -823,49 +1030,126 @@ struct WorkbenchView: View {
                 .fill(DesignTokens.Colors.hairlineBorder)
                 .frame(height: 1)
 
-            if filteredTasks.isEmpty {
-                timelineEmptyState
+            if searchScopeAllHistory && !activeSearchQuery.isEmpty {
+                crossDaySearchResultsPane
+            } else if visibleTimelineEntries.isEmpty {
+                timelineEmptyStateWithAIFallback
             } else {
                 ScrollView {
                     LazyVStack(spacing: 12) {
-                        ForEach(filteredTasks) { task in
-                            let cardSelected = (appState.selectedTaskId == task.id)
-                                || (canvasMode == .singleRead && effectiveSelectedTask?.id == task.id)
-                            SegmentCardView(
-                                task: task,
-                                audioPlayer: audioPlayer,
-                                isRetranscribing: appState.retranscribingIds.contains(task.id),
-                                isDeleting: appState.deletingIds.contains(task.id),
-                                isHighlighted: appState.isTaskHighlighted(task),
-                                showDoneStatusPill: false,
-                                isSelected: cardSelected,
-                                onSelect: {
-                                    if reduceMotion {
-                                        appState.selectedTaskId = task.id
+                        ForEach(visibleTimelineEntries) { entry in
+                            switch entry {
+                            case .session(let group):
+                                let isSessSelected = (canvasMode == .sessionRead && activeSessionGroup?.id == group.id)
+                                let mergeCands = allSessionGroups.filter { $0.id != group.id }
+                                SessionGroupCardView(
+                                    group: group,
+                                    audioPlayer: audioPlayer,
+                                    isSelected: isSessSelected,
+                                    isSummarizing: appState.summarizingSessionIds.contains(group.id),
+                                    isPolishing: appState.polishingSessionIds.contains(group.id),
+                                    preferPolished: appState.preferPolishedTranscript,
+                                    searchMatches: matchesBySessionId[group.id] ?? [],
+                                    mergeCandidates: mergeCands,
+                                    onOpenSession: { focusId in
+                                        selectedSessionId = group.id
+                                        sessionFocusTaskId = focusId
+                                        sessionSubTab = focusId != nil ? .read : .outline
                                         hasUserToggledMode = true
-                                        canvasMode = .singleRead
-                                    } else {
-                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                        canvasMode = .sessionRead
+                                    },
+                                    onOpenRead: { focusId in
+                                        selectedSessionId = group.id
+                                        sessionFocusTaskId = focusId ?? group.tasks.first?.id
+                                        sessionSubTab = .read
+                                        hasUserToggledMode = true
+                                        canvasMode = .sessionRead
+                                    },
+                                    onPlayFrom: { startId in
+                                        selectedSessionId = group.id
+                                        sessionFocusTaskId = startId ?? group.tasks.first?.id
+                                        appState.playSessionQueue(group: group, startingAt: startId)
+                                    },
+                                    onSummarize: {
+                                        selectedSessionId = group.id
+                                        hasUserToggledMode = true
+                                        canvasMode = .sessionRead
+                                        Task { await appState.summarizeSession(group.id, force: true) }
+                                    },
+                                    onPolishSession: {
+                                        Task { await appState.polishSession(group.id, force: false) }
+                                    },
+                                    onPolishSegment: { tid in
+                                        Task { await appState.polishSegment(tid) }
+                                    },
+                                    onRename: { newTitle in
+                                        Task { await appState.renameSession(group.id, title: newTitle) }
+                                    },
+                                    onSplitAt: { tid in
+                                        Task { await appState.splitSession(group.id, atTaskId: tid) }
+                                    },
+                                    onMergeWith: { other in
+                                        Task { await appState.mergeSessions([group.id, other.id]) }
+                                    },
+                                    onCopyAllText: {
+                                        let combined = group.tasks.map { t in
+                                            "[\(t.displayLocalTime)] \(t.effectiveTranscript(preferPolished: appState.preferPolishedTranscript))"
+                                        }.joined(separator: "\n\n")
+                                        appState.copyToClipboard(combined, label: "整场全文")
+                                    },
+                                    onAskAI: {
+                                        askScopedSessionId = group.id
+                                        askScopedSessionTitle = group.displayTitle
+                                        askSheetInitialQuestion = nil
+                                        showAskEchoesSheet = true
+                                    }
+                                )
+                            case .single(let task):
+                                let cardSelected = (appState.selectedTaskId == task.id)
+                                    || (canvasMode == .singleRead && effectiveSelectedTask?.id == task.id)
+                                SegmentCardView(
+                                    task: task,
+                                    audioPlayer: audioPlayer,
+                                    isRetranscribing: appState.retranscribingIds.contains(task.id),
+                                    isDeleting: appState.deletingIds.contains(task.id),
+                                    isHighlighted: appState.isTaskHighlighted(task),
+                                    showDoneStatusPill: false,
+                                    isSelected: cardSelected,
+                                    onSelect: {
+                                        if reduceMotion {
                                             appState.selectedTaskId = task.id
                                             hasUserToggledMode = true
                                             canvasMode = .singleRead
+                                        } else {
+                                            withAnimation(.easeInOut(duration: 0.16)) {
+                                                appState.selectedTaskId = task.id
+                                                hasUserToggledMode = true
+                                                canvasMode = .singleRead
+                                            }
+                                        }
+                                    },
+                                    onTogglePlay: { appState.toggleAudioPlayback(for: task) },
+                                    onSeek: { time in audioPlayer.seek(segmentId: task.id, to: time) },
+                                    onRetranscribe: { engine in
+                                        Task { await appState.retranscribeSegment(task.id, engine: engine) }
+                                    },
+                                    onToggleHighlight: {
+                                        appState.toggleHighlight(for: task)
+                                    },
+                                    onDelete: {
+                                        Task { await appState.deleteSegment(task.id) }
+                                    },
+                                    onOpenURL: { appState.openURL($0) },
+                                    onCopyText: { text, label in appState.copyToClipboard(text, label: label) }
+                                )
+                                .contextMenu {
+                                    if task.kind == "audio" {
+                                        Button("AI 完善此条转写") {
+                                            Task { await appState.polishSegment(task.id) }
                                         }
                                     }
-                                },
-                                onTogglePlay: { appState.toggleAudioPlayback(for: task) },
-                                onSeek: { time in audioPlayer.seek(segmentId: task.id, to: time) },
-                                onRetranscribe: { engine in
-                                    Task { await appState.retranscribeSegment(task.id, engine: engine) }
-                                },
-                                onToggleHighlight: {
-                                    appState.toggleHighlight(for: task)
-                                },
-                                onDelete: {
-                                    Task { await appState.deleteSegment(task.id) }
-                                },
-                                onOpenURL: { appState.openURL($0) },
-                                onCopyText: { text, label in appState.copyToClipboard(text, label: label) }
-                            )
+                                }
+                            }
                         }
 
                         if searchText.isEmpty {
@@ -985,7 +1269,7 @@ struct WorkbenchView: View {
             if reduceMotion {
                 activeFilter = filter
             } else {
-                withAnimation(.easeInOut(duration: 0.15)) {
+                withAnimation(MotionTokens.pillSpring) {
                     activeFilter = filter
                 }
             }
@@ -997,6 +1281,7 @@ struct WorkbenchView: View {
                 Text("\(count)")
                     .font(.system(size: 10, weight: .semibold))
                     .monospacedDigit()
+                    .contentTransition(.numericText())
                     .foregroundStyle(isSelected ? .white : (count > 0 ? .primary : .secondary))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
@@ -1007,18 +1292,20 @@ struct WorkbenchView: View {
             .foregroundStyle(isSelected ? .white : .primary)
             .padding(.horizontal, 11)
             .padding(.vertical, 5.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(
-                        isSelected
-                            ? AnyShapeStyle(EchoTheme.recordIdleGradient)
-                            : AnyShapeStyle(DesignTokens.Colors.cardBackground)
-                    )
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(isSelected ? Color.clear : DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
-            )
+            .background {
+                if isSelected {
+                    Capsule(style: .continuous)
+                        .fill(EchoTheme.recordIdleGradient)
+                        .matchedGeometryEffect(id: "workbenchFilterPill", in: filterPillNamespace)
+                } else {
+                    Capsule(style: .continuous)
+                        .fill(DesignTokens.Colors.cardBackground)
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: DesignTokens.Layout.hairline)
+                        )
+                }
+            }
         }
         .buttonStyle(.plain)
     }
@@ -1037,13 +1324,20 @@ struct WorkbenchView: View {
         if searchText.isEmpty {
             VStack(spacing: 14) {
                 Spacer()
-                ZStack {
-                    Circle()
-                        .fill(DesignTokens.Colors.accent.opacity(0.10))
-                        .frame(width: 58, height: 58)
-                    Image(systemName: activeFilter == .all ? "waveform" : "line.3.horizontal.decrease.circle")
-                        .font(.system(size: 24, weight: .medium))
-                        .foregroundStyle(DesignTokens.Colors.accent)
+                if activeFilter == .all {
+                    ZStack {
+                        AcousticRippleRings(color: DesignTokens.Colors.accent, isActive: false, baseSize: 64)
+                        EchoAssetImage(.studioEmptyWave, size: 74, cornerRadius: 18)
+                    }
+                } else {
+                    ZStack {
+                        Circle()
+                            .fill(DesignTokens.Colors.accent.opacity(0.10))
+                            .frame(width: 58, height: 58)
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                            .font(.system(size: 24, weight: .medium))
+                            .foregroundStyle(DesignTokens.Colors.accent)
+                    }
                 }
 
                 Text(activeFilter == .all ? "这一天还没有记录" : "当前筛选下没有记录")
@@ -1143,13 +1437,13 @@ struct WorkbenchView: View {
                             if reduceMotion {
                                 canvasMode = mode
                             } else {
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                withAnimation(MotionTokens.pillSpring) {
                                     canvasMode = mode
                                 }
                             }
                         } label: {
                             HStack(spacing: 5) {
-                                Image(systemName: mode == .dailyReview ? "sparkles" : "doc.text")
+                                Image(systemName: mode == .dailyReview ? "sparkles" : (mode == .sessionRead ? "rectangle.stack" : "doc.text"))
                                     .font(.system(size: 11, weight: .semibold))
                                 Text(mode.rawValue)
                                     .font(.system(size: 12.5, weight: active ? .semibold : .medium))
@@ -1157,19 +1451,22 @@ struct WorkbenchView: View {
                             .foregroundStyle(active ? .primary : .secondary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5.5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(active ? DesignTokens.Colors.cardBackground : Color.clear)
-                                    .shadow(
-                                        color: active ? DesignTokens.Elevation.cardShadowColor : Color.clear,
-                                        radius: active ? 4 : 0,
-                                        y: active ? 1 : 0
-                                    )
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(active ? DesignTokens.Colors.hairlineBorder : Color.clear, lineWidth: 1)
-                            )
+                            .background {
+                                if active {
+                                    Capsule(style: .continuous)
+                                        .fill(DesignTokens.Colors.cardBackground)
+                                        .shadow(
+                                            color: DesignTokens.Elevation.cardShadowColor,
+                                            radius: 4,
+                                            y: 1
+                                        )
+                                        .overlay(
+                                            Capsule(style: .continuous)
+                                                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 1)
+                                        )
+                                        .matchedGeometryEffect(id: "workbenchCanvasModePill", in: canvasModeNamespace)
+                                }
+                            }
                         }
                         .buttonStyle(.plain)
                     }
@@ -1232,20 +1529,59 @@ struct WorkbenchView: View {
                 .fill(DesignTokens.Colors.hairlineBorder)
                 .frame(height: 1)
 
-            if canvasMode == .singleRead {
+            if canvasMode == .sessionRead {
+                if let group = activeSessionGroup {
+                    SessionDetailCanvasView(
+                        group: group,
+                        appState: appState,
+                        audioPlayer: audioPlayer,
+                        subTab: $sessionSubTab,
+                        focusTaskId: $sessionFocusTaskId,
+                        externalSearchQuery: activeSearchQuery,
+                        onAskSessionAI: { q in
+                            askScopedSessionId = group.id
+                            askScopedSessionTitle = group.displayTitle
+                            askSheetInitialQuestion = q
+                            showAskEchoesSheet = true
+                        },
+                        onBackToDaily: {
+                            hasUserToggledMode = true
+                            canvasMode = .dailyReview
+                        }
+                    )
+                } else {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        Image(systemName: "rectangle.stack")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.secondary.opacity(0.6))
+                        Text("当前没有多片场次")
+                            .font(.headline)
+                        Text("当同一次录音包含多个切片时，会自动收纳为一个场次，点击左侧卡片即可在这里连读与归纳。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 280)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else if canvasMode == .singleRead {
                 singleReadCanvas
             } else {
                 dailyReviewCanvas
             }
 
-            Rectangle()
-                .fill(DesignTokens.Colors.hairlineBorder)
-                .frame(height: 1)
+            if canvasMode != .sessionRead {
+                Rectangle()
+                    .fill(DesignTokens.Colors.hairlineBorder)
+                    .frame(height: 1)
 
-            bottomCanvasToolbar
-                .padding(.horizontal, 18)
-                .padding(.vertical, 11)
-                .background(DesignTokens.Colors.windowBackground)
+                bottomCanvasToolbar
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .background(DesignTokens.Colors.windowBackground)
+            }
         }
         .background(DesignTokens.Colors.windowBackground)
     }
@@ -2327,6 +2663,219 @@ struct WorkbenchView: View {
             stats: stats
         )
         appState.copyToClipboard(report, label: "飞书汇报内容")
+    }
+
+    private func scheduleGroupedSearch() {
+        searchDebounceTask?.cancel()
+        let q = activeSearchQuery
+        guard !q.isEmpty else {
+            appState.groupedSearchResponse = nil
+            return
+        }
+        let scope = searchScopeAllHistory ? "all" : "day"
+        searchDebounceTask = Task {
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled else { return }
+            await appState.searchGrouped(query: q, scope: scope)
+        }
+    }
+
+    private var searchScopeBar: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 2) {
+                Button {
+                    searchScopeAllHistory = false
+                } label: {
+                    Text("今天")
+                        .font(.system(size: 10.5, weight: !searchScopeAllHistory ? .semibold : .medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(!searchScopeAllHistory ? DesignTokens.Colors.accent : Color.clear)
+                        .foregroundStyle(!searchScopeAllHistory ? .white : .secondary)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    searchScopeAllHistory = true
+                } label: {
+                    Text("全部历史")
+                        .font(.system(size: 10.5, weight: searchScopeAllHistory ? .semibold : .medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(searchScopeAllHistory ? DesignTokens.Colors.accent : Color.clear)
+                        .foregroundStyle(searchScopeAllHistory ? .white : .secondary)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(2)
+            .background(DesignTokens.Colors.subtleSurface)
+            .clipShape(Capsule())
+
+            if let resp = appState.groupedSearchResponse,
+               resp.query.caseInsensitiveCompare(activeSearchQuery) == .orderedSame {
+                if !resp.expandedTerms.isEmpty {
+                    let labels = resp.expandedTerms.prefix(2).map(\.viaAlias).joined(separator: "、")
+                    Text("含词库：\(labels)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(DesignTokens.Colors.indigo)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text("\(resp.totalHits) 处命中")
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                Spacer()
+                if appState.isSearchingGrouped {
+                    ProgressView().controlSize(.mini).scaleEffect(0.65)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var timelineEmptyStateWithAIFallback: some View {
+        if !activeSearchQuery.isEmpty {
+            VStack(spacing: 12) {
+                Spacer()
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 26))
+                    .foregroundStyle(.secondary.opacity(0.6))
+                Text("未精确命中「\(activeSearchQuery)」")
+                    .font(.headline)
+                Text("如果是语音听写错别字或谐音（如 giub / GitHub），可以改用 AI 语义查找，或切换「全部历史」并把词条加入个人词库。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 280)
+                HStack(spacing: 8) {
+                    Button {
+                        askSheetInitialQuestion = "帮我找一下关于「\(activeSearchQuery)」的讨论（注意语音同音或英文听写错词）"
+                        askScopedSessionId = nil
+                        askScopedSessionTitle = nil
+                        showAskEchoesSheet = true
+                    } label: {
+                        Label("AI 语义查找", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(DesignTokens.Colors.accent)
+                    .controlSize(.small)
+
+                    if !searchScopeAllHistory {
+                        Button("搜全部历史") {
+                            searchScopeAllHistory = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Button("清除") {
+                        searchText = ""
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            timelineEmptyState
+        }
+    }
+
+    @ViewBuilder
+    private var crossDaySearchResultsPane: some View {
+        let groups = appState.groupedSearchResponse?.groups ?? []
+        if appState.isSearchingGrouped && groups.isEmpty {
+            VStack {
+                Spacer()
+                ProgressView("正在跨天检索…")
+                    .font(.caption)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if groups.isEmpty {
+            timelineEmptyStateWithAIFallback
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(groups) { g in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text(g.dateStr)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(DesignTokens.Colors.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(DesignTokens.Colors.accent.opacity(0.11))
+                                    .clipShape(Capsule())
+                                Text(g.startTime == g.endTime ? g.startTime : "\(g.startTime)–\(g.endTime)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("命中 \(g.hitCount) 处")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(DesignTokens.Colors.accent)
+                                    .clipShape(Capsule())
+                            }
+                            Text(g.title)
+                                .font(.system(size: 13.5, weight: .bold))
+                                .lineLimit(2)
+                            ForEach(g.matches.prefix(3)) { m in
+                                Button {
+                                    jumpToCrossDayMatch(group: g, match: m)
+                                } label: {
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text(m.localHhmm)
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(DesignTokens.Colors.accent)
+                                        Text(m.snippet)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(6)
+                                    .background(DesignTokens.Colors.subtleSurface.opacity(0.6))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(12)
+                        .background(DesignTokens.Colors.cardBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(DesignTokens.Colors.hairlineBorder, lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(16)
+            }
+        }
+    }
+
+    private func jumpToCrossDayMatch(group: GroupedSearchGroup, match: GroupedSearchMatch) {
+        let targetDate = match.dateStr.isEmpty ? group.dateStr : match.dateStr
+        selectedSessionId = group.isSingle ? nil : group.sessionId
+        sessionFocusTaskId = match.taskId
+        sessionSubTab = .read
+        searchScopeAllHistory = false
+        if targetDate == appState.selectedDate {
+            appState.selectedTaskId = match.taskId
+            hasUserToggledMode = true
+            canvasMode = group.isSingle ? .singleRead : .sessionRead
+        } else if !targetDate.isEmpty {
+            pendingJumpTaskId = match.taskId
+            appState.selectedDate = targetDate
+        }
     }
 
     private func applyAutoCanvasModeIfNeeded() {

@@ -1,7 +1,7 @@
 cask "echooooo" do
   arch arm: "arm64"
 
-  version "1.6.0"
+  version "1.6.1"
   # Replace :no_check with the release SHA-256 from Echooooo-macOS-arm64.dmg.sha256
   # once the notarized DMG is published to GitHub Releases.
   sha256 :no_check

@@ -177,6 +177,8 @@ struct SettingsView: View {
                 .foregroundStyle(EchoBeanTheme.teal)
             }
 
+            workbenchEnvironmentOrInstallCard
+
             DisclosureGroup("高级连接与识别设置", isExpanded: $showAdvancedSettings) {
                 advancedSettingsContent
             }
@@ -347,6 +349,92 @@ struct SettingsView: View {
         case .offline, .unconfigured:
             return "离线录制的语音会安全保存在手机里，连上后自动传"
         }
+    }
+
+    @ViewBuilder
+    private var workbenchEnvironmentOrInstallCard: some View {
+        switch syncManager.workbenchAvailability {
+        case .connectedHealthy, .connectedNeedsSetup:
+            if let env = syncManager.workbenchEnvironmentSnapshot {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: env.missingRequiredComponents.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(env.missingRequiredComponents.isEmpty ? .green : EchoBeanTheme.amber)
+                        Text("Mac 本地工作台环境（\(env.runtimeMode == "bundled" ? "独立包" : "源码") · v\(env.version.isEmpty ? "1.6.0" : env.version)）")
+                            .font(.caption.weight(.semibold))
+                    }
+                    HStack(spacing: 8) {
+                        envPill("ASR 模型", ready: env.asrReady)
+                        envPill("FFmpeg", ready: env.ffmpegReady)
+                        envPill("yt-dlp", ready: env.ytDlpReady)
+                    }
+                    if let firstMissing = env.missingRequiredComponents.first {
+                        Button("在 Mac 端一键下载并部署缺失环境") {
+                            Task {
+                                let res = await syncManager.triggerRemoteEnvironmentDeploy(target: firstMissing)
+                                onShowToast(res.message)
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(EchoBeanTheme.teal)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        case .notDetectedOnLAN:
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(EchoBeanTheme.amber)
+                    Text("尚未在局域网检测到 Mac 本地工作台")
+                        .font(.caption.weight(.bold))
+                }
+                Text("iPhone 录音与标星可离线使用；如需免费离线转写、视频解析和写入 Obsidian，请先在 Mac 安装并打开 Echooooo 工作台：")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button {
+                        UIApplication.shared.open(WorkbenchDeploymentSpec.macDmgDownloadURL)
+                    } label: {
+                        Label("下载 Mac 版 DMG", systemImage: "arrow.down.circle.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(EchoBeanTheme.teal)
+                    .controlSize(.small)
+
+                    Button {
+                        UIPasteboard.general.string = WorkbenchDeploymentSpec.homebrewInstallCommand
+                        onShowToast("已复制：\(WorkbenchDeploymentSpec.homebrewInstallCommand)")
+                    } label: {
+                        Label("复制 Brew 命令", systemImage: "terminal")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.vertical, 4)
+        case .needsPairing:
+            EmptyView()
+        }
+    }
+
+    private func envPill(_ label: String, ready: Bool) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(ready ? Color.green : EchoBeanTheme.amber)
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(ready ? .primary : .secondary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Color.secondary.opacity(0.12), in: Capsule())
     }
 
     private func isConnectedService(_ service: DiscoveredMacService) -> Bool {

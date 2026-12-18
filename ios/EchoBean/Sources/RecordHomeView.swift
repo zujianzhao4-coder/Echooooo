@@ -2,14 +2,16 @@ import EchoBeanCore
 import SwiftUI
 import UIKit
 
-/// Tab 1 ("录音"): Zero-friction, Apple Design Award-grade minimalist recording home screen.
-/// Live telemetry is isolated in `LiveAcousticStageView` so chrome and tabs experience 0Hz redraws.
+/// Tab 1 ("录音"): Apple-flagship Bright Warm Ceramic Liquid Glass recording surface
+/// seamlessly paired with iPhone Dynamic Island & Lock Screen Live Activity.
+/// High-frequency telemetry is isolated inside `LiveAcousticStageView` so chrome stays 0Hz.
 struct RecordHomeView: View {
     @ObservedObject var recorder: AudioRecorderManager
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
     @ObservedObject var watchRelay: WatchRelayManager
     @ObservedObject var passportBLE: PassportBLERelayManager
+    @ObservedObject var liveActivity: EchoLiveActivityManager
 
     let onSwitchToSettings: () -> Void
     let onOpenManualClipSheet: () -> Void
@@ -58,23 +60,36 @@ struct RecordHomeView: View {
 
     var body: some View {
         ZStack {
+            // Bright Warm Ceramic Canvas with subtle daylight emerald zenith wash
             EchoBeanTheme.canvasBackground.ignoresSafeArea()
+
+            RadialGradient(
+                colors: [
+                    (isRecording ? EchoBeanTheme.coral : EchoBeanTheme.teal).opacity(0.065),
+                    Color.clear
+                ],
+                center: .top,
+                startRadius: 12,
+                endRadius: 340
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
 
             VStack(spacing: 0) {
                 headerBar
-                    .padding(.horizontal, 20)
-                    .padding(.top, 10)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
 
                 if showStatusDrawer {
                     expandableStatusDrawer
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, 18)
                         .padding(.top, 10)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
                 if syncManager.needsPairingAuthPrompt && !dismissedTokenPairingBanner && !isSessionActive {
                     tokenPairingPromptBanner
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, 18)
                         .padding(.top, 10)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
@@ -95,12 +110,12 @@ struct RecordHomeView: View {
                         },
                         needsTokenAuth: syncManager.needsPairingAuthPrompt
                     )
-                    .padding(.horizontal, 20)
-                    .padding(.top, 14)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 12)
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
-                Spacer(minLength: 16)
+                Spacer(minLength: 14)
 
                 LiveAcousticStageView(
                     liveMeter: recorder.liveMeter,
@@ -108,17 +123,21 @@ struct RecordHomeView: View {
                     hasActiveSession: recorder.hasActiveSession,
                     currentChunkHighlighted: recorder.currentChunkHighlighted,
                     currentHighlightNote: recorder.currentHighlightNote,
+                    sessionHighlightCount: recorder.sessionHighlightCount,
+                    isLiveActivityActive: liveActivity.isActivityActive,
+                    isMacConnected: syncManager.connectionState.isConnected,
+                    asrEngineDisplayName: syncManager.activeASREngineDisplayName,
                     isWaitingForAudioResume: recorder.isWaitingForAudioResume,
                     audioStatusMessage: recorder.audioStatusMessage,
                     lastErrorMessage: recorder.lastErrorMessage
                 )
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 18)
 
-                Spacer(minLength: 18)
+                Spacer(minLength: 16)
 
                 bottomThumbZone
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 18)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 16)
             }
         }
         .alert("添加重点备注", isPresented: $showHighlightPrompt) {
@@ -131,7 +150,7 @@ struct RecordHomeView: View {
                 highlightNoteDraft = ""
             }
         } message: {
-            Text("会在当前位置标记重点，方便稍后在「记录」中快速回看。")
+            Text("会在当前位置标记重点，并实时同步至灵动岛与「记录」列表。")
         }
         .alert("输入电脑配对口令", isPresented: $showTokenPairPrompt) {
             TextField("粘贴或输入 Mac 配对口令", text: $tokenPairDraft)
@@ -179,37 +198,89 @@ struct RecordHomeView: View {
         .onAppear {
             #if DEBUG
             recorder.applyUITestActiveRecordingIfNeeded()
+            if ProcessInfo.processInfo.arguments.contains("-UITestExpandDrawer") {
+                showStatusDrawer = true
+            }
+            if ProcessInfo.processInfo.arguments.contains("-UITestActiveRecording")
+                || ProcessInfo.processInfo.arguments.contains("-UITestLiveActivity") {
+                liveActivity.syncRecordingSession(
+                    recorderState: recorder.state,
+                    hasActiveSession: recorder.hasActiveSession,
+                    sessionId: recorder.currentSessionId,
+                    elapsedSeconds: recorder.liveMeter.sessionElapsedSeconds,
+                    highlightCount: recorder.sessionHighlightCount,
+                    highlightNote: recorder.currentHighlightNote,
+                    waveformSamples: recorder.liveMeter.waveformSamples,
+                    isSpeechActive: recorder.liveMeter.isSpeechActive,
+                    isMacConnected: syncManager.connectionState.isConnected,
+                    asrEngineLabel: syncManager.activeASREngineDisplayName
+                )
+            }
             #endif
             updatePulseState(for: recorder.state)
             checkPasteboardPatternSilently()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             checkPasteboardPatternSilently()
+            liveActivity.refreshSystemAvailability()
         }
     }
 
-    // MARK: - Minimal Header + Unified Dynamic Status Capsule
+    // MARK: - Top Header + Dynamic-Island-Aligned Liquid Glass Status Capsule
 
     private var headerBar: some View {
-        HStack(alignment: .center, spacing: 8) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(EchoBeanTheme.studioHeroGradient)
-                    .frame(width: 28, height: 28)
-                    .overlay(
-                        Image(systemName: "waveform")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
-                    )
+        VStack(spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(isRecording ? EchoBeanTheme.coralSoftTint : EchoBeanTheme.emeraldSoftTint)
+                            .frame(width: 30, height: 30)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(
+                                        (isRecording ? EchoBeanTheme.coral : EchoBeanTheme.teal).opacity(0.20),
+                                        lineWidth: 0.8
+                                    )
+                            )
+                        EchoHomeAcousticCrest(
+                            accent: isRecording ? EchoBeanTheme.coral : EchoBeanTheme.teal
+                        )
+                    }
 
-                Text("Echooooo")
-                    .font(.system(size: 21, weight: .bold, design: .rounded))
-                    .tracking(-0.4)
+                    Text("Echooooo")
+                        .font(.system(size: 20, weight: .bold, design: .rounded))
+                        .tracking(-0.4)
+                        .foregroundStyle(EchoBeanTheme.inkPrimary)
+                }
+
+                Spacer(minLength: 6)
+
+                Button {
+                    let generator = UIImpactFeedbackGenerator(style: .light)
+                    generator.impactOccurred()
+                    onOpenAskEchoes()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("问记忆")
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(EchoBeanTheme.teal)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(EchoBeanTheme.glassSurface, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
+                    )
+                    .shadow(color: EchoBeanTheme.glassShadow, radius: 8, y: 2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("问问过去的语音记忆")
             }
 
-            Spacer(minLength: 6)
-
-            // Unified silent status capsule (AirPods / Dynamic Island inspired): calm by default, tap to inspect.
+            // Full-width centered Dynamic-Island-aligned Liquid Glass Status Capsule
             Button {
                 let generator = UIImpactFeedbackGenerator(style: .light)
                 generator.impactOccurred()
@@ -217,7 +288,7 @@ struct RecordHomeView: View {
                     showStatusDrawer.toggle()
                 }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     if syncManager.isSyncing {
                         ProgressView()
                             .controlSize(.mini)
@@ -225,78 +296,88 @@ struct RecordHomeView: View {
                     } else {
                         Circle()
                             .fill(unifiedCapsuleDotColor)
-                            .frame(width: 7, height: 7)
+                            .frame(width: 7.5, height: 7.5)
                     }
 
                     Text(unifiedCapsuleLabel)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(EchoBeanTheme.inkPrimary)
                         .lineLimit(1)
                         .monospacedDigit()
 
+                    if isRecording && liveActivity.isActivityActive {
+                        Image(systemName: "waveform.badge.mic")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(EchoBeanTheme.coral)
+                    }
+
                     Image(systemName: showStatusDrawer ? "chevron.up" : "chevron.down")
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(EchoBeanTheme.inkSecondary.opacity(0.75))
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(EchoBeanTheme.cardBackground, in: Capsule())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(EchoBeanTheme.glassSurface, in: Capsule())
                 .overlay(
                     Capsule().strokeBorder(
-                        showStatusDrawer ? EchoBeanTheme.teal.opacity(0.35) : EchoBeanTheme.cardBorder,
+                        unifiedCapsuleBorderColor,
                         lineWidth: 1
                     )
                 )
+                .shadow(color: EchoBeanTheme.glassShadow, radius: 10, y: 3)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("展开设备与同步状态")
-
-            Button {
-                let generator = UIImpactFeedbackGenerator(style: .light)
-                generator.impactOccurred()
-                onOpenAskEchoes()
-            } label: {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(EchoBeanTheme.teal)
-                    .frame(width: 32, height: 32)
-                    .background(EchoBeanTheme.cardBackground, in: Circle())
-                    .overlay(
-                        Circle().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-                    )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("问问过去的语音记忆")
+            .accessibilityLabel("展开电脑联动、灵动岛与设备状态")
         }
     }
 
     private var unifiedCapsuleDotColor: Color {
-        if passportBLE.isRemoteRecording { return EchoBeanTheme.coral }
-        if syncManager.connectionState.isConnected { return .green }
+        if isRecording || passportBLE.isRemoteRecording { return EchoBeanTheme.coral }
+        if isPaused { return EchoBeanTheme.amber }
+        if syncManager.connectionState.isConnected { return EchoBeanTheme.teal }
         if syncManager.needsPairingAuthPrompt || syncManager.totalPendingCount > 0 { return EchoBeanTheme.amber }
-        return EchoBeanTheme.teal.opacity(0.75)
+        return EchoBeanTheme.teal
+    }
+
+    private var unifiedCapsuleBorderColor: Color {
+        if showStatusDrawer { return EchoBeanTheme.teal.opacity(0.35) }
+        if isRecording { return EchoBeanTheme.coral.opacity(0.28) }
+        if syncManager.connectionState.isConnected { return EchoBeanTheme.teal.opacity(0.22) }
+        return EchoBeanTheme.cardBorder
     }
 
     private var unifiedCapsuleLabel: String {
+        if isRecording {
+            if liveActivity.isActivityActive {
+                return "录音中 · 灵动岛已开启"
+            }
+            if syncManager.connectionState.isConnected {
+                return "录音中 · 本地 \(syncManager.activeASREngineDisplayName)"
+            }
+            return "本地录音中 · 静音自动跳过"
+        }
+        if isPaused && recorder.hasActiveSession {
+            return liveActivity.isActivityActive ? "已暂停 · 灵动岛待命" : "已暂停录音"
+        }
         if passportBLE.isRemoteRecording {
-            return "工牌 \(EchoBeanTheme.formatDuration(passportBLE.activeSessionDurationSec))"
+            return "工牌录音 \(EchoBeanTheme.formatDuration(passportBLE.activeSessionDurationSec))"
         }
         if syncManager.isSyncing {
-            return "静默同步中"
+            return "静默同步转写中…"
         }
         if syncManager.connectionState.isConnected {
             if syncManager.totalPendingCount > 0 {
-                return "已连 Mac · \(syncManager.totalPendingCount)"
+                return "已连接电脑 · \(syncManager.totalPendingCount) 条待整理"
             }
-            return "已连 Mac"
+            return "已连接电脑 · 本地 \(syncManager.activeASREngineDisplayName)"
         }
         if syncManager.needsPairingAuthPrompt {
-            return "待配对"
+            return "发现电脑 · 待配对口令"
         }
         if syncManager.totalPendingCount > 0 {
-            return "待同步 \(syncManager.totalPendingCount)"
+            return "待同步 \(syncManager.totalPendingCount) 条 · 靠近 Mac 自动传"
         }
-        return "离线就绪"
+        return "离线就绪 · 随时联动电脑"
     }
 
     private var tokenPairingPromptBanner: some View {
@@ -310,11 +391,11 @@ struct RecordHomeView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("发现「\(targetName)」· 需配对口令")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(EchoBeanTheme.inkPrimary)
                     .lineLimit(1)
                 Text("扫码或填入口令即可自动同步转写")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(EchoBeanTheme.inkSecondary)
                     .lineLimit(1)
             }
 
@@ -341,7 +422,7 @@ struct RecordHomeView: View {
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
-            .background(EchoBeanTheme.amber.opacity(0.16), in: Capsule())
+            .background(EchoBeanTheme.amberSoftTint, in: Capsule())
             .foregroundStyle(EchoBeanTheme.amber)
             .buttonStyle(.plain)
 
@@ -352,37 +433,37 @@ struct RecordHomeView: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(EchoBeanTheme.inkSecondary)
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(EchoBeanTheme.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(EchoBeanTheme.amberSoftTint.opacity(0.62), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(EchoBeanTheme.amber.opacity(0.28), lineWidth: 1)
         )
     }
 
-    // MARK: - Expandable Silent Status Drawer (Only Shown on User Tap)
+    // MARK: - Expandable Ceramic Status Drawer (Mac + Dynamic Island + Wearables)
 
     private var expandableStatusDrawer: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Row 1: Mac Silent Sync Status
             HStack(spacing: 10) {
                 Circle()
-                    .fill(syncManager.connectionState.isConnected ? Color.green : EchoBeanTheme.amber)
+                    .fill(syncManager.connectionState.isConnected ? EchoBeanTheme.teal : EchoBeanTheme.amber)
                     .frame(width: 8, height: 8)
 
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text(macDrawerTitle)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(EchoBeanTheme.inkPrimary)
                     Text(macDrawerSubtitle)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(EchoBeanTheme.inkSecondary)
                         .lineLimit(1)
                 }
 
@@ -394,10 +475,14 @@ struct RecordHomeView: View {
                         .foregroundStyle(EchoBeanTheme.amber)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(EchoBeanTheme.amber.opacity(0.14), in: Capsule())
+                        .background(EchoBeanTheme.amberSoftTint, in: Capsule())
                 }
 
-                Button(syncManager.needsPairingAuthPrompt ? "扫码配对" : "设置") {
+                Button(
+                    syncManager.needsPairingAuthPrompt
+                        ? "扫码配对"
+                        : (syncManager.workbenchAvailability == .notDetectedOnLAN ? "获取 Mac 端" : "设置")
+                ) {
                     showStatusDrawer = false
                     if syncManager.needsPairingAuthPrompt, let onScanPairingQR {
                         onScanPairingQR()
@@ -405,7 +490,7 @@ struct RecordHomeView: View {
                         onSwitchToSettings()
                     }
                 }
-                .font(.caption.weight(.semibold))
+                .font(.caption.weight(.bold))
                 .foregroundStyle(EchoBeanTheme.teal)
                 .buttonStyle(.plain)
             }
@@ -413,16 +498,50 @@ struct RecordHomeView: View {
             Divider()
                 .overlay(EchoBeanTheme.hairline)
 
-            // Row 2: Wearables (Watch + AI Passport + Audio Import)
+            // Row 2: Dynamic Island & Lock Screen Live Activity Status
+            HStack(spacing: 10) {
+                Image(systemName: "waveform.badge.mic")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(liveActivity.isActivityActive ? EchoBeanTheme.coral : EchoBeanTheme.teal)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        (liveActivity.isActivityActive ? EchoBeanTheme.coralSoftTint : EchoBeanTheme.emeraldSoftTint),
+                        in: Circle()
+                    )
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("灵动岛与锁屏实时活动")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(EchoBeanTheme.inkPrimary)
+                    Text("录音自动上岛 · 锁屏一键标重点与归档")
+                        .font(.caption2)
+                        .foregroundStyle(EchoBeanTheme.inkSecondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Text(liveActivityBadgeText)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(liveActivityBadgeColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(liveActivityBadgeBg, in: Capsule())
+            }
+
+            Divider()
+                .overlay(EchoBeanTheme.hairline)
+
+            // Row 3: Wearables (Watch + AI Passport + Audio Import)
             HStack(spacing: 8) {
                 if watchRelay.isPaired && watchRelay.isWatchAppInstalled {
                     HStack(spacing: 5) {
                         Image(systemName: "applewatch")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(watchRelay.isReachable ? .green : EchoBeanTheme.indigo)
+                            .foregroundStyle(watchRelay.isReachable ? EchoBeanTheme.teal : EchoBeanTheme.indigo)
                         Text(watchRelay.isReachable ? "Watch 在线" : "Watch 已配对")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(EchoBeanTheme.inkPrimary)
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
@@ -432,7 +551,7 @@ struct RecordHomeView: View {
                 if passportBLE.isConnected {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(passportBLE.isRemoteRecording ? EchoBeanTheme.coral : .green)
+                            .fill(passportBLE.isRemoteRecording ? EchoBeanTheme.coral : EchoBeanTheme.teal)
                             .frame(width: 6, height: 6)
                         Text(passportBLE.deviceName)
                             .font(.caption2.weight(.semibold))
@@ -440,7 +559,7 @@ struct RecordHomeView: View {
                         if let bat = passportBLE.batteryPercent {
                             Text("\(bat)%")
                                 .font(.caption2.weight(.medium).monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(EchoBeanTheme.inkSecondary)
                         }
                     }
                     .padding(.horizontal, 9)
@@ -481,26 +600,41 @@ struct RecordHomeView: View {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 9, weight: .bold))
                     }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(EchoBeanTheme.indigo)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(EchoBeanTheme.teal)
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(EchoBeanTheme.glassSurface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.05), radius: 10, y: 4)
+        .shadow(color: EchoBeanTheme.glassShadow, radius: 12, y: 4)
+    }
+
+    private var liveActivityBadgeText: String {
+        if liveActivity.isActivityActive { return "已开启" }
+        return liveActivity.areActivitiesEnabled ? "自动启动" : "未授权"
+    }
+
+    private var liveActivityBadgeColor: Color {
+        if liveActivity.isActivityActive { return EchoBeanTheme.coral }
+        return liveActivity.areActivitiesEnabled ? EchoBeanTheme.teal : EchoBeanTheme.amber
+    }
+
+    private var liveActivityBadgeBg: Color {
+        if liveActivity.isActivityActive { return EchoBeanTheme.coralSoftTint }
+        return liveActivity.areActivitiesEnabled ? EchoBeanTheme.emeraldSoftTint : EchoBeanTheme.amberSoftTint
     }
 
     private var macDrawerTitle: String {
         switch syncManager.connectionState {
         case .connected(let macName, _, _):
-            return "已静默连接 \(macName)"
+            return "已连接 \(macName) · 本地 \(syncManager.activeASREngineDisplayName)"
         case .connecting:
             return "正在自动连接电脑…"
         case .discovering:
@@ -514,7 +648,7 @@ struct RecordHomeView: View {
 
     private var macDrawerSubtitle: String {
         if syncManager.connectionState.isConnected {
-            return "长录音每 90 秒自动切片静默传至 Mac 转写"
+            return "长录音每 90 秒自动切片传至 Mac 本地转写"
         }
         return "无需配置 IP，靠近同一 Wi-Fi 自动发现并补传"
     }
@@ -522,13 +656,15 @@ struct RecordHomeView: View {
     // MARK: - Bottom Thumb Zone
 
     private var bottomThumbZone: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 15) {
             HStack(alignment: .center, spacing: 18) {
                 if isSessionActive {
                     floatingHelperButton(
                         title: isRecording ? "暂停" : "继续",
                         systemImage: isRecording ? "pause.fill" : "play.fill",
-                        tint: EchoBeanTheme.teal
+                        tint: EchoBeanTheme.teal,
+                        softFill: EchoBeanTheme.emeraldSoftTint,
+                        badgeCount: 0
                     ) {
                         if isRecording {
                             recorder.pauseRecording(byUser: true)
@@ -551,6 +687,8 @@ struct RecordHomeView: View {
                         title: "标重点",
                         systemImage: "star.fill",
                         tint: EchoBeanTheme.amber,
+                        softFill: EchoBeanTheme.amberSoftTint,
+                        badgeCount: recorder.sessionHighlightCount,
                         onLongPress: {
                             showHighlightPrompt = true
                         }
@@ -574,17 +712,18 @@ struct RecordHomeView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "scissors")
-                                .font(.caption2.weight(.semibold))
+                                .font(.caption2.weight(.bold))
                             Text("先转这段")
-                                .font(.caption.weight(.semibold))
+                                .font(.caption.weight(.bold))
                         }
                         .foregroundStyle(EchoBeanTheme.teal)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(EchoBeanTheme.cardBackground, in: Capsule())
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(EchoBeanTheme.glassSurface, in: Capsule())
                         .overlay(
-                            Capsule().strokeBorder(EchoBeanTheme.teal.opacity(0.26), lineWidth: 1)
+                            Capsule().strokeBorder(EchoBeanTheme.teal.opacity(0.28), lineWidth: 1)
                         )
+                        .shadow(color: EchoBeanTheme.glassShadow, radius: 6, y: 2)
                     }
                     .buttonStyle(.plain)
 
@@ -592,9 +731,9 @@ struct RecordHomeView: View {
                 }
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if isPaused && recorder.hasActiveSession {
-                Text("录音已暂停 · 点红钮结束并保存，或点左侧继续")
+                Text("录音已暂停 · 点红钮结束并归档，或点左侧继续")
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(EchoBeanTheme.inkSecondary)
                     .transition(.opacity)
             } else {
                 idleClipCapsule
@@ -609,7 +748,7 @@ struct RecordHomeView: View {
             generator.impactOccurred()
             if isSessionActive {
                 recorder.stopAndFinishSession()
-                onShowToast("已保存录音，静默整理文字中")
+                onShowToast("已归档录音，静默整理文字中")
             } else {
                 playbackController.stop()
                 recorder.startRecording()
@@ -618,25 +757,30 @@ struct RecordHomeView: View {
             ZStack {
                 if isRecording && !reduceMotion {
                     Circle()
-                        .stroke(EchoBeanTheme.recordRed.opacity(pulseExpanded ? 0.08 : 0.34), lineWidth: 2.5)
+                        .stroke(EchoBeanTheme.recordRed.opacity(pulseExpanded ? 0.06 : 0.30), lineWidth: 2.5)
                         .frame(width: 96, height: 96)
                         .scaleEffect(pulseExpanded ? 1.18 : 1.0)
                 }
 
+                // Crisp frosted ceramic outer halo ring
                 Circle()
-                    .strokeBorder(
-                        isSessionActive ? EchoBeanTheme.recordRed.opacity(0.32) : EchoBeanTheme.recordRed.opacity(0.22),
-                        lineWidth: 2.5
-                    )
+                    .fill(EchoBeanTheme.glassSurface)
                     .frame(width: 86, height: 86)
+                    .overlay(
+                        Circle().strokeBorder(
+                            isSessionActive ? EchoBeanTheme.recordRed.opacity(0.32) : EchoBeanTheme.cardBorder,
+                            lineWidth: 1.5
+                        )
+                    )
+                    .shadow(color: EchoBeanTheme.glassShadow, radius: 12, y: 5)
 
                 Circle()
                     .fill(EchoBeanTheme.recordActiveGradient)
                     .frame(width: 72, height: 72)
-                    .shadow(color: EchoBeanTheme.recordRed.opacity(isRecording ? 0.34 : 0.24), radius: 14, y: 6)
+                    .shadow(color: EchoBeanTheme.recordRed.opacity(isRecording ? 0.36 : 0.24), radius: 14, y: 6)
 
                 if isSessionActive {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(Color.white)
                         .frame(width: 24, height: 24)
                 } else {
@@ -648,13 +792,15 @@ struct RecordHomeView: View {
             .frame(width: 96, height: 96)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(isSessionActive ? "停止录音并保存" : "开始录音")
+        .accessibilityLabel(isSessionActive ? "停止录音并归档" : "开始录音")
     }
 
     private func floatingHelperButton(
         title: String,
         systemImage: String,
         tint: Color,
+        softFill: Color,
+        badgeCount: Int,
         onLongPress: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
@@ -664,18 +810,37 @@ struct RecordHomeView: View {
             action()
         } label: {
             VStack(spacing: 6) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 18, weight: .semibold))
-                    .frame(width: 52, height: 52)
-                    .background(tint.opacity(0.13), in: Circle())
-                    .overlay(
-                        Circle().strokeBorder(tint.opacity(0.28), lineWidth: 1)
-                    )
-                    .foregroundStyle(tint)
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 18, weight: .bold))
+                        .frame(width: 54, height: 54)
+                        .background(EchoBeanTheme.glassSurface, in: Circle())
+                        .overlay(
+                            Circle()
+                                .fill(softFill.opacity(0.45))
+                                .padding(3)
+                        )
+                        .overlay(
+                            Circle().strokeBorder(tint.opacity(0.28), lineWidth: 1)
+                        )
+                        .shadow(color: EchoBeanTheme.glassShadow, radius: 8, y: 3)
+                        .foregroundStyle(tint)
+
+                    if badgeCount > 0 {
+                        Text("\(badgeCount)")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .background(tint, in: Capsule())
+                            .offset(x: 4, y: -2)
+                    }
+                }
 
                 Text(title)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(EchoBeanTheme.inkPrimary)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
@@ -693,8 +858,12 @@ struct RecordHomeView: View {
     private var compactRecordingClipChip: some View {
         HStack(spacing: 8) {
             Image(systemName: "link.badge.plus")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(EchoBeanTheme.teal)
+
+            Text("收链接")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(EchoBeanTheme.indigo)
+                .foregroundStyle(EchoBeanTheme.inkSecondary)
 
             Spacer(minLength: 2)
 
@@ -703,7 +872,7 @@ struct RecordHomeView: View {
             }
             .labelStyle(.titleOnly)
             .buttonBorderShape(.capsule)
-            .tint(EchoBeanTheme.indigo)
+            .tint(EchoBeanTheme.teal)
             .controlSize(.small)
 
             Button {
@@ -713,48 +882,49 @@ struct RecordHomeView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(EchoBeanTheme.teal)
                     .frame(width: 28, height: 28)
-                    .background(EchoBeanTheme.teal.opacity(0.12), in: Circle())
+                    .background(EchoBeanTheme.emeraldSoftTint, in: Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("手动输入视频链接")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-        .background(EchoBeanTheme.cardBackground, in: Capsule())
+        .padding(.vertical, 6)
+        .background(EchoBeanTheme.glassSurface, in: Capsule())
         .overlay(
             Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
         )
+        .shadow(color: EchoBeanTheme.glassShadow, radius: 6, y: 2)
     }
 
     private var idleClipCapsule: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 11) {
             ZStack {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(EchoBeanTheme.indigo.opacity(0.12))
-                    .frame(width: 36, height: 36)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(EchoBeanTheme.emeraldSoftTint)
+                    .frame(width: 38, height: 38)
                 Image(systemName: "link.badge.plus")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(EchoBeanTheme.indigo)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(EchoBeanTheme.teal)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 6) {
-                    Text("粘贴链接收录")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                    Text("粘贴链接收内容")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(EchoBeanTheme.inkPrimary)
 
                     if hasProbableURLInPasteboard {
                         Text("检测到链接")
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(EchoBeanTheme.indigo)
-                            .padding(.horizontal, 6)
+                            .foregroundStyle(EchoBeanTheme.teal)
+                            .padding(.horizontal, 6.5)
                             .padding(.vertical, 2)
-                            .background(EchoBeanTheme.indigo.opacity(0.12), in: Capsule())
+                            .background(EchoBeanTheme.emeraldSoftTint, in: Capsule())
                     }
                 }
-                Text("B站 · 抖音 · YouTube · 小红书 · 播客")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Text("B站 / 抖音 / YouTube / 播客")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(EchoBeanTheme.inkSecondary)
                     .lineLimit(1)
             }
 
@@ -765,31 +935,32 @@ struct RecordHomeView: View {
             }
             .labelStyle(.titleOnly)
             .buttonBorderShape(.capsule)
-            .tint(EchoBeanTheme.indigo)
+            .tint(EchoBeanTheme.teal)
             .controlSize(.small)
 
             Button {
                 onOpenManualClipSheet()
             } label: {
                 Image(systemName: "square.and.pencil")
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(.bold))
                     .foregroundStyle(EchoBeanTheme.teal)
                     .frame(width: 32, height: 32)
-                    .background(EchoBeanTheme.teal.opacity(0.11), in: Circle())
+                    .background(EchoBeanTheme.emeraldSoftTint, in: Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("手动输入视频或网页链接")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(EchoBeanTheme.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.vertical, 12)
+        .background(EchoBeanTheme.glassSurface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(
-                    hasProbableURLInPasteboard ? EchoBeanTheme.indigo.opacity(0.32) : EchoBeanTheme.cardBorder,
+                    hasProbableURLInPasteboard ? EchoBeanTheme.teal.opacity(0.36) : EchoBeanTheme.cardBorder,
                     lineWidth: 1
                 )
         )
+        .shadow(color: EchoBeanTheme.glassShadow, radius: 12, y: 4)
     }
 
     // MARK: - Actions
@@ -807,12 +978,11 @@ struct RecordHomeView: View {
         let generator = UINotificationFeedbackGenerator()
         generator.notificationOccurred(.success)
         if recorder.state == .recording || recorder.hasActiveSession {
-            // Mark the active recording chunk ONLY (never double-enqueue a separate standalone highlight).
             recorder.markCurrentChunkHighlight(note: note)
         } else {
             syncManager.enqueueHighlight(note: note)
         }
-        onShowToast(note.isEmpty ? "已标重点" : "已标重点：\(note)")
+        onShowToast(note.isEmpty ? "已标重点（已同步灵动岛）" : "已标重点：\(note)")
     }
 
     private func checkPasteboardPatternSilently() {
@@ -840,6 +1010,17 @@ struct RecordHomeView: View {
         if let payload = syncManager.enqueueShareText(pasteText) {
             let sourceName = EchoBeanTheme.sourceDisplayName(payload.sourceApp)
             hasProbableURLInPasteboard = false
+            if !recorder.hasActiveSession {
+                liveActivity.showTransientPulse(
+                    phase: .transcribing,
+                    sourceLabel: "\(sourceName)收录",
+                    engineBadge: syncManager.connectionState.isConnected
+                        ? "Mac 联动 · 本地 \(syncManager.activeASREngineDisplayName)"
+                        : "已加入本地收录队列",
+                    detailLine: payload.formattedNote.isEmpty ? "正在提取音视频并整理要点" : payload.formattedNote,
+                    isMacConnected: syncManager.connectionState.isConnected
+                )
+            }
             onShowToast("已收录\(sourceName)内容，静默整理中")
         } else {
             onShowToast("未识别到有效链接，可点右侧手动输入")
@@ -864,13 +1045,36 @@ struct RecordHomeView: View {
     }
 }
 
+/// Crisp 5-bar ceramic acoustic emblem for the header bar.
+private struct EchoHomeAcousticCrest: View {
+    let accent: Color
+    private let ratios: [CGFloat] = [0.42, 0.76, 1.0, 0.72, 0.45]
+
+    var body: some View {
+        HStack(spacing: 2.0) {
+            ForEach(Array(ratios.enumerated()), id: \.offset) { _, ratio in
+                Capsule(style: .continuous)
+                    .fill(accent)
+                    .frame(width: 2.2, height: max(4, 14 * ratio))
+            }
+        }
+        .frame(height: 14)
+        .accessibilityHidden(true)
+    }
+}
+
 /// Isolated subview that observes ONLY `RecordingLiveMeter` (~20Hz max), preventing full-view SwiftUI diffing.
+/// Framed in an airy Bright Warm Ceramic Liquid Glass acoustic stage card.
 private struct LiveAcousticStageView: View {
     @ObservedObject var liveMeter: RecordingLiveMeter
     let recordingState: AudioRecorderManager.RecordingState
     let hasActiveSession: Bool
     let currentChunkHighlighted: Bool
     let currentHighlightNote: String
+    let sessionHighlightCount: Int
+    let isLiveActivityActive: Bool
+    let isMacConnected: Bool
+    let asrEngineDisplayName: String
     let isWaitingForAudioResume: Bool
     let audioStatusMessage: String?
     let lastErrorMessage: String?
@@ -882,23 +1086,37 @@ private struct LiveAcousticStageView: View {
     }
 
     var body: some View {
-        VStack(spacing: 18) {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 7, height: 7)
+        VStack(spacing: 16) {
+            // Top Status Row inside Stage Card
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 7, height: 7)
 
-                Text(recordingStatusTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(isRecording && liveMeter.isSpeechActive ? EchoBeanTheme.teal : .secondary)
+                    Text(recordingStatusTitle)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(statusTextColor)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(statusPillFill, in: Capsule())
+
+                if isLiveActivityActive && (isRecording || hasActiveSession) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("灵动岛同步")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(EchoBeanTheme.teal)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5.5)
+                    .background(EchoBeanTheme.emeraldSoftTint, in: Capsule())
+                }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .background(EchoBeanTheme.cardBackground, in: Capsule())
-            .overlay(
-                Capsule().strokeBorder(EchoBeanTheme.cardBorder, lineWidth: 1)
-            )
 
+            // Crisp Monospaced Rounded Duration
             Group {
                 let displaySeconds = (isRecording || hasActiveSession) ? TimeInterval(liveMeter.elapsedWholeSeconds) : 0
                 if reduceMotion {
@@ -911,36 +1129,68 @@ private struct LiveAcousticStageView: View {
             }
             .font(.system(size: 58, weight: .light, design: .rounded))
             .monospacedDigit()
-            .foregroundStyle(.primary)
+            .foregroundStyle(EchoBeanTheme.inkPrimary)
 
+            // Recessed Ceramic Liquid Glass Waveform Tray
             WaveformView(
                 samples: liveMeter.waveformSamples,
                 isRecording: isRecording,
-                isSpeechActive: liveMeter.isSpeechActive
+                isSpeechActive: liveMeter.isSpeechActive,
+                isHighlighted: currentChunkHighlighted
             )
             .frame(height: 76)
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                EchoBeanTheme.subtleSurface.opacity(0.86),
+                in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.80), lineWidth: 0.8)
+            )
 
-            if isRecording && liveMeter.todaySavedSilenceWholeSeconds >= 1 {
-                Text("已静默跳过 \(EchoBeanTheme.formatBlankDuration(TimeInterval(liveMeter.todaySavedSilenceWholeSeconds))) 空白")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
+            // Live Telemetry Badges (Silence Skipped + Highlight Star Count + Local ASR)
+            HStack(spacing: 8) {
+                if isRecording && liveMeter.todaySavedSilenceWholeSeconds >= 1 {
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(EchoBeanTheme.teal)
+                        Text("跳过 \(EchoBeanTheme.formatBlankDuration(TimeInterval(liveMeter.todaySavedSilenceWholeSeconds))) 空白")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(EchoBeanTheme.inkSecondary)
+                            .monospacedDigit()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(EchoBeanTheme.subtleSurface, in: Capsule())
+                }
 
-            if (isRecording || hasActiveSession) && currentChunkHighlighted {
-                Label(
-                    currentHighlightNote.isEmpty
-                        ? "当前这段已标重点"
-                        : "重点：\(currentHighlightNote)",
-                    systemImage: "star.fill"
-                )
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(EchoBeanTheme.amber)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(EchoBeanTheme.amber.opacity(0.14), in: Capsule())
-                .lineLimit(1)
+                if (isRecording || hasActiveSession) && (currentChunkHighlighted || sessionHighlightCount > 0) {
+                    Label(
+                        highlightPillLabel,
+                        systemImage: "star.fill"
+                    )
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(EchoBeanTheme.amber)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(EchoBeanTheme.amberSoftTint, in: Capsule())
+                    .lineLimit(1)
+                } else if !isRecording && !hasActiveSession {
+                    HStack(spacing: 5) {
+                        Image(systemName: isMacConnected ? "bolt.shield.fill" : "iphone")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(EchoBeanTheme.teal)
+                        Text(isMacConnected ? "本地 \(asrEngineDisplayName) 已就绪 · 录音即上岛" : "离线可录 · 自动跳过静音")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(EchoBeanTheme.inkSecondary)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(EchoBeanTheme.subtleSurface, in: Capsule())
+                }
             }
 
             if let statusNotice = audioStatusMessage {
@@ -950,11 +1200,11 @@ private struct LiveAcousticStageView: View {
                     Text(statusNotice)
                         .font(.caption.weight(.medium))
                 }
-                .foregroundStyle(.secondary)
+                .foregroundStyle(EchoBeanTheme.inkSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(EchoBeanTheme.amber.opacity(0.12), in: Capsule())
+                .background(EchoBeanTheme.amberSoftTint, in: Capsule())
             } else if let error = lastErrorMessage {
                 Text(error)
                     .font(.caption)
@@ -963,22 +1213,63 @@ private struct LiveAcousticStageView: View {
                     .padding(.horizontal, 12)
             }
         }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 22)
+        .frame(maxWidth: .infinity)
+        .background(EchoBeanTheme.glassSurface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(
+                    isRecording ? EchoBeanTheme.coral.opacity(0.18) : EchoBeanTheme.cardBorder,
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: EchoBeanTheme.glassShadow, radius: 18, y: 8)
+    }
+
+    private var highlightPillLabel: String {
+        if !currentHighlightNote.isEmpty {
+            return sessionHighlightCount > 1
+                ? "重点(\(sessionHighlightCount))：\(currentHighlightNote)"
+                : "重点：\(currentHighlightNote)"
+        }
+        return sessionHighlightCount > 0 ? "已标 \(sessionHighlightCount) 处重点" : "当前这段已标重点"
     }
 
     private var statusDotColor: Color {
         if isRecording {
-            return liveMeter.isSpeechActive ? EchoBeanTheme.teal : EchoBeanTheme.amber
+            return liveMeter.isSpeechActive ? EchoBeanTheme.coral : EchoBeanTheme.amber
         }
         if isWaitingForAudioResume || recordingState == .pausedByInterruption || recordingState == .pausedByUser {
             return EchoBeanTheme.amber
         }
-        return .secondary.opacity(0.45)
+        return EchoBeanTheme.teal
+    }
+
+    private var statusTextColor: Color {
+        if isRecording {
+            return liveMeter.isSpeechActive ? EchoBeanTheme.coral : EchoBeanTheme.amber
+        }
+        if recordingState == .pausedByUser || recordingState == .pausedByInterruption {
+            return EchoBeanTheme.amber
+        }
+        return EchoBeanTheme.inkSecondary
+    }
+
+    private var statusPillFill: Color {
+        if isRecording {
+            return liveMeter.isSpeechActive ? EchoBeanTheme.coralSoftTint : EchoBeanTheme.amberSoftTint
+        }
+        if recordingState == .pausedByUser || recordingState == .pausedByInterruption {
+            return EchoBeanTheme.amberSoftTint
+        }
+        return EchoBeanTheme.subtleSurface
     }
 
     private var recordingStatusTitle: String {
         switch recordingState {
         case .recording:
-            return liveMeter.isSpeechActive ? "正在听你说…" : "轻声待命中"
+            return liveMeter.isSpeechActive ? "正在拾音 · VAD 降噪" : "轻声待命中"
         case .pausedByUser:
             return "已暂停录音"
         case .pausedByInterruption:

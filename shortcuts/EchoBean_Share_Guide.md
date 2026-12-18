@@ -20,6 +20,7 @@
    ```bash
    shortcuts sign --mode people-who-know-me -i shortcuts/Echooooo_Clip.shortcut -o ~/Desktop/Echooooo_Clip.shortcut
    shortcuts sign --mode people-who-know-me -i shortcuts/Echooooo_Highlight.shortcut -o ~/Desktop/Echooooo_Highlight.shortcut
+   shortcuts sign --mode people-who-know-me -i shortcuts/Echooooo_VoiceMemo_Inbox.shortcut -o ~/Desktop/Echooooo_VoiceMemo_Inbox.shortcut
    ```
    > 如需公开分发，可先在 Mac「快捷指令」App 中打开上述已签名文件 → 点击共享 → **拷贝 iCloud 链接**，再将你自己的真实 `icloud.com/shortcuts/...` 链接分享给团队或设备使用。
 2. **直接使用内置「粘贴」零配置入口**  
@@ -101,7 +102,17 @@
 | YouTube | `https://www.youtube.com/watch?v=...`、`https://youtu.be/...` | `youtube` |
 | Bilibili | `https://www.bilibili.com/video/BV...`、`https://b23.tv/...` | `bilibili` |
 | 小红书 | `https://www.xiaohongshu.com/...`、`https://xhslink.com/...` | `xiaohongshu` |
+| Plaud 分享 | `https://web.plaud.ai/s/...` | `plaud` |
+| 飞书 / Lark | `https://*.feishu.cn/minutes/...`、`docx/...`、`wiki/...` | `feishu` |
 | 其他网页 | 任意 `http://` / `https://` 链接 | `web` |
+
+---
+
+## 四之二、iPhone / Apple Watch 免上架直连：系统「语音备忘录」两栖方案
+
+在未通过 App Store 安装手机/手表端前，直接用 Apple 自带 **语音备忘录** 即可：
+1. **自动 iCloud 增量同步（全自动，支持 `.qta` / `.m4a`）**：在 Mac 端「录音设备 → Apple 语音备忘录」开启增量监听，iPhone 与 Watch 抬腕录音后自动入库，并优先复用 Apple 原生 `tsrp` 字幕同时保留原音频回放。
+2. **快捷指令收件箱（无需全盘隐私权限，任意历史录音一点即传）**：导入 `shortcuts/Echooooo_VoiceMemo_Inbox.shortcut`，在苹果「语音备忘录」任选一条点击「共享 → Echooooo 语音收件箱」即自动存至 `iCloud Drive/Echooooo Inbox` 触发转写。
 
 ---
 

@@ -36,6 +36,7 @@ struct ServerHealthInfo: Decodable, Equatable {
     let asrModel: String?
     let ytDlpReady: Bool?
     let ffmpegReady: Bool?
+    let runtimeMode: String?
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -53,6 +54,7 @@ struct ServerHealthInfo: Decodable, Equatable {
         case asrModel = "asr_model"
         case ytDlpReady = "yt_dlp_ready"
         case ffmpegReady = "ffmpeg_ready"
+        case runtimeMode = "runtime_mode"
     }
 }
 
@@ -233,6 +235,7 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
     let author: String?
     let platform: String?
     let transcript: String?
+    let polishedTranscript: String?
     let durationSec: Double?
     let savedSilenceSec: Double?
     let isHighlight: Bool?
@@ -244,6 +247,7 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
     let error: String?
     let sessionId: String?
     let sessionLabel: String?
+    let seq: Int?
     let stage: String?
     let stageLabel: String?
     let progressPct: Int?
@@ -261,6 +265,7 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
         case author
         case platform
         case transcript
+        case polishedTranscript = "polished_transcript"
         case durationSec = "duration_sec"
         case savedSilenceSec = "saved_silence_sec"
         case isHighlight = "is_highlight"
@@ -272,6 +277,7 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
         case error
         case sessionId = "session_id"
         case sessionLabel = "session_label"
+        case seq
         case stage
         case stageLabel = "stage_label"
         case progressPct = "progress_pct"
@@ -290,6 +296,7 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
         author: String? = nil,
         platform: String? = nil,
         transcript: String? = nil,
+        polishedTranscript: String? = nil,
         durationSec: Double? = nil,
         savedSilenceSec: Double? = nil,
         isHighlight: Bool? = nil,
@@ -301,6 +308,7 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
         error: String? = nil,
         sessionId: String? = nil,
         sessionLabel: String? = nil,
+        seq: Int? = nil,
         stage: String? = nil,
         stageLabel: String? = nil,
         progressPct: Int? = nil,
@@ -317,6 +325,7 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
         self.author = author
         self.platform = platform
         self.transcript = transcript
+        self.polishedTranscript = polishedTranscript
         self.durationSec = durationSec
         self.savedSilenceSec = savedSilenceSec
         self.isHighlight = isHighlight
@@ -328,6 +337,7 @@ struct RemoteSegmentItem: Codable, Identifiable, Equatable {
         self.error = error
         self.sessionId = sessionId
         self.sessionLabel = sessionLabel
+        self.seq = seq
         self.stage = stage
         self.stageLabel = stageLabel
         self.progressPct = progressPct
@@ -599,6 +609,30 @@ final class BonjourSyncManager: NSObject, ObservableObject {
     @Published private(set) var remoteSummaryMarkdown: String = ""
     @Published private(set) var remoteAsrEngine: String?
     @Published private(set) var isFetchingDaily: Bool = false
+
+    var activeASREngineDisplayName: String {
+        EchoBeanTheme.asrDisplayName(remoteAsrEngine ?? serverHealth?.asrEngine)
+    }
+
+    var workbenchEnvironmentSnapshot: WorkbenchEnvironmentSnapshot? {
+        guard let h = serverHealth else { return nil }
+        return WorkbenchEnvironmentSnapshot(
+            version: h.version ?? "",
+            runtimeMode: h.runtimeMode ?? "unknown",
+            asrReady: h.asrReady ?? false,
+            ffmpegReady: h.ffmpegReady ?? false,
+            ytDlpReady: h.ytDlpReady ?? false
+        )
+    }
+
+    var workbenchAvailability: WorkbenchAvailabilityState {
+        WorkbenchDeploymentSpec.evaluateAvailability(
+            isConnected: connectionState.isConnected,
+            discoveredServiceNames: discoveredServices.map(\.displayName),
+            needsPairingServiceName: pendingTokenProtectedService?.displayName,
+            environment: workbenchEnvironmentSnapshot
+        )
+    }
     @Published private(set) var isGeneratingSummary: Bool = false
     @Published private(set) var lastSyncMessage: String?
 
@@ -728,6 +762,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         super.init()
 
         reloadQueueState()
+
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-UITestSeed") {
             applyUITestSeed()
@@ -2333,6 +2368,42 @@ final class BonjourSyncManager: NSObject, ObservableObject {
         }
     }
 
+    func triggerRemoteEnvironmentDeploy(target: String) async -> (ok: Bool, message: String) {
+        guard let url = buildURL(path: "/api/environment/deploy") else {
+            return (false, "尚未配置 Mac 工作台地址")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
+        let payload: [String: Any] = [
+            "target": target,
+            "method": "auto",
+            "force": false,
+            "sync": false
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return (false, "Mac 工作台接口暂不可用，请确认 Mac 端为最新 v1.6.0+")
+            }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ok = obj["ok"] as? Bool {
+                if ok {
+                    _ = await checkHealthAndSyncIfReady()
+                    return (true, "已向 Mac 工作台下发「\(target)」部署任务")
+                }
+                let err = (obj["error"] as? String) ?? "部署启动失败"
+                return (false, err)
+            }
+            return (true, "已触发 Mac 端部署")
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
     #if DEBUG
     /// Populates isolated sample records ONLY when launched with `-UITestSeed` for screenshot/UI verification.
     func applyUITestSeed() {
@@ -2457,6 +2528,7 @@ final class BonjourSyncManager: NSObject, ObservableObject {
             tags: nil
         )
         connectionState = .connected(macName: "工作室电脑", host: "127.0.0.1", port: 8765)
+        remoteAsrEngine = "sensevoice"
         discoveredServices = [
             DiscoveredMacService(
                 id: "seed-mac",

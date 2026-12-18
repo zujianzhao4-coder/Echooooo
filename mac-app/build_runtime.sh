@@ -90,6 +90,7 @@ echo "==> [3/5] Bundling echobean-backend with PyInstaller (--onedir)..."
   --hidden-import backend.server \
   --hidden-import backend.event_bus \
   --hidden-import backend.diagnostics \
+  --hidden-import backend.environment \
   --hidden-import backend.memory_ai \
   --hidden-import uvicorn.logging \
   --hidden-import uvicorn.loops.auto \

@@ -18,6 +18,8 @@ private struct AskConversationTurn: Identifiable {
 struct AskEchoesSheet: View {
     @ObservedObject var appState: AppState
     var initialQuestion: String? = nil
+    var scopedSessionId: String? = nil
+    var scopedSessionTitle: String? = nil
     let onSelectCitation: (AskCitationItem) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -68,6 +70,22 @@ struct AskEchoesSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             spotlightInputHeader
+
+            if let scopeTitle = scopedSessionTitle, scopedSessionId != nil {
+                HStack(spacing: 6) {
+                    Image(systemName: "rectangle.stack.fill")
+                        .font(.caption2)
+                        .foregroundStyle(DesignTokens.Colors.accent)
+                    Text("仅在当前场次内检索：\(scopeTitle)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 6)
+                .background(DesignTokens.Colors.accent.opacity(0.09))
+            }
 
             Rectangle()
                 .fill(DesignTokens.Colors.hairlineBorder)
@@ -811,7 +829,8 @@ struct AskEchoesSheet: View {
                     history: historyPayload,
                     days: selectedDays,
                     limit: 8,
-                    includeObsidian: includeObsidian
+                    includeObsidian: scopedSessionId == nil ? includeObsidian : false,
+                    sessionId: scopedSessionId
                 )
                 turns.append(AskConversationTurn(question: trimmed, response: res))
             } catch {

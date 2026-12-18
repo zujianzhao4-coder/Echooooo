@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 import httpx
 
-from backend import __version__, asr, event_bus, models_manager, storage, summarizer, video_clip
+from backend import __version__, asr, environment, event_bus, models_manager, storage, summarizer, video_clip
 from backend.config import EchoBeanConfig, get_data_dir, load_config, resolve_path
 
 _LOCAL_LLM_CACHE_TTL_SEC = 30.0
@@ -30,6 +30,8 @@ _VALID_REPAIR_ACTIONS = (
     "clean_temp",
     "detect_local_llm",
     "download_asr_model",
+    "deploy_ffmpeg",
+    "deploy_yt_dlp",
 )
 
 
@@ -351,13 +353,17 @@ def collect_diagnostics(
             }
         )
     else:
+        yt_can_deploy = any(
+            m.get("automated")
+            for m in environment.YtDlpEnvironmentProvider().inspect(cfg).get("deploy_methods", [])
+        )
         checks.append(
             {
                 "code": "yt_dlp_mode",
                 "severity": "warning",
                 "title": "视频解析引擎未就绪",
                 "detail": "未检测到 yt-dlp CLI 或 Python yt_dlp 模块，播客与直链音频仍可用，YouTube/Bilibili 需安装 yt-dlp。",
-                "repair_action": None,
+                "repair_action": "deploy_yt_dlp" if yt_can_deploy else None,
             }
         )
 
@@ -373,13 +379,17 @@ def collect_diagnostics(
             }
         )
     else:
+        ff_can_deploy = any(
+            m.get("automated")
+            for m in environment.FFmpegEnvironmentProvider().inspect(cfg).get("deploy_methods", [])
+        )
         checks.append(
             {
                 "code": "ffmpeg",
                 "severity": "error",
                 "title": "缺少 FFmpeg",
                 "detail": "未检测到 ffmpeg，本地录音转码和视频音频提取将不可用。",
-                "repair_action": None,
+                "repair_action": "deploy_ffmpeg" if ff_can_deploy else None,
             }
         )
 
@@ -606,6 +616,22 @@ def run_repair(
             sync=False,
         )
 
+    if clean_action == "deploy_ffmpeg":
+        results["deploy_ffmpeg"] = environment.deploy_environment_target(
+            "ffmpeg",
+            method="auto",
+            sync=False,
+            cfg=cfg,
+        )
+
+    if clean_action == "deploy_yt_dlp":
+        results["deploy_yt_dlp"] = environment.deploy_environment_target(
+            "yt_dlp",
+            method="auto",
+            sync=False,
+            cfg=cfg,
+        )
+
     actions_run = list(results.keys())
     recovered_tasks = int((results.get("recover_stuck_tasks") or {}).get("recovered_count") or 0)
     summary_parts: list[str] = []
@@ -621,6 +647,10 @@ def run_repair(
         summary_parts.append(f"探测到本机模型服务 {len(cands)} 个" if cands else "未探测到运行中的本机模型服务")
     if "download_asr_model" in results:
         summary_parts.append("已启动离线语音模型下载")
+    if "deploy_ffmpeg" in results:
+        summary_parts.append("已启动 FFmpeg 部署")
+    if "deploy_yt_dlp" in results:
+        summary_parts.append("已启动 yt-dlp 部署")
     friendly_message = "；".join(summary_parts) if summary_parts else "自愈检查已完成"
 
     return {

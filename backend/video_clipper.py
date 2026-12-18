@@ -55,6 +55,8 @@ PLATFORM_LABELS: dict[str, str] = {
     "douyin": "抖音",
     "xiaohongshu": "小红书",
     "podcast": "播客",
+    "plaud": "Plaud",
+    "feishu": "飞书",
     "direct_media": "直链音视频",
     "web": "网页文章",
 }
@@ -396,6 +398,10 @@ def detect_platform(url: str, source_app: str = "") -> str:
         return "douyin"
     if "xiaohongshu.com" in host or "xhslink.com" in host:
         return "xiaohongshu"
+    if "plaud.ai" in host:
+        return "plaud"
+    if host.endswith("feishu.cn") or host.endswith("larksuite.com") or host.endswith("larkoffice.com"):
+        return "feishu"
     if is_podcast_url(url):
         return "podcast"
     if is_direct_media_url(url):
@@ -2303,6 +2309,62 @@ def clip_url(
     platform = detect_platform(expanded_url, source_app=source_app)
     if platform == "web":
         platform = detect_platform(cleaned_url, source_app=source_app)
+
+    # Fast Path P: Plaud shared link (https://web.plaud.ai/s/...)
+    if platform == "plaud":
+        _emit_progress(progress_cb, "fetching_metadata", "正在通过 Plaud 授权读取分享内容…", 45)
+        try:
+            from backend import plaud_integration
+
+            plaud_res = plaud_integration.fetch_plaud_share_link(expanded_url, cfg=cfg)
+        except Exception as exc:
+            raise ClipError(f"Plaud 分享链接拉取失败: {exc}") from exc
+        transcript_text = str(plaud_res.get("transcript") or "").strip()
+        return {
+            "title": str(plaud_res.get("title") or eff_caption_title or "Plaud 记录").strip(),
+            "author": str(plaud_res.get("author") or eff_caption_author or "Plaud").strip(),
+            "source_url": expanded_url,
+            "duration_sec": float(plaud_res.get("duration_sec") or 0.0),
+            "platform": "plaud",
+            "status": "done",
+            "transcript": transcript_text,
+            "track": "plaud-share",
+            "asr_engine": None,
+            "asr_model": None,
+            "cover_url": "",
+            "publish_date": "",
+            "description": transcript_text[:500],
+            "tags": ["plaud"],
+            "note": note,
+        }
+
+    # Fast Path F: Feishu / Lark Minutes, Docx, Wiki
+    if platform == "feishu":
+        _emit_progress(progress_cb, "fetching_metadata", "正在拉取飞书妙记 / 云文档…", 45)
+        try:
+            from backend import feishu_integration
+
+            fs_res = feishu_integration.fetch_feishu_url_content(expanded_url, cfg=cfg)
+        except Exception as exc:
+            raise ClipError(f"飞书链接拉取失败: {exc}") from exc
+        transcript_text = str(fs_res.get("transcript") or "").strip()
+        return {
+            "title": str(fs_res.get("title") or eff_caption_title or "飞书内容").strip(),
+            "author": str(fs_res.get("author") or eff_caption_author or "飞书").strip(),
+            "source_url": expanded_url,
+            "duration_sec": float(fs_res.get("duration_sec") or 0.0),
+            "platform": "feishu",
+            "status": "done",
+            "transcript": transcript_text,
+            "track": str((fs_res.get("metadata") or {}).get("via") or "feishu-api"),
+            "asr_engine": None,
+            "asr_model": None,
+            "cover_url": "",
+            "publish_date": "",
+            "description": transcript_text[:500],
+            "tags": ["feishu"],
+            "note": note,
+        }
 
     # Fast Path A: Direct media file URL (.mp3/.m4a/.wav/.mp4/...) -> ASR
     if platform == "direct_media" or is_direct_media_url(expanded_url):

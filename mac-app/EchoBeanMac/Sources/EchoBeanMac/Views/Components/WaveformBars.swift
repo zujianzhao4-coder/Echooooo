@@ -63,6 +63,63 @@ struct PlaybackPulseBars: View {
     }
 }
 
+/// Smooth 7-bar acoustic waveform tailored for the Mac Top-Center Island and MenuBar live card.
+/// Combines real microphone input metering with subtle organic phase modulation while recording,
+/// and settles cleanly to calm hairline ticks when paused.
+struct IslandAcousticWaveform: View {
+    let level: Float
+    var isPaused: Bool = false
+    var activeColor: Color = DesignTokens.CeramicGlass.coral
+    var pausedColor: Color = DesignTokens.CeramicGlass.amber
+    var barWidth: CGFloat = 2.4
+    var spacing: CGFloat = 2.2
+    var maxHeight: CGFloat = 16.5
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let envelope: [CGFloat] = [0.40, 0.70, 0.94, 1.0, 0.90, 0.68, 0.38]
+
+    var body: some View {
+        if isPaused || reduceMotion {
+            barRow(timePhase: 0, animated: false)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                barRow(timePhase: context.date.timeIntervalSinceReferenceDate * 7.8, animated: true)
+            }
+        }
+    }
+
+    private func barRow(timePhase: Double, animated: Bool) -> some View {
+        HStack(alignment: .center, spacing: spacing) {
+            ForEach(Array(envelope.enumerated()), id: \.offset) { idx, weight in
+                let height = barHeight(for: idx, weight: weight, timePhase: timePhase, animated: animated)
+                Capsule(style: .continuous)
+                    .fill(
+                        isPaused
+                            ? pausedColor.opacity(0.55)
+                            : activeColor.opacity(0.74 + Double(weight) * 0.26)
+                    )
+                    .frame(width: barWidth, height: height)
+            }
+        }
+        .frame(height: maxHeight)
+        .accessibilityHidden(true)
+    }
+
+    private func barHeight(for idx: Int, weight: CGFloat, timePhase: Double, animated: Bool) -> CGFloat {
+        if isPaused {
+            return 3.5 + weight * 1.5
+        }
+        if !animated {
+            return 4.0 + weight * 6.5
+        }
+        let clampedLevel = CGFloat(min(max(level, 0.08), 1.0))
+        let wave = CGFloat(0.5 + 0.5 * sin(timePhase + Double(idx) * 0.92))
+        let energy = clampedLevel * 0.78 + wave * (0.14 + clampedLevel * 0.24)
+        let dynamicSpan = max(0, maxHeight - 3.6)
+        return max(3.6, min(maxHeight, 3.6 + dynamicSpan * energy * weight))
+    }
+}
+
 /// Decorative ambient/reactive acoustic sparkline used in the Sidebar Studio Pulse Dock.
 struct StudioAcousticCrest: View {
     let isRecording: Bool

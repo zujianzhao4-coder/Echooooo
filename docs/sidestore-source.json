@@ -19,11 +19,11 @@
       "category": "productivity",
       "versions": [
         {
-          "version": "1.6.0",
-          "buildVersion": "160",
+          "version": "1.6.1",
+          "buildVersion": "161",
           "date": "2026-12-16",
           "localizedDescription": "v1.6.0: Full-bleed 1024px AppIcon, Apple PrivacyInfo.xcprivacy compliance, stricter ATS local networking, streamlined 1-App-ID SideStore IPA, AI memory insights & per-memory chat, and zero-prompt PasteButton link capture.",
-          "downloadURL": "https://github.com/zujianzhao4-coder/Echooooo/releases/download/v1.6.0/Echooooo-iOS-SideStore-unsigned.ipa",
+          "downloadURL": "https://github.com/zujianzhao4-coder/Echooooo/releases/download/v1.6.1/Echooooo-iOS-SideStore-unsigned.ipa",
           "size": 8500000,
           "minOSVersion": "17.0"
         }

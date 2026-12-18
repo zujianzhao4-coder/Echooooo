@@ -55,6 +55,7 @@ except ImportError:  # pragma: no cover - stdlib fallback path
 SUPPORTED_AUDIO_EXTENSIONS = (
     ".mp3",
     ".m4a",
+    ".qta",
     ".wav",
     ".opus",
     ".ogg",

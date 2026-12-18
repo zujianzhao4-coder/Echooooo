@@ -128,6 +128,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     @Published private(set) var state: RecordingState = .idle
     @Published private(set) var currentChunkHighlighted: Bool = false
     @Published private(set) var currentHighlightNote: String = ""
+    @Published private(set) var sessionHighlightCount: Int = 0
     @Published private(set) var lastErrorMessage: String?
     @Published private(set) var audioStatusMessage: String?
     @Published private(set) var isWaitingForAudioResume: Bool = false
@@ -402,6 +403,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         hasActiveSession = true
         currentChunkHighlighted = false
         currentHighlightNote = ""
+        sessionHighlightCount = 0
         liveMeter.resetSessionVisuals()
         sessionNeedsCountIncrement = false
         incrementTodaySessionCount()
@@ -483,6 +485,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
             hasActiveSession = false
             currentChunkHighlighted = false
             currentHighlightNote = ""
+            sessionHighlightCount = 0
             liveMeter.resetSessionVisuals()
             return
         }
@@ -532,6 +535,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         currentSessionId = nextId
         currentChunkHighlighted = false
         currentHighlightNote = ""
+        sessionHighlightCount = 0
         liveMeter.resetSessionVisuals()
     }
 
@@ -560,6 +564,7 @@ final class AudioRecorderManager: NSObject, ObservableObject {
     func markCurrentChunkHighlight(note: String) {
         let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
         currentChunkHighlighted = true
+        sessionHighlightCount += 1
         if !trimmed.isEmpty {
             currentHighlightNote = trimmed
         }
@@ -1869,6 +1874,9 @@ final class AudioRecorderManager: NSObject, ObservableObject {
         guard ProcessInfo.processInfo.arguments.contains("-UITestActiveRecording") else { return }
         state = .recording
         hasActiveSession = true
+        sessionHighlightCount = 2
+        currentChunkHighlighted = true
+        currentHighlightNote = "Q3 关键结论 · 本地优先"
         liveMeter.applyUITestActiveSample()
     }
     #endif

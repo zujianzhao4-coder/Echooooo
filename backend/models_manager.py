@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from backend import transcriber
+from backend import event_bus, transcriber
 
 DEFAULT_SENSEVOICE_TOTAL_BYTES = 239549735
 DEFAULT_SENSEVOICE_SIZE_MB = 228.5
@@ -144,6 +144,7 @@ def _download_single_file(
                 if raw_len.isdigit() and int(raw_len) > 0:
                     expected_sizes[filename] = int(raw_len)
                 file_downloaded = 0
+                last_sse_bucket = -1
                 with tmp_path.open("wb") as fh:
                     for chunk in resp.iter_bytes(chunk_size=65536):
                         if not chunk:
@@ -157,10 +158,27 @@ def _download_single_file(
                             effective_total = max(est_total, cur_dl)
                             _STATE["downloaded_bytes"] = cur_dl
                             _STATE["total_bytes"] = effective_total
-                            _STATE["progress_pct"] = round(
+                            pct = round(
                                 min(99.9, (cur_dl / effective_total) * 100.0),
                                 1,
                             )
+                            _STATE["progress_pct"] = pct
+                        bucket = int(pct) // 5
+                        if bucket > last_sse_bucket:
+                            last_sse_bucket = bucket
+                            try:
+                                event_bus.publish(
+                                    "environment.deploy.progress",
+                                    {
+                                        "target": "sensevoice_model",
+                                        "method": "mirror_download",
+                                        "status": "deploying",
+                                        "progress_pct": int(round(pct)),
+                                        "message": f"正在下载 {filename} ({pct:.1f}%)",
+                                    },
+                                )
+                            except Exception:
+                                pass
             if not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
                 raise RuntimeError(f"Downloaded empty file for {filename}")
             expected_sizes[filename] = file_downloaded
@@ -203,6 +221,19 @@ def _run_download(sensevoice_dir: Path) -> None:
             _STATE["total_bytes"] = completed_bytes
             _STATE["current_file"] = ""
             _STATE["error"] = ""
+        try:
+            event_bus.publish(
+                "environment.deploy.done",
+                {
+                    "target": "sensevoice_model",
+                    "method": "mirror_download",
+                    "status": "ready",
+                    "progress_pct": 100,
+                    "message": "SenseVoiceSmall 离线语音模型已就绪",
+                },
+            )
+        except Exception:
+            pass
     except Exception as exc:
         for tmp_path, _ in staged:
             tmp_path.unlink(missing_ok=True)
@@ -211,6 +242,19 @@ def _run_download(sensevoice_dir: Path) -> None:
             _STATE["downloading"] = False
             _STATE["current_file"] = ""
             _STATE["error"] = err_msg
+        try:
+            event_bus.publish(
+                "environment.deploy.error",
+                {
+                    "target": "sensevoice_model",
+                    "method": "mirror_download",
+                    "status": "error",
+                    "progress_pct": 0,
+                    "error": err_msg,
+                },
+            )
+        except Exception:
+            pass
 
 
 def start_sensevoice_download(*, force: bool = False, sync: bool = False) -> dict[str, Any]:

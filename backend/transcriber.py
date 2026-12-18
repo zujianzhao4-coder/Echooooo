@@ -22,7 +22,7 @@ from typing import Any
 import httpx
 import numpy as np
 
-from backend.config import EchoBeanConfig, SECRET_MASK, load_config, resolve_path
+from backend.config import EchoBeanConfig, SECRET_MASK, get_data_dir, load_config, resolve_path
 
 CHINESE_PROMPT = "以下是普通话简体中文对话记录。"
 DEFAULT_MLX_WHISPER_REPO = "mlx-community/whisper-large-v3-turbo-q4"
@@ -122,7 +122,14 @@ def find_binary(name: str, extra_paths: tuple[str, ...] = ()) -> str | None:
                 bundled_dirs.append(Path(clean_part).expanduser())
 
     exe_parent = Path(sys.executable).parent
-    bundled_dirs.extend([exe_parent / "bin", exe_parent])
+    runtime_bin = _cache_models_dir().parent.parent / ".local" / "share" / "echooooo" / "runtime" / "bin"
+    try:
+        from backend.config import get_data_dir
+
+        runtime_bin = get_data_dir() / "runtime" / "bin"
+    except Exception:
+        pass
+    bundled_dirs.extend([exe_parent / "bin", exe_parent, runtime_bin])
 
     for directory in bundled_dirs:
         candidate = directory / name
@@ -139,6 +146,15 @@ def find_binary(name: str, extra_paths: tuple[str, ...] = ()) -> str | None:
         candidate = Path(prefix) / name
         if candidate.is_file():
             return str(candidate)
+    if name == "ffmpeg":
+        try:
+            import imageio_ffmpeg  # type: ignore[import-not-found]
+
+            ff_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            if ff_exe and Path(ff_exe).is_file():
+                return str(ff_exe)
+        except Exception:
+            pass
     return None
 
 
@@ -304,6 +320,23 @@ def _resolve_asr_language(cfg: EchoBeanConfig) -> str:
     return lang if lang in ("zh", "en", "ja", "ko", "zh-en") else "zh-en"
 
 
+def _build_asr_prompt(cfg: EchoBeanConfig, hotwords: list[str] | None = None) -> str:
+    """Build Whisper/cloud ASR initial prompt combining base language hint + learned glossary."""
+    lang = _resolve_asr_language(cfg)
+    parts: list[str] = []
+    if lang in ("zh", "zh-en"):
+        parts.append(CHINESE_PROMPT)
+    clean_words = [str(w).strip() for w in (hotwords or []) if str(w).strip()][:40]
+    if clean_words:
+        # Keep prompt concise (< 400 chars) so Whisper doesn't hallucinate or exceed token limit
+        joined = ", ".join(clean_words)
+        if len(joined) > 320:
+            joined = joined[:320].rsplit(",", 1)[0].strip()
+        if joined:
+            parts.append(f"常用专有名词：{joined}。")
+    return " ".join(parts).strip()
+
+
 def _get_sensevoice_recognizer(model_path: Path, tokens_path: Path, language: str = "auto") -> Any:
     key = (str(model_path), str(tokens_path), language)
     with _SENSEVOICE_LOCK:
@@ -408,7 +441,7 @@ class MLXWhisperLocalProvider(ASRProvider):
             return ""
         return _display_model_name(resolve_mlx_whisper_model(cfg.asr_model))
 
-    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig, *, prompt: str | None = None) -> tuple[str, str]:
         import mlx_whisper  # type: ignore
 
         repo = resolve_mlx_whisper_model(cfg.asr_model)
@@ -422,8 +455,9 @@ class MLXWhisperLocalProvider(ASRProvider):
         }
         if lang in ("zh", "en", "ja", "ko"):
             mlx_kwargs["language"] = lang
-        if lang == "zh":
-            mlx_kwargs["initial_prompt"] = CHINESE_PROMPT
+        eff_prompt = (prompt or "").strip() or (CHINESE_PROMPT if lang == "zh" else "")
+        if eff_prompt:
+            mlx_kwargs["initial_prompt"] = eff_prompt
         with _MLX_LOCK:
             result = mlx_whisper.transcribe(str(wav_path), **mlx_kwargs)
         text = (result.get("text") or "").strip() if isinstance(result, dict) else str(result).strip()
@@ -446,7 +480,7 @@ class WhisperCppLocalProvider(ASRProvider):
         ggml_model = resolve_whisper_model(cfg.asr_model if explicit else "")
         return ggml_model.name if ggml_model else ""
 
-    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig, *, prompt: str | None = None) -> tuple[str, str]:
         whisper_cli = find_binary("whisper-cli", ("/opt/homebrew/bin/whisper-cli",))
         if not whisper_cli:
             raise RuntimeError("whisper-cli not found at /opt/homebrew/bin/whisper-cli")
@@ -469,8 +503,9 @@ class WhisperCppLocalProvider(ASRProvider):
             whisper_lang,
             "-nt",
         ]
-        if lang == "zh":
-            cmd.extend(["--prompt", CHINESE_PROMPT])
+        eff_prompt = (prompt or "").strip() or (CHINESE_PROMPT if lang == "zh" else "")
+        if eff_prompt:
+            cmd.extend(["--prompt", eff_prompt])
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -510,15 +545,16 @@ class FasterWhisperLocalProvider(ASRProvider):
     def model_display(self, cfg: EchoBeanConfig) -> str:
         return (cfg.asr_model or "small") if self.is_available(cfg) else ""
 
-    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig, *, prompt: str | None = None) -> tuple[str, str]:
         model_name = cfg.asr_model or "small"
         model = _get_faster_whisper_model(model_name)
         lang = _resolve_asr_language(cfg)
         fw_kwargs: dict[str, Any] = {}
         if lang in ("zh", "en", "ja", "ko"):
             fw_kwargs["language"] = lang
-        if lang == "zh":
-            fw_kwargs["initial_prompt"] = CHINESE_PROMPT
+        eff_prompt = (prompt or "").strip() or (CHINESE_PROMPT if lang == "zh" else "")
+        if eff_prompt:
+            fw_kwargs["initial_prompt"] = eff_prompt
         with _FASTER_WHISPER_LOCK:
             segments, _ = model.transcribe(str(wav_path), **fw_kwargs)
             text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
@@ -538,7 +574,7 @@ class OpenAICompatCloudASRProvider(ASRProvider):
         preset_key, _, model, _ = _resolve_cloud_settings(cfg)
         return f"{preset_key}:{model}" if model else preset_key
 
-    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig) -> tuple[str, str]:
+    def transcribe_wav(self, wav_path: Path, cfg: EchoBeanConfig, *, prompt: str | None = None) -> tuple[str, str]:
         preset_key, base_url, model, api_key = _resolve_cloud_settings(cfg)
         if not api_key:
             raise RuntimeError("Cloud ASR API Key is empty (configure asr_cloud_api_key or ECHOBEAN_ASR_API_KEY)")
@@ -556,6 +592,9 @@ class OpenAICompatCloudASRProvider(ASRProvider):
         }
         if lang in ("zh", "en", "ja", "ko"):
             data["language"] = lang
+        eff_prompt = (prompt or "").strip()
+        if eff_prompt and ("whisper" in model.lower() or "gpt-4o" in model.lower() or preset_key in ("openai", "groq")):
+            data["prompt"] = eff_prompt
         with wav_path.open("rb") as fh:
             files = {"file": (wav_path.name, fh, "audio/wav")}
             resp = httpx.post(url, data=data, files=files, headers=headers, timeout=60.0)
@@ -926,6 +965,7 @@ def transcribe_audio(
     duration_sec: float = 0.0,
     engine_override: str | None = None,
     force_transcribe: bool = False,
+    hotwords: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run 3-layer anti-hallucination + voice enhancement + pluggable ASR provider."""
     cfg = cfg or load_config()
@@ -967,7 +1007,22 @@ def transcribe_audio(
         enhanced_wav = Path(tmpdir) / "enhanced_16k.wav"
         enhance_wav16k(raw_wav, enhanced_wav)
 
-        raw_text, model_name = provider.transcribe_wav(enhanced_wav, cfg)
+        eff_hotwords = hotwords
+        if eff_hotwords is None and getattr(cfg, "glossary_enabled", True):
+            try:
+                from backend import storage as _storage
+
+                eff_hotwords = _storage.get_glossary_prompt_terms(limit=40)
+            except Exception:
+                eff_hotwords = []
+        prompt_text = _build_asr_prompt(cfg, eff_hotwords) if eff_hotwords else ""
+        if prompt_text:
+            try:
+                raw_text, model_name = provider.transcribe_wav(enhanced_wav, cfg, prompt=prompt_text)  # type: ignore[call-arg]
+            except TypeError:
+                raw_text, model_name = provider.transcribe_wav(enhanced_wav, cfg)
+        else:
+            raw_text, model_name = provider.transcribe_wav(enhanced_wav, cfg)
 
     # Step C: Post-ASR hallucination filter
     text = clean_transcript(raw_text, duration_sec=float(measured_duration or 0.0))

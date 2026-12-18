@@ -114,6 +114,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         days: Int = 90,
         limit: Int = 8,
         includeObsidian: Bool = true,
+        sessionId: String? = nil,
         token: String = ""
     ) async throws -> AskMemoryResponse {
         let payload = AskMemoryRequest(
@@ -121,7 +122,8 @@ final class EchoBeanAPIClient: @unchecked Sendable {
             days: max(1, min(365, days)),
             limit: max(1, min(20, limit)),
             includeObsidian: includeObsidian,
-            history: history.isEmpty ? nil : history
+            history: history.isEmpty ? nil : history,
+            sessionId: sessionId
         )
         return try await request(path: "/api/ask", method: "POST", token: token, body: payload, timeout: 45)
     }
@@ -135,6 +137,59 @@ final class EchoBeanAPIClient: @unchecked Sendable {
     func repairDiagnostics(action: String = "all", token: String = "") async throws -> DiagnosticsRepairResponse {
         let payload = DiagnosticsRepairRequest(action: action)
         return try await request(path: "/api/diagnostics/repair", method: "POST", token: token, body: payload, timeout: 60)
+    }
+
+    func fetchEnvironmentStatus(token: String = "") async throws -> EnvironmentStatusResponse {
+        do {
+            return try await request(
+                path: "/api/environment/preflight",
+                method: "GET",
+                token: token,
+                body: Optional<String>.none,
+                timeout: 15
+            )
+        } catch APIError.httpError(let code, _) where code == 404 {
+            return try await request(
+                path: "/api/environment/status",
+                method: "GET",
+                token: token,
+                body: Optional<String>.none,
+                timeout: 15
+            )
+        }
+    }
+
+    func deployEnvironmentTarget(
+        target: String,
+        method: String = "auto",
+        force: Bool = false,
+        sync: Bool = false,
+        token: String = ""
+    ) async throws -> EnvironmentDeployResponse {
+        let payload = EnvironmentDeployRequest(target: target, method: method, force: force, sync: sync)
+        return try await request(path: "/api/environment/deploy", method: "POST", token: token, body: payload, timeout: 120)
+    }
+
+    func deployMissingEnvironment(
+        includeOptional: Bool = false,
+        targets: [String]? = nil,
+        force: Bool = false,
+        sync: Bool = false,
+        token: String = ""
+    ) async throws -> EnvironmentDeployMissingResponse {
+        let payload = EnvironmentDeployMissingRequest(
+            includeOptional: includeOptional,
+            targets: targets,
+            force: force,
+            sync: sync
+        )
+        return try await request(
+            path: "/api/environment/deploy-missing",
+            method: "POST",
+            token: token,
+            body: payload,
+            timeout: 180
+        )
     }
 
     func fetchSegmentInsights(
@@ -728,6 +783,150 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         }
     }
 
+    // MARK: - Plaud OAuth & Cloud Sync, Apple Voice Memos, Feishu
+
+    private func makeQueryURL(path: String, queryItems: [URLQueryItem]) -> URL {
+        let cleanPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let base = baseURL.appendingPathComponent(cleanPath)
+        guard !queryItems.isEmpty,
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return base
+        }
+        components.queryItems = queryItems
+        return components.url ?? base
+    }
+
+    func fetchPlaudOAuthStatus(token: String = "") async throws -> PlaudOAuthStatusResponse {
+        try await request(path: "/api/integrations/plaud/oauth/status", method: "GET", token: token, body: Optional<String>.none)
+    }
+
+    func startPlaudOAuth(openBrowser: Bool = true, token: String = "") async throws -> PlaudOAuthStartResponse {
+        try await request(
+            path: "/api/integrations/plaud/oauth/start",
+            method: "POST",
+            token: token,
+            body: PlaudOAuthStartRequest(openBrowser: openBrowser),
+            timeout: 20
+        )
+    }
+
+    func disconnectPlaudOAuth(token: String = "") async throws -> BasicOKResponse {
+        try await request(path: "/api/integrations/plaud/oauth/disconnect", method: "POST", token: token, body: Optional<String>.none)
+    }
+
+    func fetchPlaudRecordings(limit: Int = 25, token: String = "") async throws -> PlaudRecordingsResponse {
+        let url = makeQueryURL(
+            path: "/api/integrations/plaud/recordings",
+            queryItems: [URLQueryItem(name: "limit", value: "\(limit)")]
+        )
+        return try await perform(url: url, method: "GET", token: token, bodyData: nil, timeout: 30)
+    }
+
+    func syncPlaudRecordings(fileIds: [String] = [], limit: Int = 10, token: String = "") async throws -> PlaudSyncResponse {
+        try await request(
+            path: "/api/integrations/plaud/sync",
+            method: "POST",
+            token: token,
+            body: PlaudSyncRequest(fileIds: fileIds, limit: limit, sync: false),
+            timeout: 120
+        )
+    }
+
+    func fetchVoiceMemosStatus(token: String = "") async throws -> VoiceMemosStatusResponse {
+        try await request(path: "/api/integrations/voice-memos/status", method: "GET", token: token, body: Optional<String>.none)
+    }
+
+    func fetchVoiceMemosList(limit: Int = 40, sinceEpoch: Double = 0, includeTranscripts: Bool = false, token: String = "") async throws -> VoiceMemosListResponse {
+        let url = makeQueryURL(
+            path: "/api/integrations/voice-memos/list",
+            queryItems: [
+                URLQueryItem(name: "limit", value: "\(limit)"),
+                URLQueryItem(name: "since_epoch", value: "\(sinceEpoch)"),
+                URLQueryItem(name: "include_transcripts", value: includeTranscripts ? "true" : "false"),
+            ]
+        )
+        return try await perform(url: url, method: "GET", token: token, bodyData: nil, timeout: 30)
+    }
+
+    func syncVoiceMemos(uniqueIds: [String] = [], limit: Int = 15, sinceEpoch: Double = 0, token: String = "") async throws -> VoiceMemosSyncResponse {
+        try await request(
+            path: "/api/integrations/voice-memos/sync",
+            method: "POST",
+            token: token,
+            body: VoiceMemosSyncRequest(uniqueIds: uniqueIds, limit: limit, sinceEpoch: sinceEpoch, sync: false),
+            timeout: 90
+        )
+    }
+
+    func fetchFeishuStatus(verifyLarkCLI: Bool = false, token: String = "") async throws -> FeishuStatusResponse {
+        let url = makeQueryURL(
+            path: "/api/integrations/feishu/status",
+            queryItems: [URLQueryItem(name: "verify_lark_cli", value: verifyLarkCLI ? "true" : "false")]
+        )
+        return try await perform(url: url, method: "GET", token: token, bodyData: nil, timeout: 12)
+    }
+
+    func testFeishuWebhook(webhookURL: String? = nil, secret: String? = nil, token: String = "") async throws -> FeishuActionResponse {
+        try await request(
+            path: "/api/integrations/feishu/test",
+            method: "POST",
+            token: token,
+            body: FeishuWebhookRequest(date: nil, webhookUrl: webhookURL, secret: secret, includeGeneric: nil),
+            timeout: 15
+        )
+    }
+
+    func pushDailyToFeishu(date: String? = nil, webhookURL: String? = nil, secret: String? = nil, includeGeneric: Bool = true, token: String = "") async throws -> FeishuActionResponse {
+        try await request(
+            path: "/api/integrations/feishu/push-daily",
+            method: "POST",
+            token: token,
+            body: FeishuWebhookRequest(date: date, webhookUrl: webhookURL, secret: secret, includeGeneric: includeGeneric),
+            timeout: 20
+        )
+    }
+
+    func fetchFeishuMinutes(query: String = "", count: Int = 12, token: String = "") async throws -> FeishuMinutesListResponse {
+        let url = makeQueryURL(
+            path: "/api/integrations/feishu/minutes",
+            queryItems: [
+                URLQueryItem(name: "query", value: query),
+                URLQueryItem(name: "count", value: "\(count)"),
+            ]
+        )
+        return try await perform(url: url, method: "GET", token: token, bodyData: nil, timeout: 20)
+    }
+
+    func syncFeishuMinute(urlOrToken: String, token: String = "") async throws -> FeishuActionResponse {
+        try await request(
+            path: "/api/integrations/feishu/sync-minute",
+            method: "POST",
+            token: token,
+            body: FeishuSyncMinuteRequest(urlOrToken: urlOrToken),
+            timeout: 45
+        )
+    }
+
+    func exportDailyToFeishuDoc(date: String? = nil, token: String = "") async throws -> FeishuActionResponse {
+        try await request(
+            path: "/api/integrations/feishu/export-doc",
+            method: "POST",
+            token: token,
+            body: FeishuDateRequest(date: date),
+            timeout: 30
+        )
+    }
+
+    func exportDailyToFeishuBitable(date: String? = nil, token: String = "") async throws -> FeishuActionResponse {
+        try await request(
+            path: "/api/integrations/feishu/export-bitable",
+            method: "POST",
+            token: token,
+            body: FeishuDateRequest(date: date),
+            timeout: 30
+        )
+    }
+
     // MARK: - Segment Audio, Retranscribe & Delete
 
     func segmentAudioURL(segmentId: String) -> URL? {
@@ -805,6 +1004,293 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         if !res.ok {
             throw APIError.httpError(statusCode: 500, message: "删除记录失败")
         }
+    }
+
+    // MARK: - Sessions, Polishing, Grouped Search & Glossary
+
+    func fetchSessions(date: String? = nil, token: String = "") async throws -> [SessionRecord] {
+        var components = URLComponents(url: baseURL.appendingPathComponent("/api/sessions"), resolvingAgainstBaseURL: false)
+        if let date, !date.isEmpty {
+            components?.queryItems = [URLQueryItem(name: "date", value: date)]
+        }
+        guard let url = components?.url else { throw APIError.invalidURL }
+        let res: SessionsListResponse = try await perform(url: url, method: "GET", token: token, bodyData: nil)
+        return res.sessions
+    }
+
+    func updateSession(
+        sessionId: String,
+        title: String? = nil,
+        todoStates: [String: Bool]? = nil,
+        dateStr: String? = nil,
+        token: String = ""
+    ) async throws -> SessionRecord? {
+        struct Payload: Encodable {
+            let title: String?
+            let todoStates: [String: Bool]?
+            let dateStr: String?
+            enum CodingKeys: String, CodingKey {
+                case title
+                case todoStates = "todo_states"
+                case dateStr = "date_str"
+            }
+        }
+        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        let res: SessionResponseEnvelope = try await request(
+            path: "/api/sessions/\(encoded)",
+            method: "PATCH",
+            token: token,
+            body: Payload(title: title, todoStates: todoStates, dateStr: dateStr)
+        )
+        return res.session
+    }
+
+    func summarizeSession(
+        sessionId: String,
+        force: Bool = false,
+        date: String? = nil,
+        token: String = ""
+    ) async throws -> SessionResponseEnvelope {
+        struct Payload: Encodable {
+            let force: Bool
+            let date: String?
+        }
+        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        return try await request(
+            path: "/api/sessions/\(encoded)/summarize",
+            method: "POST",
+            token: token,
+            body: Payload(force: force, date: date),
+            timeout: 75
+        )
+    }
+
+    func polishSession(
+        sessionId: String,
+        force: Bool = false,
+        applyGlossary: Bool = true,
+        saveSuggestions: Bool = true,
+        date: String? = nil,
+        token: String = ""
+    ) async throws -> SessionPolishResponse {
+        struct Payload: Encodable {
+            let force: Bool
+            let applyGlossary: Bool
+            let saveSuggestions: Bool
+            let date: String?
+            enum CodingKeys: String, CodingKey {
+                case force, date
+                case applyGlossary = "apply_glossary"
+                case saveSuggestions = "save_suggestions"
+            }
+        }
+        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        return try await request(
+            path: "/api/sessions/\(encoded)/polish",
+            method: "POST",
+            token: token,
+            body: Payload(force: force, applyGlossary: applyGlossary, saveSuggestions: saveSuggestions, date: date),
+            timeout: 180
+        )
+    }
+
+    func splitSession(
+        sessionId: String,
+        splitTaskId: String,
+        date: String? = nil,
+        token: String = ""
+    ) async throws -> SessionSplitResponse {
+        struct Payload: Encodable {
+            let splitTaskId: String
+            let date: String?
+            enum CodingKeys: String, CodingKey {
+                case date
+                case splitTaskId = "split_task_id"
+            }
+        }
+        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        return try await request(
+            path: "/api/sessions/\(encoded)/split",
+            method: "POST",
+            token: token,
+            body: Payload(splitTaskId: splitTaskId, date: date)
+        )
+    }
+
+    func mergeSessions(
+        sessionIds: [String],
+        title: String = "",
+        date: String? = nil,
+        token: String = ""
+    ) async throws -> SessionMergeResponse {
+        struct Payload: Encodable {
+            let sessionIds: [String]
+            let title: String
+            let date: String?
+            enum CodingKeys: String, CodingKey {
+                case title, date
+                case sessionIds = "session_ids"
+            }
+        }
+        return try await request(
+            path: "/api/sessions/merge",
+            method: "POST",
+            token: token,
+            body: Payload(sessionIds: sessionIds, title: title, date: date)
+        )
+    }
+
+    func polishSegment(
+        segmentId: String,
+        applyGlossary: Bool = true,
+        saveSuggestions: Bool = true,
+        token: String = ""
+    ) async throws -> SegmentPolishResponse {
+        struct Payload: Encodable {
+            let applyGlossary: Bool
+            let saveSuggestions: Bool
+            enum CodingKeys: String, CodingKey {
+                case applyGlossary = "apply_glossary"
+                case saveSuggestions = "save_suggestions"
+            }
+        }
+        let encoded = segmentId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? segmentId
+        return try await request(
+            path: "/api/segments/\(encoded)/polish",
+            method: "POST",
+            token: token,
+            body: Payload(applyGlossary: applyGlossary, saveSuggestions: saveSuggestions),
+            timeout: 60
+        )
+    }
+
+    func patchSegmentTranscript(
+        segmentId: String,
+        polishedTranscript: String? = nil,
+        learnAlias: String? = nil,
+        learnCanonical: String? = nil,
+        learnCategory: String = "",
+        token: String = ""
+    ) async throws -> TranscriptPatchResponse {
+        struct Payload: Encodable {
+            let polishedTranscript: String?
+            let learnAlias: String?
+            let learnCanonical: String?
+            let learnCategory: String
+            enum CodingKeys: String, CodingKey {
+                case polishedTranscript = "polished_transcript"
+                case learnAlias = "learn_alias"
+                case learnCanonical = "learn_canonical"
+                case learnCategory = "learn_category"
+            }
+        }
+        let encoded = segmentId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? segmentId
+        return try await request(
+            path: "/api/segments/\(encoded)/transcript",
+            method: "PATCH",
+            token: token,
+            body: Payload(
+                polishedTranscript: polishedTranscript,
+                learnAlias: learnAlias,
+                learnCanonical: learnCanonical,
+                learnCategory: learnCategory
+            )
+        )
+    }
+
+    func searchGrouped(
+        query: String,
+        scope: String = "day",
+        date: String? = nil,
+        sessionId: String? = nil,
+        days: Int = 180,
+        limit: Int = 50,
+        useGlossary: Bool = true,
+        token: String = ""
+    ) async throws -> GroupedSearchResponse {
+        var components = URLComponents(url: baseURL.appendingPathComponent("/api/search"), resolvingAgainstBaseURL: false)
+        var items = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "scope", value: scope),
+            URLQueryItem(name: "days", value: String(days)),
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "use_glossary", value: useGlossary ? "true" : "false")
+        ]
+        if let date, !date.isEmpty { items.append(URLQueryItem(name: "date", value: date)) }
+        if let sessionId, !sessionId.isEmpty { items.append(URLQueryItem(name: "session_id", value: sessionId)) }
+        components?.queryItems = items
+        guard let url = components?.url else { throw APIError.invalidURL }
+        return try await perform(url: url, method: "GET", token: token, bodyData: nil, timeout: 20)
+    }
+
+    func fetchGlossary(approvedOnly: Bool = false, includePending: Bool = true, token: String = "") async throws -> GlossaryListResponse {
+        var components = URLComponents(url: baseURL.appendingPathComponent("/api/glossary"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "approved_only", value: approvedOnly ? "true" : "false"),
+            URLQueryItem(name: "include_pending", value: includePending ? "true" : "false")
+        ]
+        guard let url = components?.url else { throw APIError.invalidURL }
+        return try await perform(url: url, method: "GET", token: token, bodyData: nil)
+    }
+
+    func createGlossaryTerm(
+        canonical: String,
+        aliases: [String] = [],
+        category: String = "",
+        note: String = "",
+        approved: Bool = true,
+        token: String = ""
+    ) async throws -> GlossaryTerm {
+        struct Payload: Encodable {
+            let canonical: String
+            let aliases: [String]
+            let category: String
+            let note: String
+            let approved: Bool
+        }
+        let res: GlossaryTermResponse = try await request(
+            path: "/api/glossary",
+            method: "POST",
+            token: token,
+            body: Payload(canonical: canonical, aliases: aliases, category: category, note: note, approved: approved)
+        )
+        return res.term
+    }
+
+    func updateGlossaryTerm(
+        termId: String,
+        canonical: String? = nil,
+        aliases: [String]? = nil,
+        category: String? = nil,
+        note: String? = nil,
+        approved: Bool? = nil,
+        token: String = ""
+    ) async throws -> GlossaryTerm {
+        struct Payload: Encodable {
+            let canonical: String?
+            let aliases: [String]?
+            let category: String?
+            let note: String?
+            let approved: Bool?
+        }
+        let encoded = termId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? termId
+        let res: GlossaryTermResponse = try await request(
+            path: "/api/glossary/\(encoded)",
+            method: "PATCH",
+            token: token,
+            body: Payload(canonical: canonical, aliases: aliases, category: category, note: note, approved: approved)
+        )
+        return res.term
+    }
+
+    func deleteGlossaryTerm(termId: String, token: String = "") async throws {
+        let encoded = termId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? termId
+        let _: BasicOKResponse = try await request(
+            path: "/api/glossary/\(encoded)",
+            method: "DELETE",
+            token: token,
+            body: Optional<String>.none
+        )
     }
 
     // MARK: - Helpers

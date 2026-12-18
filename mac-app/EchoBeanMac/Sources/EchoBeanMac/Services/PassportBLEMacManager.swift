@@ -55,9 +55,18 @@ final class PassportBLEMacManager: ObservableObject {
     @Published private(set) var offlineSyncedCount: Int = 0
     @Published private(set) var syncedLiveCount: Int = 0
     @Published private(set) var statusMessage: String = "等待蓝牙发现 Echooooo-Passport…"
+    struct NearbyPlaudBLEDevice: Identifiable, Equatable, Sendable {
+        var id: String
+        let name: String
+        let rssi: Int
+        let lastSeen: Date
+    }
+
     @Published private(set) var liveAudioLevel: Float = 0
     @Published private(set) var lastError: String?
     @Published private(set) var lastConfigPushMessage: String?
+    @Published private(set) var nearbyPlaudDevices: [NearbyPlaudBLEDevice] = []
+    @Published private(set) var isScanningPlaudNearby: Bool = false
 
     var onCompletedWAVChunk: ((_ wavData: Data, _ durationSec: TimeInterval, _ isHighlight: Bool, _ highlightNote: String, _ deviceName: String, _ metadata: PassportSessionMetadata?) async -> Bool)?
     var onTelemetryUpdated: ((_ telemetry: PassportTelemetry, _ deviceName: String) async -> Void)?
@@ -93,6 +102,12 @@ final class PassportBLEMacManager: ObservableObject {
     func rescanNow() {
         lastError = nil
         session.rescanNow()
+    }
+
+    func scanNearbyPlaudDevices(durationSec: TimeInterval = 6.0) {
+        lastError = nil
+        isScanningPlaudNearby = true
+        session.scanNearbyPlaudDevices(durationSec: durationSec)
     }
 
     func disconnect() {
@@ -254,6 +269,17 @@ final class PassportBLEMacManager: ObservableObject {
         case .audioLevel(let level):
             liveAudioLevel = level
 
+        case .discoveredPlaud(let uuid, let name, let rssi):
+            let item = NearbyPlaudBLEDevice(id: uuid, name: name, rssi: rssi, lastSeen: Date())
+            if let idx = nearbyPlaudDevices.firstIndex(where: { $0.id == uuid }) {
+                nearbyPlaudDevices[idx] = item
+            } else {
+                nearbyPlaudDevices.append(item)
+            }
+
+        case .plaudScanFinished:
+            isScanningPlaudNearby = false
+
         case .sessionStarted(let isOffline, let pendingOfflineCount):
             isReceivingOfflineSlot = isOffline
             if isOffline {
@@ -325,6 +351,8 @@ private final class PassportBLEMacSession: NSObject, CBCentralManagerDelegate, C
         case controlWriteFailed(String)
         case telemetry(PassportTelemetry)
         case audioLevel(Float)
+        case discoveredPlaud(String, String, Int)
+        case plaudScanFinished
         case sessionStarted(isOffline: Bool, pendingCount: Int)
         case sessionEnded(isOffline: Bool)
         case completedWAV(Data, TimeInterval, Bool, String, PassportSessionMetadata?)
@@ -332,6 +360,8 @@ private final class PassportBLEMacSession: NSObject, CBCentralManagerDelegate, C
 
     private static let savedPeripheralKey = "echobean.mac.ble.lastPeripheralUUID.v1"
     private static let serviceUUID = CBUUID(string: PassportBLEConstants.serviceUUIDString)
+    private static let plaudServiceUUID1 = CBUUID(string: "504C")
+    private static let plaudServiceUUID2 = CBUUID(string: "1910")
     private static let audioCharUUID = CBUUID(string: PassportBLEConstants.audioStreamCharUUIDString)
     private static let ctrlCharUUID = CBUUID(string: PassportBLEConstants.controlWriteCharUUIDString)
     private static let telemCharUUID = CBUUID(string: PassportBLEConstants.telemetryNotifyCharUUIDString)
@@ -403,6 +433,38 @@ private final class PassportBLEMacSession: NSObject, CBCentralManagerDelegate, C
             guard let self, let central = self.centralManager, central.state == .poweredOn else { return }
             central.stopScan()
             self.scanForPassportsLocked(central)
+        }
+    }
+
+    func scanNearbyPlaudDevices(durationSec: TimeInterval = 6.0) {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            if self.centralManager == nil {
+                self.centralManager = CBCentralManager(
+                    delegate: self,
+                    queue: self.bleQueue,
+                    options: [CBCentralManagerOptionShowPowerAlertKey: false]
+                )
+            }
+            guard let central = self.centralManager, central.state == .poweredOn else {
+                self.onStateEvent?(.plaudScanFinished)
+                return
+            }
+            central.stopScan()
+            central.scanForPeripherals(
+                withServices: nil,
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+            )
+            self.bleQueue.asyncAfter(deadline: .now() + max(2.0, min(12.0, durationSec))) { [weak self] in
+                guard let self, let central = self.centralManager else { return }
+                self.onStateEvent?(.plaudScanFinished)
+                if self.activeStarted && self.connectedPeripheral == nil {
+                    central.stopScan()
+                    self.scanForPassportsLocked(central)
+                } else {
+                    central.stopScan()
+                }
+            }
         }
     }
 
@@ -529,11 +591,18 @@ private final class PassportBLEMacSession: NSObject, CBCentralManagerDelegate, C
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        guard connectedPeripheral == nil else { return }
         let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name
             ?? ""
         let uuids = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        let isPlaud = uuids.contains(Self.plaudServiceUUID1)
+            || uuids.contains(Self.plaudServiceUUID2)
+            || localName.localizedCaseInsensitiveContains("PLAUD")
+        if isPlaud {
+            let label = localName.isEmpty ? "Plaud 录音卡" : localName
+            onStateEvent?(.discoveredPlaud(peripheral.identifier.uuidString, label, RSSI.intValue))
+        }
+        guard connectedPeripheral == nil else { return }
         let matches = uuids.contains(Self.serviceUUID)
             || localName.localizedCaseInsensitiveContains("Passport")
             || localName.localizedCaseInsensitiveContains("Echooooo")

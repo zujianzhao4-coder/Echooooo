@@ -12,8 +12,8 @@ from typing import Any, Callable
 from backend import storage
 from backend.config import resolve_path
 
-SUPPORTED_AUDIO_EXTENSIONS = (".m4a", ".mp3", ".wav", ".opus", ".ogg", ".aac", ".flac", ".caf", ".aiff")
-_IGNORED_SUFFIXES = (".tmp", ".part", ".crdownload", ".download")
+SUPPORTED_AUDIO_EXTENSIONS = (".m4a", ".qta", ".mp3", ".wav", ".opus", ".ogg", ".aac", ".flac", ".caf", ".aiff")
+_IGNORED_SUFFIXES = (".tmp", ".part", ".crdownload", ".download", ".waveform")
 
 
 def _safe_mtime(path: Path) -> float:

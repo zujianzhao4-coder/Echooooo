@@ -197,6 +197,86 @@
       max-width: 740px;
     }
 
+    /* Local Workbench Preflight Card */
+    .workbench-card {
+      background: linear-gradient(155deg, rgba(45, 212, 191, 0.06), rgba(13, 17, 25, 0.96));
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      margin-bottom: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .workbench-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .workbench-title-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .workbench-title-row strong {
+      font-size: 0.95rem;
+    }
+    .wb-badge {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      padding: 2px 9px;
+      border-radius: 999px;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      color: var(--text-secondary);
+      background: rgba(15, 23, 42, 0.65);
+    }
+    .wb-badge.ok {
+      color: #6ee7b7;
+      border-color: rgba(45, 212, 191, 0.35);
+      background: rgba(45, 212, 191, 0.12);
+    }
+    .wb-badge.warn {
+      color: #fde68a;
+      border-color: rgba(245, 158, 11, 0.35);
+      background: rgba(245, 158, 11, 0.12);
+    }
+    .workbench-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .workbench-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    .wb-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-panel-elevated);
+      color: var(--text-primary);
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .wb-btn.primary {
+      background: rgba(45, 212, 191, 0.16);
+      border-color: rgba(45, 212, 191, 0.42);
+      color: #99f6e4;
+    }
+    .wb-btn:hover {
+      border-color: var(--accent-teal);
+    }
+
     /* Board selector tabs */
     .board-tabs {
       display: grid;
@@ -711,6 +791,27 @@
       </p>
     </section>
 
+    <section class="workbench-card" id="workbench-preflight-card" aria-live="polite">
+      <div class="workbench-head">
+        <div class="workbench-title-row">
+          <strong>本机 Mac 工作台（Echooooo.app）环境检测</strong>
+          <span id="wb-status-badge" class="wb-badge">正在探测 127.0.0.1:8765...</span>
+        </div>
+        <button id="wb-recheck-btn" class="wb-btn" type="button">重新检测工作台</button>
+      </div>
+      <div id="wb-status-desc" style="font-size: 0.84rem; color: var(--text-secondary);">
+        硬件录音与转写依赖本地 Echooooo 桌面工作台。正在检测本机是否已安装并启动服务…
+      </div>
+      <div id="wb-chips" class="workbench-chips hidden"></div>
+      <div id="wb-deploy-actions" class="workbench-actions">
+        <a id="wb-dmg-link" class="wb-btn primary" href="https://github.com/zujianzhao4-coder/Echooooo/releases/latest/download/Echooooo-macOS-arm64.dmg" target="_blank" rel="noopener">
+          下载 Mac 工作台 (Echooooo-macOS-arm64.dmg)
+        </a>
+        <button id="wb-copy-brew-btn" class="wb-btn" type="button">复制 Homebrew 安装命令</button>
+        <button id="wb-copy-source-btn" class="wb-btn" type="button">复制源码 .venv 一键部署</button>
+      </div>
+    </section>
+
     <div class="board-tabs" role="tablist" aria-label="硬件型号选择">
       <button class="board-tab active" role="tab" aria-selected="true" data-tab="passport" type="button">
         <div class="tab-head">
@@ -751,7 +852,7 @@
           <div class="flash-action-box">
             <div class="firmware-meta">
               <span>Echooooo-AI-Passport-full.bin</span>
-              <strong>v1.6.0 · 0x0</strong>
+              <strong>v1.6.1 · 0x0</strong>
             </div>
 
             <div id="passport-release-status" class="release-status">正在检测 GitHub Release 预编译固件状态...</div>
@@ -857,7 +958,7 @@
           <div class="flash-action-box teal">
             <div class="firmware-meta">
               <span id="diy-bin-name">Echooooo-DIY-esp32c3_supermini_inmp441-full.bin</span>
-              <strong>v1.6.0 · 0x0</strong>
+              <strong>v1.6.1 · 0x0</strong>
             </div>
 
             <div id="diy-release-status" class="release-status">正在检测 GitHub Release 预编译固件状态...</div>
@@ -1318,7 +1419,105 @@ pio run -e esp32c3_supermini_inmp441 -t upload</pre>
     wireLocalBinPicker("passport", () => PASSPORT_TARGET);
     wireLocalBinPicker("diy", () => DIY_BOARDS[currentDiyBoardKey] || DIY_BOARDS.esp32c3_supermini_inmp441);
 
-    // Initial availability check for default active tab
+    async function probeLocalWorkbench() {
+      const badgeEl = document.getElementById("wb-status-badge");
+      const descEl = document.getElementById("wb-status-desc");
+      const chipsEl = document.getElementById("wb-chips");
+      const actionsEl = document.getElementById("wb-deploy-actions");
+      const dmgLinkEl = document.getElementById("wb-dmg-link");
+
+      badgeEl.className = "wb-badge";
+      badgeEl.textContent = "正在探测 127.0.0.1:8765...";
+      chipsEl.classList.add("hidden");
+      chipsEl.innerHTML = "";
+
+      // Populate latest Mac DMG asset size/url from GitHub Releases API asynchronously
+      fetchGithubReleases().then((gh) => {
+        if (!gh || !gh.ok) return;
+        const macMatch = findAssetInReleases(gh.releases, "Echooooo-macOS-arm64.dmg");
+        if (macMatch && dmgLinkEl) {
+          if (macMatch.asset.browser_download_url) {
+            dmgLinkEl.href = macMatch.asset.browser_download_url;
+          }
+          const sizeLabel = formatBytesMb(macMatch.asset.size);
+          dmgLinkEl.textContent = sizeLabel
+            ? `下载 Mac 工作台 DMG (${sizeLabel})`
+            : "下载 Mac 工作台 (Echooooo-macOS-arm64.dmg)";
+        }
+      });
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1800);
+      try {
+        const resp = await fetch("http://127.0.0.1:8765/api/health", {
+          method: "GET",
+          mode: "cors",
+          cache: "no-store",
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const h = await resp.json();
+        if (!h || h.service !== "echobean-backend") {
+          throw new Error("非 Echooooo 服务");
+        }
+        badgeEl.className = "wb-badge ok";
+        badgeEl.textContent = `已运行 v${h.version || "1.6.0"} (${h.runtime_mode || "local"})`;
+
+        const missing = [];
+        if (!h.asr_ready) missing.push("SenseVoice 离线语音模型");
+        if (!h.ffmpeg_ready) missing.push("FFmpeg");
+
+        descEl.textContent = missing.length === 0
+          ? "已检测到本机 Echooooo 工作台且核心环境全部就绪，刷机后插入数据线或在同一 Wi-Fi 下即可自动配对。"
+          : `已检测到本地工作台，但尚缺：${missing.join("、")}。请在 Echooooo.app 中点击「环境检测与部署」一键补全。`;
+
+        const chipList = [
+          `版本: v${h.version || "1.6.0"}`,
+          `语音引擎: ${h.asr_engine || "sensevoice"} (${h.asr_ready ? "已就绪" : "待下载"})`,
+          `FFmpeg: ${h.ffmpeg_ready ? "已就绪" : "缺失"}`,
+          `yt-dlp: ${h.yt_dlp_ready ? "已就绪" : "未安装"}`
+        ];
+        chipsEl.innerHTML = chipList.map((t) => `<span class="spec-chip">${t}</span>`).join("");
+        chipsEl.classList.remove("hidden");
+        actionsEl.classList.toggle("hidden", missing.length === 0);
+      } catch {
+        clearTimeout(timer);
+        badgeEl.className = "wb-badge warn";
+        badgeEl.textContent = "未检测到运行中的本地工作台";
+        descEl.textContent = "若尚未安装或启动 Mac 端 Echooooo.app，可直接点击下方按钮下载免依赖安装包，或复制命令一键部署本地环境：";
+        actionsEl.classList.remove("hidden");
+      }
+    }
+
+    document.getElementById("wb-recheck-btn").addEventListener("click", probeLocalWorkbench);
+    document.getElementById("wb-copy-brew-btn").addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      const cmd = "brew install --cask echooooo";
+      try {
+        await navigator.clipboard.writeText(cmd);
+        btn.textContent = "已复制: brew install --cask echooooo";
+        setTimeout(() => { btn.textContent = "复制 Homebrew 安装命令"; }, 1800);
+      } catch {
+        btn.textContent = cmd;
+      }
+    });
+    document.getElementById("wb-copy-source-btn").addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      const cmd = "git clone https://github.com/zujianzhao4-coder/Echooooo.git && cd Echooooo && python3 -m venv .venv && ./.venv/bin/pip install -r backend/requirements.txt && ./.venv/bin/python -m backend";
+      try {
+        await navigator.clipboard.writeText(cmd);
+        btn.textContent = "已复制源码部署命令";
+        setTimeout(() => { btn.textContent = "复制源码 .venv 一键部署"; }, 1800);
+      } catch {
+        btn.textContent = "复制失败，请查看仓库 README";
+      }
+    });
+
+    // Initial availability check for default active tab + local workbench preflight
+    probeLocalWorkbench();
     refreshFlashAvailability(PASSPORT_TARGET, "passport");
     renderDiyBoard(currentDiyBoardKey);
   </script>
