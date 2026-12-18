@@ -12,7 +12,10 @@ struct StartWatchRecordingIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let started = await WatchRecorderManager.shared.startRecording()
-        return .result(dialog: started ? "Echooooo 腕上录音已开始" : "请在手表开启麦克风权限")
+        let dialog: IntentDialog = started
+            ? IntentDialog("Echooooo 腕上录音已开始")
+            : IntentDialog("请在手表开启麦克风权限")
+        return .result(dialog: dialog)
     }
 }
 
