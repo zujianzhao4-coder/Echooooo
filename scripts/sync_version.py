@@ -13,19 +13,23 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 
+def compute_build_number(version: str) -> str:
+    """Compute a strictly monotonic integer build number: MAJOR*10000 + MINOR*100 + PATCH."""
+    match = SEMVER_RE.match(version.strip())
+    if not match:
+        raise ValueError(f"Invalid semantic version in VERSION: {version!r}")
+    major, minor, patch = (int(g) for g in match.groups())
+    if minor >= 100 or patch >= 100:
+        raise ValueError(f"Minor/patch version must be < 100 for monotonic build encoding: {version!r}")
+    return str(major * 10000 + minor * 100 + patch)
+
+
 def read_version() -> tuple[str, str]:
     version_file = REPO_ROOT / "VERSION"
     if not version_file.is_file():
         raise FileNotFoundError(f"Missing VERSION file at {version_file}")
     version = version_file.read_text(encoding="utf-8").strip()
-    match = SEMVER_RE.match(version)
-    if not match:
-        raise ValueError(f"Invalid semantic version in VERSION: {version!r}")
-    major, minor, patch = (int(g) for g in match.groups())
-    if minor < 10 and patch < 10:
-        build = str(major * 100 + minor * 10 + patch)
-    else:
-        build = f"{major}{minor:02d}{patch:02d}"
+    build = compute_build_number(version)
     return version, build
 
 
@@ -149,7 +153,7 @@ def sync_build_and_swift_fallbacks(version: str, build: str, check_only: bool, c
         text = update_engine.read_text(encoding="utf-8")
         updated = re.sub(r'(\?\?\s*")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>', text)
         updated = re.sub(r'(resolvedVer\.isEmpty \? ")\d+\.\d+\.\d+(")', rf'\g<1>{version}\g<2>', updated)
-        updated = re.sub(r'(\?\?\s*)\d{3,5}(\n\s*let resolvedBundleID)', rf'\g<1>{build}\g<2>', updated)
+        updated = re.sub(r'(\?\?\s*)\d{3,}(\n\s*let resolvedBundleID)', rf'\g<1>{build}\g<2>', updated)
         _apply_text(update_engine, updated, check_only, changed)
 
     swift_targets = [

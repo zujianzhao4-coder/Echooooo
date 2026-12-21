@@ -229,6 +229,13 @@ struct WearableHubView: View {
             }
             .onAppear {
                 passportBLE.ensureAutoDiscovery()
+                syncConfigEndpointFromMac()
+            }
+            .onChange(of: syncManager.connectionState) { _, _ in
+                syncConfigEndpointFromMac()
+            }
+            .onChange(of: syncManager.configuredHost) { _, _ in
+                syncConfigEndpointFromMac()
             }
             .sheet(isPresented: $showPassportWirelessConfigSheet) {
                 passportWirelessConfigSheet
@@ -545,11 +552,17 @@ struct WearableHubView: View {
                 HStack(spacing: 8) {
                     Button {
                         if passportBLE.isRemoteRecording {
-                            passportBLE.stopRemoteRecording()
-                            onShowToast("已停止工牌蓝牙录音")
+                            if passportBLE.stopRemoteRecording() {
+                                onShowToast("已停止工牌蓝牙录音")
+                            } else {
+                                onShowToast(passportBLE.lastErrorMessage ?? "发送停止指令失败")
+                            }
                         } else {
-                            passportBLE.startRemoteRecording()
-                            onShowToast("已遥控 AI Passport 开始户外录音")
+                            if passportBLE.startRemoteRecording() {
+                                onShowToast("已遥控 AI Passport 开始户外录音")
+                            } else {
+                                onShowToast(passportBLE.lastErrorMessage ?? "发送开始录音指令失败")
+                            }
                         }
                     } label: {
                         HStack(spacing: 6) {
@@ -569,8 +582,11 @@ struct WearableHubView: View {
 
                     if passportBLE.isRemoteRecording {
                         Button {
-                            passportBLE.markRemoteHighlight()
-                            onShowToast("已向工牌发送标重点指令")
+                            if passportBLE.markRemoteHighlight() {
+                                onShowToast("已向工牌发送标重点指令")
+                            } else {
+                                onShowToast(passportBLE.lastErrorMessage ?? "发送标重点指令失败")
+                            }
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "star.fill")
@@ -589,8 +605,11 @@ struct WearableHubView: View {
                 HStack(spacing: 10) {
                     if passportBLE.offlinePendingCount > 0 {
                         Button {
-                            passportBLE.triggerOfflineDrain()
-                            onShowToast("已请求 AI Passport 通过蓝牙传回离线录音")
+                            if passportBLE.triggerOfflineDrain() {
+                                onShowToast("已请求 AI Passport 通过蓝牙传回离线录音")
+                            } else {
+                                onShowToast(passportBLE.lastErrorMessage ?? "发送离线拉取指令失败")
+                            }
                         } label: {
                             Label("立即拉取离线 (\(passportBLE.offlinePendingCount))", systemImage: "arrow.down.circle.fill")
                                 .font(.caption.weight(.semibold))
@@ -600,10 +619,7 @@ struct WearableHubView: View {
                     }
 
                     Button {
-                        if case .connected(_, let host, let port) = syncManager.connectionState {
-                            if configHost.isEmpty { configHost = host }
-                            configPort = String(port)
-                        }
+                        syncConfigEndpointFromMac()
                         showPassportWirelessConfigSheet = true
                     } label: {
                         Label("蓝牙配网 / 切 Wi-Fi", systemImage: "wifi")
@@ -824,6 +840,8 @@ struct WearableHubView: View {
                         if ok {
                             onShowToast(configRebootWiFi ? "已无线推送配置，工牌正切回 Wi-Fi…" : "已通过蓝牙写入无线配置")
                             showPassportWirelessConfigSheet = false
+                        } else {
+                            onShowToast(passportBLE.lastErrorMessage ?? "写入无线配置失败")
                         }
                     } label: {
                         Label("通过蓝牙推送配置到 AI Passport", systemImage: "wave.3.right")
@@ -832,9 +850,12 @@ struct WearableHubView: View {
                     }
 
                     Button("仅指令工牌切回 Wi-Fi 模式") {
-                        passportBLE.switchToWiFiMode()
-                        onShowToast("已发送切回 Wi-Fi 同步指令")
-                        showPassportWirelessConfigSheet = false
+                        if passportBLE.switchToWiFiMode() {
+                            onShowToast("已发送切回 Wi-Fi 同步指令")
+                            showPassportWirelessConfigSheet = false
+                        } else {
+                            onShowToast(passportBLE.lastErrorMessage ?? "发送切回 Wi-Fi 指令失败")
+                        }
                     }
                 }
             }
@@ -845,6 +866,16 @@ struct WearableHubView: View {
                     Button("关闭") { showPassportWirelessConfigSheet = false }
                 }
             }
+        }
+    }
+
+    private func syncConfigEndpointFromMac() {
+        if case .connected(_, let host, let port) = syncManager.connectionState {
+            configHost = host
+            configPort = String(port)
+        } else if !syncManager.configuredHost.isEmpty {
+            configHost = syncManager.configuredHost
+            configPort = String(syncManager.configuredPort)
         }
     }
 

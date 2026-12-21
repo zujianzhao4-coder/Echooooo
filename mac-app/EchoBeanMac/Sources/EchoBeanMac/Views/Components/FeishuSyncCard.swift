@@ -294,7 +294,6 @@ struct FeishuSyncCard: View {
 
     private func syncDraftFromConfig() {
         isHydratingDraft = true
-        defer { isHydratingDraft = false }
         let cfg = appState.config
         feishuEnabled = cfg.feishuEnabled ?? false
         webhookURL = cfg.feishuWebhookUrl ?? ""
@@ -310,11 +309,14 @@ struct FeishuSyncCard: View {
         if appState.hasLoadedInitialConfig {
             didSyncDraft = true
         }
+        Task { @MainActor in
+            isHydratingDraft = false
+        }
     }
 
     private func saveFeishuPatch(enabledOverride: Bool? = nil) async {
         var patch = ConfigPatchPayload()
-        let effEnabled = enabledOverride ?? (feishuEnabled || !webhookURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !appId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let effEnabled = enabledOverride ?? feishuEnabled
         feishuEnabled = effEnabled
         patch.feishuEnabled = effEnabled
         patch.feishuWebhookUrl = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -36,6 +36,7 @@ struct SerialProvisioningSheet: View {
     @State private var showPairedESP32List: Bool = false
     @State private var showSupportedBoards: Bool = false
     @State private var showWirelessFallback: Bool = false
+    @State private var didNotifyDismissPort: Bool = false
 
     private var activePort: Int {
         appState.health?.port ?? appState.processManager.port
@@ -101,13 +102,12 @@ struct SerialProvisioningSheet: View {
                 Spacer()
 
                 Button("关闭") {
-                    if let port = effectiveSelectedPort ?? initialPortPath {
-                        onDismissPort?(port)
-                    }
+                    notifyDismissPortIfNeeded()
                     dismiss()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
             }
 
             Divider()
@@ -599,6 +599,17 @@ struct SerialProvisioningSheet: View {
             if wifiSSID.isEmpty && !newValue.isEmpty {
                 wifiSSID = newValue
             }
+        }
+        .onDisappear {
+            notifyDismissPortIfNeeded()
+        }
+    }
+
+    private func notifyDismissPortIfNeeded() {
+        guard !didNotifyDismissPort else { return }
+        didNotifyDismissPort = true
+        if let port = effectiveSelectedPort ?? initialPortPath {
+            onDismissPort?(port)
         }
     }
 }

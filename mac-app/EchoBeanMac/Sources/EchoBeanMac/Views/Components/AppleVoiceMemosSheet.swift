@@ -32,7 +32,6 @@ struct AppleVoiceMemosSheet: View {
         .onAppear {
             if !didInit {
                 isHydratingDraft = true
-                defer { isHydratingDraft = false }
                 didInit = true
                 enabledDraft = appState.config.voiceMemosEnabled ?? false
                 preferAppleTranscriptDraft = appState.config.voiceMemosPreferAppleTranscript ?? true
@@ -44,6 +43,9 @@ struct AppleVoiceMemosSheet: View {
                     baselineChoice = .todayOnly
                 } else {
                     baselineChoice = .last7Days
+                }
+                Task { @MainActor in
+                    isHydratingDraft = false
                 }
             }
             Task { await appState.refreshVoiceMemosStatusAndList() }
@@ -77,6 +79,7 @@ struct AppleVoiceMemosSheet: View {
 
             Button("关闭", action: onDismiss)
                 .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
         }
     }
 

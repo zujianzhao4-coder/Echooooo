@@ -45,6 +45,11 @@ public struct WidgetQuickSnapshot: Codable, Equatable, Sendable {
         }
         return "\(totalMinutes)m"
     }
+
+    /// Returns `true` when this snapshot belongs to the calendar day of `date`.
+    public func isSameDay(as date: Date = Date()) -> Bool {
+        dateKey == SyncQueueStore.dateKey(for: date)
+    }
 }
 
 /// Optional App-Group-backed reader/writer that degrades gracefully with zero errors on free personal signing.

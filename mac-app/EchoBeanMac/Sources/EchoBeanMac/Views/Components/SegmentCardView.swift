@@ -8,9 +8,11 @@ struct SegmentCardView: View {
     let isHighlighted: Bool
     var showDoneStatusPill: Bool = false
     var isSelected: Bool = false
+    var preferPolished: Bool = true
     var onSelect: (() -> Void)? = nil
     let onTogglePlay: () -> Void
     let onSeek: (TimeInterval) -> Void
+    var onPlayAndSeek: ((Double) -> Void)? = nil
     let onRetranscribe: (String?) -> Void
     let onToggleHighlight: () -> Void
     let onDelete: () -> Void
@@ -72,7 +74,7 @@ struct SegmentCardView: View {
     }
 
     private var cleanTranscript: String {
-        SummaryMarkdownParser.stripInlineMarkdown(task.transcript ?? "")
+        SummaryMarkdownParser.stripInlineMarkdown(task.effectiveTranscript(preferPolished: preferPolished))
     }
 
     private var cleanClipURL: String? {
@@ -128,7 +130,8 @@ struct SegmentCardView: View {
                     task: task,
                     audioPlayer: audioPlayer,
                     onTogglePlay: onTogglePlay,
-                    onSeek: onSeek
+                    onSeek: onSeek,
+                    onPlayAndSeek: onPlayAndSeek
                 )
             }
 

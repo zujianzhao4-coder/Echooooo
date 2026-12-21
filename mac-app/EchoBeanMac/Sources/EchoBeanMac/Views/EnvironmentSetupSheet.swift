@@ -128,6 +128,7 @@ struct EnvironmentSetupSheet: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.regular)
+            .keyboardShortcut(.cancelAction)
         }
     }
 }

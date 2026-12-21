@@ -34,7 +34,7 @@ private enum EchoWidgetPalette {
     static let midnightIndigo = Color(red: 17.0 / 255.0, green: 24.0 / 255.0, blue: 39.0 / 255.0)
     static let deepTeal = Color(red: 13.0 / 255.0, green: 148.0 / 255.0, blue: 136.0 / 255.0)
     static let luminousTeal = Color(red: 45.0 / 255.0, green: 212.0 / 255.0, blue: 191.0 / 255.0)
-    static let softIndigo = Color(red: 13.0 / 255.0, green: 148.0 / 255.0, blue: 136.0 / 255.0)
+    static let luminousIndigo = Color(red: 129.0 / 255.0, green: 140.0 / 255.0, blue: 248.0 / 255.0)
     static let studioCoral = Color(red: 229.0 / 255.0, green: 72.0 / 255.0, blue: 77.0 / 255.0)
 
     static let lightCanvas = Color(red: 246.0 / 255.0, green: 246.0 / 255.0, blue: 243.0 / 255.0)
@@ -109,9 +109,21 @@ struct EchoQuickLaunchWidgetView: View {
     private var canvasColor: Color { isDark ? EchoWidgetPalette.darkCanvas : EchoWidgetPalette.lightCanvas }
     private var surfaceColor: Color { isDark ? EchoWidgetPalette.darkSurface : EchoWidgetPalette.lightSurface }
     private var accentTeal: Color { isDark ? EchoWidgetPalette.luminousTeal : EchoWidgetPalette.deepTeal }
-    private var accentIndigo: Color { isDark ? EchoWidgetPalette.softIndigo : EchoWidgetPalette.midnightIndigo }
+    private var accentIndigo: Color { isDark ? EchoWidgetPalette.luminousIndigo : EchoWidgetPalette.midnightIndigo }
     private var hairlineColor: Color { isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.07) }
-    private var isRecordingNow: Bool { entry.snapshot?.isRecording == true }
+
+    /// Only surface daily counters when the persisted snapshot matches today's calendar day.
+    private var todaySnapshot: WidgetQuickSnapshot? {
+        guard let snap = entry.snapshot, snap.isSameDay(as: entry.date) else {
+            return nil
+        }
+        return snap
+    }
+
+    private var isRecordingNow: Bool {
+        guard let snap = entry.snapshot, snap.isRecording else { return false }
+        return abs(entry.date.timeIntervalSince(snap.updatedAt)) < 12 * 3600
+    }
 
     // MARK: - Home Screen Small (`systemSmall`)
 
@@ -133,7 +145,7 @@ struct EchoQuickLaunchWidgetView: View {
                     .widgetAccentable()
             }
 
-            Spacer(minLength: 10)
+            Spacer(minLength: 8)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 7) {
@@ -150,6 +162,7 @@ struct EchoQuickLaunchWidgetView: View {
                         Text(isRecordingNow ? "正在录音" : "开始录音")
                             .font(.system(size: 15, weight: .bold, design: .rounded))
                             .foregroundStyle(isFullColor ? Color.white : Color.primary)
+                            .lineLimit(1)
                         Text(smallSubtitle)
                             .font(.system(size: 10, weight: .medium, design: .rounded))
                             .foregroundStyle(isFullColor ? Color.white.opacity(0.80) : Color.secondary)
@@ -158,7 +171,7 @@ struct EchoQuickLaunchWidgetView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 12)
+            .padding(.vertical, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 if isFullColor {
@@ -179,7 +192,7 @@ struct EchoQuickLaunchWidgetView: View {
                 y: 4
             )
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             HStack {
                 Text(smallFooterText)
@@ -194,7 +207,7 @@ struct EchoQuickLaunchWidgetView: View {
             }
         }
         .padding(14)
-        .widgetURL(EchoDeepLink.recordURL(source: "widget_small"))
+        .widgetURL(EchoDeepLink.recordURL(source: isRecordingNow ? "widget_small_inspect" : "widget_small"))
         .containerBackground(for: .widget) {
             if isFullColor {
                 canvasColor
@@ -205,15 +218,15 @@ struct EchoQuickLaunchWidgetView: View {
     }
 
     private var smallSubtitle: String {
-        if let snap = entry.snapshot {
-            if snap.isRecording { return "轻点返回录音页" }
-            if snap.todayChunksCount > 0 { return "今日 \(snap.formattedSpeechMinutes)" }
+        if isRecordingNow { return "轻点返回录音页" }
+        if let snap = todaySnapshot, snap.todayChunksCount > 0 {
+            return "今日 \(snap.formattedSpeechMinutes)"
         }
         return "一键直达录音"
     }
 
     private var smallFooterText: String {
-        if let snap = entry.snapshot, snap.todayChunksCount > 0 {
+        if let snap = todaySnapshot, snap.todayChunksCount > 0 {
             return "今日 \(snap.todayChunksCount) 段 · 离线可录"
         }
         return "离线可录 · 自动转写"
@@ -222,65 +235,67 @@ struct EchoQuickLaunchWidgetView: View {
     // MARK: - Home Screen Medium (`systemMedium`)
 
     private var mediumView: some View {
-        HStack(spacing: 11) {
+        HStack(spacing: 10) {
             // Primary Left Hero: One-tap Instant Recording
-            Link(destination: EchoDeepLink.recordURL(source: "widget_medium")) {
+            Link(destination: EchoDeepLink.recordURL(source: isRecordingNow ? "widget_medium_inspect" : "widget_medium")) {
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         EchoAcousticCrestMark(
                             color: isFullColor ? EchoWidgetPalette.luminousTeal : .primary,
-                            height: 13
+                            height: 12
                         )
                         .widgetAccentable()
                         Text("Echooooo")
-                            .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
                             .foregroundStyle(isFullColor ? Color.white.opacity(0.90) : Color.primary.opacity(0.90))
-                        Spacer()
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
                     }
 
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 4)
 
                     ZStack {
                         Circle()
                             .fill(isFullColor ? Color.white.opacity(0.16) : Color.primary.opacity(0.14))
-                            .frame(width: 40, height: 40)
+                            .frame(width: 36, height: 36)
                         Image(systemName: isRecordingNow ? "waveform" : "mic.fill")
-                            .font(.system(size: 18, weight: .bold))
+                            .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(isFullColor ? Color.white : Color.primary)
                             .widgetAccentable()
                     }
 
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 4)
 
                     Text(isRecordingNow ? "录音进行中" : "一键录音")
-                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
                         .foregroundStyle(isFullColor ? Color.white : Color.primary)
+                        .lineLimit(1)
 
                     Text(mediumRecordCaption)
-                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                        .foregroundStyle(isFullColor ? Color.white.opacity(0.78) : Color.secondary)
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundStyle(isFullColor ? Color.white.opacity(0.80) : Color.secondary)
                         .lineLimit(1)
                 }
-                .padding(13)
+                .padding(11)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .background {
                     if isFullColor {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(isRecordingNow ? EchoWidgetPalette.recordingActiveGradient : EchoWidgetPalette.recordHeroGradient)
                     } else {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(.primary.opacity(0.12))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
                                     .strokeBorder(.primary.opacity(0.22), lineWidth: 1)
                             )
                     }
                 }
             }
-            .frame(width: 142)
+            .frame(width: 136)
 
             // Right Column: First-class AI & Clip Capsules + Today Footer
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 Link(destination: EchoDeepLink.clipURL()) {
                     mediumActionPill(
                         title: "粘贴视频链接",
@@ -306,16 +321,16 @@ struct EchoQuickLaunchWidgetView: View {
                             .foregroundStyle(isFullColor ? accentTeal : .primary)
                             .widgetAccentable()
                         Text(todayBarTitle)
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                        Spacer()
+                        Spacer(minLength: 2)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(.tertiary)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
                     .background(
                         isFullColor ? surfaceColor.opacity(isDark ? 0.72 : 0.85) : Color.primary.opacity(0.08),
                         in: Capsule()
@@ -330,7 +345,7 @@ struct EchoQuickLaunchWidgetView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(12)
+        .padding(10)
         .containerBackground(for: .widget) {
             if isFullColor {
                 canvasColor
@@ -341,37 +356,37 @@ struct EchoQuickLaunchWidgetView: View {
     }
 
     private func mediumActionPill(title: String, subtitle: String, symbol: String, tint: Color) -> some View {
-        HStack(spacing: 9) {
+        HStack(spacing: 8) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(isFullColor ? tint.opacity(isDark ? 0.20 : 0.11) : Color.primary.opacity(0.12))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 28, height: 28)
                 Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(isFullColor ? tint : .primary)
                     .widgetAccentable()
             }
-            VStack(alignment: .leading, spacing: 1.5) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text(subtitle)
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .background(
             isFullColor ? surfaceColor : Color.primary.opacity(0.08),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .strokeBorder(
                     isFullColor ? hairlineColor : Color.primary.opacity(0.18),
                     lineWidth: 0.75
@@ -380,15 +395,15 @@ struct EchoQuickLaunchWidgetView: View {
     }
 
     private var mediumRecordCaption: String {
-        if let snap = entry.snapshot {
-            if snap.isRecording { return "轻点查看实时波形" }
-            if snap.todayChunksCount > 0 { return "今日已录 \(snap.formattedSpeechMinutes)" }
+        if isRecordingNow { return "轻点查看实时波形" }
+        if let snap = todaySnapshot, snap.todayChunksCount > 0 {
+            return "今日已录 \(snap.formattedSpeechMinutes)"
         }
         return "离线可录 · 静音剔除"
     }
 
     private var todayBarTitle: String {
-        if let snap = entry.snapshot, (snap.todayChunksCount + snap.todayClipsCount) > 0 {
+        if let snap = todaySnapshot, (snap.todayChunksCount + snap.todayClipsCount) > 0 {
             return "今日 \(snap.todayChunksCount) 录音 · \(snap.todayClipsCount) 收藏"
         }
         return "查看今日纪要与待办"
@@ -408,7 +423,7 @@ struct EchoQuickLaunchWidgetView: View {
                     .opacity(0.85)
             }
         }
-        .widgetURL(EchoDeepLink.recordURL(source: "lockscreen_circular"))
+        .widgetURL(EchoDeepLink.recordURL(source: isRecordingNow ? "lockscreen_circular_inspect" : "lockscreen_circular"))
         .containerBackground(.clear, for: .widget)
     }
 
@@ -428,14 +443,14 @@ struct EchoQuickLaunchWidgetView: View {
                 Text(isRecordingNow ? "Echooooo 录音中" : "Echooooo 一键录音")
                     .font(.system(size: 13, weight: .bold, design: .rounded))
                     .lineLimit(1)
-                Text("轻点瞬间开录 · 离线自动同步")
+                Text(isRecordingNow ? "正在录音 · 轻点返回控制" : "轻点瞬间开录 · 离线自动同步")
                     .font(.system(size: 10.5, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
         }
-        .widgetURL(EchoDeepLink.recordURL(source: "lockscreen_rectangular"))
+        .widgetURL(EchoDeepLink.recordURL(source: isRecordingNow ? "lockscreen_rectangular_inspect" : "lockscreen_rectangular"))
         .containerBackground(.clear, for: .widget)
     }
 }

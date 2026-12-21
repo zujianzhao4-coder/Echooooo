@@ -78,7 +78,7 @@ struct MenuBarPopoverView: View {
                     title: "问问过去的自己",
                     icon: "sparkles",
                     iconColor: DesignTokens.CeramicGlass.emerald,
-                    shortcut: "⌘⇧K",
+                    shortcut: appState.globalHotkeysEnabled ? appState.shortcutLabel(for: .askMemory) : nil,
                     emphasized: true
                 ) {
                     appState.openAskMemoryFromGlobalTrigger()
@@ -125,9 +125,8 @@ struct MenuBarPopoverView: View {
                 .fill(DesignTokens.CeramicGlass.subtleDivider)
                 .frame(height: 0.75)
 
-            // 10. Clean Quit Row
+            // 10. Clean Quit Row (route through NSApp.terminate so applicationShouldTerminate recording guard always runs)
             Button(role: .destructive) {
-                appState.shutdown()
                 NSApplication.shared.terminate(nil)
             } label: {
                 HStack(spacing: 8) {
@@ -175,7 +174,7 @@ struct MenuBarPopoverView: View {
                 openWindow(id: "main")
             }
             clipboardMonitor.refreshIfNeeded()
-            popoverClipboardClip = clipboardMonitor.inspectCurrentClipboardAnyURL()
+            popoverClipboardClip = clipboardMonitor.inspectPopoverClipboardCandidate()
         }
     }
 
@@ -337,7 +336,7 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
                         .lineLimit(1)
-                    Text("\(toast.transportLabel)同步完成 · 点击查看")
+                    Text(toast.isSyncing ? "\(toast.transportLabel)同步中…" : "\(toast.transportLabel)同步完成 · 点击查看")
                         .font(.system(size: 10))
                         .foregroundStyle(DesignTokens.CeramicGlass.emerald)
                 }
@@ -386,7 +385,7 @@ struct MenuBarPopoverView: View {
                         .controlSize(.small)
                         .tint(.white)
                 }
-                let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode ?? "local").lowercased() == "cloud"
+                let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode).lowercased() == "cloud"
                 VStack(alignment: .leading, spacing: 1.5) {
                     Text(isCloudASR ? "云端 ASR 正在转写…" : "SenseVoice 正在本地转写…")
                         .font(.system(size: 13, weight: .semibold))
@@ -531,7 +530,7 @@ struct MenuBarPopoverView: View {
                         .shadow(color: DesignTokens.CeramicGlass.coral.opacity(0.24), radius: 5, y: 1.5)
                     }
                     .buttonStyle(.plain)
-                    .help("停止录音并本地转写 (⌘⇧R)")
+                    .help("停止录音并本地转写 (\(appState.shortcutLabel(for: .toggleRecording)))")
                 }
             }
             .padding(11)
@@ -561,7 +560,7 @@ struct MenuBarPopoverView: View {
                             .foregroundStyle(.white)
                     }
 
-                    let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode ?? "local").lowercased() == "cloud"
+                    let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode).lowercased() == "cloud"
                     VStack(alignment: .leading, spacing: 2) {
                         Text("开始语音记录")
                             .font(.system(size: 13.5, weight: .bold))
@@ -573,13 +572,15 @@ struct MenuBarPopoverView: View {
 
                     Spacer(minLength: 4)
 
-                    Text("⌘⇧R")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.95))
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.20))
-                        .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                    if appState.globalHotkeysEnabled {
+                        Text(appState.shortcutLabel(for: .toggleRecording))
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.95))
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.20))
+                            .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
@@ -773,7 +774,7 @@ struct MenuBarPopoverView: View {
                 title: appState.isSubmittingClip ? "正在收录剪贴板链接…" : "剪贴板链接一键收录",
                 icon: "link.badge.plus",
                 iconColor: DesignTokens.CeramicGlass.emerald,
-                shortcut: "⌘⇧V",
+                shortcut: appState.globalHotkeysEnabled ? appState.shortcutLabel(for: .quickClip) : nil,
                 disabled: appState.isSubmittingClip
             ) {
                 Task {
@@ -865,13 +866,15 @@ struct MenuBarPopoverView: View {
                         .clipShape(Capsule(style: .continuous))
                     }
 
-                    Text("⌘⇧E")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 2)
-                        .background(DesignTokens.CeramicGlass.recessedWell)
-                        .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                    if appState.globalHotkeysEnabled {
+                        Text(appState.shortcutLabel(for: .toggleFloatingHUD))
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .background(DesignTokens.CeramicGlass.recessedWell)
+                            .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                    }
                 }
                 .padding(.horizontal, 9.5)
                 .padding(.vertical, 7)
@@ -987,11 +990,22 @@ struct MenuBarPopoverView: View {
 
     private var shortcutLegendStrip: some View {
         HStack(spacing: 0) {
-            Text("全局快捷键 · ⌘⇧R 录音 · ⌘⇧V 收录 · ⌘⇧K 问AI · ⌘⇧E 胶囊")
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(DesignTokens.CeramicGlass.inkTertiary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
+            if appState.globalHotkeysEnabled {
+                let rec = appState.shortcutLabel(for: .toggleRecording)
+                let clip = appState.shortcutLabel(for: .quickClip)
+                let ask = appState.shortcutLabel(for: .askMemory)
+                let hud = appState.shortcutLabel(for: .toggleFloatingHUD)
+                Text("全局快捷键 · \(rec) 录音 · \(clip) 收录 · \(ask) 问AI · \(hud) 胶囊")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(DesignTokens.CeramicGlass.inkTertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            } else {
+                Text("全局快捷键已关闭（可在「设置」重新启用）")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(DesignTokens.CeramicGlass.inkTertiary)
+                    .lineLimit(1)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.top, 2)

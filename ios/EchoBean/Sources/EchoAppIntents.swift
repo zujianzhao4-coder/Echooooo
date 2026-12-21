@@ -1,6 +1,16 @@
 import AppIntents
+import AVFoundation
 import EchoBeanCore
 import Foundation
+
+// MARK: - AppIntentsPackage Registration (Links Shared Intents From EchoBeanCore)
+
+@available(iOS 17.0, *)
+struct EchoBeanHostIntentsPackage: AppIntentsPackage {
+    static var includedPackages: [any AppIntentsPackage.Type] {
+        [EchoBeanCoreIntentsPackage.self]
+    }
+}
 
 // MARK: - iPhone Action Button / Siri / Spotlight / Lock Screen AppIntents (Zero Extra App IDs)
 
@@ -12,7 +22,14 @@ struct StartEchoRecordingIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        EchoAppActionDispatcher.shared.dispatch(.record(RecordURLPayload(source: "intent")))
+        let wasAlreadyRecording = EchoAppActionDispatcher.shared.isRecordingActiveProvider?() ?? false
+        await EchoAppActionDispatcher.shared.dispatchAndAwait(.record(RecordURLPayload(source: "intent")))
+        if AVAudioApplication.shared.recordPermission == .denied {
+            return .result(dialog: "麦克风权限未开启，已打开 Echooooo 供你调整权限")
+        }
+        if wasAlreadyRecording {
+            return .result(dialog: "Echooooo 正在录音中")
+        }
         return .result(dialog: "正在用 Echooooo 开始录音")
     }
 }
@@ -25,8 +42,12 @@ struct StopEchoRecordingIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        EchoAppActionDispatcher.shared.dispatch(.stop)
-        return .result(dialog: "已停止 Echooooo 录音并保存")
+        let wasActive = EchoAppActionDispatcher.shared.isRecordingActiveProvider?() ?? false
+        await EchoAppActionDispatcher.shared.dispatchAndAwait(.stop)
+        if wasActive {
+            return .result(dialog: "已停止 Echooooo 录音并保存")
+        }
+        return .result(dialog: "当前 Echooooo 未在录音")
     }
 }
 
@@ -44,14 +65,14 @@ struct ClipEchoURLIntent: AppIntent {
         if let raw = url?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty,
            let extracted = URLSchemeParser.extractSharePayload(from: raw) {
-            EchoAppActionDispatcher.shared.dispatch(.clip(ClipURLPayload(
+            await EchoAppActionDispatcher.shared.dispatchAndAwait(.clip(ClipURLPayload(
                 url: extracted.url,
                 note: extracted.formattedNote,
                 sourceApp: extracted.sourceApp
             )))
             return .result(dialog: "已将链接加入 Echooooo 收藏队列")
         }
-        EchoAppActionDispatcher.shared.dispatch(.openClipComposer)
+        await EchoAppActionDispatcher.shared.dispatchAndAwait(.openClipComposer)
         return .result(dialog: "已打开 Echooooo 链接收藏")
     }
 }
@@ -68,7 +89,7 @@ struct AskEchoMemoryIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let trimmed = (query ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        EchoAppActionDispatcher.shared.dispatch(.ask(AskURLPayload(query: trimmed)))
+        await EchoAppActionDispatcher.shared.dispatchAndAwait(.ask(AskURLPayload(query: trimmed)))
         return .result(dialog: "已打开 Echooooo AI 记忆问答")
     }
 }
@@ -85,7 +106,7 @@ struct MarkEchoHighlightIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let trimmed = (note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        EchoAppActionDispatcher.shared.dispatch(.highlight(HighlightURLPayload(note: trimmed)))
+        await EchoAppActionDispatcher.shared.dispatchAndAwait(.highlight(HighlightURLPayload(note: trimmed)))
         let dialog: IntentDialog = trimmed.isEmpty
             ? IntentDialog("已在 Echooooo 标记高光")
             : IntentDialog("已标记高光：\(trimmed)")

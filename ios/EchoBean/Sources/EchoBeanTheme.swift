@@ -351,6 +351,10 @@ enum EchoBeanTheme {
         switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
         case "m4a", "mp4":
             return "audio/mp4"
+        case "qta":
+            return "audio/quicktime"
+        case "aac":
+            return "audio/aac"
         case "mp3":
             return "audio/mpeg"
         case "wav":

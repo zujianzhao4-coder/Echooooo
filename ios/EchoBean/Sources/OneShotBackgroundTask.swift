@@ -3,7 +3,8 @@ import os
 import UIKit
 
 /// Thread-safe, strictly one-shot `UIBackgroundTaskIdentifier` wrapper.
-/// Guarantees that the OS expiration callback and caller `end()` can never double-end
+/// Guarantees that `UIApplication.shared.beginBackgroundTask` / `endBackgroundTask` always run
+/// on the main thread and that the OS expiration callback and caller `end()` can never double-end
 /// or leak a background assertion across `audioQueue`, `WCSession`, or `CoreBluetooth` queues.
 final class OneShotBackgroundTask: @unchecked Sendable {
     private struct State {
@@ -14,6 +15,19 @@ final class OneShotBackgroundTask: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
     init(name: String) {
+        if Thread.isMainThread {
+            beginTaskOnMain(name: name)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.beginTaskOnMain(name: name)
+            }
+        }
+    }
+
+    private func beginTaskOnMain(name: String) {
+        let alreadyEnded = lock.withLock { $0.didExpireOrEnd }
+        guard !alreadyEnded else { return }
+
         let taskId = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
             self?.end()
         }
@@ -25,7 +39,7 @@ final class OneShotBackgroundTask: @unchecked Sendable {
             return false
         }
         if shouldEndImmediately && taskId != .invalid {
-            Self.endTaskOnMain(taskId)
+            UIApplication.shared.endBackgroundTask(taskId)
         }
     }
 

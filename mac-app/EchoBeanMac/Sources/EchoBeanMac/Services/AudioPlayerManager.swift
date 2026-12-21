@@ -70,9 +70,45 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         play(segmentId: segmentId, audioPath: audioPath, apiClient: apiClient, token: token)
     }
 
+    private var pendingSeekFraction: Double?
+
     func play(
         segmentId: String,
         audioPath: String? = nil,
+        apiClient: EchoBeanAPIClient,
+        token: String
+    ) {
+        clearQueue()
+        playSegmentInternal(segmentId: segmentId, audioPath: audioPath, seekFraction: nil, apiClient: apiClient, token: token)
+    }
+
+    func playAndSeek(
+        segmentId: String,
+        audioPath: String? = nil,
+        seekFraction: Double,
+        apiClient: EchoBeanAPIClient,
+        token: String
+    ) {
+        let clamped = min(max(seekFraction, 0), 1)
+        if playingSegmentId == segmentId, let player {
+            let targetTime = clamped * max(0, player.duration)
+            player.currentTime = targetTime
+            currentTime = targetTime
+            if !player.isPlaying {
+                player.play()
+                isPlaying = true
+                startProgressLoop()
+            }
+            return
+        }
+        clearQueue()
+        playSegmentInternal(segmentId: segmentId, audioPath: audioPath, seekFraction: clamped, apiClient: apiClient, token: token)
+    }
+
+    private func playSegmentInternal(
+        segmentId: String,
+        audioPath: String? = nil,
+        seekFraction: Double? = nil,
         apiClient: EchoBeanAPIClient,
         token: String
     ) {
@@ -82,6 +118,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         lastError = nil
         loadingSegmentId = segmentId
         isLoading = true
+        pendingSeekFraction = seekFraction
 
         if let cached = audioCache[segmentId] {
             isLoading = false
@@ -109,6 +146,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 guard !Task.isCancelled, self.loadingSegmentId == segmentId else { return }
                 self.isLoading = false
                 self.loadingSegmentId = nil
+                self.pendingSeekFraction = nil
                 self.lastError = error.localizedDescription
                 self.onError?(error.localizedDescription)
             }
@@ -137,11 +175,24 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         self.lastAPIClient = apiClient
         self.lastToken = token
 
-        let startEntry = segmentId.flatMap { id in entries.first(where: { $0.segmentId == id }) } ?? entries[0]
+        // If caller tapped session-level Play/Pause (startingAt == nil) and this session is already active,
+        // toggle play/pause on the currently active segment instead of restarting from Slice #1!
+        let startEntry: QueueEntry
+        if let requestedId = segmentId,
+           let matched = entries.first(where: { $0.segmentId == requestedId }) {
+            startEntry = matched
+        } else if let currentId = playingSegmentId,
+                  player != nil,
+                  let activeInSession = entries.first(where: { $0.segmentId == currentId }) {
+            startEntry = activeInSession
+        } else {
+            startEntry = entries[0]
+        }
+
         if playingSegmentId == startEntry.segmentId, player != nil {
             togglePlayPause(segmentId: startEntry.segmentId, audioPath: startEntry.audioPath, apiClient: apiClient, token: token)
         } else {
-            play(segmentId: startEntry.segmentId, audioPath: startEntry.audioPath, apiClient: apiClient, token: token)
+            playSegmentInternal(segmentId: startEntry.segmentId, audioPath: startEntry.audioPath, seekFraction: nil, apiClient: apiClient, token: token)
         }
         prefetchNextIfAvailable(after: startEntry.segmentId)
     }
@@ -179,16 +230,21 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     func stop() {
         fetchTask?.cancel()
         fetchTask = nil
-        prefetchTask?.cancel()
-        prefetchTask = nil
+        clearQueue()
         isLoading = false
         loadingSegmentId = nil
+        pendingSeekFraction = nil
         stopPlaybackOnly()
     }
 
     func invalidateCache(for segmentId: String) {
         audioCache.removeValue(forKey: segmentId)
         cacheOrder.removeAll { $0 == segmentId }
+        queue.removeAll { $0.segmentId == segmentId }
+        queueSegmentIds.removeAll { $0 == segmentId }
+        if queue.isEmpty {
+            queueSessionId = nil
+        }
         if playingSegmentId == segmentId || loadingSegmentId == segmentId {
             stop()
         }
@@ -197,6 +253,8 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     // MARK: - Private Playback Helpers
 
     private func startPlayingData(_ data: Data, segmentId: String) {
+        let initialSeekFraction = pendingSeekFraction
+        pendingSeekFraction = nil
         do {
             let newPlayer = try buildAVAudioPlayer(from: data, segmentId: segmentId)
             newPlayer.delegate = self
@@ -204,7 +262,13 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             player = newPlayer
             playingSegmentId = segmentId
             duration = max(newPlayer.duration, 0)
-            currentTime = 0
+            if let frac = initialSeekFraction, duration > 0 {
+                let targetTime = min(max(0, frac * duration), duration)
+                newPlayer.currentTime = targetTime
+                currentTime = targetTime
+            } else {
+                currentTime = 0
+            }
             if newPlayer.play() {
                 isPlaying = true
                 startProgressLoop()
@@ -320,7 +384,7 @@ final class AudioPlayerManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                let apiClient = self.lastAPIClient {
                 let next = self.queue[idx + 1]
                 self.onQueueAdvance?(next.segmentId)
-                self.play(segmentId: next.segmentId, audioPath: next.audioPath, apiClient: apiClient, token: self.lastToken)
+                self.playSegmentInternal(segmentId: next.segmentId, audioPath: next.audioPath, seekFraction: nil, apiClient: apiClient, token: self.lastToken)
                 self.prefetchNextIfAvailable(after: next.segmentId)
             }
         }

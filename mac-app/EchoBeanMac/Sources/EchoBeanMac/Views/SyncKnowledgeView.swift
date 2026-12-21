@@ -10,6 +10,9 @@ struct SyncKnowledgeView: View {
     @State private var gdriveRcloneRemote: String = ""
     @State private var gdriveRemoteFolder: String = "Echooooo"
     @State private var didSyncGDriveDraft = false
+    @State private var isHydratingGDriveDraft = false
+    @State private var gdriveSaveDebounceTask: Task<Void, Never>?
+    @State private var hasUnsavedGDriveDraft = false
 
     @State private var showAdvancedSync = false
     @State private var showSavedIndicator = false
@@ -105,6 +108,14 @@ struct SyncKnowledgeView: View {
         .background(DesignTokens.Colors.windowBackground)
         .onAppear {
             syncGDriveDraftFromConfig()
+        }
+        .onDisappear {
+            gdriveSaveDebounceTask?.cancel()
+            gdriveSaveDebounceTask = nil
+            if hasUnsavedGDriveDraft {
+                hasUnsavedGDriveDraft = false
+                Task { await saveGDriveConfigAuto() }
+            }
         }
         .onChange(of: appState.config) { _, _ in
             if !didSyncGDriveDraft {
@@ -474,7 +485,11 @@ struct SyncKnowledgeView: View {
                             .foregroundStyle(.secondary)
                         TextField("Echooooo", text: $gdriveRemoteFolder)
                             .textFieldStyle(.roundedBorder)
+                            .onChange(of: gdriveRemoteFolder) { _, _ in
+                                scheduleGDriveDebouncedSave()
+                            }
                             .onSubmit {
+                                gdriveSaveDebounceTask?.cancel()
                                 Task { await saveGDriveConfigAuto() }
                             }
                     }
@@ -490,6 +505,7 @@ struct SyncKnowledgeView: View {
                         }
                         .labelsHidden()
                         .onChange(of: gdriveMode) { _, newMode in
+                            guard !isHydratingGDriveDraft else { return }
                             gdriveEnabled = (newMode != "disabled")
                             Task { await saveGDriveConfigAuto() }
                         }
@@ -501,7 +517,14 @@ struct SyncKnowledgeView: View {
                             .foregroundStyle(.secondary)
                         HStack(spacing: 8) {
                             if !detectedRcloneRemotes.isEmpty {
-                                Picker("", selection: $gdriveRcloneRemote) {
+                                Picker("", selection: Binding(
+                                    get: { detectedRcloneRemotes.contains(gdriveRcloneRemote) ? gdriveRcloneRemote : "" },
+                                    set: { newVal in
+                                        gdriveRcloneRemote = newVal
+                                        gdriveSaveDebounceTask?.cancel()
+                                        Task { await saveGDriveConfigAuto() }
+                                    }
+                                )) {
                                     Text("自动匹配").tag("")
                                     ForEach(detectedRcloneRemotes, id: \.self) { remote in
                                         Text(remote).tag(remote)
@@ -509,13 +532,14 @@ struct SyncKnowledgeView: View {
                                 }
                                 .labelsHidden()
                                 .frame(width: 140)
-                                .onChange(of: gdriveRcloneRemote) { _, _ in
-                                    Task { await saveGDriveConfigAuto() }
-                                }
                             }
                             TextField("例如 gdrive:", text: $gdriveRcloneRemote)
                                 .textFieldStyle(.roundedBorder)
+                                .onChange(of: gdriveRcloneRemote) { _, _ in
+                                    scheduleGDriveDebouncedSave()
+                                }
                                 .onSubmit {
+                                    gdriveSaveDebounceTask?.cancel()
                                     Task { await saveGDriveConfigAuto() }
                                 }
                         }
@@ -565,12 +589,9 @@ struct SyncKnowledgeView: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        var updated = appState.config
-        updated.obsidianVaultDir = url.path
         Task {
-            let ok = await appState.saveConfigReturningSuccess(updated, showToast: false)
+            let ok = await appState.updateConfigPatch(obsidianVaultDir: url.path, obsidianEnabled: true)
             if ok {
-                appState.obsidianEnabled = true
                 flashSavedBadge()
             }
         }
@@ -592,6 +613,7 @@ struct SyncKnowledgeView: View {
     }
 
     private func syncGDriveDraftFromConfig() {
+        isHydratingGDriveDraft = true
         let cfg = appState.config
         gdriveEnabled = cfg.gdriveEnabled ?? true
         gdriveMode = cfg.gdriveMode ?? "auto"
@@ -602,19 +624,33 @@ struct SyncKnowledgeView: View {
         if appState.hasLoadedInitialConfig {
             didSyncGDriveDraft = true
         }
+        Task { @MainActor in
+            isHydratingGDriveDraft = false
+        }
+    }
+
+    private func scheduleGDriveDebouncedSave() {
+        guard !isHydratingGDriveDraft else { return }
+        hasUnsavedGDriveDraft = true
+        gdriveSaveDebounceTask?.cancel()
+        gdriveSaveDebounceTask = Task {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            await saveGDriveConfigAuto()
+        }
     }
 
     private func saveGDriveConfigAuto() async {
-        var updated = appState.config
-        updated.gdriveEnabled = gdriveEnabled
-        updated.gdriveMode = gdriveMode
-        updated.gdriveDesktopDir = gdriveDesktopDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.gdriveRcloneRemote = gdriveRcloneRemote.trimmingCharacters(in: .whitespacesAndNewlines)
+        hasUnsavedGDriveDraft = false
+        var patch = ConfigPatchPayload()
+        patch.gdriveEnabled = gdriveEnabled
+        patch.gdriveMode = gdriveMode
+        patch.gdriveDesktopDir = gdriveDesktopDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        patch.gdriveRcloneRemote = gdriveRcloneRemote.trimmingCharacters(in: .whitespacesAndNewlines)
         let folder = gdriveRemoteFolder.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.gdriveRemoteFolder = (folder.isEmpty || folder == "EchoBean") ? "Echooooo" : folder
-        let ok = await appState.saveConfigReturningSuccess(updated, showToast: false)
+        patch.gdriveRemoteFolder = (folder.isEmpty || folder == "EchoBean") ? "Echooooo" : folder
+        let ok = await appState.patchSettingsConfig(patch, showToast: false)
         if ok {
-            syncGDriveDraftFromConfig()
             flashSavedBadge()
         }
     }

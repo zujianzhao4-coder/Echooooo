@@ -1,6 +1,36 @@
+import AVFoundation
+import Combine
 import EchoBeanCore
 import SwiftUI
 import UIKit
+
+/// Single-source-of-truth UI state for global toasts and external deep-link navigation.
+/// Lives at app-launch lifetime so headless background `LiveActivityIntent` dispatches work
+/// before `ContentView` ever mounts and there is never a second competing toast timer.
+@MainActor
+final class EchoAppUIState: ObservableObject {
+    @Published var toastMessage: String?
+    @Published var pendingContentAction: ContentView.ExternalNavigationRequest?
+
+    private var toastClearTask: Task<Void, Never>?
+    var cancellables: Set<AnyCancellable> = []
+
+    func presentToast(_ message: String, durationNanoseconds: UInt64 = 2_800_000_000) {
+        toastClearTask?.cancel()
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            toastMessage = message
+        }
+        toastClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: durationNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                if self.toastMessage == message {
+                    self.toastMessage = nil
+                }
+            }
+        }
+    }
+}
 
 @main
 struct EchoBeanApp: App {
@@ -10,10 +40,8 @@ struct EchoBeanApp: App {
     @StateObject private var playbackController: AudioPlaybackController
     @StateObject private var watchRelay: WatchRelayManager
     @StateObject private var passportBLE: PassportBLERelayManager
-    @StateObject private var liveActivityManager = EchoLiveActivityManager()
-    @State private var toastMessage: String?
-    @State private var toastClearTask: Task<Void, Never>?
-    @State private var pendingContentAction: ContentView.ExternalNavigationRequest?
+    @StateObject private var liveActivityManager: EchoLiveActivityManager
+    @StateObject private var appUIState: EchoAppUIState
 
     init() {
         let isUITestSeed: Bool
@@ -55,20 +83,56 @@ struct EchoBeanApp: App {
             sync.reloadQueueState()
             sync.triggerSync()
         }
+        let liveActivity = EchoLiveActivityManager()
+        let uiState = EchoAppUIState()
+
+        // Bind Live Activity Combine lifecycle & shared widget snapshot publication synchronously at launch
+        // so headless background `LiveActivityIntent` execution never waits for `ContentView.onAppear`.
+        liveActivity.bindSessionSources(
+            recorder: audio,
+            syncManager: sync,
+            passportBLE: passport,
+            watchRelay: relay
+        )
+        audio.$state
+            .dropFirst()
+            .removeDuplicates()
+            .sink { newState in
+                sync.publishSharedWidgetSnapshotIfEntitled(isRecording: newState == .recording)
+            }
+            .store(in: &uiState.cancellables)
+
+        EchoAppActionDispatcher.shared.isRecordingActiveProvider = {
+            audio.state == .recording || audio.hasActiveSession || passport.isRemoteRecording
+        }
+        EchoAppActionDispatcher.shared.attachAsyncHandler { route in
+            await Self.executeRoute(
+                route,
+                recorder: audio,
+                syncManager: sync,
+                playbackController: playback,
+                passportBLE: passport,
+                liveActivityManager: liveActivity,
+                uiState: uiState
+            )
+        }
+
         _syncManager = StateObject(wrappedValue: sync)
         _recorder = StateObject(wrappedValue: audio)
         _playbackController = StateObject(wrappedValue: playback)
         _watchRelay = StateObject(wrappedValue: relay)
         _passportBLE = StateObject(wrappedValue: passport)
+        _liveActivityManager = StateObject(wrappedValue: liveActivity)
+        _appUIState = StateObject(wrappedValue: uiState)
 
-        // Crash-recovery: purge stale `.tmp.m4a` fragments (NEVER active live recordings) and recover unqueued `.m4a` files.
+        // Crash-recovery: purge stale `.tmp.m4a` fragments (checking live active temp files under lock)
+        // and recover unqueued `.m4a` files.
         if !isUITestSeed {
             let resolvedDevice = deviceName.isEmpty ? "iPhone" : deviceName
             DispatchQueue.global(qos: .utility).async {
-                let activeTemps = audio.activeTemporaryFileNames()
                 let recovery = queueStore.recoverOrphanedAudioFiles(
                     deviceName: resolvedDevice,
-                    excludingTempFileNames: activeTemps
+                    excludingTempFileNamesProvider: { audio.activeTemporaryFileNames() }
                 )
                 if recovery.recoveredCount > 0 {
                     Task { @MainActor in
@@ -124,27 +188,26 @@ struct EchoBeanApp: App {
                 watchRelay: watchRelay,
                 passportBLE: passportBLE,
                 liveActivity: liveActivityManager,
-                toastMessage: $toastMessage,
-                externalAction: $pendingContentAction
-            )
-            .onAppear {
-                EchoAppActionDispatcher.shared.attachHandler { route in
-                    executeRoute(route)
+                toastMessage: appUIState.toastMessage,
+                externalAction: $appUIState.pendingContentAction,
+                onShowToast: { message in
+                    appUIState.presentToast(message)
                 }
-                configureLiveActivityBindings()
-                syncLiveActivityFromRecorder()
-            }
+            )
             .onOpenURL { url in
                 handleIncomingURL(url)
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     syncManager.handleAppBecameActive()
-                    liveActivityManager.refreshSystemAvailability()
+                    passportBLE.ensureAutoDiscovery()
+                    liveActivityManager.refreshOnForeground()
+                } else if phase == .background {
+                    syncManager.handleAppEnteredBackground()
                 }
                 #if DEBUG
                 if phase == .background && ProcessInfo.processInfo.arguments.contains("-UITestExpandIslandOnBackground") {
-                    let bgTask = UIApplication.shared.beginBackgroundTask(withName: "EchoIslandExpandPreview")
+                    let bgTask = OneShotBackgroundTask(name: "EchoIslandExpandPreview")
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 1_400_000_000)
                         liveActivityManager.triggerExpandedIslandAlert(
@@ -152,56 +215,10 @@ struct EchoBeanApp: App {
                             body: "★ 2 · Mac 联动本地 SenseVoice 实时转写中"
                         )
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        if bgTask != .invalid {
-                            UIApplication.shared.endBackgroundTask(bgTask)
-                        }
+                        bgTask.end()
                     }
                 }
                 #endif
-            }
-            .onChange(of: recorder.state) { _, newState in
-                syncManager.publishSharedWidgetSnapshotIfEntitled(isRecording: newState == .recording)
-                syncLiveActivityFromRecorder()
-            }
-            .onChange(of: recorder.sessionHighlightCount) { _, _ in
-                syncLiveActivityFromRecorder()
-            }
-            .onChange(of: recorder.currentHighlightNote) { _, _ in
-                syncLiveActivityFromRecorder()
-            }
-            .onChange(of: syncManager.connectionState) { _, _ in
-                if recorder.hasActiveSession {
-                    syncLiveActivityFromRecorder()
-                }
-            }
-            .onChange(of: syncManager.remoteAsrEngine) { _, _ in
-                if recorder.hasActiveSession {
-                    syncLiveActivityFromRecorder()
-                }
-            }
-            .onChange(of: passportBLE.isRemoteRecording) { _, isRemote in
-                liveActivityManager.syncPassportRemoteRecording(
-                    isRemoteRecording: isRemote,
-                    deviceName: passportBLE.deviceName,
-                    durationSec: isRemote ? passportBLE.activeSessionDurationSec : passportBLE.lastCompletedSessionDurationSec,
-                    liveLevel: passportBLE.liveAudioLevel,
-                    isMacConnected: syncManager.connectionState.isConnected,
-                    asrEngineLabel: syncManager.activeASREngineDisplayName,
-                    iPhoneIsRecording: recorder.state == .recording
-                )
-            }
-            .onChange(of: watchRelay.lastReceivedAt) { _, _ in
-                if let summary = watchRelay.lastReceivedSummary, !recorder.hasActiveSession {
-                    liveActivityManager.showTransientPulse(
-                        phase: .syncing,
-                        sourceLabel: "Apple Watch 回传",
-                        engineBadge: syncManager.connectionState.isConnected
-                            ? "Mac 联动 · 本地 \(syncManager.activeASREngineDisplayName)"
-                            : "已接收至 iPhone 本地队列",
-                        detailLine: summary,
-                        isMacConnected: syncManager.connectionState.isConnected
-                    )
-                }
             }
         }
     }
@@ -211,54 +228,105 @@ struct EchoBeanApp: App {
             let route = try EchoDeepLink.parse(url)
             EchoAppActionDispatcher.shared.dispatch(route)
         } catch {
-            presentToast("暂不支持该链接格式")
+            appUIState.presentToast("暂不支持该链接格式")
         }
     }
 
-    private func executeRoute(_ route: EchoActionRoute) {
+    private static func isMicrophonePermissionDenied() -> Bool {
+        AVAudioApplication.shared.recordPermission == .denied
+    }
+
+    @MainActor
+    private static func executeRoute(
+        _ route: EchoActionRoute,
+        recorder: AudioRecorderManager,
+        syncManager: BonjourSyncManager,
+        playbackController: AudioPlaybackController,
+        passportBLE: PassportBLERelayManager,
+        liveActivityManager: EchoLiveActivityManager,
+        uiState: EchoAppUIState
+    ) async {
         switch route {
         case .record(let payload):
-            pendingContentAction = .switchToRecord
+            uiState.pendingContentAction = .switchToRecord
             if payload.source.hasSuffix("_inspect") {
                 return
             }
+            if payload.source == "live_activity_resume" {
+                if recorder.state == .pausedByUser || recorder.state == .pausedByInterruption {
+                    playbackController.stop()
+                    recorder.resumeRecording()
+                    if !isMicrophonePermissionDenied() && recorder.lastErrorMessage == nil {
+                        uiState.presentToast("已恢复录音")
+                    }
+                } else if recorder.state == .idle {
+                    uiState.presentToast("当前未在录音")
+                }
+                await liveActivityManager.waitForPendingUpdates()
+                return
+            }
+
             if recorder.state == .recording {
-                presentToast("Echooooo 正在录音中")
+                uiState.presentToast("Echooooo 正在录音中")
             } else if recorder.state == .pausedByUser || recorder.state == .pausedByInterruption {
+                playbackController.stop()
                 recorder.resumeRecording()
-                presentToast("已恢复录音")
+                if !isMicrophonePermissionDenied() && recorder.lastErrorMessage == nil {
+                    uiState.presentToast("已恢复录音")
+                }
             } else if passportBLE.isRemoteRecording && (payload.source.hasPrefix("dynamic_island") || payload.source.hasPrefix("lockscreen_live")) {
                 return
             } else {
                 playbackController.stop()
                 recorder.startRecording()
-                presentToast("已开始录音")
+                if !isMicrophonePermissionDenied() && recorder.lastErrorMessage == nil && recorder.state == .recording {
+                    uiState.presentToast("已开始录音")
+                }
             }
+            await liveActivityManager.waitForPendingUpdates()
 
         case .togglePause:
             if recorder.state == .recording {
                 recorder.pauseRecording(byUser: true)
-                presentToast("已暂停录音，前段已安全保存")
+                uiState.presentToast("已暂停录音，前段已安全保存")
             } else if recorder.state == .pausedByUser || recorder.state == .pausedByInterruption {
-                playbackController.stop()
-                recorder.resumeRecording()
-                presentToast("已继续录音")
+                if UIApplication.shared.applicationState == .active {
+                    playbackController.stop()
+                    recorder.resumeRecording()
+                    if !isMicrophonePermissionDenied() && recorder.lastErrorMessage == nil {
+                        uiState.presentToast("已继续录音")
+                    }
+                } else {
+                    // iOS forbids starting microphone capture from background; refresh Live Activity
+                    // so the island displays the foreground-opening Resume intent cleanly.
+                    liveActivityManager.syncFromBoundRecorder()
+                }
+            } else {
+                uiState.presentToast("当前未在录音")
             }
+            await liveActivityManager.waitForPendingUpdates()
 
         case .stop:
-            if recorder.state == .recording || recorder.hasActiveSession {
+            if liveActivityManager.isShowingRemotePassport && passportBLE.isRemoteRecording {
+                passportBLE.stopRemoteRecording()
+                uiState.presentToast("已停止 AI Passport 录音")
+            } else if recorder.state == .recording {
                 recorder.stopAndFinishSession()
-                presentToast("已停止录音并保存")
+                uiState.presentToast("已停止录音并保存")
             } else if passportBLE.isRemoteRecording {
                 passportBLE.stopRemoteRecording()
-                presentToast("已停止 AI Passport 录音")
+                uiState.presentToast("已停止 AI Passport 录音")
+            } else if recorder.hasActiveSession {
+                recorder.stopAndFinishSession()
+                uiState.presentToast("已停止录音并保存")
             } else {
-                presentToast("当前未在录音")
+                uiState.presentToast("当前未在录音")
             }
+            await liveActivityManager.waitForPendingUpdates()
 
         case .pair(let payload):
             syncManager.applyPairing(payload)
-            presentToast("已配对电脑：\(payload.name)")
+            uiState.presentToast("已配对电脑：\(payload.name)")
 
         case .clip(let payload):
             syncManager.enqueueClip(
@@ -267,7 +335,7 @@ struct EchoBeanApp: App {
                 note: payload.note
             )
             let sourceName = EchoBeanTheme.sourceDisplayName(payload.sourceApp)
-            if !recorder.hasActiveSession {
+            if !recorder.hasActiveSession && recorder.state == .idle && !passportBLE.isRemoteRecording {
                 liveActivityManager.showTransientPulse(
                     phase: .transcribing,
                     sourceLabel: "\(sourceName)收录",
@@ -278,16 +346,16 @@ struct EchoBeanApp: App {
                     isMacConnected: syncManager.connectionState.isConnected
                 )
             }
-            presentToast("已收藏\(sourceName)内容，正在整理")
+            uiState.presentToast("已收藏\(sourceName)内容，正在整理")
 
         case .openClipComposer:
-            pendingContentAction = .openClipComposer
+            uiState.pendingContentAction = .openClipComposer
 
         case .ask(let payload):
-            pendingContentAction = .openAsk(query: payload.query)
+            uiState.pendingContentAction = .openAsk(query: payload.query)
 
         case .today:
-            pendingContentAction = .openTodaySummary
+            uiState.pendingContentAction = .openTodaySummary
 
         case .highlight(let payload):
             if recorder.state == .recording || recorder.hasActiveSession {
@@ -297,50 +365,8 @@ struct EchoBeanApp: App {
             } else {
                 syncManager.enqueueHighlight(note: payload.note)
             }
-            presentToast(payload.note.isEmpty ? "已标重点" : "已标重点：\(payload.note)")
-        }
-    }
-
-    private func configureLiveActivityBindings() {
-        let sync = syncManager
-        let rec = recorder
-        liveActivityManager.bindMeter(to: rec)
-        liveActivityManager.bindPassportMeter(
-            to: passportBLE,
-            isMacConnected: { [weak sync] in sync?.connectionState.isConnected ?? false },
-            asrEngineLabel: { [weak sync] in sync?.activeASREngineDisplayName ?? "SenseVoice" },
-            isPhoneRecording: { [weak rec] in rec?.state == .recording }
-        )
-    }
-
-    private func syncLiveActivityFromRecorder() {
-        liveActivityManager.syncRecordingSession(
-            recorderState: recorder.state,
-            hasActiveSession: recorder.hasActiveSession,
-            sessionId: recorder.currentSessionId,
-            elapsedSeconds: recorder.liveMeter.sessionElapsedSeconds,
-            highlightCount: recorder.sessionHighlightCount,
-            highlightNote: recorder.currentHighlightNote,
-            waveformSamples: recorder.liveMeter.waveformSamples,
-            isSpeechActive: recorder.liveMeter.isSpeechActive,
-            isMacConnected: syncManager.connectionState.isConnected,
-            asrEngineLabel: syncManager.activeASREngineDisplayName
-        )
-    }
-
-    private func presentToast(_ message: String) {
-        toastClearTask?.cancel()
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-            toastMessage = message
-        }
-        toastClearTask = Task {
-            try? await Task.sleep(nanoseconds: 2_800_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.25)) {
-                if toastMessage == message {
-                    toastMessage = nil
-                }
-            }
+            uiState.presentToast(payload.note.isEmpty ? "已标重点" : "已标重点：\(payload.note)")
+            await liveActivityManager.waitForPendingUpdates()
         }
     }
 }

@@ -15,6 +15,7 @@ struct AddClipSheet: View {
     @State private var detectedSource: String = "web"
     @State private var extractedURL: String?
     @State private var clipboardBanner: String?
+    @State private var lastAnalyzedInput: String = ""
 
     private let quickNoteTags = ["关键灵感", "深度复盘", "待听收藏", "金句摘录"]
 
@@ -288,9 +289,13 @@ struct AddClipSheet: View {
     }
 
     private func detectClipboardHintSilently() {
-        UIPasteboard.general.detectPatterns(for: [.probableWebURL]) { result in
-            DispatchQueue.main.async {
-                if case .success(let patterns) = result, patterns.contains(.probableWebURL), rawInput.isEmpty {
+        UIPasteboard.general.detectPatterns(for: [.probableWebURL], inItemSet: nil) { result in
+            guard case .success(let itemPatterns) = result,
+                  itemPatterns.contains(where: { $0.contains(.probableWebURL) }) else {
+                return
+            }
+            Task { @MainActor in
+                if rawInput.isEmpty {
                     clipboardBanner = "检测到剪贴板中有链接，轻点右上角「粘贴」即可一键填入"
                 }
             }
@@ -302,6 +307,7 @@ struct AddClipSheet: View {
         guard !trimmed.isEmpty else { return }
 
         if let payload = URLSchemeParser.extractSharePayload(from: trimmed) {
+            lastAnalyzedInput = trimmed
             rawInput = trimmed
             extractedURL = payload.url
             detectedSource = payload.sourceApp
@@ -314,6 +320,20 @@ struct AddClipSheet: View {
     }
 
     private func analyzeInput(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            lastAnalyzedInput = ""
+            extractedURL = nil
+            detectedSource = "web"
+            clipboardBanner = nil
+            if !autoFilledNote.isEmpty && note.trimmingCharacters(in: .whitespacesAndNewlines) == autoFilledNote {
+                note = ""
+            }
+            autoFilledNote = ""
+            return
+        }
+        guard value != lastAnalyzedInput else { return }
+        lastAnalyzedInput = value
         if let payload = URLSchemeParser.extractSharePayload(from: value) {
             extractedURL = payload.url
             detectedSource = payload.sourceApp

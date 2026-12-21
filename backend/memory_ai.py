@@ -255,10 +255,23 @@ def _normalize_insights_dict(
     }
 
 
+def _effective_transcript(task: dict[str, Any]) -> str:
+    """Return non-empty polished_transcript when available, otherwise fall back to raw transcript."""
+    meta = task.get("metadata")
+    if isinstance(meta, dict):
+        polished = str(meta.get("polished_transcript") or "").strip()
+        if polished:
+            return polished
+    top_polished = str(task.get("polished_transcript") or "").strip()
+    if top_polished:
+        return top_polished
+    return str(task.get("transcript") or "").strip()
+
+
 def _generate_local_insights(task: dict[str, Any]) -> dict[str, Any]:
     """Deterministic extractive insights that always succeed offline in <1ms."""
     title = (task.get("title") or "未命名记录").strip()
-    transcript = (task.get("transcript") or "").strip()
+    transcript = _effective_transcript(task)
     note = (task.get("highlight_note") or "").strip()
     meta = task.get("metadata") or {}
     platform = (task.get("platform") or "").strip()
@@ -322,7 +335,7 @@ def _generate_local_insights(task: dict[str, Any]) -> dict[str, Any]:
             tags.append(clean_t)
     if platform and platform not in ("web", "generic", "unknown") and platform not in tags:
         tags.append(platform)
-    for topic_tag in summarizer._extract_tags([task]):
+    for topic_tag in summarizer._extract_tags([{**task, "transcript": transcript}]):
         clean_tag = topic_tag.lstrip("#").strip()
         if clean_tag and clean_tag != "echobean" and clean_tag not in tags:
             tags.append(clean_tag)
@@ -378,6 +391,7 @@ def generate_segment_insights(
 
     cfg = cfg or load_config()
     local_fallback = _generate_local_insights(task)
+    transcript = _effective_transcript(task)
 
     content = "\n".join(
         p
@@ -386,11 +400,11 @@ def generate_segment_insights(
             f"平台：{task.get('platform') or task.get('kind') or ''}",
             f"作者：{task.get('author') or ''}" if task.get("author") else "",
             f"备注：{task.get('highlight_note') or ''}" if task.get("highlight_note") else "",
-            f"正文：\n{(task.get('transcript') or '')[:3500]}",
+            f"正文：\n{transcript[:3500]}",
         )
         if p
     )
-    if not (task.get("transcript") or task.get("highlight_note") or "").strip():
+    if not (transcript or (task.get("highlight_note") or "").strip()):
         return local_fallback
 
     messages = [
@@ -460,7 +474,7 @@ def find_related_memories(
         for p in (
             _clean_title_for_similarity(task.get("title") or ""),
             task.get("highlight_note") or "",
-            (task.get("transcript") or "")[:2000],
+            _effective_transcript(task)[:2000],
             " ".join(target_tags),
         )
         if p
@@ -484,12 +498,13 @@ def find_related_memories(
             )
             if str(t).strip()
         }
+        other_transcript = _effective_transcript(other)
         other_text = " ".join(
             p
             for p in (
                 _clean_title_for_similarity(other.get("title") or ""),
                 other.get("highlight_note") or "",
-                (other.get("transcript") or "")[:2000],
+                other_transcript[:2000],
                 " ".join(other_tags),
             )
             if p
@@ -524,7 +539,7 @@ def find_related_memories(
             score += 0.35
 
         shared_terms = list(dict.fromkeys([*shared_tags, *shared_ascii, *shared_bigrams]))[:6]
-        snippet_src = (other.get("transcript") or other.get("highlight_note") or other.get("title") or "").strip()
+        snippet_src = (other_transcript or other.get("highlight_note") or other.get("title") or "").strip()
         snippet_clean = re.sub(r"\s+", " ", snippet_src)
         snippet = snippet_clean if len(snippet_clean) <= 140 else snippet_clean[:137].rstrip() + "…"
 
@@ -597,7 +612,7 @@ def _build_local_segment_chat_answer(
     related_tasks: list[dict[str, Any]],
 ) -> str:
     title = (task.get("title") or "这条记录").strip()
-    transcript = (task.get("transcript") or "").strip()
+    transcript = _effective_transcript(task)
     note = (task.get("highlight_note") or "").strip()
     insights = (task.get("metadata") or {}).get("insights")
     if not isinstance(insights, dict):
@@ -710,7 +725,7 @@ def chat_with_segment(
         context_parts.append(f"作者：{task['author']}")
     if task.get("highlight_note"):
         context_parts.append(f"用户备注：{task['highlight_note']}")
-    context_parts.append(f"完整正文：\n{(task.get('transcript') or '')[:4500]}")
+    context_parts.append(f"完整正文：\n{_effective_transcript(task)[:4500]}")
     if rel_list:
         rel_lines = [
             f"- [{r['date']}] {r['title']}: {r['snippet']}" for r in rel_list[:3]

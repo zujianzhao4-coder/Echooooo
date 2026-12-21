@@ -157,15 +157,35 @@ struct FloatingCapsuleHUDView: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let expandUpward = appState.floatingHUDDockAlignment.isBottomAnchored
 
         VStack(alignment: .leading, spacing: 0) {
-            // Primary Top Bar
+            // When bottom-anchored, render hover shelf ABOVE primaryIslandBar so the primary bar
+            // stays rock-steady under the cursor instead of jumping away and oscillating.
+            if showExpandedShelf && expandUpward {
+                hoverExpandedShelf
+                    .padding(.horizontal, 10)
+                    .padding(.top, 9)
+                    .padding(.bottom, 8)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .move(edge: .bottom))
+                    )
+
+                Rectangle()
+                    .fill(DesignTokens.CeramicGlass.subtleDivider)
+                    .frame(height: 0.75)
+                    .padding(.horizontal, 12)
+            }
+
+            // Primary Island Bar
             primaryIslandBar
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
 
-            // Smooth Downward Hover Shelf (zero vertical jitter because FloatingHUDController pins top edge)
-            if showExpandedShelf {
+            // Smooth Downward Hover Shelf (top-anchored default)
+            if showExpandedShelf && !expandUpward {
                 Rectangle()
                     .fill(DesignTokens.CeramicGlass.subtleDivider)
                     .frame(height: 0.75)
@@ -213,7 +233,11 @@ struct FloatingCapsuleHUDView: View {
             handleCapsuleHover(hovering)
         }
         .contextMenu {
-            Button(audioRecorder.isRecording ? "停止录音并转写 (⌘⇧R)" : "开始语音记录 (⌘⇧R)") {
+            let recKey = appState.shortcutLabel(for: .toggleRecording)
+            let clipKey = appState.shortcutLabel(for: .quickClip)
+            let askKey = appState.shortcutLabel(for: .askMemory)
+            let hudKey = appState.shortcutLabel(for: .toggleFloatingHUD)
+            Button(audioRecorder.isRecording ? "停止录音并转写 (\(recKey))" : "开始语音记录 (\(recKey))") {
                 Task { await appState.toggleRecording() }
             }
             if audioRecorder.isRecording {
@@ -225,10 +249,10 @@ struct FloatingCapsuleHUDView: View {
                 }
             }
             Divider()
-            Button("剪贴板链接一键收录 (⌘⇧V)") {
+            Button("剪贴板链接一键收录 (\(clipKey))") {
                 Task { await appState.quickClipFromClipboardOrOpenComposer() }
             }
-            Button("问问过去的自己 (⌘⇧K)") {
+            Button("问问过去的自己 (\(askKey))") {
                 appState.openAskMemoryFromGlobalTrigger()
             }
             Divider()
@@ -238,13 +262,13 @@ struct FloatingCapsuleHUDView: View {
             Button("打开主工作台") {
                 appState.bringMainWindowToFront()
             }
-            Button("隐藏顶部悬浮胶囊 (⌘⇧E)") {
+            Button("隐藏顶部悬浮胶囊 (\(hudKey))") {
                 appState.setFloatingHUDVisible(false)
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 6)
-        .padding(.bottom, 22)
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
         .background(
             GeometryReader { proxy in
                 Color.clear.preference(key: HUDContentSizePreferenceKey.self, value: proxy.size)
@@ -254,9 +278,21 @@ struct FloatingCapsuleHUDView: View {
             onPreferredSizeChange(size)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: appState.floatingHUDDockAlignment.swiftUIAlignment)
+        .onChange(of: supportsHoverShelf) { _, supported in
+            if !supported {
+                resetHoverState()
+            }
+        }
+        .onChange(of: modeAnimationKey) { _, _ in
+            if !supportsHoverShelf {
+                resetHoverState()
+            }
+        }
+        .onChange(of: appState.floatingHUDResetHoverTrigger) { _, _ in
+            resetHoverState()
+        }
         .onDisappear {
-            hoverDebounceTask?.cancel()
-            hoverDebounceTask = nil
+            resetHoverState()
         }
         .animation(reduceMotion ? nil : DesignTokens.CeramicGlass.islandSpring, value: modeAnimationKey)
         .animation(reduceMotion ? nil : DesignTokens.CeramicGlass.islandSpring, value: showExpandedShelf)
@@ -421,7 +457,7 @@ struct FloatingCapsuleHUDView: View {
                     .shadow(color: DesignTokens.CeramicGlass.coral.opacity(0.26), radius: 5, y: 1.5)
                 }
                 .buttonStyle(.plain)
-                .help("停止录音并本地转写 (⌘⇧R)")
+                .help("停止录音并本地转写 (\(appState.shortcutLabel(for: .toggleRecording)))")
             }
         }
         .frame(height: 32)
@@ -438,7 +474,7 @@ struct FloatingCapsuleHUDView: View {
                     .tint(DesignTokens.CeramicGlass.emerald)
             }
 
-            let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode ?? "local").lowercased() == "cloud"
+            let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode).lowercased() == "cloud"
             Text(isCloudASR ? "云端语音转写中…" : "SenseVoice 本地转写中…")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(DesignTokens.CeramicGlass.inkPrimary)
@@ -516,7 +552,7 @@ struct FloatingCapsuleHUDView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help("后台收录该 \(clip.platformLabel) 链接并自动提炼写入 \(appState.primaryDestinationLabel) (⌘⇧V)")
+            .help("后台收录该 \(clip.platformLabel) 链接并自动提炼写入 \(appState.primaryDestinationLabel) (\(appState.shortcutLabel(for: .quickClip)))")
 
             // Crisp Dismiss Button
             microIconButton(
@@ -732,7 +768,7 @@ struct FloatingCapsuleHUDView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help("开始语音记录 (⌘⇧R)")
+            .help("开始语音记录 (\(appState.shortcutLabel(for: .toggleRecording)))")
 
             hairlineDivider(height: 16)
 
@@ -759,7 +795,7 @@ struct FloatingCapsuleHUDView: View {
             }
             .buttonStyle(.plain)
             .onHover { setHover("clip-idle", $0) }
-            .help("一键收录剪贴板链接 (⌘⇧V)")
+            .help("一键收录剪贴板链接 (\(appState.shortcutLabel(for: .quickClip)))")
 
             // Quick Ask AI trigger
             Button {
@@ -784,7 +820,7 @@ struct FloatingCapsuleHUDView: View {
             }
             .buttonStyle(.plain)
             .onHover { setHover("ask-idle", $0) }
-            .help("问问过去的自己 (⌘⇧K)")
+            .help("问问过去的自己 (\(appState.shortcutLabel(for: .askMemory)))")
 
             // Optional compact external device online indicator
             if let firstExternal = externalOnlineDevices.first {
@@ -841,7 +877,7 @@ struct FloatingCapsuleHUDView: View {
             if let recent = appState.latestCapturePreviewSnippet, !recent.isEmpty {
                 return "最近记录：\(recent)"
             }
-            let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode ?? "local").lowercased() == "cloud"
+            let isCloudASR = (appState.health?.asrMode ?? appState.config.asrMode).lowercased() == "cloud"
             if isPaused {
                 return isCloudASR
                     ? "已暂停录制，点击继续恢复录音，点击停止立即上传转写。"
@@ -969,7 +1005,7 @@ struct FloatingCapsuleHUDView: View {
 
                     Spacer(minLength: 8)
 
-                    Text("⌘⇧K")
+                    Text(appState.shortcutLabel(for: .askMemory))
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(DesignTokens.CeramicGlass.inkSecondary)
                         .padding(.horizontal, 6)
@@ -1003,7 +1039,7 @@ struct FloatingCapsuleHUDView: View {
             }
             .buttonStyle(.plain)
             .onHover { setHover("shelf-ask", $0) }
-            .help("检索全部历史录音与 Obsidian 笔记并提问 (⌘⇧K)")
+            .help("检索全部历史录音与 Obsidian 笔记并提问 (\(appState.shortcutLabel(for: .askMemory)))")
 
             // Bottom Studio Meta & Micro Window Controls
             HStack(spacing: 6) {
@@ -1051,7 +1087,7 @@ struct FloatingCapsuleHUDView: View {
                         id: "hide",
                         icon: "xmark",
                         iconSize: 9.5,
-                        help: "隐藏悬浮胶囊 (⌘⇧E)"
+                        help: "隐藏悬浮胶囊 (\(appState.shortcutLabel(for: .toggleFloatingHUD)))"
                     ) {
                         appState.setFloatingHUDVisible(false)
                     }
@@ -1092,7 +1128,7 @@ struct FloatingCapsuleHUDView: View {
         }
         .buttonStyle(.plain)
         .onHover { setHover("quick-ask", $0) }
-        .help("问问过去的自己 (⌘⇧K)")
+        .help("问问过去的自己 (\(appState.shortcutLabel(for: .askMemory)))")
     }
 
     private func shelfMicroButton(
@@ -1152,6 +1188,13 @@ struct FloatingCapsuleHUDView: View {
 
     private func setHover(_ id: String, _ hovering: Bool) {
         hoveredControl = hovering ? id : (hoveredControl == id ? nil : hoveredControl)
+    }
+
+    private func resetHoverState() {
+        hoverDebounceTask?.cancel()
+        hoverDebounceTask = nil
+        isHoverExpanded = false
+        hoveredControl = nil
     }
 
     private func handleCapsuleHover(_ hovering: Bool) {

@@ -11,7 +11,7 @@ import sys
 import uvicorn
 
 from backend.config import ensure_writable_tempdir
-from backend.server import app, get_server_port
+from backend.server import app, get_server_port, install_uvicorn_shutdown_hook
 
 PORT_FALLBACK_SPAN = 20
 
@@ -60,6 +60,7 @@ def main() -> None:
             file=sys.stderr,
             flush=True,
         )
+    install_uvicorn_shutdown_hook()
     uvicorn.run(app, host=host, port=port, log_level="info", timeout_graceful_shutdown=3)
 
 

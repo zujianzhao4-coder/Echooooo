@@ -490,9 +490,8 @@ final class UpdateManager: ObservableObject {
             let receipt = engine.makePendingReceipt(for: manifest)
             try engine.installer.writePendingReceipt(receipt)
 
-            // Stop local backend & active services cleanly before spawning detached swapper
-            prepareForTermination?()
-
+            // Launch detached swapper FIRST (it waits on our PID before touching disk),
+            // so if launch fails, local backend & services remain completely intact.
             try engine.installer.launchDetachedSwapper(
                 stagedAppURL: staged.stagedAppURL,
                 targetAppURL: targetURL,
@@ -501,6 +500,8 @@ final class UpdateManager: ObservableObject {
                 relaunch: true
             )
 
+            // Swapper is live and waiting for our PID; now shut down local backend cleanly and exit.
+            prepareForTermination?()
             NSApplication.shared.terminate(nil)
         } catch let updateErr as UpdateError {
             engine.installer.clearPendingReceipt()

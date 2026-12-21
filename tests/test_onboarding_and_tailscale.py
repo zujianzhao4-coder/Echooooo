@@ -445,13 +445,20 @@ def test_shortcuts_bundles_are_valid_and_truthful() -> None:
     with clip_path.open("rb") as fh:
         clip_plist = plistlib.load(fh)
     assert "ActionExtension" in clip_plist["WFWorkflowTypes"]
+    assert "WatchKit" not in clip_plist["WFWorkflowTypes"]
     clip_actions = clip_plist["WFWorkflowActions"]
     assert [a["WFWorkflowActionIdentifier"] for a in clip_actions] == [
+        "is.workflow.actions.detect.link",
+        "is.workflow.actions.conditional",
+        "is.workflow.actions.getitemfromlist",
+        "is.workflow.actions.conditional",
+        "is.workflow.actions.gettext",
+        "is.workflow.actions.conditional",
         "is.workflow.actions.urlencode",
         "is.workflow.actions.openurl",
     ]
-    urlencode_uuid = clip_actions[0]["WFWorkflowActionParameters"]["UUID"]
-    open_input = clip_actions[1]["WFWorkflowActionParameters"]["WFInput"]["Value"]
+    urlencode_uuid = clip_actions[-2]["WFWorkflowActionParameters"]["UUID"]
+    open_input = clip_actions[-1]["WFWorkflowActionParameters"]["WFInput"]["Value"]
     expected_prefix = "echobean://clip?url="
     assert open_input["string"] == f"{expected_prefix}\uFFFC"
     assert f"{{{len(expected_prefix)}, 1}}" in open_input["attachmentsByRange"]
@@ -459,6 +466,7 @@ def test_shortcuts_bundles_are_valid_and_truthful() -> None:
 
     with hl_path.open("rb") as fh:
         hl_plist = plistlib.load(fh)
+    assert "WatchKit" not in hl_plist["WFWorkflowTypes"]
     hl_actions = hl_plist["WFWorkflowActions"]
     assert [a["WFWorkflowActionIdentifier"] for a in hl_actions] == [
         "is.workflow.actions.ask",

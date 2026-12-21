@@ -31,8 +31,9 @@ struct AskEchoesMobileView: View {
     @State private var didApplyInitialQuery: Bool = false
     @State private var selectedDays: Int = 90
     @State private var isAsking: Bool = false
+    @State private var askTask: Task<Void, Never>? = nil
     @State private var turns: [MobileAskTurn] = []
-    @State private var copiedAnswer: Bool = false
+    @State private var copiedTurnId: UUID? = nil
     @FocusState private var isInputFocused: Bool
 
     private let dayOptions: [(label: String, days: Int)] = [
@@ -86,7 +87,7 @@ struct AskEchoesMobileView: View {
                                     .padding(.vertical, 8)
                                     .background(EchoBeanTheme.teal.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                                    answerCard(turn.response)
+                                    answerCard(turn.response, turnId: turn.id)
 
                                     if idx == turns.count - 1 {
                                         if let followups = turn.response.suggestedFollowups, !followups.isEmpty, !isAsking {
@@ -130,6 +131,21 @@ struct AskEchoesMobileView: View {
                     submitQuery()
                 }
             }
+            .onChange(of: initialQuery) { _, newValue in
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                askTask?.cancel()
+                askTask = nil
+                isAsking = false
+                didApplyInitialQuery = true
+                question = trimmed
+                submitQuery()
+            }
+            .onDisappear {
+                askTask?.cancel()
+                askTask = nil
+                isAsking = false
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
@@ -139,10 +155,15 @@ struct AskEchoesMobileView: View {
                 if !turns.isEmpty {
                     ToolbarItem(placement: .primaryAction) {
                         Button("新对话") {
+                            askTask?.cancel()
+                            askTask = nil
+                            isAsking = false
                             turns = []
                             question = ""
+                            copiedTurnId = nil
                         }
                         .font(.subheadline.weight(.medium))
+                        .disabled(isAsking)
                     }
                 }
             }
@@ -235,6 +256,8 @@ struct AskEchoesMobileView: View {
                             .foregroundStyle(active ? .white : .secondary)
                     }
                     .buttonStyle(.plain)
+                    .disabled(isAsking)
+                    .opacity(isAsking ? 0.55 : 1.0)
                 }
 
                 Spacer()
@@ -354,13 +377,16 @@ struct AskEchoesMobileView: View {
         )
     }
 
-    private func answerCard(_ res: MobileAskMemoryResponse) -> some View {
+    private func answerCard(_ res: MobileAskMemoryResponse, turnId: UUID) -> some View {
+        let isCopied = (copiedTurnId == turnId)
         let modeBadge: (text: String, color: Color) = {
             switch res.mode.lowercased() {
             case "llm":
                 return ("Mac + Obsidian · AI", EchoBeanTheme.indigo)
             case "offline_local":
                 return ("手机离线检索", EchoBeanTheme.amber)
+            case "server_error":
+                return ("Mac 服务端异常", EchoBeanTheme.coral)
             default:
                 return ("Mac 本地检索 · ¥0", EchoBeanTheme.teal)
             }
@@ -385,16 +411,18 @@ struct AskEchoesMobileView: View {
 
                 Button {
                     UIPasteboard.general.string = res.answer
-                    copiedAnswer = true
+                    copiedTurnId = turnId
                     onShowToast("已复制回答")
                     Task {
                         try? await Task.sleep(nanoseconds: 1_800_000_000)
-                        copiedAnswer = false
+                        if copiedTurnId == turnId {
+                            copiedTurnId = nil
+                        }
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: copiedAnswer ? "checkmark" : "doc.on.doc")
-                        Text(copiedAnswer ? "已复制" : "复制")
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        Text(isCopied ? "已复制" : "复制")
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(EchoBeanTheme.teal)
@@ -575,9 +603,10 @@ struct AskEchoesMobileView: View {
         question = ""
         isInputFocused = false
         isAsking = true
-        copiedAnswer = false
+        copiedTurnId = nil
 
-        Task {
+        askTask?.cancel()
+        askTask = Task {
             let res = await syncManager.askMemories(
                 question: trimmed,
                 history: historyPayload,
@@ -585,8 +614,10 @@ struct AskEchoesMobileView: View {
                 limit: 8,
                 includeObsidian: true
             )
+            guard !Task.isCancelled else { return }
             turns.append(MobileAskTurn(question: trimmed, response: res))
             isAsking = false
+            askTask = nil
         }
     }
 }

@@ -189,13 +189,13 @@ public enum AudioSessionRecoveryHelper {
         case .cannotInterruptOthers, .insufficientPriority, .siriIsRecording:
             return conflictStatusMessage
         case .permissionDenied:
-            return "请在系统设置中允许录音豆访问麦克风。"
+            return "请在系统设置中允许 Echooooo 访问麦克风。"
         case .resourceUnavailable, .invalidInputFormat:
             return "暂时无法连接麦克风，请检查耳机或蓝牙设备后重试。"
         case .mediaServicesFailed:
             return "系统声音服务暂时忙碌，请稍后再试。"
         case .cannotStartRecording:
-            return "当前无法启动录音，请回到录音豆后重试。"
+            return "当前无法启动录音，请回到 Echooooo 后重试。"
         case .diskFull:
             return "手机存储空间不足，请清理空间后再试。"
         case .other:
@@ -211,7 +211,7 @@ public enum AudioSessionRecoveryHelper {
             case .queueSave:
                 return "保存录音记录失败，请检查手机存储空间后重试。"
             case .permissionDenied:
-                return "请在系统设置中允许录音豆访问麦克风。"
+                return "请在系统设置中允许 Echooooo 访问麦克风。"
             }
         }
     }

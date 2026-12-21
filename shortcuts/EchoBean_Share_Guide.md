@@ -76,22 +76,22 @@
 ### 常见排查（30 秒定位）
 - **点了共享后 Echooooo 提示「未识别到有效链接」**：检查第 2 步「打开 URL」里插入的变量是否是 **`URL 编码后的文本`**（而不是原始的 `快捷指令输入`），并确认第 1 步模式是 **`编码`** 而非 `解码`。
 - **共享菜单里找不到「存入 Echooooo」**：打开快捷指令详情页（点击顶部名称下拉菜单）→ 确认已开启 **「在共享表单中显示」**，且输入类型包含 **「任何内容」**（或至少勾选 `URL`、`文本`、`Safari 浏览器网页`）。
-- **不想配置快捷指令也能零弹窗一键粘贴**：Echooooo iOS v1.6.0+ 在首页与记忆列表顶部均提供一级 **「粘贴链接」** 入口（基于系统原生 `PasteButton`），复制抖音/B站/YouTube/播客链接后点一下即可收录，零剪贴板权限弹窗。
+- **不想配置快捷指令也能零弹窗一键粘贴**：Echooooo iOS 在「录音」页提供 **「粘贴链接收内容」**、在「记录」页提供 **「粘贴链接收录」** 入口（基于系统原生 `PasteButton`），复制抖音/B站/YouTube/小红书/小宇宙/播客链接后点一下即可收录，零剪贴板权限弹窗。
 
 ---
 
 ## 三、日常使用方式
 
 ### 方式 1：系统分享菜单（推荐）
-1. 在 **YouTube / B站 / 小红书 / Safari** 中点击「分享」→「更多」→ 选择 **「存入 Echooooo」**。
-2. 在 **抖音** 中点击「分享」→「分享到 / 更多（系统分享）」→ 选择 **「存入 Echooooo」**；若抖音只提供「复制链接」，直接复制后打开 Echooooo App 点击 **「添加视频链接」**，App 会自动从剪贴板识别并提取 `https://v.douyin.com/...` 链接。
-3. Echooooo 收到 `echobean://clip?url=...` 后，会自动识别平台来源（`douyin` / `youtube` / `bilibili` / `xiaohongshu` / `web`）并静默提交至 Mac 端 `POST /api/clip` 下载转写。
+1. 在 **YouTube / B站 / 小红书 / 小宇宙 / Safari** 中点击「分享」→「更多」→ 选择 **「存入 Echooooo」**（Safari 网页与文章会自动提取首条链接再编码，避免传入整页 HTML）。
+2. 在 **抖音** 中点击「分享」→「分享到 / 更多（系统分享）」→ 选择 **「存入 Echooooo」**；若抖音只提供「复制链接」，直接复制后打开 Echooooo App，在「录音」页的 **「粘贴链接收内容」** 或「记录」页的 **「粘贴链接收录」** 轻点「粘贴」，App 会自动提取 `https://v.douyin.com/...` 链接与文案备注。
+3. Echooooo 收到 `echobean://clip?url=...` 后，会自动识别平台来源（`douyin` / `youtube` / `bilibili` / `xiaohongshu` / `x` / `xiaoyuzhou` / `podcast` / `plaud` / `feishu` / `direct_media` / `web`）并静默提交至 Mac 端 `POST /api/clip` 下载转写。
 
 ### 方式 2：锁屏 / 灵动岛 / 行动按钮快速高光打标（可选）
 你可以再建一个名为 **`Echooooo 高光打标`** 的快捷指令，仅需 1 个操作：
 - **打开 URL**：`echobean://highlight?note=`（或配合「听写文本 / 询问输入」传入备注）
 
-可将该快捷指令绑定到 iPhone 行动按钮（Action Button）、锁屏小组件或背面轻点，开会或散步时盲操打标重要灵感。
+可将该快捷指令绑定到 iPhone 行动按钮（Action Button）、锁屏小组件或背面轻点，开会或散步时盲操打标重要灵感。（Apple Watch 请使用手表端内置 AppIntents「Echooooo 腕上标记高光」，无需通过 URL Scheme。）
 
 ---
 
@@ -103,8 +103,12 @@
 | YouTube | `https://www.youtube.com/watch?v=...`、`https://youtu.be/...` | `youtube` |
 | Bilibili | `https://www.bilibili.com/video/BV...`、`https://b23.tv/...` | `bilibili` |
 | 小红书 | `https://www.xiaohongshu.com/...`、`https://xhslink.com/...` | `xiaohongshu` |
+| X / Twitter | `https://x.com/...`、`https://twitter.com/...` | `x` |
+| 小宇宙播客 | `https://www.xiaoyuzhoufm.com/episode/...` | `xiaoyuzhou` |
+| 播客 / RSS | Apple Podcasts / Overcast / Pocket Casts / `*.rss` / `feed.xml` | `podcast` |
 | Plaud 分享 | `https://web.plaud.ai/s/...` | `plaud` |
 | 飞书 / Lark | `https://*.feishu.cn/minutes/...`、`docx/...`、`wiki/...` | `feishu` |
+| 音视频直链 | `.mp3` / `.m4a` / `.wav` / `.mp4` / `.qta` / `.flac` 等直链 | `direct_media` |
 | 其他网页 | 任意 `http://` / `https://` 链接 | `web` |
 
 ---

@@ -254,7 +254,7 @@ struct AudioSessionRecoveryHelperTests {
         )
         #expect(
             AudioSessionRecoveryHelper.friendlyAudioErrorMessage(for: .permissionDenied, context: .permissionDenied)
-                == "请在系统设置中允许录音豆访问麦克风。"
+                == "请在系统设置中允许 Echooooo 访问麦克风。"
         )
         #expect(AudioSessionRecoveryHelper.retryDelaysSeconds == [0.6, 1.8])
     }

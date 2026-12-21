@@ -1,9 +1,12 @@
 import AVFoundation
+import EchoBeanCore
 import SwiftUI
+import UIKit
 
 /// SwiftUI QR scanner powered by `AVCaptureSession` for scanning Mac EchoBean pairing codes.
 struct QRScannerView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     let onCodeScanned: (String) -> Void
 
@@ -24,8 +27,14 @@ struct QRScannerView: View {
                     QRScannerCameraRepresentable(
                         isTorchOn: $isTorchOn,
                         onCodeScanned: { code in
-                            onCodeScanned(code)
-                            dismiss()
+                            if let route = try? URLSchemeParser.parse(code), case .pair = route {
+                                scannerError = nil
+                                onCodeScanned(code)
+                                dismiss()
+                                return true
+                            }
+                            scannerError = "该二维码不是 Echooooo 电脑配对码，请对准 Mac 端配对二维码"
+                            return false
                         },
                         onError: { message in
                             scannerError = message
@@ -54,11 +63,18 @@ struct QRScannerView: View {
                         Text(scannerError)
                             .font(.footnote)
                             .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
                             .background(.red.opacity(0.85), in: Capsule())
+                            .padding(.horizontal, 20)
                             .padding(.bottom, 32)
                     }
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
                 }
             }
             .navigationTitle("扫描配对二维码")
@@ -122,6 +138,21 @@ struct QRScannerView: View {
                 .foregroundStyle(.white.opacity(0.75))
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
+
+            Button {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            } label: {
+                Label("前往系统设置", systemImage: "gearshape")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .background(EchoBeanTheme.teal, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 6)
         }
     }
 
@@ -144,7 +175,8 @@ struct QRScannerView: View {
 
 private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
     @Binding var isTorchOn: Bool
-    let onCodeScanned: (String) -> Void
+    /// Returns `true` when the scanned QR code was accepted and scanning should stop.
+    let onCodeScanned: (String) -> Bool
     let onError: (String) -> Void
 
     func makeUIViewController(context: Context) -> ScannerViewController {
@@ -159,13 +191,24 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
     }
 
     final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-        var onCodeScanned: ((String) -> Void)?
+        var onCodeScanned: ((String) -> Bool)?
         var onError: ((String) -> Void)?
 
         private let session = AVCaptureSession()
         private let sessionQueue = DispatchQueue(label: "com.echobean.qr.session")
         private var previewLayer: AVCaptureVideoPreviewLayer?
         private var didEmitResult = false
+        private var isSessionConfigured = false
+        private var lastRejectedScanUptime: TimeInterval = 0
+
+        deinit {
+            let captureSession = session
+            sessionQueue.async {
+                if captureSession.isRunning {
+                    captureSession.stopRunning()
+                }
+            }
+        }
 
         override func viewDidLoad() {
             super.viewDidLoad()
@@ -188,7 +231,7 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
             sessionQueue.async { [weak self] in
-                guard let self, !self.session.isRunning else { return }
+                guard let self, self.isSessionConfigured, !self.session.isRunning else { return }
                 self.session.startRunning()
             }
         }
@@ -202,13 +245,15 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
         }
 
         func setTorch(enabled: Bool) {
-            guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
-            do {
-                try device.lockForConfiguration()
-                defer { device.unlockForConfiguration() }
-                device.torchMode = enabled ? .on : .off
-            } catch {
-                // Ignore if camera torch is temporarily locked by the system.
+            sessionQueue.async {
+                guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
+                do {
+                    try device.lockForConfiguration()
+                    defer { device.unlockForConfiguration() }
+                    device.torchMode = enabled ? .on : .off
+                } catch {
+                    // Ignore if camera torch is temporarily locked by the system.
+                }
             }
         }
 
@@ -221,6 +266,7 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
                 guard let device = AVCaptureDevice.default(for: .video),
                       let input = try? AVCaptureDeviceInput(device: device),
                       self.session.canAddInput(input) else {
+                    self.isSessionConfigured = false
                     Task { @MainActor in
                         self.onError?("无法初始化摄像头输入设备。")
                     }
@@ -230,6 +276,7 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
 
                 let output = AVCaptureMetadataOutput()
                 guard self.session.canAddOutput(output) else {
+                    self.isSessionConfigured = false
                     Task { @MainActor in
                         self.onError?("无法添加二维码识别输出。")
                     }
@@ -238,6 +285,7 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
                 self.session.addOutput(output)
                 output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
                 output.metadataObjectTypes = [.qr]
+                self.isSessionConfigured = true
             }
         }
 
@@ -253,10 +301,17 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
                 return
             }
 
-            didEmitResult = true
-            let generator = UINotificationFeedbackGenerator()
-            generator.notificationOccurred(.success)
-            onCodeScanned?(value)
+            let now = ProcessInfo.processInfo.systemUptime
+            let accepted = onCodeScanned?(value) ?? false
+            if accepted {
+                didEmitResult = true
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(.success)
+            } else if now - lastRejectedScanUptime >= 1.5 {
+                lastRejectedScanUptime = now
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(.warning)
+            }
         }
     }
 }

@@ -394,19 +394,24 @@ public final class SyncQueueStore: @unchecked Sendable {
     public func recoverOrphanedAudioFiles(
         deviceName: String = "iPhone",
         excludingTempFileNames: Set<String> = [],
+        excludingTempFileNamesProvider: (() -> Set<String>)? = nil,
         now: Date = Date()
     ) -> (recoveredCount: Int, purgedTempCount: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let activeExcluded = excludingTempFileNames.union(excludingTempFileNamesProvider?() ?? [])
         let purgedTemp = AtomicAudioFileNaming.purgeTemporaryFiles(
             in: audioDirectoryURL,
-            excludingFileNames: excludingTempFileNames,
+            excludingFileNames: activeExcluded,
             fileManager: fileManager
         )
 
-        lock.lock()
-        let knownNames = Set(snapshot.audioChunks.map(\.fileName))
-        lock.unlock()
+        rolloverDailyStatsIfNeededLocked(now: now)
+        var knownNames = Set(snapshot.audioChunks.map(\.fileName))
+        var knownIds = Set(snapshot.audioChunks.map(\.chunkId))
 
-        let allowedExts: Set<String> = ["m4a", "wav", "mp3", "aac", "ogg", "opus"]
+        let allowedExts: Set<String> = ["m4a", "wav", "mp3", "aac", "ogg", "opus", "flac", "qta", "mp4"]
         guard let urls = try? fileManager.contentsOfDirectory(
             at: audioDirectoryURL,
             includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
@@ -430,7 +435,10 @@ public final class SyncQueueStore: @unchecked Sendable {
                 continue
             }
             let base = url.deletingPathExtension().lastPathComponent
-            let chunkId = UUID(uuidString: base) ?? UUID()
+            let chunkId = Self.extractChunkUUID(from: base) ?? UUID()
+            guard !knownIds.contains(chunkId) else {
+                continue
+            }
             let recordedAt = values?.creationDate ?? now
             // Estimate duration conservatively from 48kbps AAC (~6 KB/s) when metadata was lost on crash.
             let estimatedDuration = max(1.0, Double(size) / 6_000.0)
@@ -444,11 +452,32 @@ public final class SyncQueueStore: @unchecked Sendable {
                 sessionLabel: "自动恢复录音",
                 forceTranscribe: true
             )
-            if (try? enqueueAudio(item, now: now)) == true {
-                recovered += 1
-            }
+            snapshot.audioChunks.append(item)
+            snapshot.dailyStats.recordedSpeechSec += item.durationSec
+            snapshot.dailyStats.chunksCount += 1
+            knownNames.insert(name)
+            knownIds.insert(chunkId)
+            recovered += 1
+        }
+        if recovered > 0 {
+            try? persistLocked()
         }
         return (recovered, purgedTemp)
+    }
+
+    private static func extractChunkUUID(from stem: String) -> UUID? {
+        if let direct = UUID(uuidString: stem) {
+            return direct
+        }
+        for prefix in ["watch_", "passport_ble_", "safety_", "import_"] {
+            if stem.hasPrefix(prefix) {
+                let suffix = String(stem.dropFirst(prefix.count))
+                if let parsed = UUID(uuidString: suffix) {
+                    return parsed
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - Private

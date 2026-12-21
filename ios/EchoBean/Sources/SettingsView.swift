@@ -25,6 +25,7 @@ struct SettingsView: View {
     @State private var tokenPromptDraft = ""
     @State private var didUserEditPort = false
     @State private var isSyncingFieldsFromManager = false
+    @State private var isDeploying = false
 
     var body: some View {
         NavigationStack {
@@ -53,7 +54,10 @@ struct SettingsView: View {
                 Button("改用扫码配对") {
                     tokenPromptDraft = ""
                     tokenPromptService = nil
-                    showQRScanner = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        showQRScanner = true
+                    }
                 }
                 Button("取消", role: .cancel) {
                     tokenPromptDraft = ""
@@ -65,6 +69,15 @@ struct SettingsView: View {
                 Text("「\(targetName)」已开启安全配对口令保护。请输入电脑端的配对口令，或直接扫码自动填入。")
             }
             .onAppear {
+                syncFromManager()
+            }
+            .onChange(of: syncManager.configuredHost) { _, _ in
+                syncFromManager()
+            }
+            .onChange(of: syncManager.configuredPort) { _, _ in
+                syncFromManager()
+            }
+            .onChange(of: syncManager.configuredToken) { _, _ in
                 syncFromManager()
             }
         }
@@ -279,34 +292,92 @@ struct SettingsView: View {
         syncFromManager()
     }
 
+    private static func looksLikeEndpointHostOrURL(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            || lower.hasPrefix("ws://") || lower.hasPrefix("wss://") {
+            return true
+        }
+        if raw.contains(" ") || raw.contains("\n") || raw.contains("_") || raw.contains("+") || raw.contains("=") {
+            return false
+        }
+        if lower == "localhost" || lower.hasPrefix("localhost:") {
+            return true
+        }
+        // IPv6 literal (e.g. ::1, [fd7a::1]:8765)
+        if raw.contains("::") || (raw.hasPrefix("[") && raw.contains("]")) {
+            return true
+        }
+        // Strip optional :port (must be valid numeric port)
+        let hostPart: String
+        if let colonIdx = raw.lastIndex(of: ":") {
+            let portStr = String(raw[raw.index(after: colonIdx)...])
+            guard let portNum = Int(portStr), (1...65_535).contains(portNum) else {
+                return false
+            }
+            hostPart = String(raw[..<colonIdx])
+        } else {
+            hostPart = raw
+        }
+        guard !hostPart.isEmpty else { return false }
+
+        // Valid IPv4
+        let ipv4Parts = hostPart.split(separator: ".", omittingEmptySubsequences: false)
+        if ipv4Parts.count == 4,
+           ipv4Parts.allSatisfy({ part in
+               guard let n = Int(part), (0...255).contains(n) else { return false }
+               return part.allSatisfy(\.isNumber)
+           }) {
+            return true
+        }
+
+        // Valid domain name (e.g., my-mac.ts.net, my-mac.local, echo.example.com)
+        let labels = hostPart.lowercased().split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2, hostPart.count <= 253 else { return false }
+        let tld = labels.last ?? ""
+        guard (2...12).contains(tld.count), tld.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+            return false
+        }
+        // Reject JWT-like or base64 dotted tokens (long segments or mixed-case random tokens)
+        if raw.hasPrefix("eyJ") { return false }
+        return labels.allSatisfy { label in
+            !label.isEmpty && label.count <= 63 && !label.hasPrefix("-") && !label.hasSuffix("-")
+                && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }
+    }
+
     private func handlePastedPairingOrToken(_ items: [String]) {
         guard let raw = items.first?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return
         }
-        let looksLikeHostOrURL = raw.contains("://")
-            || raw.contains("/")
-            || raw.contains(":")
-            || raw.contains(".")
-            || raw.lowercased() == "localhost"
         if raw.lowercased().hasPrefix("echobean://") {
             onScannedPairingURL(raw)
             syncFromManager()
-        } else if !looksLikeHostOrURL, let svc = syncManager.pendingTokenProtectedService {
+            return
+        }
+        let isHostOrURL = Self.looksLikeEndpointHostOrURL(raw)
+        if !isHostOrURL, let svc = syncManager.pendingTokenProtectedService {
             syncManager.pairDiscoveredService(svc, token: raw)
             syncFromManager()
             onShowToast("已使用粘贴口令尝试配对 \(svc.displayName)…")
-        } else if !looksLikeHostOrURL, syncManager.needsPairingAuthPrompt, !syncManager.configuredHost.isEmpty {
+        } else if !isHostOrURL, syncManager.needsPairingAuthPrompt, !syncManager.configuredHost.isEmpty {
             tokenPromptDraft = raw
             submitTokenPrompt()
-        } else if let resolved = EndpointURLResolver.resolve(host: raw, port: nil, explicitPort: false) {
+        } else if isHostOrURL, let resolved = EndpointURLResolver.resolve(host: raw, port: nil, explicitPort: false) {
+            isSyncingFieldsFromManager = true
             hostInput = resolved.scheme == "https" ? "\(resolved.scheme)://\(resolved.host)\(resolved.basePath)" : resolved.host
             portInput = resolved.port.map(String.init) ?? ""
             didUserEditPort = resolved.hasExplicitPort
+            DispatchQueue.main.async {
+                isSyncingFieldsFromManager = false
+            }
             saveAndTestManualConnection()
         } else if let svc = syncManager.pendingTokenProtectedService {
             syncManager.pairDiscoveredService(svc, token: raw)
             syncFromManager()
             onShowToast("已使用粘贴口令尝试配对 \(svc.displayName)…")
+        } else {
+            onShowToast("未识别到有效的配对链接或主机地址")
         }
     }
 
@@ -382,14 +453,18 @@ struct SettingsView: View {
                         envPill("yt-dlp", ready: env.ytDlpReady)
                     }
                     if let firstMissing = env.missingRequiredComponents.first {
-                        Button("在 Mac 端一键下载并部署缺失环境") {
+                        Button(isDeploying ? "正在向 Mac 下发部署任务…" : "在 Mac 端一键下载并部署缺失环境") {
+                            guard !isDeploying else { return }
+                            isDeploying = true
                             Task {
+                                defer { isDeploying = false }
                                 let res = await syncManager.triggerRemoteEnvironmentDeploy(target: firstMissing)
                                 onShowToast(res.message)
                             }
                         }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(EchoBeanTheme.teal)
+                        .foregroundStyle(isDeploying ? .secondary : EchoBeanTheme.teal)
+                        .disabled(isDeploying)
                     }
                 }
                 .padding(.vertical, 4)
@@ -739,7 +814,11 @@ struct SettingsView: View {
                     if (trimmed.hasPrefix("https://") || trimmed.hasPrefix("wss://")),
                        !didUserEditPort,
                        portInput == "8765" {
+                        isSyncingFieldsFromManager = true
                         portInput = ""
+                        DispatchQueue.main.async {
+                            isSyncingFieldsFromManager = false
+                        }
                     }
                 }
 
@@ -858,7 +937,9 @@ struct SettingsView: View {
         didUserEditPort = syncManager.configuredExplicitPort
         tokenInput = syncManager.configuredToken
         nameInput = syncManager.configuredName
-        isSyncingFieldsFromManager = false
+        DispatchQueue.main.async {
+            isSyncingFieldsFromManager = false
+        }
     }
 
     private func saveAndTestManualConnection() {

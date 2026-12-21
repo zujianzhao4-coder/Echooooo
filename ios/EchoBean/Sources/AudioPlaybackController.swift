@@ -21,6 +21,13 @@ final class AudioPlaybackController: NSObject, ObservableObject {
     private var audioPlayer: AVAudioPlayer?
     private var progressTimer: Timer?
     private var loadingTask: Task<Void, Never>?
+    private var pendingSeekTime: TimeInterval?
+    private var didActivatePlaybackSession: Bool = false
+    private var notificationTokens: [NSObjectProtocol] = []
+
+    private static let maxCacheAgeSeconds: TimeInterval = 7 * 24 * 3600
+    private static let maxCacheSizeBytes: Int64 = 100 * 1024 * 1024
+    private static let targetCacheSizeBytes: Int64 = 80 * 1024 * 1024
 
     private let cacheDirectory: URL = {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("EchoBeanPlaybackCache", isDirectory: true)
@@ -31,12 +38,17 @@ final class AudioPlaybackController: NSObject, ObservableObject {
     init(isRecordingActive: @escaping () -> Bool) {
         self.isRecordingActive = isRecordingActive
         super.init()
+        observeAudioSessionNotifications()
+        prunePlaybackCacheAsync()
     }
 
     deinit {
         progressTimer?.invalidate()
         loadingTask?.cancel()
         audioPlayer?.stop()
+        for token in notificationTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     // MARK: - Query Helpers
@@ -79,10 +91,18 @@ final class AudioPlaybackController: NSObject, ObservableObject {
     }
 
     func seek(to targetTime: TimeInterval) {
-        guard let player = audioPlayer else { return }
-        let clamped = min(max(0, targetTime), max(0, player.duration))
+        let safeTarget = max(0, targetTime)
+        guard let player = audioPlayer else {
+            if isLoading || activeSource != nil {
+                pendingSeekTime = safeTarget
+                currentTime = safeTarget
+            }
+            return
+        }
+        let clamped = min(safeTarget, max(0, player.duration))
         player.currentTime = clamped
         currentTime = clamped
+        pendingSeekTime = nil
     }
 
     func skip(by delta: TimeInterval) {
@@ -98,8 +118,16 @@ final class AudioPlaybackController: NSObject, ObservableObject {
             return
         }
 
+        if isRecordingActive() {
+            stopPlaybackInternal(clearSource: true)
+            activeSource = target
+            errorMessage = "正在录音中，请先暂停或结束录音后再回放"
+            return
+        }
+
         let fileURL = chunk.fileURL(in: audioDirectory)
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            activeSource = target
             errorMessage = "这条录音已同步到电脑并清理本地缓存"
             return
         }
@@ -121,6 +149,13 @@ final class AudioPlaybackController: NSObject, ObservableObject {
             return
         }
 
+        if isRecordingActive() {
+            stopPlaybackInternal(clearSource: true)
+            activeSource = target
+            errorMessage = "正在录音中，请先暂停或结束录音后再回放"
+            return
+        }
+
         stopPlaybackInternal(clearSource: false)
         activeSource = target
         errorMessage = nil
@@ -138,13 +173,19 @@ final class AudioPlaybackController: NSObject, ObservableObject {
                 if Task.isCancelled { return }
                 let cachedURL = self.cacheFileURL(for: item.id, extension: ext)
                 try data.write(to: cachedURL, options: [.atomic])
+                self.prunePlaybackCacheAsync()
                 guard self.activeSource == target else { return }
                 self.isLoading = false
+                if self.isRecordingActive() {
+                    self.pendingSeekTime = nil
+                    self.errorMessage = "正在录音中，请先暂停或结束录音后再回放"
+                    return
+                }
                 self.startPlayer(with: cachedURL)
             } catch {
                 guard self.activeSource == target else { return }
                 self.isLoading = false
-                self.activeSource = nil
+                self.pendingSeekTime = nil
                 self.errorMessage = error.localizedDescription
             }
         }
@@ -163,6 +204,11 @@ final class AudioPlaybackController: NSObject, ObservableObject {
             isPlaying = false
             stopProgressTimer()
         } else {
+            if isRecordingActive() {
+                errorMessage = "正在录音中，请先暂停或结束录音后再回放"
+                return
+            }
+            errorMessage = nil
             configureAudioSessionForPlayback()
             if player.play() {
                 isPlaying = true
@@ -179,23 +225,33 @@ final class AudioPlaybackController: NSObject, ObservableObject {
             player.prepareToPlay()
             audioPlayer = player
             duration = player.duration
-            currentTime = 0
+            if let seekTarget = pendingSeekTime {
+                let clamped = min(max(0, seekTarget), max(0, player.duration))
+                player.currentTime = clamped
+                currentTime = clamped
+                pendingSeekTime = nil
+            } else {
+                currentTime = 0
+            }
             if player.play() {
                 isPlaying = true
                 startProgressTimer()
             } else {
                 isPlaying = false
                 errorMessage = "无法播放这段录音"
+                deactivateAudioSessionIfSafe()
             }
         } catch {
             audioPlayer = nil
             isPlaying = false
-            activeSource = nil
+            pendingSeekTime = nil
             errorMessage = "音频解码失败：\(error.localizedDescription)"
+            deactivateAudioSessionIfSafe()
         }
     }
 
     private func stopPlaybackInternal(clearSource: Bool) {
+        let hadPlayer = (audioPlayer != nil || isPlaying || didActivatePlaybackSession)
         loadingTask?.cancel()
         loadingTask = nil
         isLoading = false
@@ -205,19 +261,109 @@ final class AudioPlaybackController: NSObject, ObservableObject {
         isPlaying = false
         currentTime = 0
         duration = 0
+        pendingSeekTime = nil
         if clearSource {
             activeSource = nil
+            errorMessage = nil
+            if hadPlayer {
+                deactivateAudioSessionIfSafe()
+            }
         }
     }
 
     private func configureAudioSessionForPlayback() {
-        guard !isRecordingActive() else {
-            // Keep active .playAndRecord/.measurement session untouched so live VAD recording continues uninterrupted.
-            return
-        }
+        guard !isRecordingActive() else { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [])
         try? session.setActive(true)
+        didActivatePlaybackSession = true
+    }
+
+    private func deactivateAudioSessionIfSafe() {
+        guard didActivatePlaybackSession else { return }
+        didActivatePlaybackSession = false
+        guard !isRecordingActive() else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func observeAudioSessionNotifications() {
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+
+        let interruptionToken = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] notification in
+            let typeRaw = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+            Task { @MainActor [weak self] in
+                guard let self, let typeRaw,
+                      let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+                if type == .began, self.isPlaying {
+                    self.audioPlayer?.pause()
+                    self.isPlaying = false
+                    self.stopProgressTimer()
+                }
+            }
+        }
+
+        let routeToken = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] notification in
+            let reasonRaw = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
+            Task { @MainActor [weak self] in
+                guard let self, let reasonRaw,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else { return }
+                if reason == .oldDeviceUnavailable, self.isPlaying {
+                    self.audioPlayer?.pause()
+                    self.isPlaying = false
+                    self.stopProgressTimer()
+                }
+            }
+        }
+
+        notificationTokens = [interruptionToken, routeToken]
+    }
+
+    private func prunePlaybackCacheAsync() {
+        let dir = cacheDirectory
+        let maxAge = Self.maxCacheAgeSeconds
+        let maxBytes = Self.maxCacheSizeBytes
+        let targetBytes = Self.targetCacheSizeBytes
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let urls = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+
+            let cutoff = Date().addingTimeInterval(-maxAge)
+            var surviving: [(url: URL, modified: Date, size: Int64)] = []
+            var totalBytes: Int64 = 0
+
+            for url in urls {
+                let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                let modDate = values?.contentModificationDate ?? Date.distantPast
+                let size = Int64(values?.fileSize ?? 0)
+                if modDate < cutoff {
+                    try? fm.removeItem(at: url)
+                } else {
+                    surviving.append((url, modDate, size))
+                    totalBytes += size
+                }
+            }
+
+            if totalBytes > maxBytes {
+                let oldestFirst = surviving.sorted { $0.modified < $1.modified }
+                for entry in oldestFirst where totalBytes > targetBytes {
+                    try? fm.removeItem(at: entry.url)
+                    totalBytes -= entry.size
+                }
+            }
+        }
     }
 
     private func startProgressTimer() {
@@ -265,9 +411,11 @@ extension AudioPlaybackController: AVAudioPlayerDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.audioPlayer === player else { return }
             self.stopProgressTimer()
+            self.audioPlayer = nil
             self.isPlaying = false
             self.currentTime = 0
             self.activeSource = nil
+            self.deactivateAudioSessionIfSafe()
         }
     }
 
@@ -275,9 +423,10 @@ extension AudioPlaybackController: AVAudioPlayerDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.audioPlayer === player else { return }
             self.stopProgressTimer()
+            self.audioPlayer = nil
             self.isPlaying = false
-            self.activeSource = nil
             self.errorMessage = error?.localizedDescription ?? "音频播放解码出错"
+            self.deactivateAudioSessionIfSafe()
         }
     }
 }

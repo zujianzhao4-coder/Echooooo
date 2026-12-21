@@ -69,11 +69,7 @@ IFS='.' read -r V_MAJOR V_MINOR V_PATCH <<< "$APP_VERSION_CORE"
 V_MAJOR="${V_MAJOR:-1}"
 V_MINOR="${V_MINOR:-6}"
 V_PATCH="${V_PATCH:-0}"
-if [[ "$V_MINOR" -lt 10 && "$V_PATCH" -lt 10 ]]; then
-  APP_BUILD="$((10#$V_MAJOR * 100 + 10#$V_MINOR * 10 + 10#$V_PATCH))"
-else
-  APP_BUILD="$(printf '%d%02d%02d' "$((10#$V_MAJOR))" "$((10#$V_MINOR))" "$((10#$V_PATCH))")"
-fi
+APP_BUILD="$((10#$V_MAJOR * 10000 + 10#$V_MINOR * 100 + 10#$V_PATCH))"
 
 EMBED_RUNTIME=0
 if [[ "$STANDALONE_FLAG" == "yes" ]]; then

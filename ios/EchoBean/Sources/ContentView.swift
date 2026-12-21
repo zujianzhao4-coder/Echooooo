@@ -17,25 +17,38 @@ struct ContentView: View {
         case openTodaySummary
     }
 
+    private enum ActiveSheet: Identifiable, Equatable {
+        case addClip
+        case wearableHub
+        case askEchoes(query: String)
+        case qrScanner
+
+        var id: String {
+            switch self {
+            case .addClip: return "addClip"
+            case .wearableHub: return "wearableHub"
+            case .askEchoes(let query): return "askEchoes:\(query)"
+            case .qrScanner: return "qrScanner"
+            }
+        }
+    }
+
     @ObservedObject var recorder: AudioRecorderManager
     @ObservedObject var syncManager: BonjourSyncManager
     @ObservedObject var playbackController: AudioPlaybackController
     @ObservedObject var watchRelay: WatchRelayManager
     @ObservedObject var passportBLE: PassportBLERelayManager
     @ObservedObject var liveActivity: EchoLiveActivityManager
-    @Binding var toastMessage: String?
+    let toastMessage: String?
     @Binding var externalAction: ExternalNavigationRequest?
+    let onShowToast: (String) -> Void
 
     @State private var selectedTab: RootTab = .record
-    @State private var showAddClipSheet = false
-    @State private var showWearableHubSheet = false
-    @State private var showAskEchoesSheet = false
-    @State private var pendingAskQuery: String = ""
-    @State private var showQRScannerFromHome = false
-    @State private var localToastTask: Task<Void, Never>?
+    @State private var activeSheet: ActiveSheet?
+    @State private var sheetSwapTask: Task<Void, Never>?
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack(alignment: .bottom) {
             TabView(selection: $selectedTab) {
                 RecordHomeView(
                     recorder: recorder,
@@ -48,20 +61,18 @@ struct ContentView: View {
                         selectedTab = .settings
                     },
                     onOpenManualClipSheet: {
-                        showAddClipSheet = true
+                        presentSheet(.addClip)
                     },
                     onOpenWearableHub: {
-                        showWearableHubSheet = true
+                        presentSheet(.wearableHub)
                     },
                     onOpenAskEchoes: {
-                        showAskEchoesSheet = true
+                        presentSheet(.askEchoes(query: ""))
                     },
                     onScanPairingQR: {
-                        showQRScannerFromHome = true
+                        presentSheet(.qrScanner)
                     },
-                    onShowToast: { message in
-                        showToast(message)
-                    }
+                    onShowToast: onShowToast
                 )
                 .tabItem {
                     Label("录音", systemImage: "mic.fill")
@@ -75,14 +86,12 @@ struct ContentView: View {
                         selectedTab = .record
                     },
                     onOpenManualClipSheet: {
-                        showAddClipSheet = true
+                        presentSheet(.addClip)
                     },
                     onOpenAskEchoes: {
-                        showAskEchoesSheet = true
+                        presentSheet(.askEchoes(query: ""))
                     },
-                    onShowToast: { message in
-                        showToast(message)
-                    }
+                    onShowToast: onShowToast
                 )
                 .tabItem {
                     Label("记录", systemImage: "doc.text.fill")
@@ -96,14 +105,12 @@ struct ContentView: View {
                     watchRelay: watchRelay,
                     passportBLE: passportBLE,
                     onOpenWearableHub: {
-                        showWearableHubSheet = true
+                        presentSheet(.wearableHub)
                     },
                     onScannedPairingURL: { code in
                         handleScannedPairingCode(code)
                     },
-                    onShowToast: { message in
-                        showToast(message)
-                    }
+                    onShowToast: onShowToast
                 )
                 .tabItem {
                     Label("设置", systemImage: "gearshape.fill")
@@ -112,56 +119,27 @@ struct ContentView: View {
             }
             .tint(EchoBeanTheme.teal)
 
-            if let toastMessage {
+            if activeSheet == nil, let toastMessage {
                 toastBanner(toastMessage)
-                    .padding(.top, 10)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 64)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .allowsHitTesting(false)
                     .zIndex(10)
             }
         }
-        .sheet(isPresented: $showAddClipSheet) {
-            AddClipSheet { url, sourceApp, note in
-                syncManager.enqueueClip(url: url, sourceApp: sourceApp, note: note)
-                let sourceName = EchoBeanTheme.sourceDisplayName(sourceApp)
-                if !recorder.hasActiveSession {
-                    liveActivity.showTransientPulse(
-                        phase: .transcribing,
-                        sourceLabel: "\(sourceName)收录",
-                        engineBadge: syncManager.connectionState.isConnected
-                            ? "Mac 联动 · 本地 \(syncManager.activeASREngineDisplayName)"
-                            : "已加入本地收录队列",
-                        detailLine: note.isEmpty ? "正在提取音视频并整理文字" : note,
-                        isMacConnected: syncManager.connectionState.isConnected
-                    )
+        .sheet(item: $activeSheet) { sheet in
+            ZStack(alignment: .bottom) {
+                sheetContent(for: sheet)
+
+                if let toastMessage {
+                    toastBanner(toastMessage)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 20)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .allowsHitTesting(false)
+                        .zIndex(10)
                 }
-                showToast("已收录\(sourceName)内容，正在整理")
-            }
-        }
-        .sheet(isPresented: $showWearableHubSheet) {
-            WearableHubView(
-                syncManager: syncManager,
-                watchRelay: watchRelay,
-                passportBLE: passportBLE,
-                onShowToast: { message in
-                    showToast(message)
-                }
-            )
-        }
-        .sheet(isPresented: $showAskEchoesSheet, onDismiss: {
-            pendingAskQuery = ""
-        }) {
-            AskEchoesMobileView(
-                syncManager: syncManager,
-                playbackController: playbackController,
-                initialQuery: pendingAskQuery,
-                onShowToast: { message in
-                    showToast(message)
-                }
-            )
-        }
-        .sheet(isPresented: $showQRScannerFromHome) {
-            QRScannerView { code in
-                handleScannedPairingCode(code)
             }
         }
         .onChange(of: syncManager.connectionState) { _, newState in
@@ -178,12 +156,12 @@ struct ContentView: View {
         }
         .onChange(of: watchRelay.lastReceivedAt) { _, _ in
             if let summary = watchRelay.lastReceivedSummary {
-                showToast(summary)
+                onShowToast(summary)
             }
         }
         .onChange(of: passportBLE.lastReceivedAt) { _, _ in
             if let summary = passportBLE.lastEventSummary {
-                showToast(summary)
+                onShowToast(summary)
             }
         }
         .onChange(of: externalAction) { _, action in
@@ -201,24 +179,85 @@ struct ContentView: View {
         }
     }
 
+    @ViewBuilder
+    private func sheetContent(for sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .addClip:
+            AddClipSheet { url, sourceApp, note in
+                syncManager.enqueueClip(url: url, sourceApp: sourceApp, note: note)
+                let sourceName = EchoBeanTheme.sourceDisplayName(sourceApp)
+                if !recorder.hasActiveSession && recorder.state == .idle && !passportBLE.isRemoteRecording {
+                    liveActivity.showTransientPulse(
+                        phase: .transcribing,
+                        sourceLabel: "\(sourceName)收录",
+                        engineBadge: syncManager.connectionState.isConnected
+                            ? "Mac 联动 · 本地 \(syncManager.activeASREngineDisplayName)"
+                            : "已加入本地收录队列",
+                        detailLine: note.isEmpty ? "正在提取音视频并整理文字" : note,
+                        isMacConnected: syncManager.connectionState.isConnected
+                    )
+                }
+                onShowToast("已收录\(sourceName)内容，正在整理")
+            }
+
+        case .wearableHub:
+            WearableHubView(
+                syncManager: syncManager,
+                watchRelay: watchRelay,
+                passportBLE: passportBLE,
+                onShowToast: onShowToast
+            )
+
+        case .askEchoes(let query):
+            AskEchoesMobileView(
+                syncManager: syncManager,
+                playbackController: playbackController,
+                initialQuery: query,
+                onShowToast: onShowToast
+            )
+
+        case .qrScanner:
+            QRScannerView { code in
+                handleScannedPairingCode(code)
+            }
+        }
+    }
+
+    private func presentSheet(_ target: ActiveSheet) {
+        sheetSwapTask?.cancel()
+        if activeSheet == nil {
+            activeSheet = target
+            return
+        }
+        if activeSheet == target {
+            return
+        }
+        activeSheet = nil
+        sheetSwapTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            guard !Task.isCancelled else { return }
+            activeSheet = target
+        }
+    }
+
+    private func dismissActiveSheet() {
+        sheetSwapTask?.cancel()
+        activeSheet = nil
+    }
+
     private func consumeExternalAction(_ action: ExternalNavigationRequest?) {
         guard let action else { return }
         externalAction = nil
         switch action {
         case .switchToRecord:
+            dismissActiveSheet()
             selectedTab = .record
         case .openClipComposer:
-            showAskEchoesSheet = false
-            showWearableHubSheet = false
-            showAddClipSheet = true
+            presentSheet(.addClip)
         case .openAsk(let query):
-            showAddClipSheet = false
-            showWearableHubSheet = false
-            pendingAskQuery = query
-            showAskEchoesSheet = true
+            presentSheet(.askEchoes(query: query))
         case .openTodaySummary:
-            showAddClipSheet = false
-            showAskEchoesSheet = false
+            dismissActiveSheet()
             selectedTab = .records
             Task {
                 await syncManager.fetchRemoteDailyAndTasks()
@@ -230,10 +269,12 @@ struct ContentView: View {
         Text(message)
             .font(.caption.weight(.semibold))
             .foregroundStyle(.white)
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
             .padding(.horizontal, 16)
             .padding(.vertical, 9)
             .background(EchoBeanTheme.teal.opacity(0.95), in: Capsule())
-            .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
+            .shadow(color: .black.opacity(0.16), radius: 8, y: 4)
     }
 
     private func handleScannedPairingCode(_ code: String) {
@@ -241,28 +282,12 @@ struct ContentView: View {
             let route = try URLSchemeParser.parse(code)
             if case .pair(let payload) = route {
                 syncManager.applyPairing(payload)
-                showToast("已配对电脑：\(payload.name)")
+                onShowToast("已配对电脑：\(payload.name)")
             } else {
-                showToast("该二维码不是电脑配对码")
+                onShowToast("该二维码不是电脑配对码")
             }
         } catch {
-            showToast("无法识别配对二维码")
-        }
-    }
-
-    private func showToast(_ text: String) {
-        localToastTask?.cancel()
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-            toastMessage = text
-        }
-        localToastTask = Task {
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.25)) {
-                if toastMessage == text {
-                    toastMessage = nil
-                }
-            }
+            onShowToast("无法识别配对二维码")
         }
     }
 
@@ -275,7 +300,7 @@ struct ContentView: View {
             selectedTab = .settings
         }
         if args.contains("-UITestOpenClip") {
-            showAddClipSheet = true
+            presentSheet(.addClip)
         }
     }
     #endif

@@ -9,8 +9,8 @@ struct WatchHomeView: View {
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulseExpanded = false
-    @State private var crownDetent: Double = 0
-    @State private var lastCrownHighlightStep: Int = 0
+    @State private var crownDetent: Double = 50.0
+    @State private var lastCrownHighlightStep: Int = 50
     @State private var lastCrownHighlightUptime: TimeInterval = 0
 
     // Echooooo Watch OLED Palette
@@ -61,23 +61,26 @@ struct WatchHomeView: View {
             through: 100,
             by: 1,
             sensitivity: .low,
-            isContinuous: false,
+            isContinuous: true,
             isHapticFeedbackEnabled: true
         )
         .onChange(of: crownDetent) { _, newValue in
             guard recorder.isRecording else { return }
             let step = Int(newValue.rounded())
             let now = ProcessInfo.processInfo.systemUptime
-            if abs(step - lastCrownHighlightStep) >= 2 && (now - lastCrownHighlightUptime) >= 1.2 {
-                lastCrownHighlightStep = step
+            let delta = abs(step - lastCrownHighlightStep)
+            if delta >= 2 && (now - lastCrownHighlightUptime) >= 1.2 {
                 lastCrownHighlightUptime = now
+                crownDetent = 50.0
+                lastCrownHighlightStep = 50
                 recorder.markHighlight()
                 WKInterfaceDevice.current().play(.click)
             }
         }
         .onChange(of: recorder.isRecording) { _, recording in
             if recording {
-                lastCrownHighlightStep = Int(crownDetent.rounded())
+                crownDetent = 50.0
+                lastCrownHighlightStep = 50
             }
             updatePulse(recording: recording)
         }
@@ -166,7 +169,8 @@ struct WatchHomeView: View {
             if !isLuminanceReduced {
                 Canvas { context, size in
                     let levels = recorder.meterLevels
-                    let count = max(levels.count, 1)
+                    guard !levels.isEmpty else { return }
+                    let count = levels.count
                     let spacing: CGFloat = 2.0
                     let barWidth: CGFloat = 2.8
                     let totalW = CGFloat(count) * barWidth + CGFloat(count - 1) * spacing

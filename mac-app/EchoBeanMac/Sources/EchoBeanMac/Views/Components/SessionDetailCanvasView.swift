@@ -26,6 +26,7 @@ struct SessionDetailCanvasView: View {
     @State private var editDraftText: String = ""
     @State private var learnAlias: String = ""
     @State private var learnCanonical: String = ""
+    @State private var isSavingEdit: Bool = false
     @FocusState private var isFindFocused: Bool
 
     private let chapterAccentColors: [Color] = [
@@ -59,7 +60,7 @@ struct SessionDetailCanvasView: View {
     private var displayedReadTasks: [TaskItem] {
         var list = group.tasks
         if subTab == .highlights {
-            list = list.filter { $0.isHighlight || ($0.highlighted ?? false) || appState.isTaskHighlighted($0) }
+            list = list.filter { appState.isTaskHighlighted($0) }
         }
         if onlyMatchingSlices, !effectiveFindTerm.isEmpty {
             let hitSet = Set(matchingTaskIds)
@@ -129,6 +130,15 @@ struct SessionDetailCanvasView: View {
                     .padding(18)
                 }
                 .background(DesignTokens.Colors.cardBackground)
+                .onAppear {
+                    if let fid = focusTaskId, !fid.isEmpty {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(fid, anchor: .center)
+                            }
+                        }
+                    }
+                }
                 .onChange(of: focusTaskId) { _, newId in
                     guard let newId, !newId.isEmpty else { return }
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -661,7 +671,7 @@ struct SessionDetailCanvasView: View {
                                     Text(task.displayLocalTime)
                                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                         .foregroundStyle(isPlayingRow ? DesignTokens.Colors.accent : .secondary)
-                                    if task.isHighlight || (task.highlighted ?? false) || appState.isTaskHighlighted(task) {
+                                    if appState.isTaskHighlighted(task) {
                                         Text("★")
                                             .font(.system(size: 10))
                                             .foregroundStyle(DesignTokens.Colors.amber)
@@ -878,22 +888,28 @@ struct SessionDetailCanvasView: View {
                 Spacer()
                 Button("取消") { editingTask = nil }
                     .keyboardShortcut(.cancelAction)
-                Button("保存") {
+                    .disabled(isSavingEdit)
+                Button(isSavingEdit ? "保存中…" : "保存") {
                     let text = editDraftText
                     let alias = learnAlias.trimmingCharacters(in: .whitespacesAndNewlines)
                     let canon = learnCanonical.trimmingCharacters(in: .whitespacesAndNewlines)
-                    editingTask = nil
+                    isSavingEdit = true
                     Task {
-                        await appState.saveEditedTranscript(
+                        let ok = await appState.saveEditedTranscript(
                             segmentId: task.id,
                             polishedText: text,
                             learnAlias: alias.isEmpty ? nil : alias,
                             learnCanonical: canon.isEmpty ? nil : canon
                         )
+                        isSavingEdit = false
+                        if ok {
+                            editingTask = nil
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(DesignTokens.Colors.accent)
+                .disabled(isSavingEdit)
             }
         }
         .padding(18)

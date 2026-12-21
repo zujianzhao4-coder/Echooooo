@@ -1,5 +1,18 @@
+#if os(iOS) && canImport(AppIntents)
+import AppIntents
+#endif
+import EchoBeanCore
 import SwiftUI
 import WidgetKit
+
+#if os(iOS) && canImport(AppIntents)
+@available(iOS 17.0, *)
+struct EchoBeanWidgetIntentsPackage: AppIntentsPackage {
+    static var includedPackages: [any AppIntentsPackage.Type] {
+        [EchoBeanCoreIntentsPackage.self]
+    }
+}
+#endif
 
 @main
 struct EchoBeanWidgetBundle: WidgetBundle {

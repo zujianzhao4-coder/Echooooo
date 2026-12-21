@@ -18,10 +18,16 @@ enum WorkbenchCanvasMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum WorkbenchActiveSheet: String, Identifiable {
+    case clip
+    case askEchoes
+    case glossary
+
+    var id: String { rawValue }
+}
+
 struct WorkbenchView: View {
     @ObservedObject var appState: AppState
-    @ObservedObject var audioPlayer: AudioPlayerManager
-    @ObservedObject var audioRecorder: MacAudioRecorder
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var searchText: String = ""
@@ -40,23 +46,19 @@ struct WorkbenchView: View {
     @State private var askScopedSessionId: String? = nil
     @State private var askScopedSessionTitle: String? = nil
 
-    @State private var showClipSheet: Bool = false
-    @State private var showAskEchoesSheet: Bool = false
+    @State private var activeSheet: WorkbenchActiveSheet? = nil
     @State private var askSheetInitialQuestion: String? = nil
     @State private var showDateCalendarPopover: Bool = false
     @State private var pendingJumpTaskId: String? = nil
     @State private var pendingJumpIsSession: Bool = false
     @State private var clipSheetInput: String = ""
     @State private var clipSheetNote: String = ""
-    @State private var recordingPulse: Bool = false
     @State private var keyMonitor: Any?
 
     @FocusState private var isOmniboxFocused: Bool
 
     init(appState: AppState) {
         self.appState = appState
-        self.audioPlayer = appState.audioPlayer
-        self.audioRecorder = appState.audioRecorder
     }
 
     // MARK: - Derived Data
@@ -304,7 +306,7 @@ struct WorkbenchView: View {
                     onOpenClipSheet: {
                         clipSheetInput = ""
                         clipSheetNote = ""
-                        showClipSheet = true
+                        activeSheet = .clip
                     },
                     onSubmitURL: { rawURL in
                         Task {
@@ -316,7 +318,7 @@ struct WorkbenchView: View {
                     },
                     onAskAI: { q in
                         askSheetInitialQuestion = q.isEmpty ? nil : q
-                        showAskEchoesSheet = true
+                        activeSheet = .askEchoes
                     }
                 )
             }
@@ -365,7 +367,7 @@ struct WorkbenchView: View {
                         askScopedSessionId = nil
                         askScopedSessionTitle = nil
                     }
-                    showAskEchoesSheet = true
+                    activeSheet = .askEchoes
                 }
                 .keyboardShortcut("j", modifiers: .command)
                 .labelsHidden()
@@ -374,29 +376,30 @@ struct WorkbenchView: View {
                 .accessibilityHidden(true)
             }
         )
-        .sheet(isPresented: $showClipSheet, onDismiss: {
+        .sheet(item: $activeSheet, onDismiss: {
             appState.showClipComposerSheet = false
-        }) {
-            clipLinkSheet
-        }
-        .sheet(isPresented: $showAskEchoesSheet, onDismiss: {
+            appState.showAskSheetFromOmnibox = false
+            appState.showGlossarySheet = false
             askSheetInitialQuestion = nil
             askScopedSessionId = nil
             askScopedSessionTitle = nil
-            appState.showAskSheetFromOmnibox = false
             appState.pendingAskQuestion = nil
-        }) {
-            AskEchoesSheet(
-                appState: appState,
-                initialQuestion: askSheetInitialQuestion,
-                scopedSessionId: askScopedSessionId,
-                scopedSessionTitle: askScopedSessionTitle
-            ) { citation in
-                jumpToCitation(citation)
+        }) { sheet in
+            switch sheet {
+            case .clip:
+                clipLinkSheet
+            case .askEchoes:
+                AskEchoesSheet(
+                    appState: appState,
+                    initialQuestion: askSheetInitialQuestion,
+                    scopedSessionId: askScopedSessionId,
+                    scopedSessionTitle: askScopedSessionTitle
+                ) { citation in
+                    jumpToCitation(citation)
+                }
+            case .glossary:
+                GlossaryManagerSheet(appState: appState)
             }
-        }
-        .sheet(isPresented: $appState.showGlossarySheet) {
-            GlossaryManagerSheet(appState: appState)
         }
         .onChange(of: searchText) { _, _ in
             scheduleGroupedSearch()
@@ -405,16 +408,12 @@ struct WorkbenchView: View {
             scheduleGroupedSearch()
         }
         .onChange(of: appState.requestedSingleReadTaskId) { _, newTaskId in
-            guard let newTaskId, !newTaskId.isEmpty else { return }
-            appState.selectedTaskId = newTaskId
-            hasUserToggledMode = true
-            canvasMode = .singleRead
-            appState.requestedSingleReadTaskId = nil
+            consumeRequestedSingleReadIfNeeded(newTaskId)
         }
         .onChange(of: appState.showAskSheetFromOmnibox) { _, shouldShow in
             if shouldShow {
                 askSheetInitialQuestion = appState.pendingAskQuestion
-                showAskEchoesSheet = true
+                activeSheet = .askEchoes
             }
         }
         .onChange(of: appState.showClipComposerSheet) { _, shouldShow in
@@ -422,25 +421,33 @@ struct WorkbenchView: View {
                 openClipComposerSheetWithClipboardPrefill()
             }
         }
+        .onChange(of: appState.showGlossarySheet) { _, shouldShow in
+            if shouldShow {
+                activeSheet = .glossary
+            }
+        }
         .onAppear {
             applyAutoCanvasModeIfNeeded()
             installPasteKeyMonitor()
-            audioPlayer.onQueueAdvance = { nextId in
+            appState.audioPlayer.onQueueAdvance = { nextId in
                 sessionFocusTaskId = nextId
                 appState.selectedTaskId = nextId
             }
+            consumeRequestedSingleReadIfNeeded(appState.requestedSingleReadTaskId)
             if appState.showAskSheetFromOmnibox {
                 askSheetInitialQuestion = appState.pendingAskQuestion
-                showAskEchoesSheet = true
+                activeSheet = .askEchoes
             } else if appState.showClipComposerSheet {
                 openClipComposerSheetWithClipboardPrefill()
+            } else if appState.showGlossarySheet {
+                activeSheet = .glossary
             }
         }
         .onDisappear {
             removePasteKeyMonitor()
             searchDebounceTask?.cancel()
             searchDebounceTask = nil
-            audioPlayer.onQueueAdvance = nil
+            appState.audioPlayer.onQueueAdvance = nil
         }
         .onChange(of: appState.selectedDate) { _, _ in
             selectedSessionFilter = nil
@@ -451,6 +458,8 @@ struct WorkbenchView: View {
                 appState.selectedTaskId = jumpTaskId
                 hasUserToggledMode = true
                 canvasMode = jumpAsSession ? .sessionRead : .singleRead
+            } else if let requested = appState.requestedSingleReadTaskId, !requested.isEmpty {
+                consumeRequestedSingleReadIfNeeded(requested)
             } else {
                 pendingJumpIsSession = false
                 hasUserToggledMode = false
@@ -465,16 +474,6 @@ struct WorkbenchView: View {
         }
         .onChange(of: resolvedSummary.isEmpty) { _, _ in
             applyAutoCanvasModeIfNeeded()
-        }
-        .onChange(of: audioRecorder.isRecording) { _, recording in
-            if recording && !reduceMotion {
-                recordingPulse = false
-                withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
-                    recordingPulse = true
-                }
-            } else {
-                recordingPulse = false
-            }
         }
     }
 
@@ -501,7 +500,7 @@ struct WorkbenchView: View {
             HStack(spacing: 8) {
                 ToolbarUpdatePill(updateManager: appState.updateManager)
                 primaryPasteLinkButton
-                primaryRecordButton
+                WorkbenchPrimaryRecordButton(appState: appState, audioRecorder: appState.audioRecorder)
                 addImportMenuButton
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -517,7 +516,7 @@ struct WorkbenchView: View {
                 clipSheetInput = ""
                 clipSheetNote = ""
             }
-            showClipSheet = true
+            activeSheet = .clip
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "link.badge.plus")
@@ -541,7 +540,7 @@ struct WorkbenchView: View {
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
-        .help("粘贴视频、播客或网页链接并 AI 提炼 (⌘⇧V)")
+        .help("粘贴视频、播客或网页链接并 AI 提炼 (\(appState.shortcutLabel(for: .quickClip)))")
     }
 
     private var dateStepper: some View {
@@ -620,99 +619,6 @@ struct WorkbenchView: View {
     }
 
     @ViewBuilder
-    private var primaryRecordButton: some View {
-        Group {
-            if appState.isUploadingRecording {
-                HStack(spacing: 7) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(.white)
-                    Text("转写中...")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 14)
-                .frame(height: DesignTokens.Layout.controlHeight)
-                .background(EchoTheme.recordIdleGradient.opacity(0.75))
-                .clipShape(Capsule(style: .continuous))
-            } else if audioRecorder.isRecording {
-                Button {
-                    Task { await appState.toggleRecording() }
-                } label: {
-                    HStack(spacing: 8) {
-                        ZStack {
-                            if !reduceMotion {
-                                Circle()
-                                    .fill(Color.white.opacity(0.35))
-                                    .frame(width: 14, height: 14)
-                                    .scaleEffect(recordingPulse ? 1.5 : 0.85)
-                                    .opacity(recordingPulse ? 0.12 : 0.68)
-                            }
-                            Circle()
-                                .fill(Color.white)
-                                .frame(width: 7, height: 7)
-                        }
-                        .frame(width: 14, height: 14)
-
-                        if !reduceMotion {
-                            RecordingMicroWaveformBars(level: audioRecorder.currentLevel)
-                        }
-
-                        Text("停止并转写")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-
-                        Text(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds))
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(Color.white.opacity(0.22))
-                            .clipShape(Capsule())
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(height: DesignTokens.Layout.controlHeight)
-                    .background(EchoTheme.recordActiveGradient)
-                    .clipShape(Capsule(style: .continuous))
-                    .shadow(color: DesignTokens.Colors.coral.opacity(0.34), radius: 10, y: 3)
-                }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-            } else {
-                Button {
-                    Task { await appState.toggleRecording() }
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "mic.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
-                        Text("开始录音")
-                            .font(.system(size: 13, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 15)
-                    .frame(height: DesignTokens.Layout.controlHeight)
-                    .background(EchoTheme.recordIdleGradient)
-                    .clipShape(Capsule(style: .continuous))
-                    .shadow(color: DesignTokens.Colors.accent.opacity(0.28), radius: 9, y: 3)
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
-                    )
-                }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-            }
-        }
-        .animation(
-            reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85),
-            value: audioRecorder.isRecording
-        )
-    }
-
     private var addImportMenuButton: some View {
         Menu {
             Button {
@@ -724,7 +630,7 @@ struct WorkbenchView: View {
             Button {
                 clipSheetInput = ""
                 clipSheetNote = ""
-                showClipSheet = true
+                activeSheet = .clip
             } label: {
                 Label("粘贴视频或文章链接", systemImage: "link.badge.plus")
             }
@@ -1008,7 +914,7 @@ struct WorkbenchView: View {
                                 let mergeCands = allSessionGroups.filter { $0.id != group.id }
                                 SessionGroupCardView(
                                     group: group,
-                                    audioPlayer: audioPlayer,
+                                    audioPlayer: appState.audioPlayer,
                                     isSelected: isSessSelected,
                                     isSummarizing: appState.summarizingSessionIds.contains(group.id),
                                     isPolishing: appState.polishingSessionIds.contains(group.id),
@@ -1032,7 +938,14 @@ struct WorkbenchView: View {
                                     },
                                     onPlayFrom: { startId in
                                         selectedSessionId = group.id
-                                        sessionFocusTaskId = startId ?? group.tasks.first?.id
+                                        if let startId {
+                                            sessionFocusTaskId = startId
+                                        } else if let activeId = appState.audioPlayer.playingSegmentId,
+                                                  group.tasks.contains(where: { $0.id == activeId }) {
+                                            sessionFocusTaskId = activeId
+                                        } else {
+                                            sessionFocusTaskId = group.tasks.first?.id
+                                        }
                                         appState.playSessionQueue(group: group, startingAt: startId)
                                     },
                                     onSummarize: {
@@ -1072,7 +985,7 @@ struct WorkbenchView: View {
                                         askScopedSessionId = group.id
                                         askScopedSessionTitle = group.displayTitle
                                         askSheetInitialQuestion = nil
-                                        showAskEchoesSheet = true
+                                        activeSheet = .askEchoes
                                     }
                                 )
                             case .single(let task):
@@ -1080,12 +993,13 @@ struct WorkbenchView: View {
                                     || (canvasMode == .singleRead && effectiveSelectedTask?.id == task.id)
                                 SegmentCardView(
                                     task: task,
-                                    audioPlayer: audioPlayer,
+                                    audioPlayer: appState.audioPlayer,
                                     isRetranscribing: appState.retranscribingIds.contains(task.id),
                                     isDeleting: appState.deletingIds.contains(task.id),
                                     isHighlighted: appState.isTaskHighlighted(task),
                                     showDoneStatusPill: false,
                                     isSelected: cardSelected,
+                                    preferPolished: appState.preferPolishedTranscript,
                                     onSelect: {
                                         if reduceMotion {
                                             appState.selectedTaskId = task.id
@@ -1100,7 +1014,8 @@ struct WorkbenchView: View {
                                         }
                                     },
                                     onTogglePlay: { appState.toggleAudioPlayback(for: task) },
-                                    onSeek: { time in audioPlayer.seek(segmentId: task.id, to: time) },
+                                    onSeek: { time in appState.audioPlayer.seek(segmentId: task.id, to: time) },
+                                    onPlayAndSeek: { fraction in appState.playAndSeekAudio(for: task, fraction: fraction) },
                                     onRetranscribe: { engine in
                                         Task { await appState.retranscribeSegment(task.id, engine: engine) }
                                     },
@@ -1171,7 +1086,7 @@ struct WorkbenchView: View {
                 Button {
                     clipSheetInput = ""
                     clipSheetNote = ""
-                    showClipSheet = true
+                    activeSheet = .clip
                 } label: {
                     Label("剪藏链接", systemImage: "link")
                         .font(.caption2.weight(.medium))
@@ -1347,7 +1262,7 @@ struct WorkbenchView: View {
                         Button {
                             clipSheetInput = ""
                             clipSheetNote = ""
-                            showClipSheet = true
+                            activeSheet = .clip
                         } label: {
                             Label("剪藏链接", systemImage: "link")
                                 .font(.caption.weight(.medium))
@@ -1505,7 +1420,7 @@ struct WorkbenchView: View {
                     SessionDetailCanvasView(
                         group: group,
                         appState: appState,
-                        audioPlayer: audioPlayer,
+                        audioPlayer: appState.audioPlayer,
                         subTab: $sessionSubTab,
                         focusTaskId: $sessionFocusTaskId,
                         externalSearchQuery: activeSearchQuery,
@@ -1513,13 +1428,14 @@ struct WorkbenchView: View {
                             askScopedSessionId = group.id
                             askScopedSessionTitle = group.displayTitle
                             askSheetInitialQuestion = q
-                            showAskEchoesSheet = true
+                            activeSheet = .askEchoes
                         },
                         onBackToDaily: {
                             hasUserToggledMode = true
                             canvasMode = .dailyReview
                         }
                     )
+                    .id(group.id)
                 } else {
                     VStack(spacing: 10) {
                         Spacer()
@@ -2106,7 +2022,9 @@ struct WorkbenchView: View {
         let notebookDir = appState.daily?.notebooklmDailyPath ?? appState.health?.notebooklmDir ?? appState.config.notebooklmDir
         let copyPayload: String = {
             if canvasMode == .singleRead, let task = effectiveSelectedTask {
-                return SummaryMarkdownParser.stripInlineMarkdown(task.transcript ?? "")
+                return SummaryMarkdownParser.stripInlineMarkdown(
+                    task.effectiveTranscript(preferPolished: appState.preferPolishedTranscript)
+                )
             }
             return rawMarkdownForCopy
         }()
@@ -2173,7 +2091,9 @@ struct WorkbenchView: View {
     @ViewBuilder
     private var singleReadCanvas: some View {
         if let task = effectiveSelectedTask {
-            let cleanText = SummaryMarkdownParser.stripInlineMarkdown(task.transcript ?? "")
+            let cleanText = SummaryMarkdownParser.stripInlineMarkdown(
+                task.effectiveTranscript(preferPolished: appState.preferPolishedTranscript)
+            )
             let paragraphs = SummaryMarkdownParser.paragraphizeTranscript(cleanText)
             let actionSentences = SummaryMarkdownParser.extractActionSentences(
                 from: [task.highlightNote ?? "", cleanText].filter { !$0.isEmpty }.joined(separator: "\n")
@@ -2312,9 +2232,10 @@ struct WorkbenchView: View {
                                 .foregroundStyle(EchoTheme.indigoAccent)
                             InlineAudioPlayerBar(
                                 task: task,
-                                audioPlayer: audioPlayer,
+                                audioPlayer: appState.audioPlayer,
                                 onTogglePlay: { appState.toggleAudioPlayback(for: task) },
-                                onSeek: { time in audioPlayer.seek(segmentId: task.id, to: time) }
+                                onSeek: { time in appState.audioPlayer.seek(segmentId: task.id, to: time) },
+                                onPlayAndSeek: { fraction in appState.playAndSeekAudio(for: task, fraction: fraction) }
                             )
                         }
                         .padding(14)
@@ -2494,10 +2415,11 @@ struct WorkbenchView: View {
                     .font(.headline)
                 Spacer()
                 Button("取消") {
-                    showClipSheet = false
+                    activeSheet = nil
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
             }
 
             Text("支持抖音、小红书、B站、YouTube 或任意网页链接，会自动提取文字摘要。")
@@ -2573,7 +2495,7 @@ struct WorkbenchView: View {
             if ok {
                 clipSheetInput = ""
                 clipSheetNote = ""
-                showClipSheet = false
+                activeSheet = nil
             }
         }
     }
@@ -2586,13 +2508,26 @@ struct WorkbenchView: View {
             clipSheetInput = ""
             clipSheetNote = ""
         }
-        showClipSheet = true
+        activeSheet = .clip
+    }
+
+    private func consumeRequestedSingleReadIfNeeded(_ taskId: String?) {
+        guard let taskId, !taskId.isEmpty else { return }
+        appState.selectedTaskId = taskId
+        hasUserToggledMode = true
+        canvasMode = .singleRead
+        appState.requestedSingleReadTaskId = nil
     }
 
     private func installPasteKeyMonitor() {
         removePasteKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [self] event in
-            if event.window is NSPanel || NSApp.keyWindow is NSPanel {
+            if event.window is NSPanel
+                || NSApp.keyWindow is NSPanel
+                || event.window?.isSheet == true
+                || event.window?.sheetParent != nil
+                || NSApp.keyWindow?.isSheet == true
+                || NSApp.keyWindow?.sheetParent != nil {
                 return event
             }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -2601,11 +2536,12 @@ struct WorkbenchView: View {
                 return event
             }
             guard appState.selectedTab == .records,
-                  !showClipSheet,
-                  !showAskEchoesSheet,
+                  activeSheet == nil,
                   !appState.showOnboardingSheet,
                   !appState.showEnvironmentSetupSheet,
-                  !appState.showGlossarySheet else {
+                  !appState.showGlossarySheet,
+                  !appState.updateManager.isUpdateSheetPresented,
+                  appState.hardwareDiscovery.autoPromptDevice == nil else {
                 return event
             }
             if NSApp.keyWindow?.firstResponder is NSTextView {
@@ -2731,7 +2667,7 @@ struct WorkbenchView: View {
                         askSheetInitialQuestion = "帮我找一下关于「\(activeSearchQuery)」的讨论（注意语音同音或英文听写错词）"
                         askScopedSessionId = nil
                         askScopedSessionTitle = nil
-                        showAskEchoesSheet = true
+                        activeSheet = .askEchoes
                     } label: {
                         Label("AI 语义查找", systemImage: "sparkles")
                     }
@@ -2908,5 +2844,167 @@ struct WorkbenchView: View {
 
     private func isTodoChecked(index: Int, text: String, defaultDone: Bool) -> Bool {
         appState.isTodoCompleted(key: todoOverrideKey(index: index, text: text), defaultDone: defaultDone)
+    }
+}
+
+/// Isolated recording button leaf view so 11Hz audio metering ticks only re-render this button,
+/// never the full 2,900-line WorkbenchView. Also surfaces paused state clearly.
+private struct WorkbenchPrimaryRecordButton: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var audioRecorder: MacAudioRecorder
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var recordingPulse: Bool = false
+
+    var body: some View {
+        Group {
+            if appState.isUploadingRecording {
+                HStack(spacing: 7) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text("转写中...")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: DesignTokens.Layout.controlHeight)
+                .background(EchoTheme.recordIdleGradient.opacity(0.75))
+                .clipShape(Capsule(style: .continuous))
+            } else if audioRecorder.isRecording {
+                HStack(spacing: 6) {
+                    Button {
+                        appState.toggleRecordingPause()
+                    } label: {
+                        Image(systemName: audioRecorder.isPaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(audioRecorder.isPaused ? DesignTokens.Colors.amber : .primary)
+                            .frame(width: 28, height: DesignTokens.Layout.controlHeight)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(DesignTokens.Colors.cardBackground)
+                                    .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 4, y: 1)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(
+                                        audioRecorder.isPaused
+                                            ? DesignTokens.Colors.amber.opacity(0.45)
+                                            : DesignTokens.Colors.hairlineBorder,
+                                        lineWidth: 1
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(audioRecorder.isPaused ? "继续录音" : "暂停录音")
+
+                    Button {
+                        Task { await appState.toggleRecording() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            ZStack {
+                                if !reduceMotion && !audioRecorder.isPaused {
+                                    Circle()
+                                        .fill(Color.white.opacity(0.35))
+                                        .frame(width: 14, height: 14)
+                                        .scaleEffect(recordingPulse ? 1.5 : 0.85)
+                                        .opacity(recordingPulse ? 0.12 : 0.68)
+                                }
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: 7, height: 7)
+                            }
+                            .frame(width: 14, height: 14)
+
+                            if !reduceMotion && !audioRecorder.isPaused {
+                                RecordingMicroWaveformBars(level: audioRecorder.currentLevel)
+                            }
+
+                            Text(audioRecorder.isPaused ? "已暂停 · 结束" : "停止并转写")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+
+                            Text(EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds))
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Color.white.opacity(0.22))
+                                .clipShape(Capsule())
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(height: DesignTokens.Layout.controlHeight)
+                        .background(
+                            audioRecorder.isPaused
+                                ? LinearGradient(
+                                    colors: [DesignTokens.Colors.amber, Color(red: 0.88, green: 0.52, blue: 0.14)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                : EchoTheme.recordActiveGradient
+                        )
+                        .clipShape(Capsule(style: .continuous))
+                        .shadow(
+                            color: (audioRecorder.isPaused ? DesignTokens.Colors.amber : DesignTokens.Colors.coral).opacity(0.34),
+                            radius: 10,
+                            y: 3
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            } else {
+                Button {
+                    Task { await appState.toggleRecording() }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text("开始录音")
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 15)
+                    .frame(height: DesignTokens.Layout.controlHeight)
+                    .background(EchoTheme.recordIdleGradient)
+                    .clipShape(Capsule(style: .continuous))
+                    .shadow(color: DesignTokens.Colors.accent.opacity(0.28), radius: 9, y: 3)
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help("开始 / 停止录音 (\(appState.shortcutLabel(for: .toggleRecording)))")
+            }
+        }
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85),
+            value: audioRecorder.isRecording
+        )
+        .onAppear {
+            syncPulse(recording: audioRecorder.isRecording && !audioRecorder.isPaused)
+        }
+        .onChange(of: audioRecorder.isRecording) { _, recording in
+            syncPulse(recording: recording && !audioRecorder.isPaused)
+        }
+        .onChange(of: audioRecorder.isPaused) { _, paused in
+            syncPulse(recording: audioRecorder.isRecording && !paused)
+        }
+    }
+
+    private func syncPulse(recording: Bool) {
+        if recording && !reduceMotion {
+            recordingPulse = false
+            withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                recordingPulse = true
+            }
+        } else {
+            recordingPulse = false
+        }
     }
 }

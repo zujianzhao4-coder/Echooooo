@@ -9,22 +9,34 @@
       "id": "echobean_share_clip",
       "display_name": "存入 Echooooo",
       "shortcut_file": "shortcuts/Echooooo_Clip.shortcut",
-      "description": "从 iOS 分享表单接收视频链接或分享口令文本，URL 编码后通过 echobean://clip 传入 Echooooo 并同步至 Mac。",
+      "description": "从 iOS 分享表单接收视频/播客/网页链接或分享口令文本，自动提取 URL 或文本并 URL 编码后通过 echobean://clip 传入 Echooooo 同步至 Mac。",
       "show_in_share_sheet": true,
       "accepted_input_types": [
         "URL",
         "Text",
-        "WebPage"
+        "WebPage",
+        "Article"
       ],
       "actions": [
         {
           "step": 1,
-          "action": "is.workflow.actions.urlencode",
-          "name": "URL Encode",
+          "action": "is.workflow.actions.detect.link",
+          "name": "Get URLs from Input",
           "input": "ShortcutInput"
         },
         {
           "step": 2,
+          "action": "is.workflow.actions.conditional",
+          "name": "If URLs Has Any Value -> Get First Item else Get Text from ShortcutInput"
+        },
+        {
+          "step": 3,
+          "action": "is.workflow.actions.urlencode",
+          "name": "URL Encode",
+          "input": "IfResult"
+        },
+        {
+          "step": 4,
           "action": "is.workflow.actions.openurl",
           "name": "Open URLs",
           "url_template": "echobean://clip?url={{encoded_input}}"
@@ -32,13 +44,19 @@
       ],
       "optional_query_params": {
         "note": "可选备注文本（需 URL 编码）",
-        "source": "可选来源覆盖（douyin | youtube | bilibili | xiaohongshu | web）"
+        "source": "可选来源覆盖（douyin | youtube | bilibili | xiaohongshu | x | xiaoyuzhou | podcast | plaud | feishu | direct_media | web）"
       },
       "supported_platforms": [
         "douyin",
         "youtube",
         "bilibili",
         "xiaohongshu",
+        "x",
+        "xiaoyuzhou",
+        "podcast",
+        "plaud",
+        "feishu",
+        "direct_media",
         "web"
       ]
     },

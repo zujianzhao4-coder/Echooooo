@@ -274,10 +274,6 @@ public final class RecordingPipelineStateMachine {
         alreadyPersistedSilenceSinceLastChunk = 0
         isActiveSpeechOpen = false
         isFallbackOpen = false
-        activeHighlightFlag = false
-        activeHighlightNote = ""
-        fallbackHighlightFlag = false
-        fallbackHighlightNote = ""
     }
 
     public func markHighlight(note: String) {
@@ -285,9 +281,23 @@ public final class RecordingPipelineStateMachine {
         activeHighlightFlag = true
         fallbackHighlightFlag = true
         if !trimmed.isEmpty {
-            activeHighlightNote = trimmed
-            fallbackHighlightNote = trimmed
+            activeHighlightNote = Self.mergeHighlightNotes(activeHighlightNote, trimmed)
+            fallbackHighlightNote = Self.mergeHighlightNotes(fallbackHighlightNote, trimmed)
         }
+    }
+
+    private static func mergeHighlightNotes(_ existing: String, _ incoming: String) -> String {
+        var parts = existing
+            .split(separator: "；")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for piece in incoming.split(separator: "；") {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !parts.contains(trimmed) {
+                parts.append(trimmed)
+            }
+        }
+        return parts.joined(separator: "；")
     }
 
     /// Processes one 16kHz mono PCM frame in O(frameCount) time and O(1) persistent memory.
@@ -332,8 +342,8 @@ public final class RecordingPipelineStateMachine {
         case .speechStarted:
             pendingSilenceFlushCounter = 0
             let preRoll = preRollBuffer.drain()
-            let inheritHL = fallbackHighlightFlag
-            let inheritNote = fallbackHighlightNote
+            let inheritHL = fallbackHighlightFlag || activeHighlightFlag
+            let inheritNote = Self.mergeHighlightNotes(activeHighlightNote, fallbackHighlightNote)
             fallbackHighlightFlag = false
             fallbackHighlightNote = ""
             fallbackWrittenDuration = 0

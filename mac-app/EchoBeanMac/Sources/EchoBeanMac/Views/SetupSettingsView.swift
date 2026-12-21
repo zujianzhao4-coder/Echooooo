@@ -88,15 +88,154 @@ private enum LLMSummaryPreset: String, CaseIterable, Identifiable {
     }
 }
 
-struct SetupSettingsView: View {
+/// Isolated leaf view observing MacAudioRecorder device list so 11Hz mic ticks never re-render SetupSettingsView.
+private struct MicrophonePickerRow: View {
     @ObservedObject var appState: AppState
     @ObservedObject var audioRecorder: MacAudioRecorder
+    let onSaved: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            Text("输入麦克风")
+                .font(.subheadline)
+                .frame(width: DesignTokens.Layout.settingsLabelWidth, alignment: .leading)
+
+            Spacer(minLength: DesignTokens.Spacing.sm)
+
+            Picker("", selection: Binding(
+                get: { appState.selectedMicrophoneId },
+                set: { newVal in
+                    appState.selectedMicrophoneId = newVal
+                    onSaved()
+                }
+            )) {
+                Text("系统默认").tag(MacAudioRecorder.systemDefaultID)
+                ForEach(audioRecorder.availableDevices) { dev in
+                    Text(dev.isDefault ? "\(dev.name)（当前默认）" : dev.name)
+                        .tag(dev.id)
+                }
+            }
+            .labelsHidden()
+            .frame(width: DesignTokens.Layout.settingsPickerWidth)
+        }
+        .padding(16)
+    }
+}
+
+/// Isolated leaf view observing GlobalHotkeyManager registration state & conflict warnings.
+private struct GlobalHotkeySettingsRows: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var hotkeyManager: GlobalHotkeyManager
+    let onSaved: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("启用全局快捷键")
+                        .font(.subheadline)
+                    Text("在任意应用中随时触发录音、剪藏、问 AI 或切换悬浮胶囊")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: DesignTokens.Spacing.sm)
+
+                Toggle("", isOn: Binding(
+                    get: { appState.globalHotkeysEnabled },
+                    set: { newVal in
+                        appState.globalHotkeysEnabled = newVal
+                        onSaved()
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            if appState.globalHotkeysEnabled {
+                HStack(alignment: .center, spacing: 16) {
+                    Text("快捷键组合")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: DesignTokens.Layout.settingsLabelWidth, alignment: .leading)
+
+                    Spacer(minLength: DesignTokens.Spacing.sm)
+
+                    Picker("", selection: Binding(
+                        get: { appState.globalHotkeyPreset },
+                        set: { newPreset in
+                            appState.globalHotkeyPreset = newPreset
+                            onSaved()
+                        }
+                    )) {
+                        ForEach(GlobalHotkeyPreset.allCases) { preset in
+                            Text(preset.title).tag(preset)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: DesignTokens.Layout.settingsPickerWidth)
+                }
+
+                if !hotkeyManager.failedActions.isEmpty {
+                    let conflictSummary = hotkeyManager.failedActions
+                        .map { "\($0.displayName) (\($0.shortcutLabel(for: hotkeyManager.activePreset)))" }
+                        .joined(separator: "、")
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(DesignTokens.Colors.amber)
+                            .padding(.top, 1)
+                        Text("以下全局快捷键已被其他应用占用，暂未注册：\(conflictSummary)。建议切换「推荐无冲突组合 (⌃⌥)」。")
+                            .font(.caption)
+                            .foregroundStyle(DesignTokens.Colors.amber)
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DesignTokens.Colors.amber.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+        }
+        .padding(16)
+    }
+}
+
+/// Isolated leaf view observing BackendProcessManager stdout logs so every log line doesn't re-render the whole app.
+private struct BackendServiceLogsLeaf: View {
+    @ObservedObject var processManager: BackendProcessManager
+
+    var body: some View {
+        if !processManager.logs.isEmpty {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(processManager.logs.suffix(60)) { entry in
+                        Text("[\(entry.timestamp)] \(entry.message)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: 140)
+            .background(Color.primary.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.control))
+        }
+    }
+}
+
+struct SetupSettingsView: View {
+    @ObservedObject var appState: AppState
 
     @State private var draftConfig: BackendConfig = .default
     @State private var llmPreset: LLMSummaryPreset = .deepseek
     @State private var llmAPIKeyInput: String = ""
     @State private var asrAPIKeyInput: String = ""
     @State private var didSyncDraft = false
+    @State private var isHydratingDraft = false
+    @State private var hasUnsavedTextDraft = false
 
     @State private var showSavedToastBadge = false
     @State private var savedLLMKeyRecently = false
@@ -104,6 +243,7 @@ struct SetupSettingsView: View {
     @State private var savedBadgeTask: Task<Void, Never>?
     @State private var llmKeyDebounceTask: Task<Void, Never>?
     @State private var asrKeyDebounceTask: Task<Void, Never>?
+    @State private var textFieldsDebounceTask: Task<Void, Never>?
 
     @State private var showAdvancedSettings = false
     @State private var showIOSGuide = false
@@ -121,7 +261,6 @@ struct SetupSettingsView: View {
 
     init(appState: AppState) {
         self.appState = appState
-        self.audioRecorder = appState.audioRecorder
     }
 
     var body: some View {
@@ -153,7 +292,7 @@ struct SetupSettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(DesignTokens.Colors.windowBackground)
         .onAppear {
-            audioRecorder.refreshInputDevices()
+            appState.audioRecorder.refreshInputDevices()
             syncDraftFromAppState()
             Task {
                 await appState.refreshEnvironmentPreflight()
@@ -164,20 +303,26 @@ struct SetupSettingsView: View {
                 showAdvancedSettings = true
             }
         }
+        .onDisappear {
+            flushPendingDraftEditsIfNeeded()
+        }
         .sheet(isPresented: $appState.showGlossarySheet) {
             GlossaryManagerSheet(appState: appState)
         }
         .onChange(of: appState.config) { _, newVal in
             if !didSyncDraft && appState.hasLoadedInitialConfig {
+                isHydratingDraft = true
                 draftConfig = newVal
                 llmPreset = inferLLMPreset(from: newVal)
                 didSyncDraft = true
+                Task { @MainActor in isHydratingDraft = false }
             } else {
-                // Keep independently patched session/polish/glossary fields in sync so autoSaveConfig never reverts them.
+                // Keep independently patched fields in sync so Settings never holds stale non-settings fields.
                 draftConfig.autoPolishAfterTranscribe = newVal.autoPolishAfterTranscribe
                 draftConfig.glossaryEnabled = newVal.glossaryEnabled
                 draftConfig.sessionGapMinutes = newVal.sessionGapMinutes
                 draftConfig.obsidianEnabled = newVal.obsidianEnabled
+                draftConfig.obsidianVaultDir = newVal.obsidianVaultDir
             }
         }
         .onChange(of: appState.expandPairingInSettings) { _, expand in
@@ -222,30 +367,11 @@ struct SetupSettingsView: View {
                 .font(.headline)
 
             VStack(spacing: 0) {
-                HStack(alignment: .center, spacing: 16) {
-                    Text("输入麦克风")
-                        .font(.subheadline)
-                        .frame(width: DesignTokens.Layout.settingsLabelWidth, alignment: .leading)
-
-                    Spacer(minLength: DesignTokens.Spacing.sm)
-
-                    Picker("", selection: Binding(
-                        get: { appState.selectedMicrophoneId },
-                        set: { newVal in
-                            appState.selectedMicrophoneId = newVal
-                            flashSavedBadge()
-                        }
-                    )) {
-                        Text("系统默认").tag(MacAudioRecorder.systemDefaultID)
-                        ForEach(audioRecorder.availableDevices) { dev in
-                            Text(dev.isDefault ? "\(dev.name)（当前默认）" : dev.name)
-                                .tag(dev.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: DesignTokens.Layout.settingsPickerWidth)
-                }
-                .padding(16)
+                MicrophonePickerRow(
+                    appState: appState,
+                    audioRecorder: appState.audioRecorder,
+                    onSaved: { flashSavedBadge() }
+                )
 
                 Divider()
                     .padding(.horizontal, 16)
@@ -276,6 +402,15 @@ struct SetupSettingsView: View {
                     .frame(width: DesignTokens.Layout.settingsPickerWidth)
                 }
                 .padding(16)
+
+                Divider()
+                    .padding(.horizontal, 16)
+
+                GlobalHotkeySettingsRows(
+                    appState: appState,
+                    hotkeyManager: appState.hotkeyManager,
+                    onSaved: { flashSavedBadge() }
+                )
             }
             .background(
                 RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
@@ -345,8 +480,14 @@ struct SetupSettingsView: View {
                         Picker("", selection: Binding(
                             get: { llmPreset },
                             set: { preset in
+                                let changed = (preset != llmPreset)
                                 llmPreset = preset
                                 applyLLMPreset(preset)
+                                if changed {
+                                    llmKeyDebounceTask?.cancel()
+                                    llmAPIKeyInput = ""
+                                    savedLLMKeyRecently = false
+                                }
                                 autoSaveConfig()
                             }
                         )) {
@@ -399,6 +540,7 @@ struct SetupSettingsView: View {
                                     text: $draftConfig.llmBaseURL
                                 )
                                 .textFieldStyle(.roundedBorder)
+                                .onChange(of: draftConfig.llmBaseURL) { _, _ in scheduleTextFieldAutoSave() }
                                 .onSubmit { autoSaveConfig() }
                             }
                         }
@@ -411,6 +553,7 @@ struct SetupSettingsView: View {
 
                             TextField(llmPreset.modelPlaceholder, text: $draftConfig.llmModel)
                                 .textFieldStyle(.roundedBorder)
+                                .onChange(of: draftConfig.llmModel) { _, _ in scheduleTextFieldAutoSave() }
                                 .onSubmit { autoSaveConfig() }
 
                             Button(appState.isTestingLLM ? "测试中…" : "测试连接") {
@@ -831,12 +974,14 @@ struct SetupSettingsView: View {
                             Text("AI 接口地址").font(.caption).foregroundStyle(.secondary)
                             TextField(llmPreset.defaultBaseURL ?? "https://api.deepseek.com/v1", text: $draftConfig.llmBaseURL)
                                 .textFieldStyle(.roundedBorder)
+                                .onChange(of: draftConfig.llmBaseURL) { _, _ in scheduleTextFieldAutoSave() }
                                 .onSubmit { autoSaveConfig() }
                         }
                         GridRow {
                             Text("AI 模型名称").font(.caption).foregroundStyle(.secondary)
                             TextField(llmPreset.modelPlaceholder, text: $draftConfig.llmModel)
                                 .textFieldStyle(.roundedBorder)
+                                .onChange(of: draftConfig.llmModel) { _, _ in scheduleTextFieldAutoSave() }
                                 .onSubmit { autoSaveConfig() }
                         }
                         if draftConfig.asrMode == "cloud" {
@@ -844,12 +989,14 @@ struct SetupSettingsView: View {
                                 Text("云端语音地址").font(.caption).foregroundStyle(.secondary)
                                 TextField("https://api.siliconflow.cn/v1", text: $draftConfig.asrCloudBaseURL)
                                     .textFieldStyle(.roundedBorder)
+                                    .onChange(of: draftConfig.asrCloudBaseURL) { _, _ in scheduleTextFieldAutoSave() }
                                     .onSubmit { autoSaveConfig() }
                             }
                             GridRow {
                                 Text("云端语音模型").font(.caption).foregroundStyle(.secondary)
                                 TextField("FunAudioLLM/SenseVoiceSmall", text: $draftConfig.asrCloudModel)
                                     .textFieldStyle(.roundedBorder)
+                                    .onChange(of: draftConfig.asrCloudModel) { _, _ in scheduleTextFieldAutoSave() }
                                     .onSubmit { autoSaveConfig() }
                             }
                         }
@@ -934,23 +1081,7 @@ struct SetupSettingsView: View {
                             .controlSize(.small)
                         }
 
-                        if !appState.processManager.logs.isEmpty {
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 2) {
-                                    ForEach(appState.processManager.logs.suffix(60)) { entry in
-                                        Text("[\(entry.timestamp)] \(entry.message)")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .textSelection(.enabled)
-                                    }
-                                }
-                                .padding(8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .frame(height: 140)
-                            .background(Color.primary.opacity(0.04))
-                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.control))
-                        }
+                        BackendServiceLogsLeaf(processManager: appState.processManager)
                     }
                 }
 
@@ -994,8 +1125,8 @@ struct SetupSettingsView: View {
 
     private func runInlineLLMTest() {
         let pendingKey = llmAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        autoSaveConfig(newLLMKey: pendingKey.isEmpty ? nil : pendingKey)
         Task {
+            await saveSettingsPatchNow(newLLMKey: pendingKey.isEmpty ? nil : pendingKey)
             await appState.testLLMConnection(
                 provider: draftConfig.llmProvider,
                 baseURL: draftConfig.llmBaseURL,
@@ -1039,32 +1170,90 @@ struct SetupSettingsView: View {
     }
 
     private func syncDraftFromAppState() {
+        isHydratingDraft = true
         draftConfig = appState.config
         llmPreset = inferLLMPreset(from: appState.config)
         if appState.hasLoadedInitialConfig {
             didSyncDraft = true
         }
+        Task { @MainActor in
+            isHydratingDraft = false
+        }
+    }
+
+    private func scheduleTextFieldAutoSave() {
+        guard !isHydratingDraft else { return }
+        hasUnsavedTextDraft = true
+        textFieldsDebounceTask?.cancel()
+        textFieldsDebounceTask = Task {
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            guard !Task.isCancelled else { return }
+            await saveSettingsPatchNow()
+        }
+    }
+
+    private func flushPendingDraftEditsIfNeeded() {
+        textFieldsDebounceTask?.cancel()
+        textFieldsDebounceTask = nil
+        llmKeyDebounceTask?.cancel()
+        llmKeyDebounceTask = nil
+        asrKeyDebounceTask?.cancel()
+        asrKeyDebounceTask = nil
+
+        let pendingLLMKey = llmAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingASRKey = asrAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasUnsavedTextDraft || !pendingLLMKey.isEmpty || !pendingASRKey.isEmpty else { return }
+        hasUnsavedTextDraft = false
+        Task {
+            await saveSettingsPatchNow(
+                newLLMKey: pendingLLMKey.isEmpty ? nil : pendingLLMKey,
+                newASRKey: pendingASRKey.isEmpty ? nil : pendingASRKey
+            )
+        }
+    }
+
+    private func buildSettingsPatch(newLLMKey: String? = nil, newASRKey: String? = nil) -> ConfigPatchPayload {
+        var patch = ConfigPatchPayload()
+        patch.asrMode = draftConfig.asrMode
+        patch.asrEngine = draftConfig.asrEngine
+        patch.asrCloudPreset = draftConfig.asrCloudPreset
+        patch.asrCloudBaseURL = draftConfig.asrCloudBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        patch.asrCloudModel = draftConfig.asrCloudModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        patch.llmProvider = draftConfig.llmProvider
+        patch.llmBaseURL = draftConfig.llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        patch.llmModel = draftConfig.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let k = newLLMKey?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty, k != "***" {
+            patch.llmAPIKey = k
+        }
+        if let k = newASRKey?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty, k != "***" {
+            patch.asrCloudAPIKey = k
+        }
+        return patch
+    }
+
+    private func saveSettingsPatchNow(newLLMKey: String? = nil, newASRKey: String? = nil) async {
+        hasUnsavedTextDraft = false
+        let patch = buildSettingsPatch(newLLMKey: newLLMKey, newASRKey: newASRKey)
+        let ok = await appState.patchSettingsConfig(patch, showToast: false)
+        if ok {
+            draftConfig.llmAPIKey = appState.config.llmAPIKey
+            draftConfig.asrCloudAPIKey = appState.config.asrCloudAPIKey
+            if let k = newLLMKey?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
+                savedLLMKeyRecently = true
+                llmAPIKeyInput = ""
+            }
+            if let k = newASRKey?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
+                savedASRKeyRecently = true
+                asrAPIKeyInput = ""
+            }
+            flashSavedBadge()
+        }
     }
 
     private func autoSaveConfig(newLLMKey: String? = nil, newASRKey: String? = nil) {
-        let cfg = draftConfig
+        textFieldsDebounceTask?.cancel()
         Task {
-            let ok = await appState.saveConfigReturningSuccess(
-                cfg,
-                newAPIKey: newLLMKey,
-                newASRAPIKey: newASRKey,
-                showToast: false
-            )
-            if ok {
-                draftConfig = appState.config
-                if let k = newLLMKey?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
-                    savedLLMKeyRecently = true
-                }
-                if let k = newASRKey?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
-                    savedASRKeyRecently = true
-                }
-                flashSavedBadge()
-            }
+            await saveSettingsPatchNow(newLLMKey: newLLMKey, newASRKey: newASRKey)
         }
     }
 

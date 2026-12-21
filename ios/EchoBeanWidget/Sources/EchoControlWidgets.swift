@@ -1,4 +1,5 @@
 import AppIntents
+import EchoBeanCore
 import SwiftUI
 import WidgetKit
 
@@ -15,7 +16,7 @@ struct EchoRecordControlWidget: ControlWidget {
             }
         }
         .displayName("Echooooo 录音")
-        .description("不解锁、不找图标，轻点瞬间开始 Echooooo 语音录制。")
+        .description("轻点打开 Echooooo 立即开始录音。")
     }
 }
 

@@ -609,11 +609,16 @@ final class HardwareDiscoveryService: ObservableObject {
             autoPromptDevice = nil
         }
 
-        // Probe newly connected USB serial devices immediately, and refresh idle connected devices every 12s
+        // Probe newly connected USB serial devices immediately.
+        // Avoid periodically reopening already-probed CH340/CP210x external UART bridges, which toggle DTR/RTS and reset ESP32 boards!
         let now = Date()
         for dev in found where !probingSerialPaths.contains(dev.devicePath) && !syncingSerialPaths.contains(dev.devicePath) && !isProvisioningSerial {
             let needsInitialProbe = !probedSerialPaths.contains(dev.devicePath)
-            let needsPeriodicReprobe = lastSerialProbeAt[dev.devicePath].map { now.timeIntervalSince($0) >= 12.0 } ?? false
+            let isExternalUARTBridge = Self.isExternalUARTBridgePath(dev.devicePath)
+            let hasPendingOffline = (dev.probedInfo?.offlinePending ?? 0) > 0
+            let needsPeriodicReprobe = !isExternalUARTBridge
+                && hasPendingOffline
+                && (lastSerialProbeAt[dev.devicePath].map { now.timeIntervalSince($0) >= 60.0 } ?? false)
             guard needsInitialProbe || needsPeriodicReprobe else { continue }
 
             probingSerialPaths.insert(dev.devicePath)
@@ -974,6 +979,14 @@ final class HardwareDiscoveryService: ObservableObject {
         }.value
     }
 
+    nonisolated private static func isExternalUARTBridgePath(_ portPath: String) -> Bool {
+        let lower = portPath.lowercased()
+        return lower.contains("wchusbserial")
+            || lower.contains("slab_usbtouart")
+            || lower.contains("cp210")
+            || lower.contains("usbserial")
+    }
+
     nonisolated private static func parseJSONSuffix(from line: String) -> [String: Any]? {
         guard let jsonStart = line.firstIndex(of: "{"),
               let data = String(line[jsonStart...]).data(using: .utf8),
@@ -1012,11 +1025,7 @@ final class HardwareDiscoveryService: ObservableObject {
             _ = tcsetattr(fd, TCSANOW, &options)
         }
 
-        let lower = portPath.lowercased()
-        let isExternalUARTBridge = lower.contains("wchusbserial")
-            || lower.contains("slab_usbtouart")
-            || lower.contains("cp210")
-            || lower.contains("usbserial")
+        let isExternalUARTBridge = Self.isExternalUARTBridgePath(portPath)
 
         if isExternalUARTBridge {
             // Release DTR/RTS so ESP32 auto-reset transistor logic does not hold EN low

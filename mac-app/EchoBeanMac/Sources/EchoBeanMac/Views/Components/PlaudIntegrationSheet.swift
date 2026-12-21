@@ -54,7 +54,6 @@ struct PlaudIntegrationSheet: View {
         .onAppear {
             if !didInitFields {
                 isHydratingFields = true
-                defer { isHydratingFields = false }
                 didInitFields = true
                 preferLocalASR = appState.config.plaudPreferLocalAsr ?? false
                 clientIdInput = appState.config.plaudClientId ?? ""
@@ -62,6 +61,9 @@ struct PlaudIntegrationSheet: View {
                 apiBaseInput = rawBase.isEmpty ? "https://platform.plaud.ai/developer/api" : rawBase
                 let rawUid = (appState.config.plaudUserId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 userIdInput = rawUid.isEmpty ? "echobean-user" : rawUid
+                Task { @MainActor in
+                    isHydratingFields = false
+                }
             }
             Task {
                 await appState.refreshPlaudOAuthStatus()
@@ -103,6 +105,7 @@ struct PlaudIntegrationSheet: View {
 
             Button("关闭", action: onDismiss)
                 .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
         }
     }
 
@@ -375,9 +378,7 @@ struct PlaudIntegrationSheet: View {
                     .controlSize(.small)
 
                     Button("复制开源桥接命令") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(bridgeCommand, forType: .string)
-                        appState.showBanner("已复制 plaud_bridge.py 命令", isError: false)
+                        appState.copyToClipboard(bridgeCommand, label: "plaud_bridge.py 命令")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

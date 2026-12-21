@@ -40,6 +40,10 @@ enum FloatingHUDDockAlignment: Equatable {
         case .bottomTrailing: return .bottomTrailing
         }
     }
+
+    var isBottomAnchored: Bool {
+        self == .bottomLeading || self == .bottomTrailing
+    }
 }
 
 struct BannerNotice: Equatable {
@@ -193,9 +197,29 @@ final class AppState: ObservableObject {
     }
     @Published var isFloatingHUDDockedTopCenter: Bool = true
     @Published var floatingHUDDockAlignment: FloatingHUDDockAlignment = .topCenter
+    @Published var floatingHUDResetHoverTrigger: Int = 0
     @Published var islandClipActivity: IslandClipActivity?
     @Published var islandHardwareToast: IslandHardwareSyncToast?
     @Published private(set) var recordingSessionHighlightCount: Int = 0
+    @Published var pairingAuthRequired: Bool = false
+
+    @Published var globalHotkeysEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(globalHotkeysEnabled, forKey: Self.globalHotkeysEnabledKey)
+            if didStartUp {
+                applyGlobalHotkeyConfiguration()
+            }
+        }
+    }
+
+    @Published var globalHotkeyPreset: GlobalHotkeyPreset {
+        didSet {
+            UserDefaults.standard.set(globalHotkeyPreset.rawValue, forKey: Self.globalHotkeyPresetKey)
+            if didStartUp {
+                applyGlobalHotkeyConfiguration()
+            }
+        }
+    }
 
     @Published var lastSummarizeInfo: SummarizeResponse?
     @Published var lastExportInfo: NotebookLMExportResponse?
@@ -316,9 +340,20 @@ final class AppState: ObservableObject {
     private var isSyncingSerialOffline = false
     private var lastBLEHeartbeatAt: Date = .distantPast
     private var lastDiagnosticsRefreshAt: Date = .distantPast
+    private var requestedActivityDays: Int = 84
+    private var groupedSearchGeneration: UInt64 = 0
+    private var highlightMutationGen: [String: UInt64] = [:]
+    private var todoMutationGen: [String: UInt64] = [:]
+    private var sessionTodoMutationGen: [String: UInt64] = [:]
+    private var sessionsCacheOrder: [String] = []
+    private var insightsCacheOrder: [String] = []
+    private static let maxCachedSessions = 120
+    private static let maxCachedSegmentInsights = 200
 
     static let onboardingCompletedKey = "echooooo.onboarding.completed.v1"
     static let floatingHUDVisibleKey = "echobean.floatingHUDVisible"
+    static let globalHotkeysEnabledKey = "echobean.globalHotkeysEnabled"
+    static let globalHotkeyPresetKey = "echobean.globalHotkeyPreset"
     static let defaultNotebookLMPath = "~/Documents/Echooooo/NotebookLM"
 
     static var detectedDefaultObsidianVaultPath: String {
@@ -361,6 +396,17 @@ final class AppState: ObservableObject {
         self.hotkeyManager = hotkeys
         self.updateManager = updater
         self.isFloatingHUDVisible = UserDefaults.standard.bool(forKey: Self.floatingHUDVisibleKey)
+        if UserDefaults.standard.object(forKey: Self.globalHotkeysEnabledKey) == nil {
+            self.globalHotkeysEnabled = true
+        } else {
+            self.globalHotkeysEnabled = UserDefaults.standard.bool(forKey: Self.globalHotkeysEnabledKey)
+        }
+        if let rawPreset = UserDefaults.standard.string(forKey: Self.globalHotkeyPresetKey),
+           let parsedPreset = GlobalHotkeyPreset(rawValue: rawPreset) {
+            self.globalHotkeyPreset = parsedPreset
+        } else {
+            self.globalHotkeyPreset = .controlOption
+        }
         self.localPairingToken = UserDefaults.standard.string(forKey: "echobean.localPairingToken") ?? ""
         self.selectedMicrophoneId = UserDefaults.standard.string(forKey: "echobean.selectedMicrophoneId") ?? MacAudioRecorder.systemDefaultID
         let savedLang = UserDefaults.standard.string(forKey: "echobean.recognitionLanguage") ?? "auto"
@@ -378,38 +424,50 @@ final class AppState: ObservableObject {
         }
         self.pendingLocalUploadsCount = MacAudioRecorder.listPendingUploadFiles().count
 
-        // Single Source of Truth: forward nested ObservableObject updates to AppState,
-        // filtering out ~12 Hz audio meter / timer ticks from recorder & BLE so the root tree isn't re-diffed continuously.
+        // Forward ONLY coarse state changes to AppState so high-frequency ticks
+        // (process stdout logs, updater download byte ticks, 11Hz mic level, 20Hz audio progress, BLE level)
+        // never trigger full-app view-tree re-diffs!
         let forwardChange: () -> Void = { [weak self] in
             self?.objectWillChange.send()
         }
-        pm.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        Publishers.MergeMany([
+            pm.$runState.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            pm.$port.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            pm.$resolvedRepoPath.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            pm.$isBundledRuntimeAvailable.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            pm.$isUserDeployedRuntimeAvailable.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+        ]).sink { _ in forwardChange() }.store(in: &cancellables)
         envPreflight.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
         Publishers.MergeMany([
             recorder.$availableDevices.map { _ in () }.eraseToAnyPublisher(),
             recorder.$sessionPhase.map { _ in () }.eraseToAnyPublisher(),
-            recorder.$isRecording.map { _ in () }.eraseToAnyPublisher(),
-            recorder.$isPaused.map { _ in () }.eraseToAnyPublisher(),
-            recorder.$permissionDenied.map { _ in () }.eraseToAnyPublisher(),
+            recorder.$isRecording.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            recorder.$isPaused.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            recorder.$permissionDenied.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
         ]).sink { _ in forwardChange() }.store(in: &cancellables)
-        sse.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
-        clipboard.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        sse.$isConnected.removeDuplicates().sink { _ in forwardChange() }.store(in: &cancellables)
+        clipboard.$detectedClip.removeDuplicates().sink { _ in forwardChange() }.store(in: &cancellables)
         Publishers.MergeMany([
             ble.$connectionState.map { _ in () }.eraseToAnyPublisher(),
-            ble.$isPassportConnected.map { _ in () }.eraseToAnyPublisher(),
-            ble.$isDeviceRecording.map { _ in () }.eraseToAnyPublisher(),
-            ble.$isReceivingOfflineSlot.map { _ in () }.eraseToAnyPublisher(),
+            ble.$isPassportConnected.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            ble.$isDeviceRecording.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            ble.$isReceivingOfflineSlot.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             ble.$telemetry.map { _ in () }.eraseToAnyPublisher(),
-            ble.$offlineSyncedCount.map { _ in () }.eraseToAnyPublisher(),
-            ble.$syncedLiveCount.map { _ in () }.eraseToAnyPublisher(),
-            ble.$statusMessage.map { _ in () }.eraseToAnyPublisher(),
-            ble.$lastError.map { _ in () }.eraseToAnyPublisher(),
+            ble.$offlineSyncedCount.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            ble.$syncedLiveCount.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            ble.$statusMessage.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            ble.$lastError.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             ble.$nearbyPlaudDevices.map { _ in () }.eraseToAnyPublisher(),
-            ble.$isScanningPlaudNearby.map { _ in () }.eraseToAnyPublisher(),
+            ble.$isScanningPlaudNearby.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
         ]).sink { _ in forwardChange() }.store(in: &cancellables)
         bonjour.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
         discovery.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
-        updater.objectWillChange.sink { _ in forwardChange() }.store(in: &cancellables)
+        Publishers.MergeMany([
+            updater.$state.map { Self.coarseUpdaterStateKey($0) }.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            updater.$isUpdateSheetPresented.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            updater.$postUpdateReceipt.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            updater.$installOnQuitScheduledVersion.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+        ]).sink { _ in forwardChange() }.store(in: &cancellables)
 
         updater.activeBlockerProvider = { [weak self] in
             self?.activeUpdateBlocker()
@@ -455,6 +513,24 @@ final class AppState: ObservableObject {
         }
         sse.onEvent = { [weak self] event in
             self?.handleSSEEvent(event)
+        }
+        sse.onFatalHTTPStatus = { [weak self] statusCode in
+            guard let self else { return }
+            if statusCode == 401 || statusCode == 403 {
+                self.pairingAuthRequired = true
+            }
+        }
+        recorder.onUnexpectedRecordingStop = { [weak self] preservedURL, reason in
+            guard let self else { return }
+            self.recordingSessionHighlightCount = 0
+            self.refreshPendingLocalUploadsCount()
+            self.showBanner(reason, isError: true)
+            self.bringMainWindowToFront()
+            if preservedURL != nil {
+                Task { @MainActor [weak self] in
+                    await self?.retryPendingLocalUploadsIfNeeded()
+                }
+            }
         }
         self.audioPlayer.onError = { [weak self] msg in
             self?.showBanner("音频播放失败：\(msg)", isError: true)
@@ -524,23 +600,89 @@ final class AppState: ObservableObject {
         selectedDate >= EchoTheme.todayString()
     }
 
+    private static func coarseUpdaterStateKey(_ state: UpdateManager.State) -> String {
+        switch state {
+        case .idle: return "idle"
+        case .checking: return "checking"
+        case .upToDate: return "upToDate"
+        case .incompatibleOS(let req, let ver): return "incompatible:\(req):\(ver)"
+        case .available(let m): return "available:\(m.version)"
+        case .downloading(let m, let p):
+            let bucket = Int((p.fractionCompleted * 20.0).rounded(.down))
+            return "downloading:\(m.version):\(bucket)"
+        case .verifying(let m): return "verifying:\(m.version)"
+        case .readyToInstall(let m, _): return "ready:\(m.version)"
+        case .deferredForActivity(let m, _, _, let autoPrompt): return "deferred:\(m.version):\(autoPrompt)"
+        case .installing(let m): return "installing:\(m.version)"
+        case .error(let msg, _): return "error:\(msg)"
+        }
+    }
+
+    func shortcutLabel(for action: GlobalHotkeyAction) -> String {
+        action.shortcutLabel(for: globalHotkeyPreset)
+    }
+
+    func applyGlobalHotkeyConfiguration() {
+        hotkeyManager.registerAll(
+            enabled: globalHotkeysEnabled,
+            preset: globalHotkeyPreset
+        ) { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .toggleRecording:
+                Task { await self.toggleRecording() }
+            case .quickClip:
+                Task { _ = await self.quickClipFromClipboardOrOpenComposer() }
+            case .askMemory:
+                self.openAskMemoryFromGlobalTrigger()
+            case .toggleFloatingHUD:
+                self.toggleFloatingHUD()
+            }
+        }
+    }
+
+    private func storeSessionInCache(_ session: SessionRecord) {
+        let id = session.sessionId
+        sessionsById[id] = session
+        sessionsCacheOrder.removeAll { $0 == id }
+        sessionsCacheOrder.append(id)
+        if sessionsCacheOrder.count > Self.maxCachedSessions {
+            let dropCount = sessionsCacheOrder.count - Self.maxCachedSessions
+            let dropped = sessionsCacheOrder.prefix(dropCount)
+            sessionsCacheOrder.removeFirst(dropCount)
+            for key in dropped {
+                sessionsById.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private func storeInsightsInCache(_ insights: SegmentInsights, for segmentId: String) {
+        segmentInsightsCache[segmentId] = insights
+        insightsCacheOrder.removeAll { $0 == segmentId }
+        insightsCacheOrder.append(segmentId)
+        if insightsCacheOrder.count > Self.maxCachedSegmentInsights {
+            let dropCount = insightsCacheOrder.count - Self.maxCachedSegmentInsights
+            let dropped = insightsCacheOrder.prefix(dropCount)
+            insightsCacheOrder.removeFirst(dropCount)
+            for key in dropped {
+                segmentInsightsCache.removeValue(forKey: key)
+            }
+        }
+    }
+
     func previousDay() {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        guard let current = f.date(from: selectedDate),
+        guard let current = EchoTheme.parseYYYYMMDD(selectedDate),
               let prev = Calendar.current.date(byAdding: .day, value: -1, to: current) else { return }
-        selectedDate = f.string(from: prev)
+        selectedDate = EchoTheme.formatYYYYMMDD(prev)
         Task { await refreshAll() }
     }
 
     func nextDay() {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
         let today = EchoTheme.todayString()
         guard selectedDate < today,
-              let current = f.date(from: selectedDate),
+              let current = EchoTheme.parseYYYYMMDD(selectedDate),
               let next = Calendar.current.date(byAdding: .day, value: 1, to: current) else { return }
-        let nextStr = f.string(from: next)
+        let nextStr = EchoTheme.formatYYYYMMDD(next)
         selectedDate = nextStr > today ? today : nextStr
         Task { await refreshAll() }
     }
@@ -988,8 +1130,11 @@ final class AppState: ObservableObject {
     }
 
     func refreshActivity(days: Int = 84) async {
-        if let res = try? await apiClient.fetchActivity(days: days, token: localPairingToken) {
-            activity = res
+        requestedActivityDays = max(requestedActivityDays, days)
+        if let res = try? await apiClient.fetchActivity(days: requestedActivityDays, token: localPairingToken) {
+            if (activity?.days ?? 0) <= res.days || res.days >= requestedActivityDays {
+                activity = res
+            }
         }
     }
 
@@ -1035,7 +1180,7 @@ final class AppState: ObservableObject {
                 token: localPairingToken
             )
             if let ins = res.insights {
-                segmentInsightsCache[segmentId] = ins
+                storeInsightsInCache(ins, for: segmentId)
                 if let idx = tasks.firstIndex(where: { $0.id == segmentId }) {
                     tasks[idx].insights = ins
                 }
@@ -1093,7 +1238,12 @@ final class AppState: ObservableObject {
     }
 
     func toggleHighlight(for task: TaskItem) {
-        let next = !isTaskHighlighted(task)
+        let previousOverride = localHighlightOverrides[task.id]
+        let previousValue = isTaskHighlighted(task)
+        let next = !previousValue
+        let nextGen = (highlightMutationGen[task.id] ?? 0) &+ 1
+        highlightMutationGen[task.id] = nextGen
+
         localHighlightOverrides[task.id] = next
         if let idx = tasks.firstIndex(where: { $0.id == task.id }) {
             tasks[idx].highlighted = next
@@ -1110,6 +1260,7 @@ final class AppState: ObservableObject {
                     highlighted: next,
                     token: self.localPairingToken
                 )
+                guard self.highlightMutationGen[task.id] == nextGen else { return }
                 if res.ok {
                     self.localHighlightOverrides.removeValue(forKey: task.id)
                     if let idx = self.tasks.firstIndex(where: { $0.id == task.id }) {
@@ -1118,10 +1269,37 @@ final class AppState: ObservableObject {
                     if let dailyIdx = self.daily?.tasks.firstIndex(where: { $0.id == task.id }) {
                         self.daily?.tasks[dailyIdx].highlighted = res.highlighted
                     }
+                } else {
+                    self.revertHighlightOptimistic(taskId: task.id, previousOverride: previousOverride, previousValue: previousValue)
+                    self.showBanner("更新重点标记失败", isError: true)
                 }
+            } catch APIError.httpError(let statusCode, let msg) {
+                guard self.highlightMutationGen[task.id] == nextGen else { return }
+                if statusCode == 404 {
+                    self.localHighlightOverrides.removeValue(forKey: task.id)
+                } else {
+                    self.revertHighlightOptimistic(taskId: task.id, previousOverride: previousOverride, previousValue: previousValue)
+                }
+                self.showBanner("更新重点标记失败：\(ErrorMessageCleaner.clean(msg) ?? "HTTP \(statusCode)")", isError: true)
             } catch {
-                // Keep local override active if backend is offline or older version
+                guard self.highlightMutationGen[task.id] == nextGen else { return }
+                self.revertHighlightOptimistic(taskId: task.id, previousOverride: previousOverride, previousValue: previousValue)
+                self.showBanner("更新重点标记失败：\(error.localizedDescription)", isError: true)
             }
+        }
+    }
+
+    private func revertHighlightOptimistic(taskId: String, previousOverride: Bool?, previousValue: Bool) {
+        if let prev = previousOverride {
+            localHighlightOverrides[taskId] = prev
+        } else {
+            localHighlightOverrides.removeValue(forKey: taskId)
+        }
+        if let idx = tasks.firstIndex(where: { $0.id == taskId }) {
+            tasks[idx].highlighted = previousValue
+        }
+        if let dailyIdx = daily?.tasks.firstIndex(where: { $0.id == taskId }) {
+            daily?.tasks[dailyIdx].highlighted = previousValue
         }
     }
 
@@ -1136,14 +1314,20 @@ final class AppState: ObservableObject {
     }
 
     func toggleTodo(key: String, defaultDone: Bool) {
-        let next = !isTodoCompleted(key: key, defaultDone: defaultDone)
+        let targetDate = selectedDate
+        let previousState = dailyTodoStates[key]
+        let previousValue = isTodoCompleted(key: key, defaultDone: defaultDone)
+        let next = !previousValue
+        let genKey = "\(targetDate)|\(key)"
+        let nextGen = (todoMutationGen[genKey] ?? 0) &+ 1
+        todoMutationGen[genKey] = nextGen
+
         dailyTodoStates[key] = next
         if daily?.todoStates == nil {
             daily?.todoStates = [key: next]
         } else {
             daily?.todoStates?[key] = next
         }
-        let targetDate = selectedDate
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -1153,14 +1337,29 @@ final class AppState: ObservableObject {
                     completed: next,
                     token: self.localPairingToken
                 )
+                guard self.todoMutationGen[genKey] == nextGen else { return }
                 if res.ok && self.selectedDate == targetDate {
                     self.dailyTodoStates = res.todoStates
                     self.daily?.todoStates = res.todoStates
+                } else if self.selectedDate == targetDate {
+                    self.revertDailyTodoOptimistic(key: key, previousState: previousState, previousValue: previousValue)
+                    self.showBanner("更新待办状态失败", isError: true)
                 }
             } catch {
-                // Keep optimistic toggle locally if backend offline
+                guard self.todoMutationGen[genKey] == nextGen, self.selectedDate == targetDate else { return }
+                self.revertDailyTodoOptimistic(key: key, previousState: previousState, previousValue: previousValue)
+                self.showBanner("更新待办状态失败：\(error.localizedDescription)", isError: true)
             }
         }
+    }
+
+    private func revertDailyTodoOptimistic(key: String, previousState: Bool?, previousValue: Bool) {
+        if let prev = previousState {
+            dailyTodoStates[key] = prev
+        } else {
+            dailyTodoStates.removeValue(forKey: key)
+        }
+        daily?.todoStates?[key] = previousValue
     }
 
     func refreshDiagnostics(force: Bool = false) async {
@@ -1229,6 +1428,8 @@ final class AppState: ObservableObject {
     func toggleRecording() async {
         if audioRecorder.isRecording {
             isUploadingRecording = true
+            let hadRecordingHighlight = recordingSessionHighlightCount > 0
+            let highlightCountSnapshot = recordingSessionHighlightCount
             var trackedUploadURL: URL?
             defer {
                 if let trackedUploadURL {
@@ -1252,10 +1453,12 @@ final class AppState: ObservableObject {
                     deviceId: "mac-mic",
                     deviceName: "本机麦克风",
                     captureMode: "ambient",
-                    sync: true,
+                    isHighlight: hadRecordingHighlight,
+                    highlightNote: hadRecordingHighlight ? "录音中标记了 \(highlightCountSnapshot) 处重点" : "",
+                    sync: false,
                     token: localPairingToken
                 )
-                if res.ok || res.duplicate {
+                if res.ok || res.duplicate || res.safeToDelete == true {
                     try? FileManager.default.removeItem(at: fileURL)
                     pendingUploadFailCounts.removeValue(forKey: canonical)
                     selectedDate = EchoTheme.todayString()
@@ -1265,7 +1468,8 @@ final class AppState: ObservableObject {
                         requestedSingleReadTaskId = tid
                     }
                     await refreshAll()
-                    showBanner("已完成录音并转为文字", isError: false)
+                    let isAlreadyDone = (res.status ?? "").lowercased() == "done"
+                    showBanner(isAlreadyDone ? "已完成录音并转为文字" : "录音已接收，正在后台转写…", isError: false)
                 } else {
                     // Keep audio safely in PendingUploads so it is never lost
                     let msg = ErrorMessageCleaner.clean(res.error) ?? "后端暂未确认接收，录音已安全保存在本地待传队列"
@@ -1287,6 +1491,8 @@ final class AppState: ObservableObject {
         }
 
         guard !isUploadingRecording, !audioRecorder.isBusy else { return }
+        // Stop any active audio playback BEFORE opening the microphone so speaker output doesn't bleed into capture
+        audioPlayer.stop()
         do {
             if !isSelectedDateToday {
                 selectedDate = EchoTheme.todayString()
@@ -1296,9 +1502,13 @@ final class AppState: ObservableObject {
         } catch MacRecorderError.permissionDenied {
             micAlertNeedsSystemSettings = true
             micAlertMessage = MacRecorderError.permissionDenied.errorDescription
+            showBanner(MacRecorderError.permissionDenied.errorDescription ?? "未获得麦克风权限", isError: true)
+            bringMainWindowToFront()
         } catch MacRecorderError.noMicrophoneAvailable {
             micAlertNeedsSystemSettings = false
             micAlertMessage = MacRecorderError.noMicrophoneAvailable.errorDescription
+            showBanner(MacRecorderError.noMicrophoneAvailable.errorDescription ?? "未检测到可用麦克风", isError: true)
+            bringMainWindowToFront()
         } catch MacRecorderError.alreadyRecording {
             // Double-tap while preparing safely ignored
         } catch is CancellationError {
@@ -1306,6 +1516,8 @@ final class AppState: ObservableObject {
         } catch {
             micAlertNeedsSystemSettings = false
             micAlertMessage = error.localizedDescription
+            showBanner("启动录音失败：\(error.localizedDescription)", isError: true)
+            bringMainWindowToFront()
         }
     }
 
@@ -1346,7 +1558,7 @@ final class AppState: ObservableObject {
                     sync: false,
                     token: localPairingToken
                 )
-                if res.ok || res.duplicate {
+                if res.ok || res.duplicate || res.safeToDelete == true {
                     try? FileManager.default.removeItem(at: fileURL)
                     pendingUploadFailCounts.removeValue(forKey: canonical)
                     uploadedCount += 1
@@ -1413,19 +1625,7 @@ final class AppState: ObservableObject {
         passportBLE.start()
         clipboardMonitor.start()
 
-        hotkeyManager.registerAll { [weak self] action in
-            guard let self else { return }
-            switch action {
-            case .toggleRecording:
-                Task { await self.toggleRecording() }
-            case .quickClip:
-                Task { _ = await self.quickClipFromClipboardOrOpenComposer() }
-            case .askMemory:
-                self.openAskMemoryFromGlobalTrigger()
-            case .toggleFloatingHUD:
-                self.toggleFloatingHUD()
-            }
-        }
+        applyGlobalHotkeyConfiguration()
 
         if isFloatingHUDVisible {
             if floatingHUDController == nil {
@@ -1501,6 +1701,9 @@ final class AppState: ObservableObject {
         pollingTask = nil
         modelPollingTask?.cancel()
         modelPollingTask = nil
+        plaudOAuthPollTask?.cancel()
+        plaudOAuthPollTask = nil
+        isStartingPlaudOAuth = false
         sseRefreshDebounceTask?.cancel()
         sseRefreshDebounceTask = nil
         bannerClearTask?.cancel()
@@ -1511,7 +1714,10 @@ final class AppState: ObservableObject {
         islandHardwareToastClearTask = nil
         sseClient.stop()
         clipboardMonitor.stop()
-        audioRecorder.cancelRecording()
+        if audioRecorder.isRecording {
+            // Forced logout / system shutdown safety net: finalize & preserve audio in PendingUploads (never delete!)
+            audioRecorder.finalizeAndPreserveForTermination()
+        }
         audioPlayer.stop()
         passportBLE.stop()
         bonjourMonitor.stop()
@@ -1551,18 +1757,37 @@ final class AppState: ObservableObject {
 
         switch evType {
         case "task.done":
+            let statusLower = (p.status ?? "done").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isActuallyDone = statusLower == "done" || statusLower == "completed"
             if let tid = p.taskId, !tid.isEmpty, var activeClip = islandClipActivity, activeClip.taskId == tid {
                 if let title = p.title, !title.isEmpty {
                     activeClip.title = title
                 }
-                activeClip.phase = .completed(destination: primaryDestinationLabel)
-                islandClipActivity = activeClip
-                scheduleIslandClipAutoClear(activityId: activeClip.id, delaySeconds: 4.2)
+                if isActuallyDone {
+                    activeClip.phase = .completed(destination: primaryDestinationLabel)
+                    islandClipActivity = activeClip
+                    scheduleIslandClipAutoClear(activityId: activeClip.id, delaySeconds: 4.2)
+                } else {
+                    let err = ErrorMessageCleaner.clean(p.error) ?? "收录异常"
+                    activeClip.phase = .failed(message: err)
+                    islandClipActivity = activeClip
+                    scheduleIslandClipAutoClear(activityId: activeClip.id, delaySeconds: 4.5)
+                }
             }
-            if let title = p.title, !title.isEmpty {
+            if isActuallyDone, let title = p.title, !title.isEmpty {
                 showBanner("已整理完成：\(title)", isError: false)
+            } else if !isActuallyDone, let err = ErrorMessageCleaner.clean(p.error), !err.isEmpty {
+                showBanner("任务处理异常：\(err)", isError: true)
             }
             scheduleSSERefresh(delayMs: 250)
+        case "device.heartbeat":
+            Task { [weak self] in
+                guard let self else { return }
+                if let devRes = try? await self.apiClient.fetchDevices(token: self.localPairingToken) {
+                    self.devices = devRes.devices
+                    self.devicesOnlineCount = devRes.devices.filter { !$0.isLocalMacVirtualDevice && $0.online }.count
+                }
+            }
         case "task.error":
             if let tid = p.taskId, !tid.isEmpty, var activeClip = islandClipActivity, activeClip.taskId == tid {
                 let err = ErrorMessageCleaner.clean(p.error) ?? "收录异常"
@@ -1679,13 +1904,17 @@ final class AppState: ObservableObject {
 
         var shouldLoadConfig = loadConfig
         var passCount = 0
+        var lastFetchedDate = ""
         repeat {
             pendingSSERefresh = false
             pendingRefreshNeedsConfig = false
             passCount += 1
+            lastFetchedDate = selectedDate
             await performSingleRefresh(loadConfig: shouldLoadConfig)
             shouldLoadConfig = pendingRefreshNeedsConfig
-        } while pendingSSERefresh && passCount < 4
+            // Always allow an extra pass if selectedDate changed mid-flight (rapid date stepping),
+            // while bounding repeated same-date SSE coalescing passes.
+        } while (selectedDate != lastFetchedDate) || (pendingSSERefresh && passCount < 4)
     }
 
     private func performSingleRefresh(loadConfig: Bool) async {
@@ -1707,9 +1936,20 @@ final class AppState: ObservableObject {
                 processManager.runState = .runningExternal
             }
 
+            if h.tokenRequired && !h.authOk {
+                pairingAuthRequired = true
+                sseClient.stop()
+                hasCheckedInitialData = true
+                return
+            }
+            if pairingAuthRequired {
+                pairingAuthRequired = false
+            }
+
+            let activityDaysToFetch = requestedActivityDays
             async let tasksCall = apiClient.fetchTasks(date: requestedDate, limit: 80, token: localPairingToken)
             async let dailyCall = apiClient.fetchDaily(date: requestedDate, token: localPairingToken)
-            async let activityCall = try? apiClient.fetchActivity(days: 84, token: localPairingToken)
+            async let activityCall = try? apiClient.fetchActivity(days: activityDaysToFetch, token: localPairingToken)
             async let gdriveCall = try? apiClient.fetchGDriveStatus(token: localPairingToken)
             async let devicesCall = try? apiClient.fetchDevices(token: localPairingToken)
             async let watchCall = try? apiClient.fetchWatchFolderStatus(token: localPairingToken)
@@ -1724,7 +1964,7 @@ final class AppState: ObservableObject {
                 daily = dRes
                 if let sessionList = dRes.sessions {
                     for s in sessionList {
-                        sessionsById[s.sessionId] = s
+                        storeSessionInCache(s)
                     }
                 }
                 if let states = dRes.todoStates {
@@ -1734,7 +1974,7 @@ final class AppState: ObservableObject {
                 }
                 for item in (dRes.tasks + tRes.tasks) {
                     if let ins = item.insights, ins.isMeaningful {
-                        segmentInsightsCache[item.id] = ins
+                        storeInsightsInCache(ins, for: item.id)
                     }
                 }
                 reconcileIslandStatesAfterRefresh(tasks: dRes.tasks.isEmpty ? tRes.tasks : dRes.tasks)
@@ -1746,7 +1986,9 @@ final class AppState: ObservableObject {
                 sseClient.start(baseURL: apiClient.baseURL, token: localPairingToken)
             }
             if let actRes = await activityCall {
-                activity = actRes
+                if (activity?.days ?? 0) <= actRes.days || actRes.days >= requestedActivityDays {
+                    activity = actRes
+                }
             }
             if let gStatus = await gdriveCall {
                 gdriveStatus = gStatus
@@ -2151,6 +2393,51 @@ final class AppState: ObservableObject {
             apiClient: apiClient,
             token: localPairingToken
         )
+    }
+
+    func playAndSeekAudio(for task: TaskItem, fraction: Double) {
+        audioPlayer.playAndSeek(
+            segmentId: task.id,
+            audioPath: task.audioURL,
+            seekFraction: fraction,
+            apiClient: apiClient,
+            token: localPairingToken
+        )
+    }
+
+    @discardableResult
+    func patchSettingsConfig(_ patch: ConfigPatchPayload, showToast: Bool = false) async -> Bool {
+        isSavingConfig = true
+        defer { isSavingConfig = false }
+
+        do {
+            let saved = try await apiClient.patchConfig(patch, token: localPairingToken)
+            config = saved
+            if !saved.pairingToken.isEmpty {
+                localPairingToken = saved.pairingToken
+            }
+            hasLoadedInitialConfig = true
+            await refreshAll()
+            if showToast {
+                showBanner("配置已保存并生效", isError: false)
+            }
+            return true
+        } catch {
+            showBanner("保存配置失败：\(error.localizedDescription)", isError: true)
+            return false
+        }
+    }
+
+    func applyPairingTokenAndReconnect(_ token: String) async {
+        localPairingToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        pairingAuthRequired = false
+        await refreshAll(loadConfig: true)
+        if !pairingAuthRequired {
+            sseClient.start(baseURL: apiClient.baseURL, token: localPairingToken)
+            showBanner("配对口令已生效，已重新连接本地服务", isError: false)
+        } else {
+            showBanner("口令校验仍未通过，请确认与服务端配置一致", isError: true)
+        }
     }
 
     func retranscribeSegment(_ segmentId: String, engine: String? = nil) async {
@@ -2720,6 +3007,11 @@ final class AppState: ObservableObject {
         )
 
         var syncedCount = 0
+        defer {
+            if syncedCount == 0 && islandHardwareToast?.isSyncing == true {
+                dismissIslandHardwareToast()
+            }
+        }
         syncLoop: for _ in 0..<16 {
             let outcome = await hardwareDiscovery.pullNextOfflineSlot(portPath: device.devicePath)
             switch outcome {
@@ -2914,14 +3206,19 @@ final class AppState: ObservableObject {
             segmentCount: volume.audioFileURLs.count,
             isSyncing: true
         )
-        await uploadDroppedAudioFiles(volume.audioFileURLs)
-        showIslandHardwareSync(
-            deviceIcon: icon,
-            deviceName: deviceName,
-            transportLabel: "USB",
-            segmentCount: volume.audioFileURLs.count,
-            isSyncing: false
-        )
+        let result = await uploadDroppedAudioFiles(volume.audioFileURLs)
+        let succeededTotal = result.imported + result.duplicates
+        if succeededTotal > 0 {
+            showIslandHardwareSync(
+                deviceIcon: icon,
+                deviceName: deviceName,
+                transportLabel: "USB",
+                segmentCount: succeededTotal,
+                isSyncing: false
+            )
+        } else if islandHardwareToast?.isSyncing == true {
+            dismissIslandHardwareToast()
+        }
         await refreshHardwareEcosystem()
     }
 
@@ -3377,13 +3674,14 @@ final class AppState: ObservableObject {
         await uploadDroppedAudioFiles(panel.urls)
     }
 
-    func uploadDroppedAudioFiles(_ urls: [URL]) async {
+    @discardableResult
+    func uploadDroppedAudioFiles(_ urls: [URL]) async -> (imported: Int, duplicates: Int, failed: Int) {
         let validURLs = urls.filter { url in
             url.isFileURL && EchoTheme.supportedAudioExtensions.contains(url.pathExtension.lowercased())
         }
         guard !validURLs.isEmpty else {
             showBanner("请拖入支持的音频文件（m4a、mp3、wav、opus、ogg、aac、flac）", isError: true)
-            return
+            return (0, 0, 0)
         }
 
         isUploadingAudioFile = true
@@ -3395,6 +3693,7 @@ final class AppState: ObservableObject {
 
         var importedCount = 0
         var duplicateCount = 0
+        var failedCount = 0
         var lastError: String?
         var lastTaskId: String?
 
@@ -3425,9 +3724,11 @@ final class AppState: ObservableObject {
                         }
                     }
                 } else {
+                    failedCount += 1
                     lastError = ErrorMessageCleaner.clean(res.error) ?? "后端暂未接收该音频文件"
                 }
             } catch {
+                failedCount += 1
                 lastError = error.localizedDescription
             }
         }
@@ -3452,6 +3753,7 @@ final class AppState: ObservableObject {
         if hasActiveProcessingTasks && !sseClient.isConnected {
             startPollingLoop()
         }
+        return (importedCount, duplicateCount, failedCount)
     }
 
     func addSyncDirViaPanel() async {
@@ -3503,6 +3805,7 @@ final class AppState: ObservableObject {
     func copyToClipboard(_ text: String, label: String = "内容") {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        clipboardMonitor.ignoreCurrentClipboardChange()
         showBanner("已复制\(label)到剪贴板", isError: false)
     }
 
@@ -3539,7 +3842,7 @@ final class AppState: ObservableObject {
         }
         audioPlayer.playQueue(
             items: playable.map { ($0.id, $0.audioURL) },
-            startingAt: taskId ?? playable.first?.id,
+            startingAt: taskId,
             sessionId: group.id,
             apiClient: apiClient,
             token: localPairingToken
@@ -3558,7 +3861,7 @@ final class AppState: ObservableObject {
                 token: localPairingToken
             )
             if let rec = res.session {
-                sessionsById[rec.sessionId] = rec
+                storeSessionInCache(rec)
                 showBanner(rec.usedLLM ? "已生成本场 AI 纪要与章节" : "已生成离线章节大纲", isError: false)
             }
             if let learned = res.learnedTerms, !learned.isEmpty {
@@ -3624,7 +3927,7 @@ final class AppState: ObservableObject {
                 dateStr: selectedDate,
                 token: localPairingToken
             ) {
-                sessionsById[rec.sessionId] = rec
+                storeSessionInCache(rec)
             }
         } catch {
             showBanner("重命名失败：\(error.localizedDescription)", isError: true)
@@ -3632,6 +3935,11 @@ final class AppState: ObservableObject {
     }
 
     func toggleSessionTodo(_ sessionId: String, todoText: String, done: Bool) async {
+        let genKey = "\(sessionId)|\(todoText)"
+        let nextGen = (sessionTodoMutationGen[genKey] ?? 0) &+ 1
+        sessionTodoMutationGen[genKey] = nextGen
+        let previousValue = sessionsById[sessionId]?.todoStates[todoText]
+
         var states = sessionsById[sessionId]?.todoStates ?? [:]
         states[todoText] = done
         sessionsById[sessionId]?.todoStates = states
@@ -3642,9 +3950,16 @@ final class AppState: ObservableObject {
                 dateStr: selectedDate,
                 token: localPairingToken
             ) {
-                sessionsById[rec.sessionId] = rec
+                guard sessionTodoMutationGen[genKey] == nextGen else { return }
+                storeSessionInCache(rec)
             }
         } catch {
+            guard sessionTodoMutationGen[genKey] == nextGen else { return }
+            if let prev = previousValue {
+                sessionsById[sessionId]?.todoStates[todoText] = prev
+            } else {
+                sessionsById[sessionId]?.todoStates.removeValue(forKey: todoText)
+            }
             showBanner("更新待办状态失败：\(error.localizedDescription)", isError: true)
         }
     }
@@ -3681,12 +3996,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    @discardableResult
     func saveEditedTranscript(
         segmentId: String,
         polishedText: String,
         learnAlias: String? = nil,
         learnCanonical: String? = nil
-    ) async {
+    ) async -> Bool {
         do {
             let res = try await apiClient.patchSegmentTranscript(
                 segmentId: segmentId,
@@ -3702,8 +4018,10 @@ final class AppState: ObservableObject {
             } else {
                 showBanner("已保存修订文本", isError: false)
             }
+            return true
         } catch {
             showBanner("保存修订失败：\(error.localizedDescription)", isError: true)
+            return false
         }
     }
 
@@ -3754,6 +4072,8 @@ final class AppState: ObservableObject {
     }
 
     func searchGrouped(query: String, scope: String = "day", sessionId: String? = nil) async {
+        groupedSearchGeneration &+= 1
+        let gen = groupedSearchGeneration
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             groupedSearchResponse = nil
@@ -3761,16 +4081,23 @@ final class AppState: ObservableObject {
             return
         }
         isSearchingGrouped = true
-        defer { isSearchingGrouped = false }
+        defer {
+            if groupedSearchGeneration == gen {
+                isSearchingGrouped = false
+            }
+        }
         do {
-            groupedSearchResponse = try await apiClient.searchGrouped(
+            let response = try await apiClient.searchGrouped(
                 query: trimmed,
                 scope: scope,
                 date: selectedDate,
                 sessionId: sessionId,
                 token: localPairingToken
             )
+            guard groupedSearchGeneration == gen, !Task.isCancelled else { return }
+            groupedSearchResponse = response
         } catch {
+            guard groupedSearchGeneration == gen else { return }
             groupedSearchResponse = nil
         }
     }

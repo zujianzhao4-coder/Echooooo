@@ -35,6 +35,8 @@ struct RecordsHistoryView: View {
     @State private var draftCalendarDate: Date = Date()
     @State private var showCalendarSheet = false
     @State private var selectedDateDailyResponse: RemoteDailyResponse? = nil
+    @State private var calendarFetchTask: Task<Void, Never>? = nil
+    @State private var isLoadingSelectedDate = false
     @State private var hasProbableURLInPasteboard = false
     @State private var collapseSessions = true
     @State private var expandedSessionIds: Set<String> = []
@@ -196,16 +198,15 @@ struct RecordsHistoryView: View {
 
                     if syncManager.connectionState.isConnected {
                         Button {
-                            Task {
-                                if let selectedCalendarDate {
-                                    let key = Self.isoDayFormatter.string(from: selectedCalendarDate)
-                                    selectedDateDailyResponse = await syncManager.fetchRemoteDaily(for: key)
-                                } else {
+                            if let selectedCalendarDate {
+                                fetchCalendarDate(selectedCalendarDate)
+                            } else {
+                                Task {
                                     await syncManager.fetchRemoteDailyAndTasks(includePastDays: true)
                                 }
                             }
                         } label: {
-                            if syncManager.isFetchingDaily {
+                            if syncManager.isFetchingDaily || isLoadingSelectedDate {
                                 ProgressView()
                                     .controlSize(.small)
                             } else {
@@ -222,6 +223,13 @@ struct RecordsHistoryView: View {
             .refreshable {
                 await syncManager.checkHealthAndSyncIfReady()
                 await syncManager.fetchRemoteDailyAndTasks(includePastDays: true)
+                if let selectedDate = selectedCalendarDate {
+                    let key = Self.isoDayFormatter.string(from: selectedDate)
+                    let refreshed = await syncManager.fetchRemoteDaily(for: key)
+                    if selectedCalendarDate.map({ Self.isoDayFormatter.string(from: $0) }) == key {
+                        selectedDateDailyResponse = refreshed
+                    }
+                }
             }
             .onAppear {
                 detectClipboardURLPattern()
@@ -310,13 +318,15 @@ struct RecordsHistoryView: View {
     }
 
     private func detectClipboardURLPattern() {
-        UIPasteboard.general.detectPatterns(for: [.probableWebURL]) { result in
-            DispatchQueue.main.async {
-                if case .success(let patterns) = result, patterns.contains(.probableWebURL) {
-                    hasProbableURLInPasteboard = true
-                } else {
-                    hasProbableURLInPasteboard = false
-                }
+        UIPasteboard.general.detectPatterns(for: [.probableWebURL], inItemSet: nil) { result in
+            let hasURL: Bool
+            if case .success(let itemPatterns) = result {
+                hasURL = itemPatterns.contains(where: { $0.contains(.probableWebURL) })
+            } else {
+                hasURL = false
+            }
+            Task { @MainActor in
+                hasProbableURLInPasteboard = hasURL
             }
         }
     }
@@ -410,7 +420,7 @@ struct RecordsHistoryView: View {
         let sectionTitle = selectedCalendarDate.map { "\(Self.isoDayFormatter.string(from: $0)) 要点与待办" } ?? "今日要点与待办"
         let hasSummary = hasStructuredSummary(structured) || !summaryMarkdown.isEmpty
 
-        return Group {
+        Group {
             if hasSummary || (syncManager.connectionState.isConnected && !filteredEntries.isEmpty) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
@@ -558,11 +568,16 @@ struct RecordsHistoryView: View {
             }
             .buttonStyle(.plain)
 
+            if isLoadingSelectedDate {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(EchoBeanTheme.teal)
+            }
+
             Spacer()
 
             Button("查看全部日期") {
-                selectedCalendarDate = nil
-                selectedDateDailyResponse = nil
+                clearSelectedCalendarDate()
             }
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
@@ -570,6 +585,30 @@ struct RecordsHistoryView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(EchoBeanTheme.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func clearSelectedCalendarDate() {
+        calendarFetchTask?.cancel()
+        calendarFetchTask = nil
+        isLoadingSelectedDate = false
+        selectedCalendarDate = nil
+        selectedDateDailyResponse = nil
+    }
+
+    private func fetchCalendarDate(_ picked: Date) {
+        calendarFetchTask?.cancel()
+        selectedCalendarDate = picked
+        selectedDateDailyResponse = nil
+        let key = Self.isoDayFormatter.string(from: picked)
+        isLoadingSelectedDate = true
+        calendarFetchTask = Task {
+            let response = await syncManager.fetchRemoteDaily(for: key)
+            guard !Task.isCancelled else { return }
+            if selectedCalendarDate.map({ Self.isoDayFormatter.string(from: $0) }) == key {
+                selectedDateDailyResponse = response
+                isLoadingSelectedDate = false
+            }
+        }
     }
 
     private var calendarPickerSheet: some View {
@@ -587,8 +626,7 @@ struct RecordsHistoryView: View {
 
                 HStack(spacing: 12) {
                     Button {
-                        selectedCalendarDate = nil
-                        selectedDateDailyResponse = nil
+                        clearSelectedCalendarDate()
                         showCalendarSheet = false
                     } label: {
                         Text("显示全部记录")
@@ -602,12 +640,8 @@ struct RecordsHistoryView: View {
 
                     Button {
                         let picked = draftCalendarDate
-                        selectedCalendarDate = picked
                         showCalendarSheet = false
-                        let key = Self.isoDayFormatter.string(from: picked)
-                        Task {
-                            selectedDateDailyResponse = await syncManager.fetchRemoteDaily(for: key)
-                        }
+                        fetchCalendarDate(picked)
                     } label: {
                         Text("查看这一天")
                             .font(.subheadline.weight(.semibold))
@@ -883,6 +917,7 @@ struct RecordsHistoryView: View {
             Button("清除筛选") {
                 searchText = ""
                 selectedFilter = .all
+                clearSelectedCalendarDate()
             }
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 12)

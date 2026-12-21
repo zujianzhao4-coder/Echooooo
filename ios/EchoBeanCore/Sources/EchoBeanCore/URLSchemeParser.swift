@@ -465,27 +465,47 @@ public struct IdempotentRouteGate: Equatable, Sendable {
 @MainActor
 public final class EchoAppActionDispatcher {
     public static let shared = EchoAppActionDispatcher()
+    public static let maxPendingRoutes = 16
 
     private var routeGate: IdempotentRouteGate
-    private var handler: (@MainActor (EchoActionRoute) -> Void)?
-    private var pendingRoute: EchoActionRoute?
+    private var syncHandler: (@MainActor (EchoActionRoute) -> Void)?
+    private var asyncHandler: (@MainActor (EchoActionRoute) async -> Void)?
+    private var pendingRoutes: [EchoActionRoute] = []
+    private var lastImmediateKey: String?
+    private var lastImmediateUptime: TimeInterval = -.greatestFiniteMagnitude
+
+    /// Optional status hook supplied by the host app so Siri `AppIntents` can speak truthful dialogs.
+    public var isRecordingActiveProvider: (@MainActor () -> Bool)?
+
+    public var pendingCount: Int {
+        pendingRoutes.count
+    }
 
     public init(cooldownSeconds: TimeInterval = 1.5) {
         self.routeGate = IdempotentRouteGate(cooldownSeconds: cooldownSeconds)
     }
 
     public func attachHandler(_ handler: @escaping @MainActor (EchoActionRoute) -> Void) {
-        self.handler = handler
-        if let queued = pendingRoute {
-            pendingRoute = nil
-            // `queued` already passed `routeGate` when dispatched during cold launch;
-            // invoke `handler` directly so cooldown gating never drops cold-start intents.
-            handler(queued)
+        self.syncHandler = handler
+        self.asyncHandler = nil
+        drainPendingRoutesSync(using: handler)
+    }
+
+    public func attachAsyncHandler(_ handler: @escaping @MainActor (EchoActionRoute) async -> Void) {
+        self.asyncHandler = handler
+        self.syncHandler = nil
+        let queued = takePendingRoutes()
+        guard !queued.isEmpty else { return }
+        Task { @MainActor in
+            for route in queued {
+                await handler(route)
+            }
         }
     }
 
     public func detachHandler() {
-        self.handler = nil
+        self.syncHandler = nil
+        self.asyncHandler = nil
     }
 
     @discardableResult
@@ -503,29 +523,128 @@ public final class EchoAppActionDispatcher {
         guard routeGate.shouldAccept(route, at: uptime) else {
             return false
         }
-        if let handler {
-            handler(route)
+        if let syncHandler {
+            syncHandler(route)
+        } else if let asyncHandler {
+            Task { @MainActor in
+                await asyncHandler(route)
+            }
         } else {
-            // Cold-start race protection: hold route until root SwiftUI scene attaches.
-            pendingRoute = route
+            enqueuePendingRoute(route)
+        }
+        return true
+    }
+
+    /// Cooldown-gated async dispatch (used by Siri & Control Center `AppIntents`).
+    @discardableResult
+    public func dispatchAndAwait(
+        _ route: EchoActionRoute,
+        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) async -> Bool {
+        guard routeGate.shouldAccept(route, at: uptime) else {
+            return false
+        }
+        if let asyncHandler {
+            await asyncHandler(route)
+        } else if let syncHandler {
+            syncHandler(route)
+        } else {
+            enqueuePendingRoute(route)
         }
         return true
     }
 
     /// Executes an interactive control route (such as Dynamic Island / Lock Screen Live Activity pills)
-    /// immediately without applying the 1.5s deep-link deduplication cooldown.
-    public func dispatchImmediate(_ route: EchoActionRoute) {
-        if let handler {
-            handler(route)
+    /// immediately with lightweight double-tap debounce instead of the 1.5s deep-link cooldown.
+    public func dispatchImmediate(
+        _ route: EchoActionRoute,
+        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard acceptImmediate(route, at: uptime) else { return }
+        if let syncHandler {
+            syncHandler(route)
+        } else if let asyncHandler {
+            Task { @MainActor in
+                await asyncHandler(route)
+            }
         } else {
-            pendingRoute = route
+            enqueuePendingRoute(route)
         }
+    }
+
+    /// Async variant awaited by `LiveActivityIntent.perform()` so ActivityKit updates/ends finish
+    /// before iOS suspends the process.
+    @discardableResult
+    public func dispatchImmediateAndAwait(
+        _ route: EchoActionRoute,
+        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) async -> Bool {
+        guard acceptImmediate(route, at: uptime) else {
+            return false
+        }
+        if let asyncHandler {
+            await asyncHandler(route)
+        } else if let syncHandler {
+            syncHandler(route)
+        } else {
+            enqueuePendingRoute(route)
+        }
+        return true
     }
 
     public func resetForTesting() {
         routeGate.reset()
-        pendingRoute = nil
-        handler = nil
+        pendingRoutes.removeAll()
+        syncHandler = nil
+        asyncHandler = nil
+        isRecordingActiveProvider = nil
+        lastImmediateKey = nil
+        lastImmediateUptime = -.greatestFiniteMagnitude
+    }
+
+    private func enqueuePendingRoute(_ route: EchoActionRoute) {
+        if pendingRoutes.count >= Self.maxPendingRoutes {
+            pendingRoutes.removeFirst()
+        }
+        pendingRoutes.append(route)
+    }
+
+    private func takePendingRoutes() -> [EchoActionRoute] {
+        let queued = pendingRoutes
+        pendingRoutes.removeAll()
+        return queued
+    }
+
+    private func drainPendingRoutesSync(using handler: @MainActor (EchoActionRoute) -> Void) {
+        let queued = takePendingRoutes()
+        for route in queued {
+            // Each queued route already passed gating when dispatched during cold launch.
+            handler(route)
+        }
+    }
+
+    private func acceptImmediate(_ route: EchoActionRoute, at uptime: TimeInterval) -> Bool {
+        let debounce = Self.immediateDebounceSeconds(for: route)
+        let key = route.idempotencyKey
+        if debounce > 0, key == lastImmediateKey, (uptime - lastImmediateUptime) < debounce {
+            return false
+        }
+        lastImmediateKey = key
+        lastImmediateUptime = uptime
+        return true
+    }
+
+    private static func immediateDebounceSeconds(for route: EchoActionRoute) -> TimeInterval {
+        switch route {
+        case .highlight:
+            return 0.25
+        case .togglePause, .stop:
+            return 0.30
+        case .record(let payload) where payload.source.hasPrefix("live_activity_"):
+            return 0.30
+        default:
+            return 0.25
+        }
     }
 }
 
@@ -653,7 +772,7 @@ public enum URLSchemeParser {
             if rawURL.isEmpty {
                 return .openClipComposer
             }
-            let extracted = extractVideoLink(from: rawURL)
+            let extracted = extractSharePayload(from: rawURL)
             let resolvedURL = extracted?.url ?? rawURL
             guard isValidWebURL(resolvedURL) else {
                 throw URLParseError.invalidParameter("url", rawURL)
@@ -661,8 +780,11 @@ public enum URLSchemeParser {
             let explicitSource = (queryMap["source"] ?? queryMap["source_app"] ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
-            let sourceApp = explicitSource.isEmpty ? inferSourceApp(for: resolvedURL) : explicitSource
-            let note = (queryMap["note"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let sourceApp = explicitSource.isEmpty
+                ? (extracted?.sourceApp ?? inferSourceApp(for: resolvedURL))
+                : explicitSource
+            let explicitNote = (queryMap["note"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let note = explicitNote.isEmpty ? (extracted?.formattedNote ?? "") : explicitNote
             return .clip(ClipURLPayload(url: resolvedURL, note: note, sourceApp: sourceApp))
 
         case "pair":

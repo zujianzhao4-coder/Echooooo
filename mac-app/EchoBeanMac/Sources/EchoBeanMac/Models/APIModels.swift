@@ -31,19 +31,12 @@ struct HealthResponse: Codable, Equatable {
     let watchFolderEnabled: Bool
     let watchFolders: [String]
     let watchFolderPollSec: Int
-    let plaudClientId: String
-    let plaudApiKey: String
-    let plaudApiBase: String
     let runtimeMode: String?
     let bonjourService: String
     let mdnsHostname: String
     let autoSummarizeEnabled: Bool
     let autoSummarizeDebounceSec: Int
     let autoSummarizeStatus: AutoSummarizeStatus?
-    let ytDlpMode: String?
-    let stuckTasksCount: Int?
-    let localLLMDetected: String?
-    let localLLMProvider: String?
 
     enum CodingKeys: String, CodingKey {
         case ok, service, version, port, hostname
@@ -69,19 +62,12 @@ struct HealthResponse: Codable, Equatable {
         case watchFolderEnabled = "watch_folder_enabled"
         case watchFolders = "watch_folders"
         case watchFolderPollSec = "watch_folder_poll_sec"
-        case plaudClientId = "plaud_client_id"
-        case plaudApiKey = "plaud_api_key"
-        case plaudApiBase = "plaud_api_base"
         case runtimeMode = "runtime_mode"
         case bonjourService = "bonjour_service"
         case mdnsHostname = "mdns_hostname"
         case autoSummarizeEnabled = "auto_summarize_enabled"
         case autoSummarizeDebounceSec = "auto_summarize_debounce_sec"
         case autoSummarizeStatus = "auto_summarize_status"
-        case ytDlpMode = "yt_dlp_mode"
-        case stuckTasksCount = "stuck_tasks_count"
-        case localLLMDetected = "local_llm_detected"
-        case localLLMProvider = "local_llm_provider"
     }
 
     init(from decoder: Decoder) throws {
@@ -117,9 +103,6 @@ struct HealthResponse: Codable, Equatable {
         watchFolderEnabled = try c.decodeIfPresent(Bool.self, forKey: .watchFolderEnabled) ?? false
         watchFolders = try c.decodeIfPresent([String].self, forKey: .watchFolders) ?? []
         watchFolderPollSec = try c.decodeIfPresent(Int.self, forKey: .watchFolderPollSec) ?? 10
-        plaudClientId = try c.decodeIfPresent(String.self, forKey: .plaudClientId) ?? ""
-        plaudApiKey = try c.decodeIfPresent(String.self, forKey: .plaudApiKey) ?? ""
-        plaudApiBase = try c.decodeIfPresent(String.self, forKey: .plaudApiBase) ?? ""
         runtimeMode = try c.decodeIfPresent(String.self, forKey: .runtimeMode)
         bonjourService = try c.decodeIfPresent(String.self, forKey: .bonjourService) ?? "_echobean._tcp.local."
         let fallbackShort = hostname.split(separator: ".").first.map(String.init) ?? hostname
@@ -127,17 +110,6 @@ struct HealthResponse: Codable, Equatable {
         autoSummarizeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSummarizeEnabled) ?? true
         autoSummarizeDebounceSec = try c.decodeIfPresent(Int.self, forKey: .autoSummarizeDebounceSec) ?? 45
         autoSummarizeStatus = try c.decodeIfPresent(AutoSummarizeStatus.self, forKey: .autoSummarizeStatus)
-        ytDlpMode = try c.decodeIfPresent(String.self, forKey: .ytDlpMode)
-        stuckTasksCount = try c.decodeIfPresent(Int.self, forKey: .stuckTasksCount)
-        let providerFromField = try? c.decodeIfPresent(String.self, forKey: .localLLMProvider)
-        localLLMProvider = providerFromField
-        if let providerStr = try? c.decodeIfPresent(String.self, forKey: .localLLMDetected) {
-            localLLMDetected = providerStr
-        } else if let detectedBool = try? c.decodeIfPresent(Bool.self, forKey: .localLLMDetected), detectedBool {
-            localLLMDetected = providerFromField ?? "local"
-        } else {
-            localLLMDetected = nil
-        }
     }
 
     var hasTailscale: Bool {
@@ -733,6 +705,8 @@ struct TaskSourceBadge: Equatable {
 }
 
 enum EchoDateParser {
+    private static let lock = NSLock()
+
     private static let isoWithFrac: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -752,16 +726,24 @@ enum EchoDateParser {
         return f
     }()
 
+    private static let fallbackFormatters: [DateFormatter] = {
+        ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss.SSSSSS"].map { fmt in
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = fmt
+            return f
+        }
+    }()
+
     static func parseISO8601(_ raw: String?) -> Date? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
+        lock.lock()
+        defer { lock.unlock() }
         if let d = isoWithFrac.date(from: raw) { return d }
         if let d = isoStandard.date(from: raw) { return d }
-        let fallback = DateFormatter()
-        fallback.locale = Locale(identifier: "en_US_POSIX")
-        for fmt in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss.SSSSSS"] {
-            fallback.dateFormat = fmt
+        for fallback in fallbackFormatters {
             if let d = fallback.date(from: raw) { return d }
         }
         return nil
@@ -769,6 +751,9 @@ enum EchoDateParser {
 
     static func formatLocalHHmm(from raw: String?) -> String? {
         guard let date = parseISO8601(raw) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        localTimeFormatter.timeZone = .current
         return localTimeFormatter.string(from: date)
     }
 }
@@ -1303,6 +1288,14 @@ struct ConfigPatchPayload: Encodable {
     var gdriveRemoteFolder: String?
     var asrMode: String?
     var asrEngine: String?
+    var asrCloudPreset: String?
+    var asrCloudBaseURL: String?
+    var asrCloudModel: String?
+    var asrCloudAPIKey: String?
+    var llmProvider: String?
+    var llmBaseURL: String?
+    var llmModel: String?
+    var llmAPIKey: String?
     var autoSummarizeEnabled: Bool?
     var autoSummarizeDebounceSec: Int?
     var autoPolishAfterTranscribe: Bool?
@@ -1341,6 +1334,14 @@ struct ConfigPatchPayload: Encodable {
         case gdriveRemoteFolder = "gdrive_remote_folder"
         case asrMode = "asr_mode"
         case asrEngine = "asr_engine"
+        case asrCloudPreset = "asr_cloud_preset"
+        case asrCloudBaseURL = "asr_cloud_base_url"
+        case asrCloudModel = "asr_cloud_model"
+        case asrCloudAPIKey = "asr_cloud_api_key"
+        case llmProvider = "llm_provider"
+        case llmBaseURL = "llm_base_url"
+        case llmModel = "llm_model"
+        case llmAPIKey = "llm_api_key"
         case autoSummarizeEnabled = "auto_summarize_enabled"
         case autoSummarizeDebounceSec = "auto_summarize_debounce_sec"
         case autoPolishAfterTranscribe = "auto_polish_after_transcribe"
@@ -3344,6 +3345,7 @@ struct SSETaskPayload: Codable, Equatable, Sendable {
     let target: String?
     let method: String?
     let message: String?
+    let deviceId: String?
 
     enum CodingKeys: String, CodingKey {
         case status, stage, title, error, date, target, method, message
@@ -3351,6 +3353,7 @@ struct SSETaskPayload: Codable, Equatable, Sendable {
         case stageLabel = "stage_label"
         case progressPct = "progress_pct"
         case coverUrl = "cover_url"
+        case deviceId = "device_id"
     }
 
     init(from decoder: Decoder) throws {
@@ -3373,6 +3376,7 @@ struct SSETaskPayload: Codable, Equatable, Sendable {
         target = try c.decodeIfPresent(String.self, forKey: .target)
         method = try c.decodeIfPresent(String.self, forKey: .method)
         message = try c.decodeIfPresent(String.self, forKey: .message)
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId)
     }
 }
 

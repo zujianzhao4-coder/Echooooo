@@ -5,6 +5,7 @@ struct InlineAudioPlayerBar: View {
     @ObservedObject var audioPlayer: AudioPlayerManager
     let onTogglePlay: () -> Void
     let onSeek: (TimeInterval) -> Void
+    var onPlayAndSeek: ((Double) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHoveringTrack = false
@@ -172,7 +173,7 @@ struct InlineAudioPlayerBar: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            guard isCurrent, effectiveDuration > 0 else { return }
+                            guard effectiveDuration > 0 else { return }
                             let pct = min(max(value.location.x / width, 0), 1)
                             dragProgress = pct
                         }
@@ -181,6 +182,8 @@ struct InlineAudioPlayerBar: View {
                             dragProgress = nil
                             if isCurrent && effectiveDuration > 0 {
                                 onSeek(pct * effectiveDuration)
+                            } else if let onPlayAndSeek, effectiveDuration > 0 {
+                                onPlayAndSeek(pct)
                             } else {
                                 onTogglePlay()
                             }

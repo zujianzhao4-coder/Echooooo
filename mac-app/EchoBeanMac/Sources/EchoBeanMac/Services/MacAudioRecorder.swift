@@ -143,10 +143,13 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         return availableDevices.first?.name ?? "系统默认麦克风"
     }
 
+    var onUnexpectedRecordingStop: ((_ preservedURL: URL?, _ message: String) -> Void)?
+
     private var stateMachine = RecordingSessionStateMachine()
     private var audioRecorder: AVAudioRecorder?
     private var captureSession: AVCaptureSession?
     private var captureAudioOutput: AVCaptureAudioFileOutput?
+    private var activeCaptureDeviceUniqueID: String?
     private var activeRecordingURL: URL?
     private var timerTask: Task<Void, Never>?
     private var finishContinuation: CheckedContinuation<URL, Error>?
@@ -270,17 +273,21 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         try? FileManager.default.removeItem(at: outputURL)
 
         let actualOutputURL: URL
+        let chosenDeviceID: String?
         do {
             if !useSystemDefault, let targetDevice = findCaptureDevice(uniqueID: cleanPreferred) {
                 actualOutputURL = try startCaptureSessionRecording(device: targetDevice, to: outputURL)
+                chosenDeviceID = targetDevice.uniqueID
             } else {
                 try startAVAudioRecorder(to: outputURL)
                 actualOutputURL = outputURL
+                chosenDeviceID = defaultDevice?.uniqueID
             }
         } catch {
             audioRecorder?.stop()
             audioRecorder = nil
             teardownCaptureSession()
+            activeCaptureDeviceUniqueID = nil
             try? FileManager.default.removeItem(at: outputURL)
             stateMachine.transition(.fail(message: error.localizedDescription, now: monotonicNow()))
             syncPhaseFromStateMachine()
@@ -291,6 +298,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
             audioRecorder?.stop()
             audioRecorder = nil
             teardownCaptureSession()
+            activeCaptureDeviceUniqueID = nil
             try? FileManager.default.removeItem(at: actualOutputURL)
             throw CancellationError()
         }
@@ -300,11 +308,13 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
             audioRecorder?.stop()
             audioRecorder = nil
             teardownCaptureSession()
+            activeCaptureDeviceUniqueID = nil
             try? FileManager.default.removeItem(at: actualOutputURL)
             syncPhaseFromStateMachine()
             throw MacRecorderError.failedToStart("录音状态机未能切换到录制阶段")
         }
 
+        activeCaptureDeviceUniqueID = chosenDeviceID
         activeRecordingURL = actualOutputURL
         elapsedSeconds = 0
         currentLevel = 0
@@ -369,6 +379,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
                 audioRecorder = nil
             }
             teardownCaptureSession()
+            activeCaptureDeviceUniqueID = nil
             activeRecordingURL = nil
             elapsedSeconds = 0
             currentLevel = 0
@@ -428,6 +439,44 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         throw MacRecorderError.notRecording
     }
 
+    /// Synchronously finalizes any active recording during app termination / forced logout,
+    /// preserving valid recorded bytes in `PendingUploads` so they auto-upload on next launch.
+    @discardableResult
+    func finalizeAndPreserveForTermination() -> URL? {
+        guard isRecording || activeRecordingURL != nil else { return nil }
+        stopElapsedTimer()
+        finishTimeoutTask?.cancel()
+        finishTimeoutTask = nil
+        let urlToPreserve = activeRecordingURL
+        activeRecordingURL = nil
+        activeCaptureDeviceUniqueID = nil
+
+        if let recorder = audioRecorder {
+            audioRecorder = nil
+            recorder.stop()
+        }
+        if let output = captureAudioOutput, output.isRecording {
+            output.stopRecording()
+        }
+        teardownCaptureSession()
+        elapsedSeconds = 0
+        currentLevel = 0
+        stateMachine.transition(.reset)
+        syncPhaseFromStateMachine()
+        if let cont = finishContinuation {
+            finishContinuation = nil
+            cont.resume(throwing: CancellationError())
+        }
+
+        guard let url = urlToPreserve else { return nil }
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        if size > 256 {
+            return url
+        }
+        try? FileManager.default.removeItem(at: url)
+        return nil
+    }
+
     func cancelRecording() {
         stopElapsedTimer()
         finishTimeoutTask?.cancel()
@@ -443,6 +492,7 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
         if let url = activeRecordingURL {
             try? FileManager.default.removeItem(at: url)
         }
+        activeCaptureDeviceUniqueID = nil
         activeRecordingURL = nil
         elapsedSeconds = 0
         currentLevel = 0
@@ -596,38 +646,84 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
             forName: NSNotification.Name.AVCaptureDeviceWasDisconnected,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let disconnectedDevice = note.object as? AVCaptureDevice
+            let disconnectedID = disconnectedDevice?.uniqueID
+            let disconnectedName = disconnectedDevice?.localizedName
             Task { @MainActor [weak self] in
-                self?.refreshInputDevices()
+                guard let self else { return }
+                self.refreshInputDevices()
+                guard self.isRecording else { return }
+                let matchesActive = (disconnectedID != nil && disconnectedID == self.activeCaptureDeviceUniqueID)
+                let noDevicesLeft = self.availableDevices.isEmpty && AVCaptureDevice.default(for: .audio) == nil
+                if matchesActive || noDevicesLeft {
+                    let label = disconnectedName ?? "当前麦克风"
+                    self.handleUnexpectedRecordingInterruption(
+                        candidateURL: self.activeRecordingURL,
+                        reason: "麦克风「\(label)」已断开连接，已自动停止并保存已录内容"
+                    )
+                }
             }
         }
         deviceObservers = [connected, disconnected]
     }
 
+    private func handleUnexpectedRecordingInterruption(candidateURL: URL?, reason: String) {
+        stopElapsedTimer()
+        finishTimeoutTask?.cancel()
+        finishTimeoutTask = nil
+        let targetURL = candidateURL ?? activeRecordingURL
+        activeRecordingURL = nil
+        activeCaptureDeviceUniqueID = nil
+
+        if let recorder = audioRecorder {
+            audioRecorder = nil
+            if recorder.isRecording {
+                recorder.stop()
+            }
+        }
+        if let output = captureAudioOutput, output.isRecording {
+            output.stopRecording()
+        }
+        teardownCaptureSession()
+
+        var preservedURL: URL?
+        if let url = targetURL {
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            if size > 256 {
+                preservedURL = url
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+
+        elapsedSeconds = 0
+        currentLevel = 0
+        stateMachine.transition(.fail(message: reason, now: monotonicNow()))
+        syncPhaseFromStateMachine()
+        onUnexpectedRecordingStop?(preservedURL, reason)
+    }
+
     // MARK: - Delegates
 
     nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        // Synchronous stop() path handles file validation cleanly.
+        let recordedURL = recorder.url
+        Task { @MainActor [weak self] in
+            guard let self, self.audioRecorder === recorder, self.isRecording else { return }
+            let msg = flag
+                ? "录音设备路由变更导致录音提前结束，已保存已录音频"
+                : "麦克风意外中断，已尝试保存已录音频"
+            self.handleUnexpectedRecordingInterruption(candidateURL: self.activeRecordingURL ?? recordedURL, reason: msg)
+        }
     }
 
     nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
+        let errText = error?.localizedDescription
+        let recordedURL = recorder.url
         Task { @MainActor [weak self] in
             guard let self, self.audioRecorder === recorder else { return }
-            self.stopElapsedTimer()
-            recorder.stop()
-            self.audioRecorder = nil
-            // Preserve valid captured audio in PendingUploads instead of deleting it on encode error.
-            if let url = self.activeRecordingURL {
-                let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-                if size <= 256 {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
-            self.activeRecordingURL = nil
-            self.elapsedSeconds = 0
-            self.currentLevel = 0
-            self.stateMachine.transition(.fail(message: error?.localizedDescription ?? "录音编码中断", now: self.monotonicNow()))
-            self.syncPhaseFromStateMachine()
+            let msg = errText.map { "录音编码中断：\($0)" } ?? "录音编码中断，已保留已录音频"
+            self.handleUnexpectedRecordingInterruption(candidateURL: self.activeRecordingURL ?? recordedURL, reason: msg)
         }
     }
 
@@ -641,19 +737,28 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
             guard let self else { return }
             self.finishTimeoutTask?.cancel()
             self.finishTimeoutTask = nil
-            guard let cont = self.finishContinuation else { return }
-            self.finishContinuation = nil
-            if let error {
-                // AVFoundation occasionally passes recording-stopped info in error even when file is valid
-                let attrs = try? FileManager.default.attributesOfItem(atPath: outputFileURL.path)
-                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-                if size > 256 {
-                    cont.resume(returning: outputFileURL)
+            if let cont = self.finishContinuation {
+                self.finishContinuation = nil
+                if let error {
+                    // AVFoundation occasionally passes recording-stopped info in error even when file is valid
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: outputFileURL.path)
+                    let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    if size > 256 {
+                        cont.resume(returning: outputFileURL)
+                    } else {
+                        cont.resume(throwing: error)
+                    }
                 } else {
-                    cont.resume(throwing: error)
+                    cont.resume(returning: outputFileURL)
                 }
-            } else {
-                cont.resume(returning: outputFileURL)
+                return
+            }
+
+            // Unexpected finish while still recording (e.g. USB mic unplugged or Bluetooth route dropped)
+            if self.isRecording && self.captureAudioOutput === output {
+                let reason = error.map { "外接麦克风中断（\($0.localizedDescription)），已保存已录内容" }
+                    ?? "外接麦克风已断开，已自动保存已录内容"
+                self.handleUnexpectedRecordingInterruption(candidateURL: outputFileURL, reason: reason)
             }
         }
     }

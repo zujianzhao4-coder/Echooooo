@@ -11,6 +11,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.startUp()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard appState.audioRecorder.isRecording else {
+            return .terminateNow
+        }
+
+        sender.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "正在录音中，确定退出吗？"
+        alert.informativeText = "当前语音录制尚未停止。选择「保存录音并退出」会将已录音频安全存入本地待传队列，下次打开 Echooooo 时自动转写。"
+        alert.addButton(withTitle: "保存录音并退出")
+        alert.addButton(withTitle: "继续录音")
+        alert.addButton(withTitle: "放弃并退出")
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            appState.audioRecorder.finalizeAndPreserveForTermination()
+            appState.refreshPendingLocalUploadsCount()
+            return .terminateNow
+        case .alertThirdButtonReturn:
+            appState.audioRecorder.cancelRecording()
+            return .terminateNow
+        default:
+            return .terminateCancel
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         appState.shutdown()
     }
@@ -27,10 +54,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !hasVisibleMainWindow {
             appState.bringMainWindowToFront()
-        } else {
-            sender.activate(ignoringOtherApps: true)
+            return false
         }
-        return true
+        sender.activate(ignoringOtherApps: true)
+        return false
     }
 }
 
@@ -130,12 +157,13 @@ struct EchoBeanMacApp: App {
             }
 
             CommandGroup(after: .pasteboard) {
+                let mods = appState.globalHotkeyPreset.swiftUIEventModifiers
                 Button(appState.audioRecorder.isRecording ? "停止录音并转写" : "开始语音记录") {
                     Task { @MainActor in
                         await appState.toggleRecording()
                     }
                 }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .keyboardShortcut("r", modifiers: mods)
 
                 if appState.audioRecorder.isRecording {
                     Button(appState.audioRecorder.isPaused ? "继续录音" : "暂停录音") {
@@ -148,17 +176,17 @@ struct EchoBeanMacApp: App {
                         _ = await appState.quickClipFromClipboardOrOpenComposer()
                     }
                 }
-                .keyboardShortcut("v", modifiers: [.command, .shift])
+                .keyboardShortcut("v", modifiers: mods)
 
                 Button("问问过去的自己") {
                     appState.openAskMemoryFromGlobalTrigger()
                 }
-                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .keyboardShortcut("k", modifiers: mods)
 
                 Button(appState.isFloatingHUDVisible ? "隐藏顶部悬浮胶囊" : "显示顶部悬浮胶囊") {
                     appState.toggleFloatingHUD()
                 }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .keyboardShortcut("e", modifiers: mods)
 
                 if appState.isFloatingHUDVisible {
                     Button("顶部悬浮胶囊居中归位") {

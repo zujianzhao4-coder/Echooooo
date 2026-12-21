@@ -93,6 +93,14 @@ jobs:
           # 1. $0 SideStore / AltStore / Sideloadly IPA (Watch + PlugIns stripped -> consumes only 1 free App ID)
           cp -R "$APP_SRC" dist/Payload-SideStore/Payload/EchoBean.app
           rm -rf dist/Payload-SideStore/Payload/EchoBean.app/Watch dist/Payload-SideStore/Payload/EchoBean.app/PlugIns
+          SIDESTORE_INFO_PLIST="dist/Payload-SideStore/Payload/EchoBean.app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Delete :NSSupportsLiveActivities" "$SIDESTORE_INFO_PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Delete :NSSupportsLiveActivitiesFrequentUpdates" "$SIDESTORE_INFO_PLIST" 2>/dev/null || true
+          if /usr/libexec/PlistBuddy -c "Print :NSSupportsLiveActivities" "$SIDESTORE_INFO_PLIST" >/dev/null 2>&1 || \
+             /usr/libexec/PlistBuddy -c "Print :NSSupportsLiveActivitiesFrequentUpdates" "$SIDESTORE_INFO_PLIST" >/dev/null 2>&1; then
+            echo "Error: SideStore IPA Info.plist must not declare Live Activities keys after PlugIns strip!" >&2
+            exit 1
+          fi
           (cd dist/Payload-SideStore && zip -qry ../Echooooo-iOS-SideStore-unsigned.ipa Payload)
 
           # 2. Full iPhone + Apple Watch + Widget IPA (for TrollStore or Xcode/paid-cert re-signing)

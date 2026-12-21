@@ -7,12 +7,14 @@ final class SSEEventClient: ObservableObject {
     @Published private(set) var isConnected: Bool = false
 
     var onEvent: ((SSEEventMessage) -> Void)?
+    var onFatalHTTPStatus: ((Int) -> Void)?
 
     private var streamTask: Task<Void, Never>?
     private var currentBaseURL: URL?
     private var currentToken: String = ""
     private var lastEventId: String?
     private var isActive: Bool = false
+    private var streamGeneration: UInt64 = 0
 
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
@@ -61,10 +63,40 @@ final class SSEEventClient: ObservableObject {
 
     func stop() {
         isActive = false
+        streamGeneration &+= 1
         lastEventId = nil
         streamTask?.cancel()
         streamTask = nil
         isConnected = false
+    }
+
+    private func isCurrentGenerationActive(_ generation: UInt64) -> Bool {
+        isActive && streamGeneration == generation
+    }
+
+    private func setConnectedIfCurrent(_ connected: Bool, generation: UInt64) {
+        guard isActive && streamGeneration == generation else { return }
+        if isConnected != connected {
+            isConnected = connected
+        }
+    }
+
+    private func handleFrameOnMainActor(eventId: String?, message: SSEEventMessage?, generation: UInt64) {
+        guard isActive && streamGeneration == generation else { return }
+        if let eventId, !eventId.isEmpty {
+            lastEventId = eventId
+        }
+        if let message {
+            onEvent?(message)
+        }
+    }
+
+    private func handleFatalStatusOnMainActor(_ statusCode: Int, generation: UInt64) {
+        guard isActive && streamGeneration == generation else { return }
+        isConnected = false
+        isActive = false
+        streamTask = nil
+        onFatalHTTPStatus?(statusCode)
     }
 
     private func restartStream() {
@@ -73,6 +105,8 @@ final class SSEEventClient: ObservableObject {
         isConnected = false
 
         guard let baseURL = currentBaseURL else { return }
+        streamGeneration &+= 1
+        let generation = streamGeneration
         let token = currentToken
         let initialLastId = lastEventId
         let urlSession = session
@@ -83,7 +117,10 @@ final class SSEEventClient: ObservableObject {
             let decoder = JSONDecoder()
 
             while !Task.isCancelled {
-                let stillActive = await MainActor.run { self?.isActive ?? false }
+                guard let client = self else { break }
+                let stillActive = await MainActor.run {
+                    client.isCurrentGenerationActive(generation)
+                }
                 guard stillActive else { break }
 
                 let url = baseURL.appendingPathComponent("api").appendingPathComponent("events")
@@ -105,13 +142,24 @@ final class SSEEventClient: ObservableObject {
                     guard !Task.isCancelled else { return }
                     guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                         guard !Task.isCancelled else { return }
-                        await MainActor.run { self?.isConnected = false }
+                        if let statusCode = (response as? HTTPURLResponse)?.statusCode,
+                           statusCode == 401 || statusCode == 403 || statusCode == 404 {
+                            await MainActor.run {
+                                client.handleFatalStatusOnMainActor(statusCode, generation: generation)
+                            }
+                            return
+                        }
+                        await MainActor.run {
+                            client.setConnectedIfCurrent(false, generation: generation)
+                        }
                         try? await Task.sleep(nanoseconds: UInt64(backoffSec * 1_000_000_000))
                         backoffSec = min(15.0, backoffSec * 1.8)
                         continue
                     }
 
-                    await MainActor.run { self?.isConnected = true }
+                    await MainActor.run {
+                        client.setConnectedIfCurrent(true, generation: generation)
+                    }
                     backoffSec = 1.0
 
                     var currentEventName = "message"
@@ -127,13 +175,16 @@ final class SSEEventClient: ObservableObject {
                             currentEventName = "message"
                             currentEventId = nil
                         }
+                        guard !Task.isCancelled else { return }
                         let eid = currentEventId
                         if let eid, !eid.isEmpty {
                             cursorId = eid
                         }
                         guard !dataLines.isEmpty else {
                             if let eid, !eid.isEmpty {
-                                await MainActor.run { self?.lastEventId = eid }
+                                await MainActor.run {
+                                    client.handleFrameOnMainActor(eventId: eid, message: nil, generation: generation)
+                                }
                             }
                             return
                         }
@@ -147,13 +198,9 @@ final class SSEEventClient: ObservableObject {
                         } else {
                             parsedMessage = nil
                         }
+                        guard !Task.isCancelled else { return }
                         await MainActor.run {
-                            if let eid, !eid.isEmpty {
-                                self?.lastEventId = eid
-                            }
-                            if let msg = parsedMessage {
-                                self?.onEvent?(msg)
-                            }
+                            client.handleFrameOnMainActor(eventId: eid, message: parsedMessage, generation: generation)
                         }
                     }
 
@@ -204,9 +251,14 @@ final class SSEEventClient: ObservableObject {
                     if Task.isCancelled { return }
                 }
 
-                let activeAfter = await MainActor.run { self?.isActive ?? false }
-                guard !Task.isCancelled, activeAfter else { return }
-                await MainActor.run { self?.isConnected = false }
+                guard !Task.isCancelled else { return }
+                let activeAfter = await MainActor.run {
+                    client.isCurrentGenerationActive(generation)
+                }
+                guard activeAfter else { return }
+                await MainActor.run {
+                    client.setConnectedIfCurrent(false, generation: generation)
+                }
                 try? await Task.sleep(nanoseconds: UInt64(backoffSec * 1_000_000_000))
                 backoffSec = min(15.0, backoffSec * 1.8)
             }

@@ -1,12 +1,56 @@
 import Carbon.HIToolbox
 import Foundation
 import os
+import SwiftUI
 
-enum GlobalHotkeyAction: UInt32, CaseIterable, Hashable, Sendable {
+enum GlobalHotkeyPreset: String, CaseIterable, Identifiable, Sendable {
+    case controlOption = "control_option"
+    case commandShift = "command_shift"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .controlOption:
+            return "推荐无冲突组合 (⌃⌥R / V / K / E)"
+        case .commandShift:
+            return "传统组合 (⌘⇧R / V / K / E)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .controlOption: return "⌃⌥"
+        case .commandShift: return "⌘⇧"
+        }
+    }
+
+    var carbonModifiers: UInt32 {
+        switch self {
+        case .controlOption:
+            return UInt32(controlKey | optionKey)
+        case .commandShift:
+            return UInt32(cmdKey | shiftKey)
+        }
+    }
+
+    var swiftUIEventModifiers: SwiftUI.EventModifiers {
+        switch self {
+        case .controlOption:
+            return [.control, .option]
+        case .commandShift:
+            return [.command, .shift]
+        }
+    }
+}
+
+enum GlobalHotkeyAction: UInt32, CaseIterable, Hashable, Sendable, Identifiable {
     case toggleRecording = 1
     case quickClip = 2
     case askMemory = 3
     case toggleFloatingHUD = 4
+
+    var id: UInt32 { rawValue }
 
     var keyCode: UInt32 {
         switch self {
@@ -17,26 +61,55 @@ enum GlobalHotkeyAction: UInt32, CaseIterable, Hashable, Sendable {
         }
     }
 
-    var modifiers: UInt32 {
-        UInt32(cmdKey | shiftKey)
+    var keyEquivalentCharacter: KeyEquivalent {
+        switch self {
+        case .toggleRecording: return "r"
+        case .quickClip: return "v"
+        case .askMemory: return "k"
+        case .toggleFloatingHUD: return "e"
+        }
+    }
+
+    var keyLetter: String {
+        switch self {
+        case .toggleRecording: return "R"
+        case .quickClip: return "V"
+        case .askMemory: return "K"
+        case .toggleFloatingHUD: return "E"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .toggleRecording: return "开始 / 停止录音"
+        case .quickClip: return "剪贴板链接收录"
+        case .askMemory: return "问问过去的自己"
+        case .toggleFloatingHUD: return "显示 / 隐藏悬浮胶囊"
+        }
+    }
+
+    func modifiers(for preset: GlobalHotkeyPreset) -> UInt32 {
+        preset.carbonModifiers
+    }
+
+    func shortcutLabel(for preset: GlobalHotkeyPreset) -> String {
+        "\(preset.shortLabel)\(keyLetter)"
     }
 
     var shortcutLabel: String {
-        switch self {
-        case .toggleRecording: return "⌘⇧R"
-        case .quickClip: return "⌘⇧V"
-        case .askMemory: return "⌘⇧K"
-        case .toggleFloatingHUD: return "⌘⇧E"
-        }
+        shortcutLabel(for: .controlOption)
     }
 }
 
 /// Zero-TCC, zero-entitlement system-wide Carbon global hotkey manager (`RegisterEventHotKey`).
-/// Gracefully skips any key combination already claimed by another app and guarantees
+/// Gracefully reports any key combination already claimed by another app and guarantees
 /// deterministic Carbon handler teardown on both `unregisterAll()` and `deinit`.
 @MainActor
 final class GlobalHotkeyManager: ObservableObject {
     @Published private(set) var activeActions: Set<GlobalHotkeyAction> = []
+    @Published private(set) var failedActions: [GlobalHotkeyAction] = []
+    @Published private(set) var activePreset: GlobalHotkeyPreset = .controlOption
+    @Published private(set) var isEnabled: Bool = true
 
     nonisolated static let signature: OSType = 0x4543484F // 'ECHO'
 
@@ -52,9 +125,19 @@ final class GlobalHotkeyManager: ObservableObject {
         Self.teardownCarbonHandles(carbonState)
     }
 
-    func registerAll(handler: @escaping (GlobalHotkeyAction) -> Void) {
+    func registerAll(
+        enabled: Bool = true,
+        preset: GlobalHotkeyPreset = .controlOption,
+        handler: @escaping (GlobalHotkeyAction) -> Void
+    ) {
         unregisterAll()
+        isEnabled = enabled
+        activePreset = preset
         actionHandler = handler
+
+        guard enabled else {
+            return
+        }
 
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -96,17 +179,19 @@ final class GlobalHotkeyManager: ObservableObject {
         )
 
         guard installStatus == noErr, let installedHandlerRef else {
+            failedActions = Array(GlobalHotkeyAction.allCases)
             return
         }
 
         var newlyRegistered: [GlobalHotkeyAction: EventHotKeyRef] = [:]
         var succeeded = Set<GlobalHotkeyAction>()
+        var failed: [GlobalHotkeyAction] = []
         for action in GlobalHotkeyAction.allCases {
             var ref: EventHotKeyRef?
             let hotKeyID = EventHotKeyID(signature: Self.signature, id: action.rawValue)
             let regStatus = RegisterEventHotKey(
                 action.keyCode,
-                action.modifiers,
+                action.modifiers(for: preset),
                 hotKeyID,
                 GetApplicationEventTarget(),
                 0,
@@ -115,6 +200,8 @@ final class GlobalHotkeyManager: ObservableObject {
             if regStatus == noErr, let ref {
                 newlyRegistered[action] = ref
                 succeeded.insert(action)
+            } else {
+                failed.append(action)
             }
         }
 
@@ -126,11 +213,13 @@ final class GlobalHotkeyManager: ObservableObject {
             state = updatedHandles
         }
         activeActions = succeeded
+        failedActions = failed
     }
 
     func unregisterAll() {
         Self.teardownCarbonHandles(carbonState)
         activeActions = []
+        failedActions = []
         actionHandler = nil
     }
 

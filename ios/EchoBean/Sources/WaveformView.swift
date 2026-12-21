@@ -14,7 +14,8 @@ struct WaveformView: View {
 
     var body: some View {
         Canvas(rendersAsynchronously: true) { context, size in
-            let count = max(samples.count, 1)
+            guard !samples.isEmpty else { return }
+            let count = samples.count
             let midY = size.height * 0.5
 
             // Subtle 1pt acoustic baseline

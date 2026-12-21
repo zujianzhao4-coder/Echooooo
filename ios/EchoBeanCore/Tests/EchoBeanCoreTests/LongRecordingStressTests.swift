@@ -298,4 +298,39 @@ struct LongRecordingStressTests {
         // Last sample appended was idx=99_999 -> 99/100 = 0.99
         #expect(abs((ordered.last ?? 0) - 0.99) < 0.001)
     }
+
+    @Test("Paused highlight survives resume and multiple highlight notes merge without overwriting")
+    func pausedHighlightPreservationAndNoteMerging() {
+        let pipeline = RecordingPipelineStateMachine(
+            vadConfig: VADConfig(
+                sampleRate: 16_000,
+                rmsThresholdDBFS: -48.0,
+                hangoverDuration: 2.5,
+                maxChunkDuration: 90.0,
+                minChunkDuration: 0.4,
+                minVoicedFrames: 2
+            )
+        )
+
+        // User marks multiple highlights while paused before resume.
+        pipeline.markHighlight(note: "预算确认")
+        pipeline.markHighlight(note: "预算确认") // duplicate should not repeat
+        pipeline.markHighlight(note: "下周复盘")
+
+        pipeline.resetForResumeWithinSession()
+        #expect(pipeline.activeHighlightFlag == true)
+        #expect(pipeline.fallbackHighlightFlag == true)
+        #expect(pipeline.activeHighlightNote == "预算确认；下周复盘")
+        #expect(pipeline.fallbackHighlightNote == "预算确认；下周复盘")
+
+        // Next speech onset inherits the preserved highlight and merged note.
+        let speech = makeSpeechFrame(sampleCount: 1_600)
+        let step = pipeline.processFrame(samples: speech, duration: 0.1, uptime: 10.0)
+        guard case .startActiveSpeech(_, let inheritHL, let inheritNote) = step.encoderAction else {
+            Issue.record("Expected .startActiveSpeech, got \(step.encoderAction)")
+            return
+        }
+        #expect(inheritHL == true)
+        #expect(inheritNote == "预算确认；下周复盘")
+    }
 }

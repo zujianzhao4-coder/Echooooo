@@ -37,6 +37,11 @@ def _token_string(prefix: str, attachment: dict) -> dict:
 
 
 def build_clip_shortcut() -> dict:
+    detect_link_uuid = _deterministic_uuid("echobean-clip-detect-link")
+    cond_group_uuid = _deterministic_uuid("echobean-clip-cond-group")
+    first_item_uuid = _deterministic_uuid("echobean-clip-first-url")
+    fallback_text_uuid = _deterministic_uuid("echobean-clip-fallback-text")
+    cond_end_uuid = _deterministic_uuid("echobean-clip-cond-end")
     urlencode_uuid = _deterministic_uuid("echobean-clip-urlencode")
     openurl_uuid = _deterministic_uuid("echobean-clip-openurl")
 
@@ -61,22 +66,94 @@ def build_clip_shortcut() -> dict:
             "Name": "WFWorkflowNoInputBehaviorAskForInput",
             "Parameters": {
                 "ItemClass": "WFStringContentItem",
-                "Prompt": "粘贴视频或网页链接（支持抖音/B站/小红书/YouTube）",
+                "Prompt": "粘贴视频、播客或网页链接（支持抖音/B站/小红书/YouTube/小宇宙）",
             },
         },
         "WFWorkflowOutputContentItemClasses": [],
         "WFWorkflowTypes": [
-            "WatchKit",
             "ActionExtension",
             "NCWidget",
         ],
         "WFWorkflowActions": [
             {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.detect.link",
+                "WFWorkflowActionParameters": {
+                    "UUID": detect_link_uuid,
+                    "WFInput": {
+                        "Value": {"Type": "ExtensionInput"},
+                        "WFSerializationType": "WFTextTokenAttachment",
+                    },
+                },
+            },
+            {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+                "WFWorkflowActionParameters": {
+                    "GroupingIdentifier": cond_group_uuid,
+                    "WFCondition": 100,
+                    "WFControlFlowMode": 0,
+                    "WFInput": {
+                        "Type": "Variable",
+                        "Variable": {
+                            "Value": {
+                                "OutputName": "URLs",
+                                "OutputUUID": detect_link_uuid,
+                                "Type": "ActionOutput",
+                            },
+                            "WFSerializationType": "WFTextTokenAttachment",
+                        },
+                    },
+                },
+            },
+            {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.getitemfromlist",
+                "WFWorkflowActionParameters": {
+                    "UUID": first_item_uuid,
+                    "WFInput": {
+                        "Value": {
+                            "OutputName": "URLs",
+                            "OutputUUID": detect_link_uuid,
+                            "Type": "ActionOutput",
+                        },
+                        "WFSerializationType": "WFTextTokenAttachment",
+                    },
+                    "WFItemSpecifier": "First Item",
+                },
+            },
+            {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+                "WFWorkflowActionParameters": {
+                    "GroupingIdentifier": cond_group_uuid,
+                    "WFControlFlowMode": 1,
+                },
+            },
+            {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.gettext",
+                "WFWorkflowActionParameters": {
+                    "UUID": fallback_text_uuid,
+                    "WFTextActionText": _token_string("", {"Type": "ExtensionInput"}),
+                },
+            },
+            {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+                "WFWorkflowActionParameters": {
+                    "GroupingIdentifier": cond_group_uuid,
+                    "UUID": cond_end_uuid,
+                    "WFControlFlowMode": 2,
+                },
+            },
+            {
                 "WFWorkflowActionIdentifier": "is.workflow.actions.urlencode",
                 "WFWorkflowActionParameters": {
                     "UUID": urlencode_uuid,
                     "WFEncodeMode": "Encode",
-                    "WFInput": _token_string("", {"Type": "ExtensionInput"}),
+                    "WFInput": _token_string(
+                        "",
+                        {
+                            "OutputName": "If Result",
+                            "OutputUUID": cond_end_uuid,
+                            "Type": "ActionOutput",
+                        },
+                    ),
                 },
             },
             {
@@ -116,7 +193,6 @@ def build_highlight_shortcut() -> dict:
         "WFWorkflowInputContentItemClasses": [],
         "WFWorkflowOutputContentItemClasses": [],
         "WFWorkflowTypes": [
-            "WatchKit",
             "NCWidget",
         ],
         "WFWorkflowActions": [
@@ -190,7 +266,6 @@ def build_voicememo_inbox_shortcut() -> dict:
         },
         "WFWorkflowOutputContentItemClasses": [],
         "WFWorkflowTypes": [
-            "WatchKit",
             "ActionExtension",
             "NCWidget",
         ],

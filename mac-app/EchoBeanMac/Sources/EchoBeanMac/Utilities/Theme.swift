@@ -110,41 +110,84 @@ enum EchoTheme {
         return String(format: "%02d:%02d", m, s)
     }
 
-    static func todayString() -> String {
+    private static let formatterLock = NSLock()
+
+    private static let yyyyMMddFormatter: DateFormatter = {
         let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: Date())
+        return f
+    }()
+
+    private static let mdFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日"
+        return f
+    }()
+
+    private static let weekdayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "EEE"
+        return f
+    }()
+
+    private static let fullDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy年M月d日"
+        return f
+    }()
+
+    static func todayString() -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        yyyyMMddFormatter.timeZone = .current
+        return yyyyMMddFormatter.string(from: Date())
+    }
+
+    static func parseYYYYMMDD(_ yyyyMMdd: String) -> Date? {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        yyyyMMddFormatter.timeZone = .current
+        return yyyyMMddFormatter.date(from: yyyyMMdd)
+    }
+
+    static func formatYYYYMMDD(_ date: Date) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        yyyyMMddFormatter.timeZone = .current
+        return yyyyMMddFormatter.string(from: date)
     }
 
     static func friendlyStepperDateTitle(_ yyyyMMdd: String) -> String {
-        let parser = DateFormatter()
-        parser.dateFormat = "yyyy-MM-dd"
-        guard let date = parser.date(from: yyyyMMdd) else { return yyyyMMdd }
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        let now = Date()
+        let cal = Calendar.current
+        yyyyMMddFormatter.timeZone = .current
+        guard let date = yyyyMMddFormatter.date(from: yyyyMMdd) else { return yyyyMMdd }
 
-        let mdFormatter = DateFormatter()
-        mdFormatter.locale = Locale(identifier: "zh_CN")
-        mdFormatter.dateFormat = "M月d日"
+        mdFormatter.timeZone = .current
         let md = mdFormatter.string(from: date)
 
-        if yyyyMMdd == todayString() {
+        if yyyyMMdd == yyyyMMddFormatter.string(from: now) {
             return "今天 · \(md)"
         }
-        if Calendar.current.isDateInYesterday(date) {
+        if cal.isDateInYesterday(date) {
             return "昨天 · \(md)"
         }
 
-        let currentYear = Calendar.current.component(.year, from: Date())
-        let targetYear = Calendar.current.component(.year, from: date)
+        let currentYear = cal.component(.year, from: now)
+        let targetYear = cal.component(.year, from: date)
         if currentYear == targetYear {
-            let weekdayFormatter = DateFormatter()
-            weekdayFormatter.locale = Locale(identifier: "zh_CN")
-            weekdayFormatter.dateFormat = "EEE"
+            weekdayFormatter.timeZone = .current
             return "\(md) · \(weekdayFormatter.string(from: date))"
         }
-        let fullFormatter = DateFormatter()
-        fullFormatter.locale = Locale(identifier: "zh_CN")
-        fullFormatter.dateFormat = "yyyy年M月d日"
-        return fullFormatter.string(from: date)
+        fullDateFormatter.timeZone = .current
+        return fullDateFormatter.string(from: date)
     }
 
     static func friendlyDateTitle(_ yyyyMMdd: String) -> String {
@@ -208,7 +251,21 @@ struct PulsingStatusDot: View {
         }
         .frame(width: 14, height: 14)
         .onAppear {
-            if !reduceMotion {
+            syncPulseState()
+        }
+        .onChange(of: isOnline) { _, _ in
+            syncPulseState()
+        }
+        .onChange(of: reduceMotion) { _, _ in
+            syncPulseState()
+        }
+    }
+
+    private func syncPulseState() {
+        pulse = false
+        guard isOnline && !reduceMotion else { return }
+        DispatchQueue.main.async {
+            if isOnline && !reduceMotion {
                 pulse = true
             }
         }

@@ -28,6 +28,7 @@ struct RecordHomeView: View {
     @State private var highlightNoteDraft = ""
     @State private var hasProbableURLInPasteboard = false
     @State private var dismissedTokenPairingBanner = false
+    @State private var dismissedDiscoveredMacBanner = false
     @State private var showTokenPairPrompt = false
     @State private var tokenPairDraft = ""
 
@@ -75,69 +76,82 @@ struct RecordHomeView: View {
             .ignoresSafeArea()
             .allowsHitTesting(false)
 
-            VStack(spacing: 0) {
-                headerBar
-                    .padding(.horizontal, 18)
-                    .padding(.top, 8)
+            GeometryReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        headerBar
+                            .padding(.horizontal, 18)
+                            .padding(.top, 8)
 
-                if showStatusDrawer {
-                    expandableStatusDrawer
+                        if showStatusDrawer {
+                            expandableStatusDrawer
+                                .padding(.horizontal, 18)
+                                .padding(.top, 10)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
+                        if syncManager.needsPairingAuthPrompt && !dismissedTokenPairingBanner && !isSessionActive {
+                            tokenPairingPromptBanner
+                                .padding(.horizontal, 18)
+                                .padding(.top, 10)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        } else if !isSessionActive,
+                                  !dismissedDiscoveredMacBanner,
+                                  let discoveredMac = syncManager.unpairedDiscoveredService {
+                            discoveredMacPromptBanner(discoveredMac)
+                                .padding(.horizontal, 18)
+                                .padding(.top, 10)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
+                        if shouldShowOnboarding {
+                            OnboardingCardView(
+                                onDismiss: {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        onboardingDismissed = true
+                                    }
+                                },
+                                onPairMacCTA: syncManager.connectionState.isConnected ? nil : {
+                                    if let onScanPairingQR {
+                                        onScanPairingQR()
+                                    } else {
+                                        onSwitchToSettings()
+                                    }
+                                },
+                                needsTokenAuth: syncManager.needsPairingAuthPrompt
+                            )
+                            .padding(.horizontal, 18)
+                            .padding(.top, 12)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
+                        Spacer(minLength: 14)
+
+                        LiveAcousticStageView(
+                            liveMeter: recorder.liveMeter,
+                            recordingState: recorder.state,
+                            hasActiveSession: recorder.hasActiveSession,
+                            currentChunkHighlighted: recorder.currentChunkHighlighted,
+                            currentHighlightNote: recorder.currentHighlightNote,
+                            sessionHighlightCount: recorder.sessionHighlightCount,
+                            isLiveActivityActive: liveActivity.isActivityActive,
+                            isMacConnected: syncManager.connectionState.isConnected,
+                            asrEngineDisplayName: syncManager.activeASREngineDisplayName,
+                            isWaitingForAudioResume: recorder.isWaitingForAudioResume,
+                            audioStatusMessage: recorder.audioStatusMessage,
+                            lastErrorMessage: recorder.lastErrorMessage
+                        )
                         .padding(.horizontal, 18)
-                        .padding(.top, 10)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+
+                        Spacer(minLength: 16)
+
+                        bottomThumbZone
+                            .padding(.horizontal, 18)
+                            .padding(.bottom, 16)
+                    }
+                    .frame(minHeight: proxy.size.height)
                 }
-
-                if syncManager.needsPairingAuthPrompt && !dismissedTokenPairingBanner && !isSessionActive {
-                    tokenPairingPromptBanner
-                        .padding(.horizontal, 18)
-                        .padding(.top, 10)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-
-                if shouldShowOnboarding {
-                    OnboardingCardView(
-                        onDismiss: {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                onboardingDismissed = true
-                            }
-                        },
-                        onPairMacCTA: syncManager.connectionState.isConnected ? nil : {
-                            if let onScanPairingQR {
-                                onScanPairingQR()
-                            } else {
-                                onSwitchToSettings()
-                            }
-                        },
-                        needsTokenAuth: syncManager.needsPairingAuthPrompt
-                    )
-                    .padding(.horizontal, 18)
-                    .padding(.top, 12)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-
-                Spacer(minLength: 14)
-
-                LiveAcousticStageView(
-                    liveMeter: recorder.liveMeter,
-                    recordingState: recorder.state,
-                    hasActiveSession: recorder.hasActiveSession,
-                    currentChunkHighlighted: recorder.currentChunkHighlighted,
-                    currentHighlightNote: recorder.currentHighlightNote,
-                    sessionHighlightCount: recorder.sessionHighlightCount,
-                    isLiveActivityActive: liveActivity.isActivityActive,
-                    isMacConnected: syncManager.connectionState.isConnected,
-                    asrEngineDisplayName: syncManager.activeASREngineDisplayName,
-                    isWaitingForAudioResume: recorder.isWaitingForAudioResume,
-                    audioStatusMessage: recorder.audioStatusMessage,
-                    lastErrorMessage: recorder.lastErrorMessage
-                )
-                .padding(.horizontal, 18)
-
-                Spacer(minLength: 16)
-
-                bottomThumbZone
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 16)
+                .scrollBounceBehavior(.basedOnSize)
             }
         }
         .alert("添加重点备注", isPresented: $showHighlightPrompt) {
@@ -176,7 +190,10 @@ struct RecordHomeView: View {
             Button("扫码配对") {
                 tokenPairDraft = ""
                 if let onScanPairingQR {
-                    onScanPairingQR()
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        onScanPairingQR()
+                    }
                 } else {
                     onSwitchToSettings()
                 }
@@ -447,6 +464,62 @@ struct RecordHomeView: View {
         )
     }
 
+    private func discoveredMacPromptBanner(_ service: DiscoveredMacService) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "desktopcomputer")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(EchoBeanTheme.teal)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("发现同一 Wi-Fi 下的「\(service.displayName)」")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(EchoBeanTheme.inkPrimary)
+                    .lineLimit(1)
+                Text("确认后即建立局域网同步，绝不未经同意连接陌生电脑")
+                    .font(.caption2)
+                    .foregroundStyle(EchoBeanTheme.inkSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("配对连接") {
+                if service.tokenRequired {
+                    tokenPairDraft = syncManager.configuredToken
+                    showTokenPairPrompt = true
+                } else {
+                    syncManager.selectDiscoveredService(service)
+                    onShowToast("正在连接 \(service.displayName)…")
+                }
+            }
+            .font(.caption.weight(.bold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(EchoBeanTheme.teal, in: Capsule())
+            .foregroundStyle(.white)
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    dismissedDiscoveredMacBanner = true
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(EchoBeanTheme.inkSecondary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(EchoBeanTheme.emeraldSoftTint.opacity(0.65), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(EchoBeanTheme.teal.opacity(0.28), lineWidth: 1)
+        )
+    }
+
     // MARK: - Expandable Ceramic Status Drawer (Mac + Dynamic Island + Wearables)
 
     private var expandableStatusDrawer: some View {
@@ -574,11 +647,17 @@ struct RecordHomeView: View {
                         let generator = UIImpactFeedbackGenerator(style: .medium)
                         generator.impactOccurred()
                         if passportBLE.isRemoteRecording {
-                            passportBLE.stopRemoteRecording()
-                            onShowToast("已停止工牌录音")
+                            if passportBLE.stopRemoteRecording() {
+                                onShowToast("已停止工牌录音")
+                            } else {
+                                onShowToast(passportBLE.lastErrorMessage ?? "停止工牌录音失败")
+                            }
                         } else {
-                            passportBLE.startRemoteRecording()
-                            onShowToast("已启动工牌蓝牙录音")
+                            if passportBLE.startRemoteRecording() {
+                                onShowToast("已启动工牌蓝牙录音")
+                            } else {
+                                onShowToast(passportBLE.lastErrorMessage ?? "启动工牌录音失败")
+                            }
                         }
                     } label: {
                         Text(passportBLE.isRemoteRecording ? "停工牌" : "工牌开录")
@@ -804,54 +883,14 @@ struct RecordHomeView: View {
         onLongPress: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
-        Button {
-            let generator = UIImpactFeedbackGenerator(style: .light)
-            generator.impactOccurred()
-            action()
-        } label: {
-            VStack(spacing: 6) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 18, weight: .bold))
-                        .frame(width: 54, height: 54)
-                        .background(EchoBeanTheme.glassSurface, in: Circle())
-                        .overlay(
-                            Circle()
-                                .fill(softFill.opacity(0.45))
-                                .padding(3)
-                        )
-                        .overlay(
-                            Circle().strokeBorder(tint.opacity(0.28), lineWidth: 1)
-                        )
-                        .shadow(color: EchoBeanTheme.glassShadow, radius: 8, y: 3)
-                        .foregroundStyle(tint)
-
-                    if badgeCount > 0 {
-                        Text("\(badgeCount)")
-                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 2)
-                            .background(tint, in: Capsule())
-                            .offset(x: 4, y: -2)
-                    }
-                }
-
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(EchoBeanTheme.inkPrimary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45).onEnded { _ in
-                let generator = UIImpactFeedbackGenerator(style: .medium)
-                generator.impactOccurred()
-                onLongPress?()
-            }
+        FloatingHelperButtonView(
+            title: title,
+            systemImage: systemImage,
+            tint: tint,
+            softFill: softFill,
+            badgeCount: badgeCount,
+            onLongPress: onLongPress,
+            action: action
         )
     }
 
@@ -912,11 +951,14 @@ struct RecordHomeView: View {
                     Text("粘贴链接收内容")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(EchoBeanTheme.inkPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
 
                     if hasProbableURLInPasteboard {
                         Text("检测到链接")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(EchoBeanTheme.teal)
+                            .lineLimit(1)
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 2)
                             .background(EchoBeanTheme.emeraldSoftTint, in: Capsule())
@@ -986,9 +1028,15 @@ struct RecordHomeView: View {
     }
 
     private func checkPasteboardPatternSilently() {
-        UIPasteboard.general.detectPatterns(for: [.probableWebURL]) { result in
-            DispatchQueue.main.async {
-                if case .success(let patterns) = result, patterns.contains(.probableWebURL) {
+        UIPasteboard.general.detectPatterns(for: [.probableWebURL], inItemSet: nil) { result in
+            let hasURL: Bool
+            if case .success(let itemPatterns) = result {
+                hasURL = itemPatterns.contains(where: { $0.contains(.probableWebURL) })
+            } else {
+                hasURL = false
+            }
+            Task { @MainActor in
+                if hasURL {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         hasProbableURLInPasteboard = true
                     }
@@ -1041,6 +1089,84 @@ struct RecordHomeView: View {
             withAnimation(.easeOut(duration: 0.2)) {
                 pulseExpanded = false
             }
+        }
+    }
+}
+
+/// Helper button isolating long-press suppression so long-pressing never double-fires the tap action on release.
+private struct FloatingHelperButtonView: View {
+    let title: String
+    let systemImage: String
+    let tint: Color
+    let softFill: Color
+    let badgeCount: Int
+    let onLongPress: (() -> Void)?
+    let action: () -> Void
+
+    @State private var suppressNextTap = false
+
+    var body: some View {
+        let button = Button {
+            if suppressNextTap {
+                suppressNextTap = false
+                return
+            }
+            let generator = UIImpactFeedbackGenerator(style: .light)
+            generator.impactOccurred()
+            action()
+        } label: {
+            VStack(spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 18, weight: .bold))
+                        .frame(width: 54, height: 54)
+                        .background(EchoBeanTheme.glassSurface, in: Circle())
+                        .overlay(
+                            Circle()
+                                .fill(softFill.opacity(0.45))
+                                .padding(3)
+                        )
+                        .overlay(
+                            Circle().strokeBorder(tint.opacity(0.28), lineWidth: 1)
+                        )
+                        .shadow(color: EchoBeanTheme.glassShadow, radius: 8, y: 3)
+                        .foregroundStyle(tint)
+
+                    if badgeCount > 0 {
+                        Text("\(badgeCount)")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .background(tint, in: Capsule())
+                            .offset(x: 4, y: -2)
+                    }
+                }
+
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(EchoBeanTheme.inkPrimary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.plain)
+
+        if let onLongPress {
+            button.simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                    suppressNextTap = true
+                    let generator = UIImpactFeedbackGenerator(style: .medium)
+                    generator.impactOccurred()
+                    onLongPress()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        suppressNextTap = false
+                    }
+                }
+            )
+        } else {
+            button
         }
     }
 }
@@ -1206,11 +1332,29 @@ private struct LiveAcousticStageView: View {
                 .padding(.vertical, 6)
                 .background(EchoBeanTheme.amberSoftTint, in: Capsule())
             } else if let error = lastErrorMessage {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(EchoBeanTheme.coral)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
+                VStack(spacing: 8) {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(EchoBeanTheme.coral)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+
+                    if error.contains("系统设置") || error.contains("权限") {
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Label("前往系统设置", systemImage: "gearshape")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(EchoBeanTheme.teal, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
         }
         .padding(.horizontal, 18)

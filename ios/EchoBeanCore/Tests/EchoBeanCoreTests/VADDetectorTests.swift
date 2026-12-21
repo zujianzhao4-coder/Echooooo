@@ -218,4 +218,37 @@ struct VADDetectorTests {
         }
         #expect(!chunk.meetsMinimumDuration)
     }
+
+    @Test("Chunk split during hangover resets silenceSinceLastSpeech so next frame does not emit empty speechEnded")
+    func chunkSplitDuringHangoverResetsSilenceCounter() {
+        let vad = VADDetector(config: VADConfig(
+            sampleRate: 16_000,
+            rmsThresholdDBFS: -40.0,
+            hangoverDuration: 2.5,
+            maxChunkDuration: 5.0,
+            minChunkDuration: 0.4,
+            minVoicedFrames: 2
+        ))
+
+        let speech1s = makeSineBuffer(frequency: 300, amplitude: 0.25, duration: 1.0)
+        let silence1s = makeSilenceBuffer(duration: 1.0)
+
+        // 3s speech + 2s silence hits maxChunkDuration=5.0 during hangover (silenceSinceLastSpeech=2.0).
+        vad.process(samples: speech1s, duration: 1.0)
+        vad.process(samples: speech1s, duration: 1.0)
+        vad.process(samples: speech1s, duration: 1.0)
+        vad.process(samples: silence1s, duration: 1.0)
+        let splitRes = vad.process(samples: silence1s, duration: 1.0)
+        guard case .chunkSplit(let splitChunk) = splitRes.event else {
+            Issue.record("Expected .chunkSplit at 5.0s, got \(splitRes.event)")
+            return
+        }
+        #expect(splitChunk.reason == .maxDurationReached)
+        #expect(vad.isSpeechActive)
+
+        // Next 1s of silence should NOT immediately emit .speechEnded (hangover is 2.5s, counter was reset to 0).
+        let afterSplit1 = vad.process(samples: silence1s, duration: 1.0)
+        #expect(afterSplit1.event == .none)
+        #expect(afterSplit1.isRecordingActive)
+    }
 }

@@ -57,6 +57,10 @@ public struct EchoRecordingActivityAttributes: ActivityAttributes {
             sourceKind == "passport_ble"
         }
 
+        public var isTransient: Bool {
+            sourceKind == "transient"
+        }
+
         public init(
             phase: EchoLiveActivityPhase,
             timerAnchorDate: Date = Date(),

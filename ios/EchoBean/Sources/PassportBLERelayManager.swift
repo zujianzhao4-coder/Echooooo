@@ -1,6 +1,7 @@
 import CoreBluetooth
 import EchoBeanCore
 import Foundation
+import os
 
 /// Nearby AI Passport v1.5.0 peripheral discovered via BLE 5.0 GATT service `E0B00001-...`.
 struct DiscoveredPassport: Identifiable, Equatable, Sendable {
@@ -51,6 +52,7 @@ final class PassportBLERelayManager: ObservableObject {
     @Published private(set) var isRemoteRecording: Bool = false
     @Published private(set) var isReceivingOfflineSlot: Bool = false
     @Published private(set) var isHighlightActive: Bool = false
+    @Published private(set) var remoteHighlightCount: Int = 0
     @Published private(set) var liveAudioLevel: Float = 0
     @Published private(set) var activeSessionDurationSec: TimeInterval = 0
     @Published private(set) var lastCompletedSessionDurationSec: TimeInterval = 0
@@ -148,34 +150,70 @@ final class PassportBLERelayManager: ObservableObject {
         worker.disconnect(userInitiated: true)
     }
 
-    func startRemoteRecording() {
+    @discardableResult
+    func startRemoteRecording() -> Bool {
         lastErrorMessage = nil
+        guard isConnected && worker.isControlReady else {
+            lastErrorMessage = "AI Passport 尚未连接完成，请稍后重试"
+            return false
+        }
         worker.sendControlCommand(.start)
+        return true
     }
 
-    func stopRemoteRecording() {
+    @discardableResult
+    func stopRemoteRecording() -> Bool {
         lastErrorMessage = nil
+        guard isConnected && worker.isControlReady else {
+            lastErrorMessage = "AI Passport 尚未连接完成，请稍后重试"
+            return false
+        }
         worker.sendControlCommand(.stop)
+        return true
     }
 
-    func markRemoteHighlight() {
+    @discardableResult
+    func markRemoteHighlight() -> Bool {
         lastErrorMessage = nil
+        guard isConnected && worker.isControlReady else {
+            lastErrorMessage = "AI Passport 尚未连接完成，请稍后重试"
+            return false
+        }
+        guard isRemoteRecording else {
+            lastErrorMessage = "当前工牌未在录音中"
+            return false
+        }
         worker.sendControlCommand(.highlight)
         isHighlightActive = true
+        remoteHighlightCount += 1
+        return true
     }
 
     func requestTelemetryStatus() {
+        guard isConnected && worker.isControlReady else { return }
         worker.sendControlCommand(.status)
     }
 
-    func triggerOfflineDrain() {
+    @discardableResult
+    func triggerOfflineDrain() -> Bool {
         lastErrorMessage = nil
+        guard isConnected && worker.isControlReady else {
+            lastErrorMessage = "AI Passport 尚未连接完成，请稍后重试"
+            return false
+        }
         worker.sendControlCommand(.drain)
+        return true
     }
 
-    func switchToWiFiMode() {
+    @discardableResult
+    func switchToWiFiMode() -> Bool {
         lastErrorMessage = nil
+        guard isConnected && worker.isControlReady else {
+            lastErrorMessage = "AI Passport 尚未连接完成，请稍后重试"
+            return false
+        }
         worker.sendControlCommand(.wifiMode)
+        return true
     }
 
     @discardableResult
@@ -188,6 +226,10 @@ final class PassportBLERelayManager: ObservableObject {
         rebootWiFi: Bool = false
     ) -> Bool {
         lastErrorMessage = nil
+        guard isConnected && worker.isControlReady else {
+            lastErrorMessage = "AI Passport 尚未连接完成，无法写入无线配置"
+            return false
+        }
         guard let payload = PassportBLEConstants.setConfigJSONData(
             ssid: ssid,
             password: password,
@@ -199,7 +241,7 @@ final class PassportBLERelayManager: ObservableObject {
             lastErrorMessage = "无线配置参数格式无效"
             return false
         }
-        worker.writeControlPayload(payload)
+        worker.writeControlPayload(payload, preferWithResponse: true)
         return true
     }
 
@@ -216,7 +258,11 @@ final class PassportBLERelayManager: ObservableObject {
             if let unavailableReason {
                 connectionState = .bluetoothUnavailable(unavailableReason)
                 isRemoteRecording = false
+                isReceivingOfflineSlot = false
+                isHighlightActive = false
                 liveAudioLevel = 0
+                activeSessionDurationSec = 0
+                remoteHighlightCount = 0
             } else if case .bluetoothUnavailable = connectionState {
                 connectionState = .disconnected
             }
@@ -235,6 +281,7 @@ final class PassportBLERelayManager: ObservableObject {
                 isHighlightActive = false
                 liveAudioLevel = 0
                 activeSessionDurationSec = 0
+                remoteHighlightCount = 0
             }
 
         case .discoveredDevicesUpdated(let devices):
@@ -264,11 +311,15 @@ final class PassportBLERelayManager: ObservableObject {
             if !recording && activeSessionDurationSec > 0 {
                 lastCompletedSessionDurationSec = activeSessionDurationSec
             }
+            if recording != isRemoteRecording {
+                remoteHighlightCount = 0
+            }
             isRemoteRecording = recording
             isHighlightActive = highlightActive
             if !recording {
                 liveAudioLevel = 0
                 activeSessionDurationSec = 0
+                remoteHighlightCount = 0
             }
 
         case .audioMeterUpdated(let level, let durationSec, let highlightActive):
@@ -340,9 +391,20 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
     private var peripheralsById: [UUID: CBPeripheral] = [:]
     private var discoveredById: [UUID: DiscoveredPassport] = [:]
     private var activePeripheral: CBPeripheral?
+    private var pendingBackgroundReconnectPeripheral: CBPeripheral?
     private var audioCharacteristic: CBCharacteristic?
     private var controlCharacteristic: CBCharacteristic?
     private var telemetryCharacteristic: CBCharacteristic?
+    private let controlReadyLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    var isControlReady: Bool {
+        controlReadyLock.withLock { $0 }
+    }
+
+    private func syncControlReadyLocked() {
+        let ready = (activePeripheral?.state == .connected && controlCharacteristic != nil)
+        controlReadyLock.withLock { $0 = ready }
+    }
 
     private var shouldAutoConnectFirst = false
     private var userInitiatedDisconnect = false
@@ -368,6 +430,7 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
     private var segmentHasHighlight = false
     private var segmentHighlightNotes: [String] = []
     private var lastMeterEmitUptime: TimeInterval = 0
+    private var sessionStartedUptime: TimeInterval = 0
 
     init(queueStore: SyncQueueStore) {
         self.queueStore = queueStore
@@ -449,11 +512,28 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
                 central.stopScan()
                 if self.activePeripheral == nil {
                     self.emit(.connectionStateChanged(.disconnected, deviceName: nil))
+                    self.reissueBackgroundPendingConnectIfSavedLocked()
                 }
             }
         }
         scanStopWorkItem = stopWork
         bleQueue.asyncAfter(deadline: .now() + 18.0, execute: stopWork)
+    }
+
+    private func reissueBackgroundPendingConnectIfSavedLocked() {
+        guard !userInitiatedDisconnect,
+              activePeripheral == nil,
+              let central = centralManager,
+              central.state == .poweredOn,
+              let savedString = UserDefaults.standard.string(forKey: Self.lastPeripheralKey),
+              let savedUUID = UUID(uuidString: savedString),
+              let peripheral = central.retrievePeripherals(withIdentifiers: [savedUUID]).first else {
+            return
+        }
+        peripheralsById[savedUUID] = peripheral
+        pendingBackgroundReconnectPeripheral = peripheral
+        peripheral.delegate = self
+        central.connect(peripheral, options: nil)
     }
 
     func stopScanning() {
@@ -499,31 +579,54 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
             if let peripheral = self.activePeripheral {
                 central.cancelPeripheralConnection(peripheral)
             }
+            if let pendingBg = self.pendingBackgroundReconnectPeripheral {
+                central.cancelPeripheralConnection(pendingBg)
+                self.pendingBackgroundReconnectPeripheral = nil
+            }
             self.activePeripheral = nil
             self.audioCharacteristic = nil
             self.controlCharacteristic = nil
             self.telemetryCharacteristic = nil
+            self.syncControlReadyLocked()
             self.emit(.connectionStateChanged(.disconnected, deviceName: nil))
         }
     }
 
     func sendControlCommand(_ command: PassportBLEConstants.ControlCommand) {
-        writeControlPayload(command.jsonData, highlightRequested: command == .highlight)
+        writeControlPayload(command.jsonData, highlightRequested: command == .highlight, preferWithResponse: false)
     }
 
-    func writeControlPayload(_ payload: Data, highlightRequested: Bool = false) {
+    func writeControlPayload(_ payload: Data, highlightRequested: Bool = false, preferWithResponse: Bool = false) {
         bleQueue.async { [weak self] in
             guard let self else { return }
             guard let peripheral = self.activePeripheral,
                   peripheral.state == .connected,
                   let controlChar = self.controlCharacteristic else {
+                self.syncControlReadyLocked()
                 self.emit(.errorOccurred("AI Passport 尚未连接完成，请稍后重试"))
                 return
             }
-            let writeType: CBCharacteristicWriteType = controlChar.properties.contains(.write)
-                ? .withResponse
-                : .withoutResponse
-            peripheral.writeValue(payload, for: controlChar, type: writeType)
+
+            let writeType: CBCharacteristicWriteType
+            if preferWithResponse && controlChar.properties.contains(.write) {
+                writeType = .withResponse
+            } else if controlChar.properties.contains(.write) {
+                writeType = .withResponse
+            } else if controlChar.properties.contains(.writeWithoutResponse) {
+                writeType = .withoutResponse
+            } else {
+                self.emit(.errorOccurred("AI Passport 控制通道不支持写入"))
+                return
+            }
+
+            let maxChunk = max(20, peripheral.maximumWriteValueLength(for: writeType))
+            var offset = 0
+            while offset < payload.count {
+                let end = min(offset + maxChunk, payload.count)
+                let slice = payload.subdata(in: offset..<end)
+                peripheral.writeValue(slice, for: controlChar, type: writeType)
+                offset = end
+            }
 
             if highlightRequested && self.isSessionActive {
                 self.segmentHasHighlight = true
@@ -548,7 +651,15 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
         if let existing = activePeripheral, existing.identifier != peripheral.identifier {
             central.cancelPeripheralConnection(existing)
         }
+        if let pendingBg = pendingBackgroundReconnectPeripheral, pendingBg.identifier != peripheral.identifier {
+            central.cancelPeripheralConnection(pendingBg)
+        }
+        pendingBackgroundReconnectPeripheral = nil
         activePeripheral = peripheral
+        audioCharacteristic = nil
+        controlCharacteristic = nil
+        telemetryCharacteristic = nil
+        syncControlReadyLocked()
         peripheral.delegate = self
         let displayName = normalizedPeripheralName(peripheral.name)
         emit(.connectionStateChanged(.connecting(displayName), deviceName: displayName))
@@ -723,7 +834,12 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
             lastTelemetryFirmwareVersion = fw
         }
         lastTelemetryOfflineCount = telemetry.offlinePendingCount
-        if !telemetry.isRecording && isSessionActive && !isOfflineTransferSession && segmentSampleCount >= Self.minSegmentSamples {
+        let sessionAge = ProcessInfo.processInfo.systemUptime - sessionStartedUptime
+        if !telemetry.isRecording
+            && isSessionActive
+            && !isOfflineTransferSession
+            && sessionAge >= 2.0
+            && segmentSampleCount >= Self.minSegmentSamples {
             flushCurrentSegmentLocked(endSession: true)
         }
         emit(.telemetryReceived(telemetry))
@@ -731,6 +847,7 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
 
     private func startSessionLocked(metadata: PassportSessionMetadata?, initialHighlight: Bool) {
         isSessionActive = true
+        sessionStartedUptime = ProcessInfo.processInfo.systemUptime
         activeSessionMetadata = metadata
         let cleaned = (metadata?.sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         activeSessionId = cleaned.isEmpty ? "passport_ble_\(Int(Date().timeIntervalSince1970))" : cleaned
@@ -814,14 +931,12 @@ private final class PassportBLEWorker: NSObject, @unchecked Sendable {
         var extChunkId: String? = nil
         if wasOffline, let seq = meta?.seq {
             let cleanCRC = meta?.crc32?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-            let dedup = cleanCRC.isEmpty ? "offline_s\(seq)" : "offline_s\(seq)_\(cleanCRC)"
+            let dedup = cleanCRC.isEmpty ? "offline_\(devId)_s\(seq)" : "offline_\(devId)_s\(seq)_\(cleanCRC)"
             if syncedOfflineKeys.contains(dedup) {
                 return
             }
             offlineDedupKey = dedup
-            extChunkId = cleanCRC.isEmpty
-                ? "offline_\(devId)_s\(seq)"
-                : "offline_\(devId)_s\(seq)_\(cleanCRC)"
+            extChunkId = dedup
         }
 
         let durationSec = Double(samplesToWrite) / Double(PassportBLEConstants.defaultSampleRate)
@@ -909,13 +1024,41 @@ extension PassportBLEWorker: CBCentralManagerDelegate {
             emit(.bluetoothStateChanged(poweredOn: true, unavailableReason: nil))
             attemptAutoReconnectSavedPeripheralLocked()
         case .poweredOff:
+            scanStopWorkItem?.cancel()
+            passiveDiscoveryWorkItem?.cancel()
+            connectTimeoutWorkItem?.cancel()
             finishSessionOnLinkDropLocked()
+            activePeripheral = nil
+            pendingBackgroundReconnectPeripheral = nil
+            audioCharacteristic = nil
+            controlCharacteristic = nil
+            telemetryCharacteristic = nil
+            syncControlReadyLocked()
             emit(.bluetoothStateChanged(poweredOn: false, unavailableReason: "蓝牙未开启"))
         case .unauthorized:
+            scanStopWorkItem?.cancel()
+            passiveDiscoveryWorkItem?.cancel()
+            connectTimeoutWorkItem?.cancel()
+            activePeripheral = nil
+            pendingBackgroundReconnectPeripheral = nil
+            audioCharacteristic = nil
+            controlCharacteristic = nil
+            telemetryCharacteristic = nil
+            syncControlReadyLocked()
             emit(.bluetoothStateChanged(poweredOn: false, unavailableReason: "未授予蓝牙权限"))
         case .unsupported:
             emit(.bluetoothStateChanged(poweredOn: false, unavailableReason: "当前设备不支持 BLE"))
         case .resetting:
+            scanStopWorkItem?.cancel()
+            passiveDiscoveryWorkItem?.cancel()
+            connectTimeoutWorkItem?.cancel()
+            finishSessionOnLinkDropLocked()
+            activePeripheral = nil
+            pendingBackgroundReconnectPeripheral = nil
+            audioCharacteristic = nil
+            controlCharacteristic = nil
+            telemetryCharacteristic = nil
+            syncControlReadyLocked()
             emit(.bluetoothStateChanged(poweredOn: false, unavailableReason: "蓝牙正在重置…"))
         case .unknown:
             emit(.bluetoothStateChanged(poweredOn: false, unavailableReason: nil))
@@ -957,6 +1100,11 @@ extension PassportBLEWorker: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         connectTimeoutWorkItem?.cancel()
         passiveDiscoveryWorkItem?.cancel()
+        scanStopWorkItem?.cancel()
+        if central.isScanning {
+            central.stopScan()
+        }
+        pendingBackgroundReconnectPeripheral = nil
         activePeripheral = peripheral
         peripheral.delegate = self
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.lastPeripheralKey)
@@ -967,10 +1115,16 @@ extension PassportBLEWorker: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: (any Error)?) {
-        connectTimeoutWorkItem?.cancel()
-        if activePeripheral?.identifier == peripheral.identifier {
-            activePeripheral = nil
+        if pendingBackgroundReconnectPeripheral?.identifier == peripheral.identifier {
+            pendingBackgroundReconnectPeripheral = nil
         }
+        guard activePeripheral?.identifier == peripheral.identifier else { return }
+        connectTimeoutWorkItem?.cancel()
+        activePeripheral = nil
+        audioCharacteristic = nil
+        controlCharacteristic = nil
+        telemetryCharacteristic = nil
+        syncControlReadyLocked()
         emit(.connectionStateChanged(.disconnected, deviceName: nil))
         if let error {
             emit(.errorOccurred("连接 AI Passport 失败：\(error.localizedDescription)"))
@@ -978,15 +1132,19 @@ extension PassportBLEWorker: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: (any Error)?) {
+        if pendingBackgroundReconnectPeripheral?.identifier == peripheral.identifier {
+            pendingBackgroundReconnectPeripheral = nil
+        }
+        guard activePeripheral?.identifier == peripheral.identifier else {
+            return
+        }
         connectTimeoutWorkItem?.cancel()
         finishSessionOnLinkDropLocked()
         audioCharacteristic = nil
         controlCharacteristic = nil
         telemetryCharacteristic = nil
-
-        if activePeripheral?.identifier == peripheral.identifier {
-            activePeripheral = nil
-        }
+        activePeripheral = nil
+        syncControlReadyLocked()
         emit(.connectionStateChanged(.disconnected, deviceName: nil))
 
         if !userInitiatedDisconnect && central.state == .poweredOn {
@@ -1005,18 +1163,39 @@ extension PassportBLEWorker: CBCentralManagerDelegate {
 // MARK: - CBPeripheralDelegate
 
 extension PassportBLEWorker: CBPeripheralDelegate {
+    private func failServiceDiscoveryAndDisconnectLocked(peripheral: CBPeripheral, message: String) {
+        emit(.errorOccurred(message))
+        guard activePeripheral?.identifier == peripheral.identifier else { return }
+        connectTimeoutWorkItem?.cancel()
+        audioCharacteristic = nil
+        controlCharacteristic = nil
+        telemetryCharacteristic = nil
+        activePeripheral = nil
+        syncControlReadyLocked()
+        centralManager?.cancelPeripheralConnection(peripheral)
+        emit(.connectionStateChanged(.disconnected, deviceName: nil))
+    }
+
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
+        guard activePeripheral?.identifier == peripheral.identifier else { return }
         if let error {
-            emit(.errorOccurred("发现蓝牙服务失败：\(error.localizedDescription)"))
+            failServiceDiscoveryAndDisconnectLocked(
+                peripheral: peripheral,
+                message: "发现蓝牙服务失败：\(error.localizedDescription)"
+            )
             return
         }
-        guard let services = peripheral.services else { return }
-        for service in services where service.uuid == Self.serviceCBUUID {
-            peripheral.discoverCharacteristics(
-                [Self.audioCharCBUUID, Self.controlCharCBUUID, Self.telemetryCharCBUUID],
-                for: service
+        guard let targetService = peripheral.services?.first(where: { $0.uuid == Self.serviceCBUUID }) else {
+            failServiceDiscoveryAndDisconnectLocked(
+                peripheral: peripheral,
+                message: "未发现 AI Passport 音频服务，已断开连接"
             )
+            return
         }
+        peripheral.discoverCharacteristics(
+            [Self.audioCharCBUUID, Self.controlCharCBUUID, Self.telemetryCharCBUUID],
+            for: targetService
+        )
     }
 
     func peripheral(
@@ -1024,11 +1203,21 @@ extension PassportBLEWorker: CBPeripheralDelegate {
         didDiscoverCharacteristicsFor service: CBService,
         error: (any Error)?
     ) {
+        guard activePeripheral?.identifier == peripheral.identifier else { return }
         if let error {
-            emit(.errorOccurred("发现蓝牙特征失败：\(error.localizedDescription)"))
+            failServiceDiscoveryAndDisconnectLocked(
+                peripheral: peripheral,
+                message: "发现蓝牙特征失败：\(error.localizedDescription)"
+            )
             return
         }
-        guard let characteristics = service.characteristics else { return }
+        guard let characteristics = service.characteristics, !characteristics.isEmpty else {
+            failServiceDiscoveryAndDisconnectLocked(
+                peripheral: peripheral,
+                message: "AI Passport 特征通道不可用，已断开连接"
+            )
+            return
+        }
         for char in characteristics {
             switch char.uuid {
             case Self.audioCharCBUUID:
@@ -1044,6 +1233,15 @@ extension PassportBLEWorker: CBPeripheralDelegate {
             }
         }
 
+        guard audioCharacteristic != nil && controlCharacteristic != nil else {
+            failServiceDiscoveryAndDisconnectLocked(
+                peripheral: peripheral,
+                message: "AI Passport 缺少必需音频/控制特征，已断开连接"
+            )
+            return
+        }
+
+        syncControlReadyLocked()
         let displayName = normalizedPeripheralName(peripheral.name)
         emit(.connectionStateChanged(.connected(displayName), deviceName: displayName))
 
@@ -1053,6 +1251,17 @@ extension PassportBLEWorker: CBPeripheralDelegate {
                 ? .withResponse
                 : .withoutResponse
             peripheral.writeValue(PassportBLEConstants.ControlCommand.status.jsonData, for: controlChar, type: writeType)
+        }
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didWriteValueFor characteristic: CBCharacteristic,
+        error: (any Error)?
+    ) {
+        guard activePeripheral?.identifier == peripheral.identifier else { return }
+        if let error {
+            emit(.errorOccurred("发送蓝牙指令失败：\(error.localizedDescription)"))
         }
     }
 

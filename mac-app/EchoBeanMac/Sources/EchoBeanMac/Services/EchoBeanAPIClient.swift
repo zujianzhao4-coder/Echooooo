@@ -283,26 +283,34 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         return try await request(path: "/api/clip/preview", method: "POST", token: token, body: payload, timeout: 15)
     }
 
-    func submitClip(url clipURL: String, note: String, sourceApp: String = "mac_app", token: String = "") async throws -> ClipSubmitResponse {
+    private static let isoFormatterLock = NSLock()
+    private static let localISOFormatter: ISO8601DateFormatter = {
         let iso = ISO8601DateFormatter()
-        iso.timeZone = TimeZone.current
         iso.formatOptions = [.withInternetDateTime]
+        return iso
+    }()
+
+    private static func currentLocalISO8601String() -> String {
+        isoFormatterLock.lock()
+        defer { isoFormatterLock.unlock() }
+        localISOFormatter.timeZone = .current
+        return localISOFormatter.string(from: Date())
+    }
+
+    func submitClip(url clipURL: String, note: String, sourceApp: String = "mac_app", token: String = "") async throws -> ClipSubmitResponse {
         let payload = ClipSubmitRequest(
             url: clipURL,
             sourceApp: sourceApp,
             note: note,
-            clippedAt: iso.string(from: Date()),
+            clippedAt: Self.currentLocalISO8601String(),
             sync: false
         )
         return try await request(path: "/api/clip", method: "POST", token: token, body: payload)
     }
 
     func submitHighlight(note: String, token: String = "") async throws -> HighlightSubmitResponse {
-        let iso = ISO8601DateFormatter()
-        iso.timeZone = TimeZone.current
-        iso.formatOptions = [.withInternetDateTime]
         let payload = HighlightSubmitRequest(
-            timestamp: iso.string(from: Date()),
+            timestamp: Self.currentLocalISO8601String(),
             note: note
         )
         return try await request(path: "/api/highlight", method: "POST", token: token, body: payload)
@@ -452,6 +460,8 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         deviceId: String = "mac-dragdrop",
         deviceName: String? = nil,
         captureMode: String = "ambient",
+        isHighlight: Bool = false,
+        highlightNote: String = "",
         sync: Bool = false,
         token: String = ""
     ) async throws -> IngestFileResponse {
@@ -467,10 +477,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         let ext = fileURL.pathExtension.lowercased()
         let mimeType = Self.audioMimeType(for: ext)
 
-        let iso = ISO8601DateFormatter()
-        iso.timeZone = TimeZone.current
-        iso.formatOptions = [.withInternetDateTime]
-        let recordedAt = iso.string(from: Date())
+        let recordedAt = Self.currentLocalISO8601String()
 
         let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
         let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? Int64(fileData.count)
@@ -499,8 +506,8 @@ final class EchoBeanAPIClient: @unchecked Sendable {
             ("device_name", resolvedDeviceName),
             ("recorded_at", recordedAt),
             ("capture_mode", captureMode),
-            ("is_highlight", "false"),
-            ("highlight_note", "")
+            ("is_highlight", isHighlight ? "true" : "false"),
+            ("highlight_note", highlightNote)
         ]
 
         do {
@@ -525,7 +532,8 @@ final class EchoBeanAPIClient: @unchecked Sendable {
                 ("device_name", resolvedDeviceName),
                 ("codec", ext.isEmpty ? "m4a" : ext),
                 ("recorded_at", recordedAt),
-                ("is_highlight", "false")
+                ("is_highlight", isHighlight ? "true" : "false"),
+                ("highlight_note", highlightNote)
             ]
             return try await performMultipart(
                 url: legacyURL,
@@ -663,10 +671,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         components?.queryItems = [URLQueryItem(name: "sync", value: sync ? "1" : "0")]
         guard let url = components?.url else { throw APIError.invalidURL }
 
-        let iso = ISO8601DateFormatter()
-        iso.timeZone = TimeZone.current
-        iso.formatOptions = [.withInternetDateTime]
-        let recordedAt = iso.string(from: Date())
+        let recordedAt = Self.currentLocalISO8601String()
 
         let cleanDev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "folotoy-passport-01"

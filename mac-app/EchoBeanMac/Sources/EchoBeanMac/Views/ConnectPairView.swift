@@ -4,6 +4,7 @@ struct ConnectPairView: View {
     @ObservedObject var appState: AppState
     var embedded: Bool = false
     @State private var showConnectionDetails = false
+    @State private var pairingTokenDraft = ""
     @AppStorage("echobean.pairingRouteMode") private var pairingRouteModeRaw: String = PairingQRRouteMode.lan.rawValue
     @AppStorage("echobean.customRemoteHost") private var customRemoteHost: String = ""
 
@@ -34,30 +35,40 @@ struct ConnectPairView: View {
     }
 
     var body: some View {
-        if embedded {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 16) {
-                    serverStatusCard
-                        .frame(maxWidth: .infinity)
-                    pairingQRCard
-                        .frame(width: 310)
-                }
-            }
-        } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    heroHeader
-                    statsRow
+        Group {
+            if embedded {
+                VStack(alignment: .leading, spacing: 14) {
                     HStack(alignment: .top, spacing: 16) {
                         serverStatusCard
                             .frame(maxWidth: .infinity)
                         pairingQRCard
-                            .frame(width: 340)
+                            .frame(width: 310)
                     }
                 }
-                .padding(24)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        heroHeader
+                        statsRow
+                        HStack(alignment: .top, spacing: 16) {
+                            serverStatusCard
+                                .frame(maxWidth: .infinity)
+                            pairingQRCard
+                                .frame(width: 340)
+                        }
+                    }
+                    .padding(24)
+                }
+                .background(Color(nsColor: .windowBackgroundColor))
             }
-            .background(Color(nsColor: .windowBackgroundColor))
+        }
+        .onAppear {
+            pairingTokenDraft = appState.localPairingToken
+        }
+        .onChange(of: appState.localPairingToken) { _, newToken in
+            if pairingTokenDraft != newToken {
+                pairingTokenDraft = newToken
+            }
         }
     }
 
@@ -200,6 +211,35 @@ struct ConnectPairView: View {
                         Text("请确保 iPhone 与这台 Mac 连在同一个 Wi-Fi 下；连上后手机录完音会自动传回。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+
+                    GridRow {
+                        Text("配对安全口令").foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            SecureField(
+                                appState.pairingAuthRequired ? "请输入服务端配对口令以恢复连接" : "可选：本地服务端配对口令",
+                                text: $pairingTokenDraft
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .frame(maxWidth: 210)
+                            .onSubmit {
+                                Task { await appState.applyPairingTokenAndReconnect(pairingTokenDraft) }
+                            }
+                            Button("应用") {
+                                Task { await appState.applyPairingTokenAndReconnect(pairingTokenDraft) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            if !appState.localPairingToken.isEmpty {
+                                Button("清空") {
+                                    pairingTokenDraft = ""
+                                    Task { await appState.applyPairingTokenAndReconnect("") }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
                     }
 
                     if !appState.processManager.isBundledRuntimeAvailable && appState.processManager.resolvedRepoPath == nil {

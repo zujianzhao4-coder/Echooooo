@@ -263,4 +263,52 @@ struct SyncQueueStoreTests {
         #expect(store.hasRecentClip(url: "https://youtu.be/dup123", within: 5.0, now: now.addingTimeInterval(2)))
         #expect(!store.hasRecentClip(url: "https://youtu.be/dup123", within: 5.0, now: now.addingTimeInterval(10)))
     }
+
+    @Test("Orphan recovery parses prefixed UUIDs without duplicates, honors provider exclusion, and supports flac/qta/mp4")
+    func orphanRecoveryPrefixedUUIDDedupAndExtendedFormats() throws {
+        let paths = makeTempPaths()
+        defer { try? FileManager.default.removeItem(at: paths.tempDir) }
+
+        let now = Date()
+        let store = try SyncQueueStore(storeFileURL: paths.storeURL, audioDirectoryURL: paths.audioDir, now: now)
+
+        // Pre-existing watch item whose UUID matches a prefixed file on disk (even if filename differs in casing/ext).
+        let existingWatchId = UUID()
+        let existingWatchName = "watch_\(existingWatchId.uuidString.lowercased()).m4a"
+        try Data(repeating: 0x11, count: 2048).write(to: paths.audioDir.appendingPathComponent(existingWatchName))
+        try store.enqueueAudio(ChunkQueueItem(
+            chunkId: existingWatchId,
+            fileName: "other_alias.m4a",
+            recordedAt: now,
+            durationSec: 3.0,
+            savedSilenceSec: 0
+        ), now: now)
+
+        // Unregistered prefixed orphans across watch_, passport_ble_, safety_, import_ and flac/qta/mp4 extensions.
+        let bleId = UUID()
+        let safetyId = UUID()
+        let importId = UUID()
+        try Data(repeating: 0x22, count: 2048).write(to: paths.audioDir.appendingPathComponent("passport_ble_\(bleId.uuidString.lowercased()).flac"))
+        try Data(repeating: 0x33, count: 2048).write(to: paths.audioDir.appendingPathComponent("safety_\(safetyId.uuidString.lowercased()).qta"))
+        try Data(repeating: 0x44, count: 2048).write(to: paths.audioDir.appendingPathComponent("import_\(importId.uuidString.lowercased()).mp4"))
+
+        // Live temp file protected dynamically via provider closure.
+        let liveTmp = AtomicAudioFileNaming.temporaryURL(in: paths.audioDir, finalFileName: "live.m4a")
+        try Data(repeating: 0x55, count: 1024).write(to: liveTmp)
+
+        let res = store.recoverOrphanedAudioFiles(
+            deviceName: "iPhone",
+            excludingTempFileNamesProvider: { [liveTmp.lastPathComponent] },
+            now: now
+        )
+        #expect(res.purgedTempCount == 0)
+        #expect(FileManager.default.fileExists(atPath: liveTmp.path))
+        #expect(res.recoveredCount == 3)
+        let ids = Set(store.pendingAudioChunks().map(\.chunkId))
+        #expect(ids.contains(existingWatchId))
+        #expect(ids.contains(bleId))
+        #expect(ids.contains(safetyId))
+        #expect(ids.contains(importId))
+        #expect(store.pendingAudioChunks().count == 4)
+    }
 }

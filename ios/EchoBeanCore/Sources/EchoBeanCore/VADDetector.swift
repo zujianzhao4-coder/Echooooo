@@ -264,6 +264,7 @@ public final class VADDetector {
                 let completed = makeCompletedChunk(reason: .maxDurationReached)
                 resetCurrentChunkCounters()
                 isSpeechActive = true
+                silenceSinceLastSpeech = 0
                 emittedEvent = .chunkSplit(completed)
             } else if silenceSinceLastSpeech >= config.hangoverDuration {
                 let completed = makeCompletedChunk(reason: .hangoverTimeout)

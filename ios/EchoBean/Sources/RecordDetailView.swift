@@ -78,6 +78,7 @@ struct RecordDetailView: View {
     let onShowToast: (String) -> Void
 
     @State private var copiedTranscript = false
+    @State private var showRawTranscript = false
     @State private var isRetranscribing = false
     @State private var isDeleting = false
     @State private var showDeleteConfirm = false
@@ -141,7 +142,9 @@ struct RecordDetailView: View {
 
                 if let playbackSource = activePlaybackSource, canPlayAudio {
                     audioPlayerCard(source: playbackSource)
-                } else if isClipEntry {
+                }
+
+                if isClipEntry {
                     clipSourceCard
                 }
 
@@ -165,7 +168,7 @@ struct RecordDetailView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
         }
-        .task(id: liveEntry.id) {
+        .task(id: relatedMemoriesTaskKey) {
             if case .remote(let item) = liveEntry,
                item.status.lowercased() == "done",
                syncManager.connectionState.isConnected {
@@ -175,6 +178,8 @@ struct RecordDetailView: View {
                     relatedMemories = items
                     isLoadingRelated = false
                 }
+            } else {
+                isLoadingRelated = false
             }
         }
         .background(EchoBeanTheme.canvasBackground.ignoresSafeArea())
@@ -286,13 +291,43 @@ struct RecordDetailView: View {
         }
     }
 
-    private var fullTranscriptText: String {
+    private var relatedMemoriesTaskKey: String {
+        let status: String
+        if case .remote(let item) = liveEntry {
+            status = item.status.lowercased()
+        } else {
+            status = "local"
+        }
+        return "\(liveEntry.id)|\(syncManager.connectionState.isConnected)|\(status)"
+    }
+
+    private var rawTranscriptText: String {
         switch liveEntry {
         case .remote(let item):
             return (item.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         case .localAudio, .localClip:
             return ""
         }
+    }
+
+    private var polishedTranscriptText: String {
+        switch liveEntry {
+        case .remote(let item):
+            return (item.polishedTranscript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        case .localAudio, .localClip:
+            return ""
+        }
+    }
+
+    private var hasPolishedTranscriptVariant: Bool {
+        !polishedTranscriptText.isEmpty && !rawTranscriptText.isEmpty && polishedTranscriptText != rawTranscriptText
+    }
+
+    private var fullTranscriptText: String {
+        if !showRawTranscript && !polishedTranscriptText.isEmpty {
+            return polishedTranscriptText
+        }
+        return rawTranscriptText.isEmpty ? polishedTranscriptText : rawTranscriptText
     }
 
     private var localAudioFileURLIfPresent: URL? {
@@ -725,20 +760,27 @@ struct RecordDetailView: View {
                             .padding(.vertical, 5)
                             .background(EchoBeanTheme.indigo.opacity(0.11), in: Capsule())
                             .foregroundStyle(EchoBeanTheme.indigo)
+                            .disabled(isSendingChat || !syncManager.connectionState.isConnected)
                         }
                     }
                 }
             }
 
             HStack(spacing: 8) {
-                TextField("针对本条内容继续追问…", text: $chatInput)
+                TextField(
+                    syncManager.connectionState.isConnected ? "针对本条内容继续追问…" : "连接电脑后可继续追问…",
+                    text: $chatInput
+                )
                     .font(.subheadline)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
                     .background(EchoBeanTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .disabled(isSendingChat || !syncManager.connectionState.isConnected)
                     .onSubmit {
                         let q = chatInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !q.isEmpty { sendSegmentChat(segmentId: item.id, question: q) }
+                        if !q.isEmpty, syncManager.connectionState.isConnected {
+                            sendSegmentChat(segmentId: item.id, question: q)
+                        }
                     }
 
                 Button {
@@ -851,6 +893,10 @@ struct RecordDetailView: View {
     private func sendSegmentChat(segmentId: String, question rawQ: String) {
         let q = rawQ.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !isSendingChat else { return }
+        guard syncManager.connectionState.isConnected else {
+            chatError = "请先连接电脑后再使用单条 AI 对话"
+            return
+        }
         let historySnapshot = chatMessages
         chatMessages.append(MobileChatMessage(role: "user", content: q))
         chatInput = ""
@@ -878,7 +924,11 @@ struct RecordDetailView: View {
         Task {
             let ok = await syncManager.setSegmentHighlight(segmentId: item.id, highlighted: next)
             isTogglingHighlight = false
-            onShowToast(next ? (ok ? "已标为重点并同步电脑" : "已标为重点") : "已取消重点标记")
+            if ok {
+                onShowToast(next ? "已标为重点并同步电脑" : "已取消重点标记")
+            } else {
+                onShowToast("同步重点状态失败，请检查电脑连接")
+            }
         }
     }
 
@@ -889,7 +939,7 @@ struct RecordDetailView: View {
         let isPlaying = playbackController.isPlaying(source)
         let isLoading = playbackController.isLoading(source)
         let total = isActive && playbackController.duration > 0 ? playbackController.duration : max(expectedDuration, 1)
-        let current = isActive ? (isScrubbing ? scrubTime : playbackController.currentTime) : 0
+        let current = isScrubbing ? scrubTime : (isActive ? playbackController.currentTime : 0)
 
         return VStack(spacing: 12) {
             HStack(spacing: 14) {
@@ -974,7 +1024,7 @@ struct RecordDetailView: View {
                 }
             }
 
-            if let playError = playbackController.errorMessage {
+            if isActive, let playError = playbackController.errorMessage {
                 Text(playError)
                     .font(.caption)
                     .foregroundStyle(EchoBeanTheme.coral)
@@ -1108,6 +1158,20 @@ struct RecordDetailView: View {
                 Label("完整文字", systemImage: "doc.text")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(EchoBeanTheme.teal)
+
+                if hasPolishedTranscriptVariant {
+                    Button {
+                        showRawTranscript.toggle()
+                    } label: {
+                        Text(showRawTranscript ? "查看润色稿" : "查看原稿")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(EchoBeanTheme.subtleSurface, in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 Spacer()
 
@@ -1294,12 +1358,37 @@ struct RecordDetailView: View {
                 let exportDir = FileManager.default.temporaryDirectory
                     .appendingPathComponent("EchoBeanExports", isDirectory: true)
                 try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+                Self.pruneStaleExportFiles(in: exportDir)
                 let safeName = item.id.replacingOccurrences(of: "/", with: "_")
                 let fileURL = exportDir.appendingPathComponent("echooooo_\(safeName).\(ext)")
                 try data.write(to: fileURL, options: [.atomic])
                 exportedShareFileURL = fileURL
             } catch {
                 onShowToast("导出音频失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func pruneStaleExportFiles(in directory: URL) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-24 * 3600)
+        var recent: [(url: URL, modified: Date)] = []
+        for url in urls {
+            let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mod < cutoff {
+                try? fm.removeItem(at: url)
+            } else {
+                recent.append((url, mod))
+            }
+        }
+        if recent.count > 5 {
+            for old in recent.sorted(by: { $0.modified < $1.modified }).dropLast(5) {
+                try? fm.removeItem(at: old.url)
             }
         }
     }

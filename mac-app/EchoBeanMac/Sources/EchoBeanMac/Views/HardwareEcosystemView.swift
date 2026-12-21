@@ -1,27 +1,36 @@
 import AppKit
 import SwiftUI
 
-private enum QuickConnectModal: String, Identifiable {
+private enum HardwareActiveSheet: Identifiable {
+    case developerDrawer
+    case serialProvision(portPath: String?)
+    case bleWirelessConfig
     case iphone
     case appleWatch
     case appleVoiceMemos
     case usbRecorder
     case folderOrPlaud
 
-    var id: String { rawValue }
+    var id: String {
+        switch self {
+        case .developerDrawer: return "developerDrawer"
+        case .serialProvision(let port): return "serialProvision:\(port ?? "")"
+        case .bleWirelessConfig: return "bleWirelessConfig"
+        case .iphone: return "iphone"
+        case .appleWatch: return "appleWatch"
+        case .appleVoiceMemos: return "appleVoiceMemos"
+        case .usbRecorder: return "usbRecorder"
+        case .folderOrPlaud: return "folderOrPlaud"
+        }
+    }
 }
 
 struct HardwareEcosystemView: View {
     @ObservedObject var appState: AppState
     @ObservedObject private var discovery: HardwareDiscoveryService
     @ObservedObject private var bonjour: BonjourMonitor
-    @ObservedObject private var passportBLE: PassportBLEMacManager
 
-    @State private var showDeveloperDrawer = false
-    @State private var showSerialProvisionSheet = false
-    @State private var showBLEWirelessConfigSheet = false
-    @State private var selectedSerialPortForSheet: String? = nil
-    @State private var activeQuickModal: QuickConnectModal? = nil
+    @State private var activeSheet: HardwareActiveSheet? = nil
     @State private var expandConnectedDevices: Bool = true
     @AppStorage("echobean.pairingRouteMode") private var pairingRouteModeRaw: String = PairingQRRouteMode.lan.rawValue
     @AppStorage("echobean.customRemoteHost") private var customRemoteHost: String = ""
@@ -41,7 +50,6 @@ struct HardwareEcosystemView: View {
         self.appState = appState
         _discovery = ObservedObject(wrappedValue: appState.hardwareDiscovery)
         _bonjour = ObservedObject(wrappedValue: appState.bonjourMonitor)
-        _passportBLE = ObservedObject(wrappedValue: appState.passportBLE)
     }
 
     private var externalDevices: [HardwareDeviceItem] {
@@ -69,10 +77,6 @@ struct HardwareEcosystemView: View {
         !externalDevices.isEmpty || !watchStatus.folders.isEmpty
     }
 
-    private var hasPluggedInHardware: Bool {
-        !discovery.detectedSerialDevices.isEmpty || !discovery.detectedUSBVolumes.isEmpty || passportBLE.isPassportConnected
-    }
-
     private var obsidianFolderDisplay: String {
         let raw = appState.health?.obsidianDir.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let path = raw.isEmpty ? appState.config.obsidianVaultDir : raw
@@ -86,9 +90,13 @@ struct HardwareEcosystemView: View {
                 headerBar
                 autoSyncPipelineStrip
 
-                if hasPluggedInHardware {
-                    livePlugAndPlaySection
-                }
+                LivePlugAndPlayHardwareSection(
+                    discovery: discovery,
+                    passportBLE: appState.passportBLE,
+                    detectedSerialCard: { serial in AnyView(detectedSerialCard(serial)) },
+                    detectedUSBVolumeCard: { volume in AnyView(detectedUSBVolumeCard(volume)) },
+                    onOpenBLEWirelessConfig: { activeSheet = .bleWirelessConfig }
+                )
 
                 if hasAnyConnectedItem {
                     connectedDevicesListSection
@@ -105,32 +113,29 @@ struct HardwareEcosystemView: View {
         .onAppear {
             Task { await appState.refreshHardwareEcosystem() }
         }
-        .sheet(isPresented: $showDeveloperDrawer) {
-            DeveloperHardwareDrawerSheet(appState: appState)
-        }
-        .sheet(isPresented: $showSerialProvisionSheet) {
-            SerialProvisioningSheet(
-                appState: appState,
-                discovery: discovery,
-                initialPortPath: selectedSerialPortForSheet
-            )
-        }
-        .sheet(isPresented: $showBLEWirelessConfigSheet) {
-            PassportBLEWirelessConfigSheet(
-                appState: appState,
-                discovery: discovery,
-                passportBLE: passportBLE
-            )
-        }
-        .sheet(item: $activeQuickModal) { modal in
-            switch modal {
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .developerDrawer:
+                DeveloperHardwareDrawerSheet(appState: appState)
+            case .serialProvision(let portPath):
+                SerialProvisioningSheet(
+                    appState: appState,
+                    discovery: discovery,
+                    initialPortPath: portPath
+                )
+            case .bleWirelessConfig:
+                PassportBLEWirelessConfigSheet(
+                    appState: appState,
+                    discovery: discovery,
+                    passportBLE: appState.passportBLE
+                )
             case .iphone:
                 iphonePairingSheet
             case .appleWatch:
                 appleWatchCompanionSheet
             case .appleVoiceMemos:
                 AppleVoiceMemosSheet(appState: appState) {
-                    activeQuickModal = nil
+                    activeSheet = nil
                 }
             case .usbRecorder:
                 usbRecorderQuickSheet
@@ -138,9 +143,9 @@ struct HardwareEcosystemView: View {
                 PlaudIntegrationSheet(
                     appState: appState,
                     discovery: discovery,
-                    passportBLE: passportBLE
+                    passportBLE: appState.passportBLE
                 ) {
-                    activeQuickModal = nil
+                    activeSheet = nil
                 }
             }
         }
@@ -185,7 +190,7 @@ struct HardwareEcosystemView: View {
             .help("刷新设备与插线状态")
 
             Button {
-                showDeveloperDrawer = true
+                activeSheet = .developerDrawer
             } label: {
                 Label("开发者工具", systemImage: "wrench.and.screwdriver")
                     .lineLimit(1)
@@ -198,12 +203,11 @@ struct HardwareEcosystemView: View {
 
             Button {
                 if let firstSerial = discovery.detectedSerialDevices.first {
-                    selectedSerialPortForSheet = firstSerial.devicePath
-                    showSerialProvisionSheet = true
+                    activeSheet = .serialProvision(portPath: firstSerial.devicePath)
                 } else if !discovery.detectedUSBVolumes.isEmpty {
-                    activeQuickModal = .usbRecorder
+                    activeSheet = .usbRecorder
                 } else {
-                    activeQuickModal = .iphone
+                    activeSheet = .iphone
                 }
             } label: {
                 Label("配对新设备", systemImage: "plus")
@@ -247,7 +251,7 @@ struct HardwareEcosystemView: View {
                         subtitle: lanReady ? "Bonjour 监听中" : "等待服务就绪",
                         tint: lanReady ? .green : .orange,
                         isActive: lanReady,
-                        action: { activeQuickModal = .iphone }
+                        action: { activeSheet = .iphone }
                     )
 
                     pipelineArrow
@@ -406,105 +410,7 @@ struct HardwareEcosystemView: View {
         .help("点击开关：开启后，设备同步完录音会自动生成 AI 总结并同步到 Obsidian")
     }
 
-    // MARK: - Section 2: Live Plug-and-Play Detected Hardware
-
-    private var livePlugAndPlaySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "cable.connector")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(EchoTheme.tealAccent)
-                Text("已检测到连线设备（插线即认）")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-            }
-
-            ForEach(discovery.detectedSerialDevices) { serial in
-                detectedSerialCard(serial)
-            }
-
-            if passportBLE.isPassportConnected {
-                detectedBLEPassportCard
-            }
-
-            ForEach(discovery.detectedUSBVolumes) { volume in
-                detectedUSBVolumeCard(volume)
-            }
-        }
-    }
-
-    private var detectedBLEPassportCard: some View {
-        let batPct = passportBLE.telemetry?.batteryPercent
-        let offlinePending = passportBLE.telemetry?.offlinePendingCount ?? 0
-        return HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(DesignTokens.Colors.indigo.opacity(0.14))
-                    .frame(width: 44, height: 44)
-                Image(systemName: "wave.3.right.circle.fill")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(DesignTokens.Colors.indigo)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(passportBLE.peripheralName.isEmpty ? "Echooooo-Passport" : passportBLE.peripheralName)
-                        .font(.headline)
-                    StatusPill(text: "Mac 蓝牙直连", color: DesignTokens.Colors.indigo)
-                    if let batPct {
-                        StatusPill(text: "电量 \(batPct)%", color: batPct <= 20 ? .orange : .green)
-                    }
-                    if offlinePending > 0 {
-                        StatusPill(text: "待传 \(offlinePending) 段", color: DesignTokens.Colors.amber)
-                    }
-                }
-
-                Text(passportBLE.statusMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 8) {
-                if offlinePending > 0 {
-                    Button {
-                        passportBLE.triggerOfflineDrain()
-                    } label: {
-                        Label("拉取离线", systemImage: "arrow.down.circle.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(DesignTokens.Colors.indigo)
-                }
-
-                Button {
-                    if passportBLE.isDeviceRecording {
-                        passportBLE.stopRecording()
-                    } else {
-                        passportBLE.startRecording()
-                    }
-                } label: {
-                    Label(passportBLE.isDeviceRecording ? "停止" : "蓝牙录音", systemImage: passportBLE.isDeviceRecording ? "stop.fill" : "mic.fill")
-                }
-                .buttonStyle(.bordered)
-
-                Button {
-                    showBLEWirelessConfigSheet = true
-                } label: {
-                    Label("蓝牙配网 / 切 Wi-Fi", systemImage: "wifi")
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-        .padding(14)
-        .background(DesignTokens.Colors.indigo.opacity(0.055))
-        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
-                .strokeBorder(DesignTokens.Colors.indigo.opacity(0.28), lineWidth: 1)
-        )
-    }
+    // MARK: - Section 2: Live Plug-and-Play Detected Hardware (isolated in LivePlugAndPlayHardwareSection)
 
     private func detectedSerialCard(_ serial: DetectedSerialHardware) -> some View {
         HStack(spacing: 14) {
@@ -534,8 +440,7 @@ struct HardwareEcosystemView: View {
             Spacer(minLength: 8)
 
             Button {
-                selectedSerialPortForSheet = serial.devicePath
-                showSerialProvisionSheet = true
+                activeSheet = .serialProvision(portPath: serial.devicePath)
             } label: {
                 Label("一键无线配对", systemImage: "bolt.fill")
             }
@@ -817,7 +722,7 @@ struct HardwareEcosystemView: View {
                     title: "iPhone 随身录 & 蓝牙中继",
                     subtitle: "扫码配对 1 次，出门独立录音或通过蓝牙直收 AI Passport 长时音频，回家自动写入 Obsidian。"
                 ) {
-                    activeQuickModal = .iphone
+                    activeSheet = .iphone
                 }
 
                 QuickConnectDeviceCard(
@@ -828,7 +733,7 @@ struct HardwareEcosystemView: View {
                     title: "Apple 语音备忘录（iPhone / Watch）",
                     subtitle: "手机和手表不用上架 App Store，直接用系统「语音备忘录」录音即可无损汇总进 Echooooo。"
                 ) {
-                    activeQuickModal = .appleVoiceMemos
+                    activeSheet = .appleVoiceMemos
                 }
 
                 QuickConnectDeviceCard(
@@ -839,7 +744,7 @@ struct HardwareEcosystemView: View {
                     title: "Apple Watch 抬腕录",
                     subtitle: "不掏手机抬腕按大圆钮即录、震动标重点（★），也可搭配上方系统语音备忘录免上架同步。"
                 ) {
-                    activeQuickModal = .appleWatch
+                    activeSheet = .appleWatch
                 }
 
                 QuickConnectDeviceCard(
@@ -850,8 +755,7 @@ struct HardwareEcosystemView: View {
                     title: "AI Passport / 多台 ESP32",
                     subtitle: "支持同时接入多台工牌与 ¥18 DIY ESP32；支持主/备双 Wi-Fi、5MB 离线仓与外出蓝牙直传 iPhone。"
                 ) {
-                    selectedSerialPortForSheet = discovery.detectedSerialDevices.first?.devicePath
-                    showSerialProvisionSheet = true
+                    activeSheet = .serialProvision(portPath: discovery.detectedSerialDevices.first?.devicePath)
                 }
 
                 QuickConnectDeviceCard(
@@ -865,7 +769,7 @@ struct HardwareEcosystemView: View {
                     subtitle: "一键登录 Plaud 官方账号同步录音与文稿，或启用蓝牙扫描与导出目录零门槛导入。"
                 ) {
                     discovery.scanSuggestedExportFolders()
-                    activeQuickModal = .folderOrPlaud
+                    activeSheet = .folderOrPlaud
                 }
 
                 QuickConnectDeviceCard(
@@ -877,7 +781,7 @@ struct HardwareEcosystemView: View {
                     subtitle: "直插索尼、讯飞、飞利浦等录音笔或存储卡，自动识别新音频、去重导入并支持安全弹出。"
                 ) {
                     Task { await discovery.scanMountedUSBVolumes() }
-                    activeQuickModal = .usbRecorder
+                    activeSheet = .usbRecorder
                 }
 
                 QuickConnectDeviceCard(
@@ -888,7 +792,7 @@ struct HardwareEcosystemView: View {
                     title: "固件刷机 & 开发者 SDK",
                     subtitle: "打开 ESP Web Tools 网页刷机、查看 Bonjour/WebSocket 协议、导出固件配置与实时硬件日志。"
                 ) {
-                    showDeveloperDrawer = true
+                    activeSheet = .developerDrawer
                 }
             }
         }
@@ -933,11 +837,12 @@ struct HardwareEcosystemView: View {
                     .font(.headline)
                 Spacer()
                 Button("完成") {
-                    activeQuickModal = nil
+                    activeSheet = nil
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(DesignTokens.Colors.accent)
                 .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
             }
 
             Picker("连接网络模式", selection: pairingRouteModeBinding) {
@@ -1086,11 +991,12 @@ struct HardwareEcosystemView: View {
                 }
                 Spacer()
                 Button("完成") {
-                    activeQuickModal = nil
+                    activeSheet = nil
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(DesignTokens.Colors.accent)
                 .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
             }
 
             Divider()
@@ -1131,7 +1037,7 @@ struct HardwareEcosystemView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    activeQuickModal = .iphone
+                    activeSheet = .iphone
                 } label: {
                     Label("打开 iPhone 配对码", systemImage: "qrcode")
                 }
@@ -1146,7 +1052,7 @@ struct HardwareEcosystemView: View {
                 .buttonStyle(.bordered)
 
                 Button("改用 Apple 语音备忘录免上架同步") {
-                    activeQuickModal = .appleVoiceMemos
+                    activeSheet = .appleVoiceMemos
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(DesignTokens.Colors.accent)
@@ -1176,10 +1082,11 @@ struct HardwareEcosystemView: View {
                 .controlSize(.small)
 
                 Button("关闭") {
-                    activeQuickModal = nil
+                    activeSheet = nil
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
             }
 
             Divider()
@@ -1217,7 +1124,7 @@ struct HardwareEcosystemView: View {
                 Button {
                     Task {
                         if await appState.enableAndPickWatchFolder() != nil {
-                            activeQuickModal = nil
+                            activeSheet = nil
                         }
                     }
                 } label: {
@@ -1273,6 +1180,120 @@ struct HardwareEcosystemView: View {
     }
 }
 
+private struct LivePlugAndPlayHardwareSection: View {
+    @ObservedObject var discovery: HardwareDiscoveryService
+    @ObservedObject var passportBLE: PassportBLEMacManager
+    let detectedSerialCard: (DetectedSerialHardware) -> AnyView
+    let detectedUSBVolumeCard: (DetectedUSBRecorderVolume) -> AnyView
+    let onOpenBLEWirelessConfig: () -> Void
+
+    private var hasPluggedInHardware: Bool {
+        !discovery.detectedSerialDevices.isEmpty
+            || !discovery.detectedUSBVolumes.isEmpty
+            || passportBLE.isPassportConnected
+    }
+
+    var body: some View {
+        if hasPluggedInHardware {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "cable.connector")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(EchoTheme.tealAccent)
+                    Text("已检测到连线设备（插线即认）")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                }
+
+                ForEach(discovery.detectedSerialDevices) { serial in
+                    detectedSerialCard(serial)
+                }
+
+                if passportBLE.isPassportConnected {
+                    detectedBLEPassportCard
+                }
+
+                ForEach(discovery.detectedUSBVolumes) { volume in
+                    detectedUSBVolumeCard(volume)
+                }
+            }
+        }
+    }
+
+    private var detectedBLEPassportCard: some View {
+        let batPct = passportBLE.telemetry?.batteryPercent
+        let offlinePending = passportBLE.telemetry?.offlinePendingCount ?? 0
+        return HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(DesignTokens.Colors.indigo.opacity(0.14))
+                    .frame(width: 44, height: 44)
+                Image(systemName: "wave.3.right.circle.fill")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(DesignTokens.Colors.indigo)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(passportBLE.peripheralName.isEmpty ? "Echooooo-Passport" : passportBLE.peripheralName)
+                        .font(.headline)
+                    StatusPill(text: "Mac 蓝牙直连", color: DesignTokens.Colors.indigo)
+                    if let batPct {
+                        StatusPill(text: "电量 \(batPct)%", color: batPct <= 20 ? .orange : .green)
+                    }
+                    if offlinePending > 0 {
+                        StatusPill(text: "待传 \(offlinePending) 段", color: DesignTokens.Colors.amber)
+                    }
+                }
+
+                Text(passportBLE.statusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                if offlinePending > 0 {
+                    Button {
+                        passportBLE.triggerOfflineDrain()
+                    } label: {
+                        Label("拉取离线", systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(DesignTokens.Colors.indigo)
+                }
+
+                Button {
+                    if passportBLE.isDeviceRecording {
+                        passportBLE.stopRecording()
+                    } else {
+                        passportBLE.startRecording()
+                    }
+                } label: {
+                    Label(passportBLE.isDeviceRecording ? "停止" : "蓝牙录音", systemImage: passportBLE.isDeviceRecording ? "stop.fill" : "mic.fill")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    onOpenBLEWirelessConfig()
+                } label: {
+                    Label("蓝牙配网 / 切 Wi-Fi", systemImage: "wifi")
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(14)
+        .background(DesignTokens.Colors.indigo.opacity(0.055))
+        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.indigo.opacity(0.28), lineWidth: 1)
+        )
+    }
+}
+
 private struct PassportBLEWirelessConfigSheet: View {
     @ObservedObject var appState: AppState
     @ObservedObject var discovery: HardwareDiscoveryService
@@ -1301,6 +1322,7 @@ private struct PassportBLEWirelessConfigSheet: View {
                 }
                 Spacer()
                 Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
 
             VStack(alignment: .leading, spacing: 10) {

@@ -37,7 +37,7 @@ let package = Package(
         ),
         .testTarget(
             name: "EchoBeanMacTests",
-            dependencies: ["EchoUpdater"],
+            dependencies: ["EchoUpdater", "EchoBeanMac"],
             path: "Tests/EchoBeanMacTests"
         )
     ]

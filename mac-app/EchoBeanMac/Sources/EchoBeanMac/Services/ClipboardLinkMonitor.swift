@@ -206,12 +206,41 @@ final class ClipboardLinkMonitor: ObservableObject {
         }
     }
 
+    /// Suppresses the current pasteboard change count (called right after Echooooo copies text itself)
+    /// so internal copy actions never self-trigger a proactive clip suggestion.
+    func ignoreCurrentClipboardChange() {
+        lastChangeCount = NSPasteboard.general.changeCount
+    }
+
     /// Lazily checks pasteboard changes on demand (e.g., MenuBar popover appear).
     func refreshIfNeeded() {
         checkPasteboard(force: false)
     }
 
-    /// Explicitly inspects the current pasteboard for any valid web/media URL (used by ⌘⇧V and Menu Bar).
+    /// Inspects the current pasteboard for proactive MenuBar display while respecting suppressed URLs
+    /// and recognized media sources (never resurrects dismissed/submitted URLs or nags on localhost).
+    func inspectPopoverClipboardCandidate() -> DetectedClipboardLink? {
+        let pb = NSPasteboard.general
+        guard pb.availableType(from: [.string, .URL]) != nil,
+              let raw = (pb.string(forType: .string) ?? pb.string(forType: .URL))?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw.count <= 4000,
+              let payload = URLSchemeParser.extractSharePayload(from: raw),
+              payload.isRecognizedMediaSource,
+              !suppressedURLs.contains(payload.url) else {
+            return nil
+        }
+        return DetectedClipboardLink(
+            url: payload.url,
+            sourceApp: payload.sourceApp,
+            platformLabel: payload.platformLabel,
+            suggestedNote: payload.formattedNote,
+            rawText: raw
+        )
+    }
+
+    /// Explicitly inspects the current pasteboard for any valid web/media URL (used by explicit Clip shortcut/button).
     func inspectCurrentClipboardAnyURL() -> DetectedClipboardLink? {
         let pb = NSPasteboard.general
         guard pb.availableType(from: [.string, .URL]) != nil,

@@ -938,7 +938,13 @@ def _process_audio_task(
                     except Exception:
                         pass
 
+                if storage.get_task(task_id) is None:
+                    # Task was deleted while transcription/polishing was in flight; exit cleanly.
+                    return None
                 _emit_task_stage(task_id, "audio", "exporting", "正在同步写入 Obsidian…", 95)
+                if storage.get_task(task_id) is None:
+                    # Task was deleted right before finalizing; exit cleanly without ghost events.
+                    return None
                 meta_patch.update({"stage": "done", "stage_label": "已完成", "progress_pct": 100})
                 updated = storage.update_task(
                     task_id,
@@ -948,10 +954,14 @@ def _process_audio_task(
                     metadata=meta_patch,
                     error=None,
                 )
-                if updated is None:
-                    # Task was deleted while transcription was in flight; exit cleanly without ghost error events.
+                if updated is None or storage.get_task(task_id) is None:
+                    # Task was deleted while transcription was in flight; exit cleanly without ghost events.
                     return None
                 _refresh_daily_obsidian(updated["date_str"])
+                if storage.get_task(task_id) is None:
+                    # Task was deleted while Obsidian export was in flight; re-sync daily note and suppress ghost task.done.
+                    _refresh_daily_obsidian(updated["date_str"])
+                    return None
                 event_bus.publish(
                     "task.done",
                     {
@@ -1155,8 +1165,67 @@ def _process_clip_task(
             _SUBMITTED_TASK_IDS.discard(task_id)
 
 
+_UNIX_HOST_PATH_ROOTS = (
+    "Users|home|private|var|tmp|opt|etc|Library|Applications|System|Volumes|root|srv|usr|mnt|media|proc"
+)
+_QUOTED_UNIX_PATH_RE = re.compile(
+    rf"(?P<q>['\"])(?P<path>/(?:{_UNIX_HOST_PATH_ROOTS})/[^'\"\r\n]+)(?P=q)"
+)
+_QUOTED_WIN_PATH_RE = re.compile(
+    r"(?P<q>['\"])(?P<path>[A-Za-z]:[\\/][^'\"\r\n]+)(?P=q)"
+)
+_UNQUOTED_UNIX_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.:/-])(?P<path>/(?:{_UNIX_HOST_PATH_ROOTS})/[^\s'\"`,;)\]}}]+)"
+)
+_UNQUOTED_WIN_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/\\-])(?P<path>[A-Za-z]:[\\/][^\s'\"`,;)\]}]+)"
+)
+
+
+def _format_redacted_local_path(raw_path: str) -> str:
+    cleaned = raw_path.rstrip("/\\")
+    if not cleaned:
+        return "<local-path>"
+    parts = [p for p in re.split(r"[/\\]+", cleaned) if p]
+    if not parts:
+        return "<local-path>"
+    if len(parts) <= 2 and parts[0].lower() in ("users", "home"):
+        return "<local-path>"
+    if (
+        len(parts) <= 3
+        and re.match(r"^[A-Za-z]:$", parts[0])
+        and len(parts) >= 2
+        and parts[1].lower() == "users"
+    ):
+        return "<local-path>"
+    basename = parts[-1]
+    if not basename or re.match(r"^[A-Za-z]:$", basename):
+        return "<local-path>"
+    return f"<local-path>/{basename}"
+
+
+def _redact_local_paths(text: str) -> str:
+    def _sub_quoted(match: re.Match[str]) -> str:
+        q = match.group("q")
+        return f"{q}{_format_redacted_local_path(match.group('path'))}{q}"
+
+    def _sub_unquoted(match: re.Match[str]) -> str:
+        raw_path = match.group("path")
+        trailing = ""
+        while raw_path and raw_path[-1] in ":;,!?.":
+            trailing = raw_path[-1] + trailing
+            raw_path = raw_path[:-1]
+        return f"{_format_redacted_local_path(raw_path)}{trailing}"
+
+    out = _QUOTED_UNIX_PATH_RE.sub(_sub_quoted, text)
+    out = _QUOTED_WIN_PATH_RE.sub(_sub_quoted, out)
+    out = _UNQUOTED_UNIX_PATH_RE.sub(_sub_unquoted, out)
+    out = _UNQUOTED_WIN_PATH_RE.sub(_sub_unquoted, out)
+    return out
+
+
 def _sanitize_error_message(err: Any, max_len: int = 240) -> str:
-    """Return a concise user-facing error message without raw internal stack traces."""
+    """Return a concise user-facing error message without raw internal stack traces or local host paths."""
     raw = str(err or "").strip()
     if not raw:
         return "处理失败"
@@ -1175,6 +1244,7 @@ def _sanitize_error_message(err: Any, max_len: int = 240) -> str:
             continue
         cleaned_lines.append(line)
     msg = " ".join(cleaned_lines) if cleaned_lines else lines[-1]
+    msg = _redact_local_paths(msg)
     msg = re.sub(r"\s+", " ", msg).strip()
     return msg[:max_len]
 
@@ -1241,6 +1311,7 @@ class SegmentInsightsRequest(BaseModel):
 class SegmentChatRequest(BaseModel):
     question: str = ""
     history: list[dict[str, str]] = Field(default_factory=list)
+    include_related: bool = True
 
 
 class SegmentHighlightRequest(BaseModel):
@@ -1285,7 +1356,7 @@ class LLMTestRequest(BaseModel):
 
 
 class GDriveSyncRequest(BaseModel):
-    date: str = ""
+    date: str | None = ""
     mode: str | None = None
 
 
@@ -1601,12 +1672,48 @@ def _requeue_recovered_task(task: dict[str, Any]) -> None:
         _submit_task(task_id, _process_clip_task, task_id)
 
 
+def install_uvicorn_shutdown_hook() -> None:
+    """Close active SSE streams immediately when Uvicorn starts exiting, before waiting for HTTP drain."""
+    try:
+        import uvicorn
+    except Exception:
+        return
+    server_cls = getattr(uvicorn, "Server", None)
+    if server_cls is None:
+        return
+
+    orig_handle_exit = getattr(server_cls, "handle_exit", None)
+    if orig_handle_exit is not None and not getattr(orig_handle_exit, "_echobean_sse_hooked", False):
+        def _cooperative_handle_exit(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                event_bus.event_bus.shutdown()
+            except Exception:
+                pass
+            return orig_handle_exit(self, *args, **kwargs)
+
+        _cooperative_handle_exit._echobean_sse_hooked = True  # type: ignore[attr-defined]
+        server_cls.handle_exit = _cooperative_handle_exit  # type: ignore[method-assign]
+
+    orig_shutdown = getattr(server_cls, "shutdown", None)
+    if orig_shutdown is not None and not getattr(orig_shutdown, "_echobean_sse_hooked", False):
+        async def _cooperative_shutdown(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                event_bus.event_bus.shutdown()
+            except Exception:
+                pass
+            return await orig_shutdown(self, *args, **kwargs)
+
+        _cooperative_shutdown._echobean_sse_hooked = True  # type: ignore[attr-defined]
+        server_cls.shutdown = _cooperative_shutdown  # type: ignore[method-assign]
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_writable_tempdir()
     cfg = load_config()
     storage.init_db()
     event_bus.event_bus.startup()
+    install_uvicorn_shutdown_hook()
     _reset_auto_summarize_state()
     _get_executor()
     requeue_clips = os.environ.get("ECHOBEAN_REQUEUE_CLIPS_ON_STARTUP", "") == "1"
@@ -3028,9 +3135,11 @@ def api_segment_chat(
     if not question:
         raise HTTPException(status_code=400, detail="question is required")
     cfg = load_config()
-    start_str = (datetime.now().astimezone().date() - timedelta(days=180)).strftime("%Y-%m-%d")
-    recent_tasks = storage.list_tasks_since(start_str, limit=800)
-    related = memory_ai.find_related_memories(task, recent_tasks, limit=5)
+    related: list[dict[str, Any]] = []
+    if body.include_related:
+        start_str = (datetime.now().astimezone().date() - timedelta(days=180)).strftime("%Y-%m-%d")
+        recent_tasks = storage.list_tasks_since(start_str, limit=800)
+        related = memory_ai.find_related_memories(task, recent_tasks, limit=5)
     return memory_ai.chat_with_segment(
         task,
         question,
@@ -3073,8 +3182,9 @@ def api_segment_highlight(
     if updated is None:
         raise HTTPException(status_code=404, detail="Segment not found")
     _refresh_daily_obsidian(updated["date_str"])
+    event_type = "task.done" if updated.get("status") == "done" else "task.updated"
     event_bus.publish(
-        "task.done",
+        event_type,
         {
             "task_id": segment_id,
             "kind": updated["kind"],
@@ -4103,7 +4213,8 @@ def api_gdrive_sync(body: GDriveSyncRequest | None = Body(default=None)) -> dict
     google_drive_sync.invalidate_rclone_cache()
     cfg = load_config()
     req = body or GDriveSyncRequest()
-    date_str = storage.parse_date_str(req.date) if req.date.strip() else None
+    raw_date = (req.date or "").strip()
+    date_str = storage.parse_date_str(raw_date) if raw_date else None
     return google_drive_sync.sync_to_google_drive(
         cfg,
         date_str=date_str,

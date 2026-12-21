@@ -105,7 +105,7 @@ final class FloatingHUDController: NSObject {
                 }
             }
             applyInitialOrPersistedOrigin(for: panel)
-            snapAndClampToVisibleScreen(animated: false, persist: false)
+            snapAndClampToVisibleScreen(animated: false, persist: false, fromUserDrag: false)
         }
 
         panel.orderFrontRegardless()
@@ -115,6 +115,7 @@ final class FloatingHUDController: NSObject {
     func hide() {
         pendingShrinkTask?.cancel()
         pendingShrinkTask = nil
+        appState?.floatingHUDResetHoverTrigger &+= 1
         guard let panel else { return }
         if isShown {
             persistPosition(panel.frame.origin, mode: anchorMode)
@@ -129,13 +130,11 @@ final class FloatingHUDController: NSObject {
         guard let panel else {
             anchorMode = .topCenter
             persistAnchorModeOnly(.topCenter)
-            appState?.isFloatingHUDDockedTopCenter = true
-            appState?.floatingHUDDockAlignment = .topCenter
+            updateDockStateAsync(isDockedTopCenter: true, alignment: .topCenter)
             return
         }
         anchorMode = .topCenter
-        appState?.isFloatingHUDDockedTopCenter = true
-        appState?.floatingHUDDockAlignment = .topCenter
+        updateDockStateAsync(isDockedTopCenter: true, alignment: .topCenter)
         guard let screen = targetScreen(for: panel.frame) else { return }
         let target = topCenterFrame(size: panel.frame.size, on: screen)
         applyPanelFrame(target, animated: animated && isShown)
@@ -199,7 +198,7 @@ final class FloatingHUDController: NSObject {
 
         newPanel.contentView = hosting
         newPanel.onDragFinished = { [weak self] in
-            self?.snapAndClampToVisibleScreen(animated: true, persist: true)
+            self?.snapAndClampToVisibleScreen(animated: true, persist: true, fromUserDrag: true)
         }
 
         let fitting = hosting.fittingSize
@@ -222,7 +221,7 @@ final class FloatingHUDController: NSObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isShown else { return }
-                self.snapAndClampToVisibleScreen(animated: false, persist: true)
+                self.snapAndClampToVisibleScreen(animated: false, persist: true, fromUserDrag: false)
             }
         }
     }
@@ -247,11 +246,38 @@ final class FloatingHUDController: NSObject {
         panel.setFrame(frame, display: true)
     }
 
+    private func safeTopEdgeY(for screen: NSScreen) -> CGFloat {
+        // Respect both macOS visibleFrame (menu bar) AND hardware notch safeAreaInsets.top
+        // so auto-hidden menu bars or full-screen Spaces never tuck the capsule behind the camera notch.
+        min(screen.visibleFrame.maxY, screen.frame.maxY - screen.safeAreaInsets.top)
+    }
+
     private func topCenterFrame(size: CGSize, on screen: NSScreen) -> NSRect {
         let visible = screen.visibleFrame
+        let safeTopY = safeTopEdgeY(for: screen)
         let x = round(visible.midX - size.width / 2.0)
-        let y = round(visible.maxY - Self.topDockGap - size.height)
-        return clampedFrame(NSRect(x: x, y: y, width: size.width, height: size.height), within: visible, allowTopDock: true)
+        let y = round(safeTopY - Self.topDockGap - size.height)
+        return clampedFrame(
+            NSRect(x: x, y: y, width: size.width, height: size.height),
+            within: visible,
+            safeTopY: safeTopY,
+            allowTopDock: true
+        )
+    }
+
+    private func updateDockStateAsync(isDockedTopCenter: Bool? = nil, alignment: FloatingHUDDockAlignment) {
+        let needsAlignmentUpdate = appState?.floatingHUDDockAlignment != alignment
+        let needsDockedUpdate = isDockedTopCenter.map { appState?.isFloatingHUDDockedTopCenter != $0 } ?? false
+        guard needsAlignmentUpdate || needsDockedUpdate else { return }
+        Task { @MainActor [weak self] in
+            guard let self, let appState = self.appState else { return }
+            if let isDockedTopCenter, appState.isFloatingHUDDockedTopCenter != isDockedTopCenter {
+                appState.isFloatingHUDDockedTopCenter = isDockedTopCenter
+            }
+            if appState.floatingHUDDockAlignment != alignment {
+                appState.floatingHUDDockAlignment = alignment
+            }
+        }
     }
 
     private func resizePanel(to newSize: CGSize, animated: Bool) {
@@ -303,7 +329,7 @@ final class FloatingHUDController: NSObject {
     private func scheduleTrim(to targetSize: CGSize) {
         pendingShrinkTask?.cancel()
         pendingShrinkTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 340_000_000)
+            try? await Task.sleep(nanoseconds: 140_000_000)
             guard let self, !Task.isCancelled, let panel = self.panel, self.isShown else { return }
             let screen = self.targetScreen(for: panel.frame) ?? NSScreen.main ?? NSScreen.screens.first
             let trimmedFrame = self.computeAnchoredFrame(for: targetSize, current: panel.frame, on: screen)
@@ -313,13 +339,15 @@ final class FloatingHUDController: NSObject {
 
     private func computeAnchoredFrame(for size: CGSize, current: NSRect, on screen: NSScreen?) -> NSRect {
         if anchorMode == .topCenter, let screen {
-            appState?.floatingHUDDockAlignment = .topCenter
+            updateDockStateAsync(alignment: .topCenter)
             return topCenterFrame(size: size, on: screen)
         }
-        if let visible = screen?.visibleFrame {
+        if let screen {
+            let visible = screen.visibleFrame
+            let safeTopY = safeTopEdgeY(for: screen)
             let anchorRight = current.midX >= visible.midX
             let anchorTop = current.midY >= visible.midY
-            appState?.floatingHUDDockAlignment = {
+            let newAlignment: FloatingHUDDockAlignment = {
                 switch (anchorTop, anchorRight) {
                 case (true, false): return .topLeading
                 case (true, true): return .topTrailing
@@ -327,11 +355,13 @@ final class FloatingHUDController: NSObject {
                 case (false, true): return .bottomTrailing
                 }
             }()
+            updateDockStateAsync(alignment: newAlignment)
             let newX = anchorRight ? (current.maxX - size.width) : current.minX
             let newY = anchorTop ? (current.maxY - size.height) : current.minY
             return clampedFrame(
                 NSRect(x: round(newX), y: round(newY), width: size.width, height: size.height),
                 within: visible,
+                safeTopY: safeTopY,
                 allowTopDock: false
             )
         }
@@ -340,56 +370,70 @@ final class FloatingHUDController: NSObject {
         return NSRect(x: round(newX), y: round(newY), width: size.width, height: size.height)
     }
 
-    private func snapAndClampToVisibleScreen(animated: Bool, persist: Bool) {
+    private func snapAndClampToVisibleScreen(animated: Bool, persist: Bool, fromUserDrag: Bool) {
         guard let panel else { return }
         let current = panel.frame
         guard let screen = targetScreen(for: current) else { return }
         let visible = screen.visibleFrame
-        let safe = visible.insetBy(dx: Self.edgeInset, dy: Self.edgeInset)
+        let safeTopY = safeTopEdgeY(for: screen)
+        let safeTopBound = min(visible.maxY, safeTopY)
+        let safe = NSRect(
+            x: visible.minX + Self.edgeInset,
+            y: visible.minY + Self.edgeInset,
+            width: max(0, visible.width - Self.edgeInset * 2),
+            height: max(0, (safeTopBound - visible.minY) - Self.edgeInset * 2)
+        )
 
-        var frame = clampedFrame(current, within: visible, allowTopDock: true)
-
-        // Check magnetic Top-Center Notch-Hugging dock first!
-        let distCenterX = abs(frame.midX - visible.midX)
-        let distTopEdge = abs(frame.maxY - (visible.maxY - Self.topDockGap))
-        if distCenterX <= Self.topCenterSnapHorizontalRadius && distTopEdge <= Self.topCenterSnapVerticalRadius {
-            anchorMode = .topCenter
-            appState?.isFloatingHUDDockedTopCenter = true
-            appState?.floatingHUDDockAlignment = .topCenter
-            frame = topCenterFrame(size: frame.size, on: screen)
+        var frame: NSRect
+        if !fromUserDrag && anchorMode == .topCenter {
+            // Preserve top-center docking across display resolution / menu bar / Spaces changes
+            // instead of checking stale coordinates and accidentally flipping to `.free`.
+            updateDockStateAsync(isDockedTopCenter: true, alignment: .topCenter)
+            frame = topCenterFrame(size: current.size, on: screen)
         } else {
-            anchorMode = .free
-            appState?.isFloatingHUDDockedTopCenter = false
-            frame = clampedFrame(frame, within: visible, allowTopDock: false)
+            frame = clampedFrame(current, within: visible, safeTopY: safeTopY, allowTopDock: true)
 
-            // Magnetic horizontal snapping to left or right edge
-            let distLeft = abs(frame.minX - safe.minX)
-            let distRight = abs(frame.maxX - safe.maxX)
-            if distLeft <= Self.edgeSnapThreshold && distLeft <= distRight {
-                frame.origin.x = safe.minX
-            } else if distRight <= Self.edgeSnapThreshold {
-                frame.origin.x = max(safe.minX, safe.maxX - frame.width)
-            }
+            // Check magnetic Top-Center Notch-Hugging dock first!
+            let distCenterX = abs(frame.midX - visible.midX)
+            let distTopEdge = abs(frame.maxY - (safeTopY - Self.topDockGap))
+            if distCenterX <= Self.topCenterSnapHorizontalRadius && distTopEdge <= Self.topCenterSnapVerticalRadius {
+                anchorMode = .topCenter
+                updateDockStateAsync(isDockedTopCenter: true, alignment: .topCenter)
+                frame = topCenterFrame(size: frame.size, on: screen)
+            } else {
+                anchorMode = .free
+                frame = clampedFrame(frame, within: visible, safeTopY: safeTopY, allowTopDock: false)
 
-            // Magnetic vertical snapping to top or bottom edge
-            let distBottom = abs(frame.minY - safe.minY)
-            let distTop = abs(frame.maxY - safe.maxY)
-            if distTop <= Self.edgeSnapThreshold && distTop <= distBottom {
-                frame.origin.y = max(safe.minY, safe.maxY - frame.height)
-            } else if distBottom <= Self.edgeSnapThreshold {
-                frame.origin.y = safe.minY
-            }
-
-            let anchorRight = frame.midX >= visible.midX
-            let anchorTop = frame.midY >= visible.midY
-            appState?.floatingHUDDockAlignment = {
-                switch (anchorTop, anchorRight) {
-                case (true, false): return .topLeading
-                case (true, true): return .topTrailing
-                case (false, false): return .bottomLeading
-                case (false, true): return .bottomTrailing
+                // Magnetic horizontal snapping to left or right edge
+                let distLeft = abs(frame.minX - safe.minX)
+                let distRight = abs(frame.maxX - safe.maxX)
+                if distLeft <= Self.edgeSnapThreshold && distLeft <= distRight {
+                    frame.origin.x = safe.minX
+                } else if distRight <= Self.edgeSnapThreshold {
+                    frame.origin.x = max(safe.minX, safe.maxX - frame.width)
                 }
-            }()
+
+                // Magnetic vertical snapping to top or bottom edge
+                let distBottom = abs(frame.minY - safe.minY)
+                let distTop = abs(frame.maxY - safe.maxY)
+                if distTop <= Self.edgeSnapThreshold && distTop <= distBottom {
+                    frame.origin.y = max(safe.minY, safe.maxY - frame.height)
+                } else if distBottom <= Self.edgeSnapThreshold {
+                    frame.origin.y = safe.minY
+                }
+
+                let anchorRight = frame.midX >= visible.midX
+                let anchorTop = frame.midY >= visible.midY
+                let newAlignment: FloatingHUDDockAlignment = {
+                    switch (anchorTop, anchorRight) {
+                    case (true, false): return .topLeading
+                    case (true, true): return .topTrailing
+                    case (false, false): return .bottomLeading
+                    case (false, true): return .bottomTrailing
+                    }
+                }()
+                updateDockStateAsync(isDockedTopCenter: false, alignment: newAlignment)
+            }
         }
 
         applyPanelFrame(frame, animated: animated)
@@ -427,12 +471,13 @@ final class FloatingHUDController: NSObject {
         return NSScreen.main ?? screens.first
     }
 
-    private func clampedFrame(_ frame: NSRect, within visibleFrame: NSRect, allowTopDock: Bool) -> NSRect {
+    private func clampedFrame(_ frame: NSRect, within visibleFrame: NSRect, safeTopY: CGFloat, allowTopDock: Bool) -> NSRect {
         let topMargin: CGFloat = allowTopDock ? Self.topDockGap : Self.edgeInset
+        let topLimit = min(visibleFrame.maxY, safeTopY)
         let minX = visibleFrame.minX + Self.edgeInset
         let maxX = max(minX, visibleFrame.maxX - Self.edgeInset - frame.width)
         let minY = visibleFrame.minY + Self.edgeInset
-        let maxY = max(minY, visibleFrame.maxY - topMargin - frame.height)
+        let maxY = max(minY, topLimit - topMargin - frame.height)
 
         var adjusted = frame
         adjusted.origin.x = min(max(adjusted.origin.x, minX), maxX)

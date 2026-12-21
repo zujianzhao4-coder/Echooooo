@@ -85,7 +85,6 @@ struct EnvironmentPreflightSection: View {
                 deployLogDrawer
             }
         }
-        .environment(\.colorScheme, .light)
     }
 
     // MARK: - Settings Section Header

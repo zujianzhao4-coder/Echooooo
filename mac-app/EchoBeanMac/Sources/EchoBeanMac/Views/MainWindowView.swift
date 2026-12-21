@@ -1,22 +1,180 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum MainWindowActiveSheet: Identifiable {
+    case onboarding
+    case environmentSetup
+    case update
+    case serialProvision(DetectedSerialHardware)
+
+    var id: String {
+        switch self {
+        case .onboarding: return "onboarding"
+        case .environmentSetup: return "environmentSetup"
+        case .update: return "update"
+        case .serialProvision(let dev): return "serial-\(dev.devicePath)"
+        }
+    }
+}
+
+/// Isolated leaf view observing 11Hz MacAudioRecorder ticks so MainWindowView never re-renders at 11Hz.
+private struct SidebarAcousticPulseCard: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var audioRecorder: MacAudioRecorder
+    let todaySpeechSec: Double
+    let activeASRBadgeLabel: String
+
+    var body: some View {
+        let isRecording = audioRecorder.isRecording
+        let isPaused = audioRecorder.isPaused
+        let activeTint = isPaused ? DesignTokens.Colors.amber : DesignTokens.Colors.coral
+
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                appState.selectedTab = .records
+                if !appState.isSelectedDateToday {
+                    appState.goToToday()
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center) {
+                        Text(isRecording ? (isPaused ? "录音已暂停" : "正在收录声纹") : "今日声纹")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(isRecording ? activeTint : .secondary)
+                        Spacer()
+                        Text(
+                            isRecording
+                                ? EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds)
+                                : EchoTheme.formatDurationMMSS(todaySpeechSec)
+                        )
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(isRecording ? activeTint : .primary)
+                    }
+
+                    StudioAcousticCrest(
+                        isRecording: isRecording && !isPaused,
+                        level: isPaused ? 0 : audioRecorder.currentLevel,
+                        activityCount: appState.workbenchTasks.count
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 2)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("点击回到今日记录")
+
+            Button {
+                appState.selectedTab = .settings
+            } label: {
+                HStack(spacing: 6) {
+                    PulsingStatusDot(
+                        isOnline: appState.processManager.runState.isRunning || appState.health != nil,
+                        onlineColor: DesignTokens.Colors.accent
+                    )
+                    Text(activeASRBadgeLabel)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if appState.obsidianEnabled {
+                        Image(systemName: "book.closed.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(DesignTokens.Colors.indigo.opacity(0.75))
+                            .help("Obsidian 自动同步已开启")
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("点击切换本地 SenseVoice 或云端 BYOK 模型")
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(DesignTokens.Colors.cardBackground)
+                .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 6, y: 1.5)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    isRecording
+                        ? activeTint.opacity(0.35)
+                        : DesignTokens.Colors.hairlineBorder,
+                    lineWidth: 1
+                )
+        )
+    }
+}
+
+private struct MainWindowDropDelegate: DropDelegate {
+    @Binding var isTargeted: Bool
+    let onHandleDrop: ([NSItemProvider]) -> Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        // Only activate global drop overlay for file URLs or web URLs; ignore plain-text selection drags inside inputs!
+        info.hasItemsConforming(to: [.fileURL, .url])
+    }
+
+    func dropEntered(info: DropInfo) {
+        if validateDrop(info: info) {
+            isTargeted = true
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        let providers = info.itemProviders(for: [.fileURL, .url])
+        guard !providers.isEmpty else { return false }
+        return onHandleDrop(providers)
+    }
+}
+
 struct MainWindowView: View {
     @ObservedObject var appState: AppState
     @ObservedObject private var discovery: HardwareDiscoveryService
-    @ObservedObject private var audioRecorder: MacAudioRecorder
     @ObservedObject private var updateManager: UpdateManager
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
     @State private var hoveredTab: MainTab? = nil
+    @State private var pairingTokenInput: String = ""
     @Namespace private var sidebarNavNamespace
 
     init(appState: AppState) {
         self.appState = appState
         _discovery = ObservedObject(wrappedValue: appState.hardwareDiscovery)
-        _audioRecorder = ObservedObject(wrappedValue: appState.audioRecorder)
         _updateManager = ObservedObject(wrappedValue: appState.updateManager)
+    }
+
+    private var activeSheetBinding: Binding<MainWindowActiveSheet?> {
+        Binding(
+            get: {
+                if appState.showOnboardingSheet { return .onboarding }
+                if appState.showEnvironmentSetupSheet { return .environmentSetup }
+                if updateManager.isUpdateSheetPresented { return .update }
+                if let dev = discovery.autoPromptDevice { return .serialProvision(dev) }
+                return nil
+            },
+            set: { newSheet in
+                if newSheet == nil {
+                    if appState.showOnboardingSheet {
+                        appState.showOnboardingSheet = false
+                    } else if appState.showEnvironmentSetupSheet {
+                        appState.showEnvironmentSetupSheet = false
+                    } else if updateManager.isUpdateSheetPresented {
+                        updateManager.isUpdateSheetPresented = false
+                    } else if let dev = discovery.autoPromptDevice {
+                        discovery.dismissAutoPrompt(for: dev.devicePath)
+                    }
+                }
+            }
+        )
     }
 
     private var shouldShowBackendWarningBar: Bool {
@@ -58,6 +216,10 @@ struct MainWindowView: View {
                 VStack(spacing: 0) {
                     if shouldShowBackendWarningBar {
                         backendWarningBar
+                    }
+
+                    if appState.pairingAuthRequired {
+                        pairingAuthRecoveryBar
                     }
 
                     if !discovery.detectedSerialDevices.isEmpty {
@@ -106,9 +268,15 @@ struct MainWindowView: View {
             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: updateManager.postUpdateReceipt)
             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.isUploadingAudioFile)
             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85), value: appState.isUploadingRecording)
-            .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $isDropTargeted) { providers in
-                handleGlobalDrop(providers)
-            }
+            .onDrop(
+                of: [.fileURL, .url],
+                delegate: MainWindowDropDelegate(
+                    isTargeted: $isDropTargeted,
+                    onHandleDrop: { providers in
+                        handleGlobalDrop(providers)
+                    }
+                )
+            )
             .background(
                 Button("") {
                     Task { await appState.refreshAll(loadConfig: true) }
@@ -146,24 +314,24 @@ struct MainWindowView: View {
                 openWindow(id: "main")
             }
         }
-        .sheet(isPresented: $appState.showOnboardingSheet) {
-            OnboardingSheet(appState: appState)
-        }
-        .sheet(isPresented: $appState.showEnvironmentSetupSheet) {
-            EnvironmentSetupSheet(appState: appState)
-        }
-        .sheet(isPresented: $updateManager.isUpdateSheetPresented) {
-            UpdateSheetView(updateManager: updateManager)
-        }
-        .sheet(item: $discovery.autoPromptDevice) { device in
-            SerialProvisioningSheet(
-                appState: appState,
-                discovery: discovery,
-                initialPortPath: device.devicePath,
-                onDismissPort: { portPath in
-                    discovery.dismissAutoPrompt(for: portPath)
-                }
-            )
+        .sheet(item: activeSheetBinding) { sheet in
+            switch sheet {
+            case .onboarding:
+                OnboardingSheet(appState: appState)
+            case .environmentSetup:
+                EnvironmentSetupSheet(appState: appState)
+            case .update:
+                UpdateSheetView(updateManager: updateManager)
+            case .serialProvision(let device):
+                SerialProvisioningSheet(
+                    appState: appState,
+                    discovery: discovery,
+                    initialPortPath: device.devicePath,
+                    onDismissPort: { portPath in
+                        discovery.dismissAutoPrompt(for: portPath)
+                    }
+                )
+            }
         }
     }
 
@@ -252,8 +420,8 @@ struct MainWindowView: View {
                     .padding(.vertical, 2)
                     .background(DesignTokens.Colors.accent.opacity(0.12))
                     .clipShape(Capsule())
-                } else {
-                    Text("⌘⇧E")
+                } else if appState.globalHotkeysEnabled {
+                    Text(appState.shortcutLabel(for: .toggleFloatingHUD))
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 5.5)
@@ -281,7 +449,7 @@ struct MainWindowView: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
-        .help("切换全局置顶的桌面悬浮小组件 (⌘⇧E)")
+        .help("切换全局置顶的桌面悬浮小组件 (\(appState.shortcutLabel(for: .toggleFloatingHUD)))")
     }
 
     private func sidebarNavButton(_ tab: MainTab) -> some View {
@@ -384,87 +552,62 @@ struct MainWindowView: View {
 
     private var studioPulseDock: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Today's Acoustic Rhythm Mini-Card (Interactive!)
-            VStack(alignment: .leading, spacing: 8) {
-                Button {
-                    appState.selectedTab = .records
-                    if !appState.isSelectedDateToday {
-                        appState.goToToday()
-                    }
-                } label: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .center) {
-                            Text(audioRecorder.isRecording ? "正在收录声纹" : "今日声纹")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(audioRecorder.isRecording ? DesignTokens.Colors.coral : .secondary)
-                            Spacer()
-                            Text(
-                                audioRecorder.isRecording
-                                    ? EchoTheme.formatDurationMMSS(audioRecorder.elapsedSeconds)
-                                    : EchoTheme.formatDurationMMSS(todayStats.speechSec)
-                            )
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(audioRecorder.isRecording ? DesignTokens.Colors.coral : .primary)
-                        }
-
-                        StudioAcousticCrest(
-                            isRecording: audioRecorder.isRecording,
-                            level: audioRecorder.currentLevel,
-                            activityCount: appState.workbenchTasks.count
-                        )
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 2)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("点击回到今日记录")
-
-                // Engine status row -> 1-click jump to Settings (local model / BYOK API)
-                Button {
-                    appState.selectedTab = .settings
-                } label: {
-                    HStack(spacing: 6) {
-                        PulsingStatusDot(
-                            isOnline: appState.processManager.runState.isRunning || appState.health != nil,
-                            onlineColor: DesignTokens.Colors.accent
-                        )
-                        Text(activeASRBadgeLabel)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                        if appState.obsidianEnabled {
-                            Image(systemName: "book.closed.fill")
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(DesignTokens.Colors.indigo.opacity(0.75))
-                                .help("Obsidian 自动同步已开启")
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("点击切换本地 SenseVoice 或云端 BYOK 模型")
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(DesignTokens.Colors.cardBackground)
-                    .shadow(color: DesignTokens.Elevation.cardShadowColor, radius: 6, y: 1.5)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        audioRecorder.isRecording
-                            ? DesignTokens.Colors.coral.opacity(0.35)
-                            : DesignTokens.Colors.hairlineBorder,
-                        lineWidth: 1
-                    )
+            SidebarAcousticPulseCard(
+                appState: appState,
+                audioRecorder: appState.audioRecorder,
+                todaySpeechSec: todayStats.speechSec,
+                activeASRBadgeLabel: activeASRBadgeLabel
             )
 
             // Expandable Multi-Device & Multi-Source Presence Hub
             SidebarDeviceHubCard(appState: appState, discovery: discovery)
+        }
+    }
+
+    private var pairingAuthRecoveryBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.trianglebadge.exclamationmark.fill")
+                .font(.caption)
+                .foregroundStyle(DesignTokens.Colors.coral)
+            Text("本地服务已开启配对口令保护，当前客户端令牌校验未通过：")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            SecureField("输入服务端配对口令", text: $pairingTokenInput)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 170)
+                .controlSize(.small)
+                .onSubmit {
+                    Task { await appState.applyPairingTokenAndReconnect(pairingTokenInput) }
+                }
+            Button("验证连接") {
+                Task { await appState.applyPairingTokenAndReconnect(pairingTokenInput) }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(DesignTokens.Colors.accent)
+            .controlSize(.small)
+            .disabled(pairingTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            if !appState.localPairingToken.isEmpty {
+                Button("清空本地口令") {
+                    pairingTokenInput = ""
+                    Task { await appState.applyPairingTokenAndReconnect("") }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+        .background(DesignTokens.Colors.coral.opacity(0.11))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+        .onAppear {
+            if pairingTokenInput.isEmpty {
+                pairingTokenInput = appState.localPairingToken
+            }
         }
     }
 

@@ -305,7 +305,7 @@ struct SessionGroupCardView: View {
 
                     // Highlight dots
                     ForEach(Array(group.tasks.enumerated()), id: \.element.id) { idx, task in
-                        if task.isHighlight || (task.highlighted ?? false) {
+                        if task.highlighted ?? (task.isHighlight || task.kind == "highlight") {
                             let ratio = totalSlices > 1 ? CGFloat(idx) / CGFloat(totalSlices - 1) : 0.5
                             Circle()
                                 .fill(DesignTokens.Colors.amber)
@@ -450,7 +450,7 @@ struct SessionGroupCardView: View {
                         .foregroundStyle(DesignTokens.Colors.accent)
                         .frame(width: 34, alignment: .leading)
 
-                    if task.isHighlight || (task.highlighted ?? false) {
+                    if task.highlighted ?? (task.isHighlight || task.kind == "highlight") {
                         Text("★")
                             .font(.system(size: 10))
                             .foregroundStyle(DesignTokens.Colors.amber)

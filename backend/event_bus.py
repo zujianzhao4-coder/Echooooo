@@ -84,6 +84,8 @@ class EventBus:
     def shutdown(self) -> None:
         """Signal all active SSE subscribers to close promptly on server shutdown."""
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
             subscribers_snapshot = list(self._subscribers.items())
         for _sub_id, (loop, queue) in subscribers_snapshot:

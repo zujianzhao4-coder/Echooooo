@@ -168,9 +168,6 @@ final class BackendProcessManager: ObservableObject {
         // Current working directory (helpful when running from source checkout)
         candidates.append(FileManager.default.currentDirectoryPath)
 
-        // Standard workspace path
-        candidates.append((("~/Workspace/echo-bean") as NSString).expandingTildeInPath)
-
         for dir in candidates {
             if isValidBackendRepo(dir) {
                 return dir
@@ -240,7 +237,7 @@ final class BackendProcessManager: ObservableObject {
         guard let url = URL(string: "http://127.0.0.1:\(candidatePort)/api/health") else {
             return (false, false)
         }
-        var req = URLRequest(url: url, timeoutInterval: 1.5)
+        var req = URLRequest(url: url, timeoutInterval: 3.0)
         req.httpMethod = "GET"
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -429,8 +426,9 @@ final class BackendProcessManager: ObservableObject {
 
         refreshResolvedRepoPath()
 
-        // Clean up any stale leftover `echobean-backend` or `python -m backend` processes squatting on 8765..8775
-        await cleanupStaleEchoBeanProcesses(ports: 8765...8775)
+        // Clean up any stale leftover `echobean-backend` or `python -m backend` processes on preferred port range
+        let cleanupUpper = min(65_535, fixedPort + 10)
+        await cleanupStaleEchoBeanProcesses(ports: fixedPort...cleanupUpper)
         guard !intentionallyStopped else { return }
 
         // Re-check fixed port off @MainActor; only fall back to 8766...8785 if held by an unrelated third-party app
@@ -557,8 +555,8 @@ final class BackendProcessManager: ObservableObject {
             self.childProcess = process
             appendLog(stream: "SYS", text: "已拉起进程 PID \(process.processIdentifier)，等待 /api/health 就绪...")
 
-            // Wait up to 15 seconds for health endpoint (PyInstaller cold start can take a few seconds)
-            for _ in 0..<30 {
+            // Wait up to 20 seconds for health endpoint (PyInstaller cold start can take several seconds)
+            for _ in 0..<40 {
                 guard self.childProcess === process, !self.intentionallyStopped else { return }
                 if process.isRunning == false { break }
                 if await probeHealthOnce() {
@@ -575,9 +573,10 @@ final class BackendProcessManager: ObservableObject {
 
             guard self.childProcess === process, !self.intentionallyStopped else { return }
             if process.isRunning {
-                let msg = "后端进程启动超过 15 秒仍未响应健康检查，请查看日志或点击修复"
+                let msg = "后端进程仍在冷启动中（超过 20 秒），将继续后台监测就绪状态…"
                 runState = .error(msg)
-                appendLog(stream: "ERR", text: msg)
+                appendLog(stream: "SYS", text: msg)
+                startLivenessWatchdog()
             }
         } catch {
             cleanupPipes()
@@ -699,17 +698,20 @@ final class BackendProcessManager: ObservableObject {
         stopLivenessWatchdog()
         livenessWatchdogTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
                 guard let self, !Task.isCancelled, !self.intentionallyStopped else { break }
-                guard case .runningManaged = self.runState else { continue }
+                guard self.childProcess?.isRunning == true else { break }
                 let healthy = await self.probeHealthOnce()
                 if healthy {
                     self.consecutiveWatchdogFailures = 0
-                } else {
+                    if self.runState != .runningManaged {
+                        self.markManagedHealthyFromProbe()
+                    }
+                } else if case .runningManaged = self.runState {
                     self.consecutiveWatchdogFailures += 1
-                    if self.consecutiveWatchdogFailures >= 3 {
+                    if self.consecutiveWatchdogFailures >= 5 {
                         self.consecutiveWatchdogFailures = 0
-                        self.appendLog(stream: "SYS", text: "检测到后台服务连续 3 次健康探活无响应，正在自动重启恢复...")
+                        self.appendLog(stream: "SYS", text: "检测到后台服务连续 5 次健康探活无响应（约 2.5 分钟），正在自动重启恢复...")
                         await self.restartBackend()
                         break
                     }

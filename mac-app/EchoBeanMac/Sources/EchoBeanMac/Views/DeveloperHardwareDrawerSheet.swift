@@ -97,6 +97,7 @@ struct DeveloperHardwareDrawerSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(DesignTokens.Colors.accent)
                 .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
             }
 
             Picker("开发者分页", selection: $selectedTab) {
