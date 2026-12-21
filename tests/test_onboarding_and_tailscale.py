@@ -26,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend import asr, server  # noqa: E402
+from backend import asr, config, server  # noqa: E402
 from scripts import simulate_hardware  # noqa: E402
 
 
@@ -47,6 +47,17 @@ def isolated_onboarding_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("ECHOBEAN_DISABLE_RCLONE", "1")
     monkeypatch.setenv("ECHOBEAN_DISABLE_AUTO_SUMMARIZE", "1")
     monkeypatch.setenv("ECHOBEAN_CLOUD_STORAGE_DIR", str(tmp_path / "EmptyCloudStorage"))
+
+    # Pin Obsidian/NotebookLM directories inside tmp_path so tests never touch a developer's real Vault
+    config.save_config(
+        config.EchoBeanConfig(
+            obsidian_vault_dir=str(obsidian_dir),
+            notebooklm_dir=str(notebooklm_dir),
+            sync_dirs=[],
+            llm_provider="offline",
+            auto_summarize_enabled=False,
+        )
+    )
 
     server.clear_lan_ip_cache()
     server.clear_tailscale_cache()

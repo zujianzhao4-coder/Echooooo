@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import signal
 import socket
@@ -430,7 +431,23 @@ def test_uvicorn_graceful_shutdown_closes_open_sse_stream_fast(tmp_path: Path) -
     # 2. Live end-to-end subprocess check: real `python -m backend` + open SSE + SIGTERM
     port = _find_free_port()
     data_dir = tmp_path / "live_data"
+    live_obsidian = tmp_path / "live_obsidian"
+    live_nlm = tmp_path / "live_nlm"
     data_dir.mkdir(parents=True, exist_ok=True)
+    live_obsidian.mkdir(parents=True, exist_ok=True)
+    live_nlm.mkdir(parents=True, exist_ok=True)
+    (data_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "obsidian_vault_dir": str(live_obsidian),
+                "notebooklm_dir": str(live_nlm),
+                "sync_dirs": [],
+                "llm_provider": "offline",
+                "auto_summarize_enabled": False,
+            }
+        ),
+        encoding="utf-8",
+    )
     env = os.environ.copy()
     env.update(
         {
@@ -524,3 +541,108 @@ def test_sync_version_monotonic_build_number_and_sidestore_workflow_plist_strip(
     workflow_text = (REPO_ROOT / ".github" / "workflows" / "build-ios-ipa.yml").read_text(encoding="utf-8")
     assert 'PlistBuddy -c "Delete :NSSupportsLiveActivities"' in workflow_text
     assert 'PlistBuddy -c "Delete :NSSupportsLiveActivitiesFrequentUpdates"' in workflow_text
+
+
+def test_obsidian_meetings_export_polished_filter_multipart_and_session_triggers(
+    reg_env: dict[str, Path],
+) -> None:
+    """Obsidian exports independent Meetings/ notes with polished text, filtered errors,
+    lossless multi-part splitting for >95KB meetings, and auto-sync on session summarize/patch/polish."""
+    with TestClient(server.app) as client:
+        _configure_env(client, reg_env)
+        day = "2026-12-18"
+        sid = "sess_mega_meeting_01"
+
+        # Create 3 audio slices in one session: 2 done (one polished, one huge to test multi-part) + 1 failed error slice
+        t1, _ = storage.create_audio_task(
+            chunk_id="chunk-m1",
+            recorded_at=f"{day}T14:19:00+08:00",
+            audio_path="",
+            duration_sec=180.0,
+            saved_silence_sec=0.0,
+            is_highlight=True,
+            highlight_note="关键校准参数",
+            device_name="iPhone",
+            metadata_extra={"session_id": sid, "seq": 1},
+        )
+        storage.update_task(t1["id"], status="done", transcript="原始错别字 giub 校准参数")
+        storage.update_task_metadata(t1["id"], {"polished_transcript": "润色后的 GitHub 校准参数"})
+
+        t_err, _ = storage.create_audio_task(
+            chunk_id="chunk-m2-err",
+            recorded_at=f"{day}T14:22:00+08:00",
+            audio_path="",
+            duration_sec=60.0,
+            saved_silence_sec=0.0,
+            is_highlight=False,
+            highlight_note="",
+            device_name="iPhone",
+            metadata_extra={"session_id": sid, "seq": 2},
+        )
+        storage.update_task(t_err["id"], status="error", transcript="", error="empty audio")
+
+        # Create enough slices to exceed 95KB so lossless _Part2 splitting is exercised
+        long_para = "这是一段用于验证四小时超长会议无截断分卷归档的真实中文会议记录内容。" * 35
+        for idx in range(3, 45):
+            tn, _ = storage.create_audio_task(
+                chunk_id=f"chunk-m{idx}",
+                recorded_at=f"{day}T14:{20 + (idx % 39):02d}:00+08:00",
+                audio_path="",
+                duration_sec=90.0,
+                saved_silence_sec=0.0,
+                is_highlight=False,
+                highlight_note="",
+                device_name="iPhone",
+                metadata_extra={"session_id": sid, "seq": idx},
+            )
+            storage.update_task(tn["id"], status="done", transcript=f"第{idx}段核心讨论：{long_para}")
+
+        # 1. Calling POST /api/sessions/{sid}/summarize must auto-sync Meetings/ + Daily/
+        sum_res = client.post(f"/api/sessions/{sid}/summarize", json={"date": day, "force": True})
+        assert sum_res.status_code == 200, sum_res.text
+
+        meetings_dir = reg_env["obsidian"] / "Meetings"
+        assert meetings_dir.is_dir()
+        meeting_files = sorted(meetings_dir.glob(f"{day}_*.md"))
+        assert len(meeting_files) >= 2, f"Expected multi-part split for >95KB meeting, got {meeting_files}"
+
+        # Every individual meeting file must stay under 100KB, and zero content is truncated/lost
+        combined_meeting_text = ""
+        for mf in meeting_files:
+            raw_bytes = mf.read_bytes()
+            assert len(raw_bytes) <= 100 * 1024, f"{mf.name} exceeded 100KB ({len(raw_bytes)}B)"
+            txt = raw_bytes.decode("utf-8")
+            assert "内容过长已截断" not in txt
+            combined_meeting_text += "\n" + txt
+
+        # Polished transcript used instead of raw typo; failed error slice excluded; final slice #44 preserved!
+        assert "润色后的 GitHub 校准参数" in combined_meeting_text
+        assert "原始错别字 giub" not in combined_meeting_text
+        assert "（处理中或无内容）" not in combined_meeting_text
+        assert "第44段核心讨论" in combined_meeting_text
+        assert "另有 1 段静音/识别失败未展开" in combined_meeting_text
+
+        # Daily note stays under 100KB, links to Meetings/ (and Part 2), and has meetings_count: 1
+        daily_path = reg_env["obsidian"] / "Daily" / f"{day}.md"
+        daily_text = daily_path.read_text(encoding="utf-8")
+        assert len(daily_text.encode("utf-8")) <= 100 * 1024
+        assert "meetings_count: 1" in daily_text
+        assert "[[Meetings/" in daily_text
+        assert "_Part2|" in daily_text
+
+        # 2. Renaming the session via PATCH /api/sessions/{sid} must update Meetings/ filename & clean stale old files
+        patch_res = client.patch(
+            f"/api/sessions/{sid}",
+            json={"title": "真机校准专项评审会", "date_str": day},
+        )
+        assert patch_res.status_code == 200, patch_res.text
+        renamed_files = sorted(meetings_dir.glob(f"{day}_*.md"))
+        assert any("真机校准专项评审会" in f.name for f in renamed_files)
+        # Old pre-rename files were cleaned up (no duplicate stale files left behind)
+        assert all("真机校准专项评审会" in f.name for f in renamed_files)
+
+        # 3. Single-segment polish via POST /api/segments/{id}/polish updates Obsidian automatically
+        pol_res = client.post(f"/api/segments/{t1['id']}/polish", json={"apply_glossary": False})
+        assert pol_res.status_code == 200, pol_res.text
+        updated_part1 = renamed_files[0].read_text(encoding="utf-8")
+        assert "真机校准专项评审会" in updated_part1

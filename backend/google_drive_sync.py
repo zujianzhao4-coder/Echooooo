@@ -19,7 +19,7 @@ from backend.config import (
     resolve_path,
 )
 
-_OBSIDIAN_SUBDIRS = ("Daily", "Clips", "Sources")
+_OBSIDIAN_SUBDIRS = ("Daily", "Meetings", "Clips", "Sources")
 _RCLONE_CACHE_TTL_SEC = 30.0
 _RCLONE_CACHE_LOCK = threading.RLock()
 _RCLONE_CACHE: dict[str, Any] = {

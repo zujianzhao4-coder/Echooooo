@@ -4967,6 +4967,11 @@ def api_update_session(session_id: str, body: SessionUpdateRequest) -> dict[str,
         date_str=effective_date or None,
         llm_backend=llm_backend,
     )
+    if effective_date:
+        try:
+            _refresh_daily_obsidian(effective_date)
+        except Exception:
+            pass
     return {"ok": True, "session": updated}
 
 
@@ -4985,6 +4990,12 @@ def api_summarize_session(
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    sync_date = str((res.get("session") or {}).get("date_str") or req.date or "").strip()
+    if sync_date:
+        try:
+            _refresh_daily_obsidian(sync_date)
+        except Exception:
+            pass
     return res
 
 
@@ -5005,31 +5016,61 @@ def api_polish_session(
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    polished_dates = {
+        str(t.get("date_str") or "").strip()
+        for t in (res.get("tasks") or [])
+        if isinstance(t, dict) and str(t.get("date_str") or "").strip()
+    }
+    if not polished_dates and (req.date or "").strip():
+        polished_dates.add((req.date or "").strip())
+    for d in sorted(polished_dates):
+        try:
+            _refresh_daily_obsidian(d)
+        except Exception:
+            pass
     return res
 
 
 @app.post("/api/sessions/{session_id}/split", dependencies=[Depends(require_token)])
 def api_split_session(session_id: str, body: SessionSplitRequest) -> dict[str, Any]:
     try:
-        return session_service.split_session_at(
+        res = session_service.split_session_at(
             session_id,
             body.split_task_id,
             date_hint=(body.date or "").strip() or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    split_task = storage.get_task(body.split_task_id)
+    sync_date = str((split_task or {}).get("date_str") or body.date or "").strip()
+    if sync_date:
+        try:
+            _refresh_daily_obsidian(sync_date)
+        except Exception:
+            pass
+    return res
 
 
 @app.post("/api/sessions/merge", dependencies=[Depends(require_token)])
 def api_merge_sessions(body: SessionMergeRequest) -> dict[str, Any]:
     try:
-        return session_service.merge_sessions(
+        res = session_service.merge_sessions(
             body.session_ids,
             title=body.title or "",
             date_hint=(body.date or "").strip() or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    merged_tasks = storage.list_tasks_by_session(str(res.get("session_id") or ""))
+    merged_dates = {str(t.get("date_str") or "").strip() for t in merged_tasks if str(t.get("date_str") or "").strip()}
+    if not merged_dates and (body.date or "").strip():
+        merged_dates.add((body.date or "").strip())
+    for d in sorted(merged_dates):
+        try:
+            _refresh_daily_obsidian(d)
+        except Exception:
+            pass
+    return res
 
 
 @app.post("/api/segments/{segment_id}/polish", dependencies=[Depends(require_token)])
@@ -5039,7 +5080,7 @@ def api_polish_segment(
 ) -> dict[str, Any]:
     req = body or SegmentPolishRequest()
     try:
-        return session_service.polish_segment(
+        res = session_service.polish_segment(
             segment_id,
             cfg=load_config(),
             apply_glossary=bool(req.apply_glossary),
@@ -5049,6 +5090,13 @@ def api_polish_segment(
         msg = str(exc)
         code = 404 if "not found" in msg.lower() else 400
         raise HTTPException(status_code=code, detail=msg) from exc
+    seg_date = str(((res.get("task") or {}).get("date_str")) or "").strip()
+    if seg_date:
+        try:
+            _refresh_daily_obsidian(seg_date)
+        except Exception:
+            pass
+    return res
 
 
 @app.patch("/api/segments/{segment_id}/transcript", dependencies=[Depends(require_token)])

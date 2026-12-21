@@ -299,6 +299,7 @@ def clean_temp_files(cfg: EchoBeanConfig | None = None) -> dict[str, Any]:
                 [
                     vault_dir,
                     vault_dir / "Daily",
+                    vault_dir / "Meetings",
                     vault_dir / "Clips",
                     vault_dir / "Sources",
                 ]
