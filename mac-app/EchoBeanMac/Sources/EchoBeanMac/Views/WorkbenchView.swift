@@ -1026,7 +1026,8 @@ struct WorkbenchView: View {
                                         Task { await appState.deleteSegment(task.id) }
                                     },
                                     onOpenURL: { appState.openURL($0) },
-                                    onCopyText: { text, label in appState.copyToClipboard(text, label: label) }
+                                    onCopyText: { text, label in appState.copyToClipboard(text, label: label) },
+                                    onOpenVerify: { appState.openClipVerifyWindow(for: task.id) }
                                 )
                                 .contextMenu {
                                     if task.kind == "audio" {
@@ -2086,6 +2087,13 @@ struct WorkbenchView: View {
         }
     }
 
+    private func emptyBodyMessage(for task: TaskItem) -> String {
+        if task.kind == "highlight" { return "此条为时间点重点标记。" }
+        if task.isAwaitingUserVerification { return "完成确认后会自动整理正文。" }
+        if task.isProcessingActive { return "正在整理内容…" }
+        return task.kind == "clip" ? "这条链接没有可读取的正文。" : "没有识别出文字内容。"
+    }
+
     // MARK: - Single-Item Detail Canvas
 
     @ViewBuilder
@@ -2133,6 +2141,17 @@ struct WorkbenchView: View {
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
                                     .background(Color.primary.opacity(0.05))
+                                    .clipShape(Capsule())
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+
+                            if let textBadge = task.textSourceBadgeLabel {
+                                Text(textBadge)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.primary.opacity(0.06))
                                     .clipShape(Capsule())
                                     .fixedSize(horizontal: true, vertical: false)
                             }
@@ -2280,7 +2299,25 @@ struct WorkbenchView: View {
                         )
                     }
 
-                    if let err = task.cleanedError {
+                    if isClip, task.isAwaitingUserVerification, !(task.status.lowercased() == "done") {
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.shield")
+                                .foregroundStyle(DesignTokens.Colors.accent)
+                            Text("需要完成一次确认，通过后会自动继续")
+                                .font(.callout)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("打开确认窗口") {
+                                appState.openClipVerifyWindow(for: task.id)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(12)
+                        .background(DesignTokens.Colors.accent.opacity(0.07))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    if let err = task.cleanedError, !task.isAwaitingUserVerification {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.red)
@@ -2309,7 +2346,7 @@ struct WorkbenchView: View {
                         }
 
                         if paragraphs.isEmpty {
-                            Text(task.kind == "highlight" ? "此条为时间点重点标记。" : "当前片段暂无可展示的文字内容。")
+                            Text(emptyBodyMessage(for: task))
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 8)

@@ -18,6 +18,7 @@ struct SegmentCardView: View {
     let onDelete: () -> Void
     let onOpenURL: (String) -> Void
     let onCopyText: (String, String) -> Void
+    var onOpenVerify: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showDeleteConfirm = false
@@ -139,11 +140,15 @@ struct SegmentCardView: View {
                 clipHeaderBlock
             }
 
+            if task.kind == "clip", task.isAwaitingUserVerification, !isDone {
+                verificationBanner
+            }
+
             if !(task.kind == "highlight" && cleanTranscript == cleanHighlightNote) {
                 transcriptBlock
             }
 
-            if let err = task.cleanedError {
+            if let err = task.cleanedError, !task.isAwaitingUserVerification {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -509,6 +514,17 @@ struct SegmentCardView: View {
                             .lineLimit(1)
                     }
 
+                    if let badge = task.textSourceBadgeLabel {
+                        Text(badge)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06))
+                            .clipShape(Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
                     if let urlStr = cleanClipURL {
                         Button {
                             onOpenURL(urlStr)
@@ -523,6 +539,29 @@ struct SegmentCardView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var verificationBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.shield")
+                .font(.caption)
+                .foregroundStyle(DesignTokens.Colors.accent)
+            Text("需要完成一次确认，通过后会自动继续")
+                .font(.caption)
+                .foregroundStyle(.primary.opacity(0.85))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("打开确认窗口") {
+                onOpenVerify?()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(DesignTokens.Colors.accent.opacity(0.07))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     @ViewBuilder
@@ -556,6 +595,8 @@ struct SegmentCardView: View {
                     Text(task.kind == "clip" ? "未能解析内容，可点击「重试」重新获取" : "未能识别出文字，可点击「重试」再试一次")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                } else if task.isAwaitingUserVerification {
+                    EmptyView()
                 } else if !isDone {
                     ProgressView()
                         .controlSize(.small)
