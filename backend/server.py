@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import shutil
@@ -19,9 +20,10 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
@@ -48,6 +50,7 @@ from backend import (
     video_clip,
     voice_memos,
 )
+from backend.clip_extractors import ClipErrorCode, StructuredClipError, clip_error_message, webview_bridge
 from backend.config import (
     SECRET_MASK,
     EchoBeanConfig,
@@ -68,6 +71,73 @@ _WATCH_SERVICE_LOCK = threading.RLock()
 _WATCH_SERVICE: WatchFolderService | None = None
 _VOICE_MEMOS_LOCK = threading.RLock()
 _VOICE_MEMOS_SERVICE: voice_memos.VoiceMemosSyncService | None = None
+
+_BACKEND_LOGGER_LOCK = threading.RLock()
+_BACKEND_LOG_MAX_BYTES = 5 * 1024 * 1024
+_BACKEND_LOG_BACKUP_COUNT = 2
+_SENSITIVE_QUERY_HINTS = ("token", "sign", "sig", "key", "secret", "auth", "session", "ticket")
+
+
+def _resolve_backend_log_path() -> Path:
+    env_dir = os.environ.get("ECHOBEAN_LOG_DIR", "").strip()
+    base = Path(env_dir).expanduser() if env_dir else (Path.home() / "Library" / "Logs" / "Echooooo")
+    return base / "backend.log"
+
+
+def _get_backend_logger() -> logging.Logger:
+    """Return a rotating backend file logger (5 MB x 2 files) without hardcoded user paths."""
+    logger = logging.getLogger("echobean.backend")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    log_path = _resolve_backend_log_path()
+    key = str(log_path)
+    with _BACKEND_LOGGER_LOCK:
+        if getattr(logger, "_echobean_log_path", "") == key and logger.handlers:
+            return logger
+        for existing in list(logger.handlers):
+            logger.removeHandler(existing)
+            try:
+                existing.close()
+            except Exception:
+                pass
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                log_path,
+                maxBytes=_BACKEND_LOG_MAX_BYTES,
+                backupCount=_BACKEND_LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            handler.setLevel(logging.INFO)
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+            )
+            logger.addHandler(handler)
+            logger._echobean_log_path = key  # type: ignore[attr-defined]
+        except Exception:
+            logger._echobean_log_path = ""  # type: ignore[attr-defined]
+    return logger
+
+
+def _redact_url_for_log(url: str) -> str:
+    """Strip signature/token-like query values before writing a URL to diagnostics logs."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        if not parts.query:
+            return raw
+        redacted_pairs: list[tuple[str, str]] = []
+        for key, value in parse_qsl(parts.query, keep_blank_values=True):
+            low_key = key.lower()
+            if any(hint in low_key for hint in _SENSITIVE_QUERY_HINTS):
+                redacted_pairs.append((key, "***"))
+            else:
+                redacted_pairs.append((key, str(value)[:60]))
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(redacted_pairs), ""))
+    except Exception:
+        return raw[:180]
 
 _HARDWARE_EVENTS_LOCK = threading.RLock()
 _HARDWARE_EVENTS: deque[dict[str, Any]] = deque(maxlen=60)
@@ -1021,7 +1091,14 @@ def _process_clip_task(
                 task_id,
                 status="processing",
                 error=None,
-                metadata={"stage": "resolving_url", "stage_label": "正在解析链接…", "progress_pct": 10},
+                metadata={
+                    "stage": "resolving_url",
+                    "stage_label": "正在解析链接…",
+                    "progress_pct": 10,
+                    "clip_error_code": "",
+                    "webview_request_id": "",
+                    "webview_url": "",
+                },
             )
             if started is None:
                 return None
@@ -1056,15 +1133,20 @@ def _process_clip_task(
                     caption_title=str(meta.get("caption_title") or ""),
                     caption_author=str(meta.get("caption_author") or ""),
                     progress_cb=_progress_cb,
+                    task_id=task_id,
                 )
                 clip_meta: dict[str, Any] = {
                     "track": res.get("track"),
+                    "text_quality": str(res.get("text_quality") or ""),
                     "asr_engine": res.get("asr_engine"),
                     "asr_model": res.get("asr_model"),
                     "cover_url": str(res.get("cover_url") or ""),
                     "publish_date": str(res.get("publish_date") or ""),
                     "description": str(res.get("description") or ""),
                     "tags": res.get("tags") if isinstance(res.get("tags"), list) else [],
+                    "clip_error_code": "",
+                    "webview_request_id": "",
+                    "webview_url": "",
                 }
                 if (res.get("transcript") or "").strip():
                     _emit_task_stage(task_id, "clip", "generating_insights", "正在提炼核心要点与闪卡…", 88)
@@ -1137,15 +1219,34 @@ def _process_clip_task(
                 if updated["status"] == "done":
                     _schedule_auto_summarize(updated["date_str"])
                 return updated
-            except Exception as exc:
-                err_msg = _sanitize_error_message(exc)
+            except StructuredClipError as exc:
+                current_task = storage.get_task(task_id)
+                task_url = (
+                    ((current_task or {}).get("metadata") or {}).get("raw_share_text")
+                    or (current_task or {}).get("source_url")
+                    or task.get("source_url")
+                    or ""
+                )
+                _get_backend_logger().exception(
+                    "clip_extraction_failed task_id=%s code=%s detail=%s url=%s",
+                    task_id,
+                    exc.code,
+                    exc.detail or "-",
+                    _redact_url_for_log(str(task_url)),
+                )
                 if storage.get_task(task_id) is None:
                     return None
+                err_msg = _sanitize_error_message(exc.message or clip_error_message(exc.code))
                 failed = storage.update_task(
                     task_id,
                     status="error",
                     error=err_msg,
-                    metadata={"stage": "error", "stage_label": "提取失败", "progress_pct": 0},
+                    metadata={
+                        "stage": "error",
+                        "stage_label": "提取失败",
+                        "progress_pct": 0,
+                        "clip_error_code": exc.code,
+                    },
                 )
                 if failed is None:
                     return None
@@ -1156,6 +1257,48 @@ def _process_clip_task(
                         "kind": "clip",
                         "status": "error",
                         "error": err_msg,
+                        "clip_error_code": exc.code,
+                        "task": storage.task_to_api_dict(failed),
+                    },
+                )
+                return failed
+            except Exception as exc:
+                current_task = storage.get_task(task_id)
+                task_url = (
+                    ((current_task or {}).get("metadata") or {}).get("raw_share_text")
+                    or (current_task or {}).get("source_url")
+                    or task.get("source_url")
+                    or ""
+                )
+                _get_backend_logger().exception(
+                    "clip_extraction_error task_id=%s url=%s",
+                    task_id,
+                    _redact_url_for_log(str(task_url)),
+                )
+                if storage.get_task(task_id) is None:
+                    return None
+                err_msg = _sanitize_error_message(exc)
+                failed = storage.update_task(
+                    task_id,
+                    status="error",
+                    error=err_msg,
+                    metadata={
+                        "stage": "error",
+                        "stage_label": "提取失败",
+                        "progress_pct": 0,
+                        "clip_error_code": ClipErrorCode.EXTRACT_FAILED.value,
+                    },
+                )
+                if failed is None:
+                    return None
+                event_bus.publish(
+                    "task.error",
+                    {
+                        "task_id": task_id,
+                        "kind": "clip",
+                        "status": "error",
+                        "error": err_msg,
+                        "clip_error_code": ClipErrorCode.EXTRACT_FAILED.value,
                         "task": storage.task_to_api_dict(failed),
                     },
                 )
@@ -1292,12 +1435,28 @@ class ClipRequest(BaseModel):
     note: str = ""
     clipped_at: str = ""
     sync: bool = False
+    raw_share_text: str = ""
 
 
 class ClipPreviewRequest(BaseModel):
     text: str = ""
     url: str = ""
     source_app: str = ""
+
+
+class WebViewAckRequest(BaseModel):
+    request_id: str
+
+
+class WebViewResultRequest(BaseModel):
+    request_id: str
+    status: str = "failed"
+    router_data: Any = None
+    html: str | None = None
+    media_urls: list[str] = Field(default_factory=list)
+    page_title: str | None = None
+    page_text: str | None = None
+    error_code: str | None = None
 
 
 class RepairRequest(BaseModel):
@@ -2902,16 +3061,21 @@ def api_clip_preview(body: ClipPreviewRequest) -> dict[str, Any]:
 
 @app.post("/api/clip", dependencies=[Depends(require_token)])
 def api_clip(body: ClipRequest) -> dict[str, Any]:
-    raw_input = body.url.strip()
-    if not raw_input:
+    raw_url = body.url.strip()
+    raw_share_text = (body.raw_share_text or "").strip()
+    if not raw_url and not raw_share_text:
         raise HTTPException(status_code=400, detail="url is required")
+    raw_input = raw_share_text or raw_url
     share_payload = video_clip.extract_share_payload(raw_input)
-    cleaned_url = share_payload["url"] or raw_input
+    if not share_payload["url"] and raw_url:
+        share_payload = video_clip.extract_share_payload(raw_url)
+    cleaned_url = share_payload["url"] or raw_url
+    cleaned_note = video_clip.clean_share_caption(body.note or "")
     detected_platform = video_clip.detect_platform(cleaned_url, source_app=body.source_app)
     task = storage.create_clip_task(
         url=cleaned_url,
         source_app=body.source_app,
-        note=body.note,
+        note=cleaned_note,
         clipped_at=body.clipped_at or None,
         title=share_payload["caption_title"],
         author=share_payload["caption_author"],
@@ -2953,6 +3117,9 @@ def api_clip(body: ClipRequest) -> dict[str, Any]:
             "progress_pct": int(meta.get("progress_pct") or (100 if updated["status"] == "done" else 0)),
             "insights": meta.get("insights") if isinstance(meta.get("insights"), dict) else None,
             "track": meta.get("track"),
+            "text_quality": str(meta.get("text_quality") or ""),
+            "clip_error_code": str(meta.get("clip_error_code") or ""),
+            "webview_request_id": str(meta.get("webview_request_id") or ""),
             "transcript": updated.get("transcript", ""),
             "error": updated.get("error"),
         }
@@ -2987,6 +3154,37 @@ def api_clip_retry(task_id: str) -> dict[str, Any]:
         "task": storage.task_to_api_dict(updated),
         "error": updated.get("error"),
     }
+
+
+@app.post("/api/clip/{task_id}/webview_ack", dependencies=[Depends(require_token)])
+def api_clip_webview_ack(task_id: str, body: WebViewAckRequest) -> dict[str, Any]:
+    task = storage.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Clip task not found")
+    if task.get("kind") != "clip":
+        raise HTTPException(status_code=400, detail="Only clip tasks accept WebView callbacks")
+    result = webview_bridge.ack_webview_request(task_id=task_id, request_id=body.request_id)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=str(result.get("error") or "WebView request not found"))
+    return result
+
+
+@app.post("/api/clip/{task_id}/webview_result", dependencies=[Depends(require_token)])
+def api_clip_webview_result(task_id: str, body: WebViewResultRequest) -> dict[str, Any]:
+    task = storage.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Clip task not found")
+    if task.get("kind") != "clip":
+        raise HTTPException(status_code=400, detail="Only clip tasks accept WebView callbacks")
+    if body.status not in webview_bridge.VALID_RESULT_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid webview result status")
+    try:
+        result = webview_bridge.submit_webview_result(task_id=task_id, payload=body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=str(result.get("error") or "WebView request not found"))
+    return result
 
 
 @app.post("/api/highlight", dependencies=[Depends(require_token)])

@@ -1,7 +1,7 @@
 """4-level video & web clip engine:
 1. Share-text URL & metadata parser + short-link redirect & platform detection.
 2. yt-dlp subtitles (zero-media) + low-bitrate audio -> local ASR fallback.
-3. Dedicated Douyin & Xiaohongshu extractors (HTTP + Playwright system Chrome).
+3. Dedicated zero-config Douyin SSR engine (native WebView bridge on challenge) & Xiaohongshu extractors.
 4. Generic web article fallback (clean HTML title/author/paragraphs).
 """
 
@@ -74,7 +74,9 @@ _DOUYIN_NOISE_TAIL_RE = re.compile(r"(?:^|\s+)[A-Za-z0-9]{2,8}:/\s*.*$")
 _DOUYIN_CODE_TAIL_RE = re.compile(
     r"(?:^|\s+)[A-Za-z0-9]{1,4}@[A-Za-z0-9.]{1,10}(?:\s+\d{1,2}/\d{1,2})?(?:\s+:[0-9a-zA-Z]{1,6})?(?:\s+[A-Za-z0-9]{2,8}:/.*)?\s*$"
 )
-_DOUYIN_ELLIPSIS_TAG_RE = re.compile(r"\s*#[^\s#]{1,40}(?:\.\.\.|…)\s*$")
+_DOUYIN_ELLIPSIS_TAG_RE = re.compile(r"(?:\s*#[^\s#]{0,40}(?:\.{3,}|…+))+\s*$")
+_DOUYIN_TAIL_TIME_RE = re.compile(r"(?:^|\s+):?\d{1,2}(?::\d{2})?\s*[ap]m\s*$", re.IGNORECASE)
+_DOUYIN_TAIL_BARE_AT_RE = re.compile(r"(?:^|\s+)[A-Za-z0-9]{1,3}@[A-Za-z0-9._]{1,15}\s*$")
 _XHS_EMOJI_TOKEN_RE = re.compile(r"[😆📕🔥✨💡]+\s*[A-Za-z0-9]{4,}\s*[😆📕🔥✨💡]+")
 _XHS_COPY_TAIL_RE = re.compile(r"复制(?:本条信息|此链接|口令)[，,\s]*(?:打开)?【?(?:小红书|抖音|Dou音|哔哩哔哩).*$")
 _SHORT_LINK_HOSTS = ("v.douyin.com", "xhslink.com", "b23.tv")
@@ -506,15 +508,24 @@ def preview_url(raw_text: str, source_app: str = "") -> dict[str, Any]:
 
 def clean_share_caption(raw: str) -> str:
     """Strip Douyin/Xiaohongshu boilerplate prefixes and trailing share-code tokens from a caption."""
-    cleaned = _DOUYIN_PREFIX_RE.sub("", raw or "")
-    cleaned = _DOUYIN_NOISE_TAIL_RE.sub("", cleaned)
-    cleaned = _DOUYIN_CODE_TAIL_RE.sub("", cleaned)
-    cleaned = _XHS_COPY_TAIL_RE.sub("", cleaned)
-    cleaned = _XHS_EMOJI_TOKEN_RE.sub(" ", cleaned)
-    cleaned = _DOUYIN_ELLIPSIS_TAG_RE.sub("", cleaned)
-    cleaned = re.sub(r"^\s*[\d.]{1,8}\s+(?=【)", "", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    cleaned = re.sub(r"(?:\s+#(?:\s*(?:\.\.\.|…))?)+\s*$", "", cleaned).strip()
+    cleaned = raw or ""
+    # Iteratively peel stacked trailing noise tokens (e.g. "#... :2pm B@G.VL 12/07 jpQ:/").
+    for _ in range(8):
+        before = cleaned
+        cleaned = _DOUYIN_PREFIX_RE.sub("", cleaned)
+        cleaned = _DOUYIN_NOISE_TAIL_RE.sub("", cleaned)
+        cleaned = _DOUYIN_CODE_TAIL_RE.sub("", cleaned)
+        cleaned = _DOUYIN_TAIL_TIME_RE.sub("", cleaned)
+        cleaned = _DOUYIN_TAIL_BARE_AT_RE.sub("", cleaned)
+        cleaned = _DOUYIN_ELLIPSIS_TAG_RE.sub("", cleaned)
+        cleaned = _XHS_COPY_TAIL_RE.sub("", cleaned)
+        cleaned = _XHS_EMOJI_TOKEN_RE.sub(" ", cleaned)
+        cleaned = re.sub(r"^\s*[\d.]{1,8}\s+(?=【)", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if cleaned == before:
+            break
+    cleaned = re.sub(r"(?:\s+#(?:\s*(?:\.{3,}|…))?)+\s*$", "", cleaned).strip()
+    cleaned = cleaned.rstrip(" #")
     cleaned = cleaned.strip(" \t\r\n,，;；:：、")
     if cleaned.startswith("【") and cleaned.endswith("】") and cleaned.count("【") == 1 and cleaned.count("】") == 1:
         inner = cleaned[1:-1].strip()
@@ -687,24 +698,21 @@ def _diagnose_ytdlp_error(stderr: str, url: str) -> str:
     low = cleaned_text.lower()
 
     if any(k in low for k in ("sign in", "cookies", "login", "logged-in", "authentication")):
-        return (
-            f"该链接需要登录态或 Cookies 才能访问 ({url})。"
-            "请确认平台公开访问权限，或在 ~/.config/echobean/cookies.txt 配置有效 Cookies。"
-        )
+        return "该链接需要登录后才能访问，请在对应平台 App 中复制可公开访问的分享链接后再试。"
     if "http error 403" in low or "403 forbidden" in low:
-        return f"平台拒绝访问 (HTTP 403 Forbidden): {url}，可能需要有效会话或受地区限制。"
+        return "目标平台暂时拒绝了访问，请稍后点击「重试」。"
     if "http error 404" in low or "video unavailable" in low or "not available" in low:
-        return f"视频或页面不存在/已下架: {url}"
+        return "该内容不存在或已下架，请确认链接是否有效。"
     if "no video formats" in low:
-        return f"未检测到可下载的视频流（可能是图文笔记或受限页面）: {url}"
+        return "未检测到可下载的视频流，可能为图文内容或暂不可访问。"
     if "unsupported url" in low:
-        return f"暂不支持该链接的视频解析: {url}"
+        return "暂不支持解析该链接，请尝试其他公开链接。"
     if any(k in low for k in ("timed out", "connection", "name resolution", "network")):
-        return f"网络连接超时或无法访问目标站点: {url}"
+        return "网络连接超时或无法访问目标站点，检查网络后点击「重试」。"
 
     tail = cleaned_lines[-1] if cleaned_lines else "未知解析错误"
     tail = re.sub(r"^ERROR:\s*(?:\[[^\]]+\]\s*)?", "", tail, flags=re.IGNORECASE).strip()
-    return f"视频解析失败: {tail[:200]}"
+    return f"视频解析失败，请稍后点击「重试」。" if not tail else f"视频解析失败: {tail[:200]}"
 
 
 def _normalize_publish_date(raw: Any) -> str:
@@ -794,6 +802,14 @@ def _expand_short_url(url: str) -> str:
     host = (urlparse(url).hostname or "").lower().rstrip(".")
     if not any(host == h or host.endswith(f".{h}") for h in _SHORT_LINK_HOSTS):
         return url
+    if host == "v.douyin.com" or host.endswith(".v.douyin.com"):
+        from backend.clip_extractors import douyin as _douyin
+        from backend.clip_extractors.base import StructuredClipError
+
+        try:
+            return _douyin.resolve_douyin_short_url(url)
+        except StructuredClipError:
+            return url
     current_url = url
     try:
         validate_clip_url(current_url, resolve_dns=True)
@@ -850,6 +866,21 @@ def _emit_progress(
         progress_cb(stage, stage_label, int(progress_pct), extra)
     except Exception:
         pass
+
+
+def _build_meta_only_result(meta: dict[str, Any], note: str) -> dict[str, Any] | None:
+    """Graceful degradation when media download fails but title/description metadata is available."""
+    desc = str(meta.get("description") or "").strip()
+    if not desc:
+        return None
+    return {
+        **meta,
+        "status": "done",
+        "transcript": desc,
+        "track": "meta-only",
+        "text_quality": "meta_only",
+        "note": note,
+    }
 
 
 def _run_ytdlp_extraction(
@@ -978,11 +1009,17 @@ def _run_ytdlp_extraction(
                 check=False,
             )
         except subprocess.TimeoutExpired:
+            meta_only = _build_meta_only_result(meta, note)
+            if meta_only is not None:
+                return meta_only, ""
             return None, f"Track 2 音频下载超时: {target_url}"
         except OSError as exc:
             return None, f"yt-dlp CLI 不可执行: {exc}"
 
         if proc2.returncode != 0:
+            meta_only = _build_meta_only_result(meta, note)
+            if meta_only is not None:
+                return meta_only, ""
             return None, (proc2.stderr or proc1.stderr or proc2.stdout or "").strip()
 
         for info_file in tmpdir.glob("*.info.json"):
@@ -1005,6 +1042,9 @@ def _run_ytdlp_extraction(
             if p.is_file() and p.suffix.lower() in (".m4a", ".mp3", ".wav", ".aac", ".opus", ".ogg", ".webm")
         ]
         if not audio_candidates:
+            meta_only = _build_meta_only_result(meta, note)
+            if meta_only is not None:
+                return meta_only, ""
             return None, f"未找到下载的音频文件，无法执行本地转写: {target_url}"
 
         _emit_progress(progress_cb, "transcribing", "正在本地语音转写…", 70)
@@ -1122,6 +1162,9 @@ def _run_ytdlp_python_extraction(
                 )
 
         if err1 and _is_ytdlp_fatal_without_audio(err1):
+            meta_only = _build_meta_only_result(meta, note)
+            if meta_only is not None:
+                return meta_only, ""
             return None, err1
 
         # Track 2: In-process bestaudio download -> local ASR
@@ -1158,6 +1201,9 @@ def _run_ytdlp_python_extraction(
                     caption_author=caption_author,
                 )
         except Exception as exc:
+            meta_only = _build_meta_only_result(meta, note)
+            if meta_only is not None:
+                return meta_only, ""
             return None, str(exc) or err1
 
         audio_candidates = [
@@ -1165,6 +1211,9 @@ def _run_ytdlp_python_extraction(
             if p.is_file() and p.suffix.lower() in _DIRECT_MEDIA_EXTS
         ]
         if not audio_candidates:
+            meta_only = _build_meta_only_result(meta, note)
+            if meta_only is not None:
+                return meta_only, ""
             return None, err1 or f"未找到下载的音频文件，无法执行本地转写: {target_url}"
 
         _emit_progress(progress_cb, "transcribing", "正在本地语音转写…", 70)
@@ -1249,17 +1298,6 @@ def _download_media_candidates(
             dest_path.unlink(missing_ok=True)
             continue
     return False
-
-
-def _launch_chrome_page(playwright_obj: Any) -> tuple[Any, Any, Any]:
-    """Launch headless system Chrome with zh-CN locale."""
-    try:
-        browser = playwright_obj.chromium.launch(channel="chrome", headless=True)
-    except Exception:
-        browser = playwright_obj.chromium.launch(headless=True)
-    context = browser.new_context(locale="zh-CN", user_agent=_CHROME_UA)
-    page = context.new_page()
-    return browser, context, page
 
 
 def _combine_caption_and_speech(caption: str, spoken: str) -> str:
@@ -1348,182 +1386,6 @@ def _normalize_douyin_url(url: str) -> str:
         if modal_ids and modal_ids[0].strip().isdigit():
             return f"https://www.douyin.com/video/{modal_ids[0].strip()}"
     return url
-
-
-def _extract_douyin_via_playwright(
-    target_url: str,
-    *,
-    note: str,
-    cfg: EchoBeanConfig,
-    caption_title: str,
-    caption_author: str,
-    ytdlp_err: str = "",
-) -> dict[str, Any]:
-    """Level 3A: Headless Chrome extraction (aweme/detail API + media network capture + DOM) for Douyin."""
-    try:
-        from playwright.sync_api import sync_playwright  # type: ignore
-    except ImportError as exc:
-        raise ClipError(
-            "当前环境未安装 Playwright，无法进行抖音无头浏览器提取。请安装 playwright 或提供有效 Cookies。"
-        ) from exc
-
-    normalized_target = _normalize_douyin_url(target_url)
-    validate_clip_url(normalized_target, resolve_dns=True)
-    page_data: dict[str, Any] = {}
-    detail_infos: list[dict[str, Any]] = []
-    captured_media_urls: list[str] = []
-
-    try:
-        with sync_playwright() as p:
-            browser, context, page = _launch_chrome_page(p)
-            try:
-                def _on_response(resp: Any) -> None:
-                    try:
-                        r_url = str(resp.url or "")
-                        if "/aweme/v1/web/aweme/detail" in r_url and resp.status == 200:
-                            parsed = _extract_douyin_aweme_fields(resp.json())
-                            if parsed:
-                                detail_infos.append(parsed)
-                            return
-                        ctype = (resp.headers.get("content-type") or "").lower()
-                        if (
-                            ("video/" in ctype or "audio/" in ctype or "douyinvod.com" in r_url or "aweme/v1/play" in r_url)
-                            and "uuu_265.mp4" not in r_url
-                            and r_url.startswith(("http://", "https://"))
-                            and resp.status in (200, 206)
-                        ):
-                            captured_media_urls.append(r_url)
-                    except Exception:
-                        pass
-
-                def _ssrf_route_guard(route: Any) -> None:
-                    req_url = str(getattr(route.request, "url", "") or "")
-                    if req_url.startswith(("http://", "https://")):
-                        try:
-                            validate_clip_url(req_url, resolve_dns=True)
-                        except ClipError:
-                            route.abort("blockedbyclient")
-                            return
-                    route.continue_()
-
-                context.route("**/*", _ssrf_route_guard)
-                page.on("response", _on_response)
-                page.goto(normalized_target, wait_until="domcontentloaded", timeout=22000)
-                for _ in range(10):
-                    if detail_infos and any(d.get("stream_urls") for d in detail_infos):
-                        page.wait_for_timeout(400)
-                        break
-                    page.wait_for_timeout(500)
-
-                page_data = page.evaluate(
-                    """() => {
-                        const title = document.title || '';
-                        const infoEl = document.querySelector('[data-e2e="detail-video-info"]')
-                            || document.querySelector('h1');
-                        const info = infoEl ? (infoEl.innerText || '') : '';
-                        const authorEl = document.querySelector('[data-e2e="user-info-nickname"]');
-                        const author = authorEl ? (authorEl.innerText || '') : '';
-                        const srcs = [];
-                        document.querySelectorAll('video, video source').forEach(el => {
-                            if (el.src) srcs.push(el.src);
-                            if (el.currentSrc) srcs.push(el.currentSrc);
-                        });
-                        return {url: location.href, title, info, author, srcs};
-                    }"""
-                )
-            finally:
-                context.close()
-                browser.close()
-    except ClipError:
-        raise
-    except Exception as exc:
-        cookie_hint = "（或配置浏览器 Cookies）" if "cookie" in ytdlp_err.lower() or "sign in" in ytdlp_err.lower() else ""
-        raise ClipError(f"抖音浏览器提取失败{cookie_hint}: {exc}") from exc
-
-    best_detail = next((d for d in detail_infos if d.get("stream_urls") or d.get("desc")), detail_infos[0] if detail_infos else {})
-    api_srcs = best_detail.get("stream_urls") or []
-    dom_srcs = page_data.get("srcs") or []
-
-    # Priority: aweme/detail play_addr MP4 -> DOM non-blob URLs -> captured DASH/network media URLs
-    valid_srcs = list(
-        dict.fromkeys(
-            s.strip()
-            for s in ([*api_srcs, *dom_srcs, *captured_media_urls])
-            if isinstance(s, str)
-            and s.strip().startswith(("http://", "https://"))
-            and "uuu_265.mp4" not in s
-        )
-    )
-
-    doc_title = re.sub(r"\s*-\s*抖音\s*$", "", str(page_data.get("title") or "")).strip()
-    detail_desc = str(best_detail.get("desc") or "").strip()
-    info_first_line = str(page_data.get("info") or "").splitlines()[0].strip() if page_data.get("info") else ""
-    if caption_title:
-        final_title = caption_title
-    elif detail_desc:
-        final_title = detail_desc.splitlines()[0].strip()[:120]
-    elif doc_title:
-        final_title = doc_title
-    elif info_first_line:
-        final_title = info_first_line
-    else:
-        final_title = "抖音剪藏"
-
-    final_author = str(best_detail.get("author") or page_data.get("author") or "").strip() or caption_author
-    final_url = str(page_data.get("url") or normalized_target).strip() or normalized_target
-    share_caption = detail_desc or caption_title or info_first_line or doc_title
-
-    # Handle Douyin image-text notes (douyin.com/note/...) cleanly without requiring video stream
-    if not valid_srcs and best_detail.get("image_count") and detail_desc:
-        note_text = f"【图文笔记】\n{detail_desc}\n\n附图：{best_detail['image_count']} 张"
-        return {
-            "title": final_title,
-            "author": final_author,
-            "source_url": final_url,
-            "duration_sec": 0.0,
-            "platform": "douyin",
-            "status": "done",
-            "transcript": note_text,
-            "track": "douyin-note-text",
-            "cover_url": str(best_detail.get("cover_url") or ""),
-            "publish_date": str(best_detail.get("publish_date") or ""),
-            "description": detail_desc[:1000],
-            "tags": best_detail.get("tags") or [],
-            "note": note,
-        }
-
-    if not valid_srcs:
-        raise ClipError(
-            "抖音页面需要登录验证或 Cookies，或视频暂不可访问，未提取到可用视频流。可在卡片点击「重试」。"
-        )
-
-    with temporary_directory(prefix="echobean_douyin_") as tmpdir_str:
-        mp4_path = Path(tmpdir_str) / "douyin_video.mp4"
-        ok = _download_media_candidates(valid_srcs, mp4_path, referer="https://www.douyin.com/")
-        if not ok:
-            raise ClipError("抖音视频流下载失败（可能已过期或被防盗链拦截），请点击「重试」。")
-
-        asr_res = asr.transcribe_audio(mp4_path, cfg=cfg)
-        spoken = (asr_res.get("text") or "").strip()
-        transcript = _combine_caption_and_speech(share_caption, spoken)
-
-        return {
-            "title": final_title,
-            "author": final_author,
-            "source_url": final_url,
-            "duration_sec": float(asr_res.get("duration_sec") or best_detail.get("duration_sec") or 0.0),
-            "platform": "douyin",
-            "status": "done",
-            "transcript": transcript,
-            "track": "douyin-browser-asr",
-            "asr_engine": asr_res.get("engine"),
-            "asr_model": asr_res.get("model"),
-            "cover_url": str(best_detail.get("cover_url") or ""),
-            "publish_date": str(best_detail.get("publish_date") or ""),
-            "description": share_caption[:1000],
-            "tags": best_detail.get("tags") or [],
-            "note": note,
-        }
 
 
 def _extract_balanced_json_object(text: str, start_idx: int) -> str | None:
@@ -1766,15 +1628,15 @@ def parse_xiaohongshu_html(html_text: str, final_url: str = "") -> dict[str, Any
     ):
         if "/404" in parsed_final.path or err_code == "300031" or "当前笔记暂时无法浏览" in (html_text + err_msg):
             raise ClipError(
-                "小红书笔记暂时无法浏览（常见原因：链接缺少 xsec_token 访问令牌，或笔记已设为私密/下架）。"
-                "请从小红书 App 复制完整分享短链（xhslink.com/...）后粘贴，或在卡片点击「重试」。"
+                "小红书笔记暂时无法浏览（可能已被设为私密或已下架）。"
+                "请从小红书 App 复制完整分享链接后重试，或在卡片点击「重试」。"
             )
         if any(k in html_text for k in ("扫码登录", "请登录后查看", "登录后查看更多")):
             raise ClipError(
-                "小红书页面需要登录验证才能查看。请使用包含完整 xsec_token 的分享短链（xhslink.com/...），"
-                "或配置 Cookies 后在卡片点击「重试」。"
+                "小红书页面需要登录后才能查看。请从小红书 App 重新复制完整分享链接后粘贴，"
+                "或在卡片点击「重试」。"
             )
-        raise ClipError("未能从该小红书页面提取到正文或视频内容，请确认链接完整有效后点击「重试」。")
+        raise ClipError("暂时无法提取这条内容，请稍后点击「重试」。")
 
     return {
         "title": note_title or "小红书笔记",
@@ -1804,6 +1666,86 @@ def _format_xhs_note_text(parsed: dict[str, Any]) -> str:
     return "\n\n".join(parts).strip()
 
 
+def _extract_xiaohongshu_via_webview(target_url: str, *, task_id: str = "") -> dict[str, Any] | None:
+    """Tier 1: ask the native Mac window to pass the login wall and return HTML / text / media."""
+    from backend.clip_extractors import webview_bridge
+
+    res = webview_bridge.request_webview(
+        task_id=task_id or "clip_xhs",
+        url=target_url,
+        platform="xiaohongshu",
+        mode="silent",
+        ua="desktop",
+        timeout_sec=webview_bridge.get_result_timeout_sec(),
+        hint="login_wall",
+    )
+    if res.get("outcome") != "ok":
+        return None
+
+    html_text = str(res.get("html") or "")
+    page_text = str(res.get("page_text") or "").strip()
+    page_title = str(res.get("page_title") or "").strip()
+    media_urls = [
+        str(u).strip()
+        for u in (res.get("media_urls") or [])
+        if isinstance(u, str) and str(u).strip().startswith(("http://", "https://"))
+    ]
+
+    parsed_note: dict[str, Any] | None = None
+    if html_text.strip():
+        try:
+            parsed_note = parse_xiaohongshu_html(html_text, final_url=target_url)
+        except ClipError:
+            metas = _extract_meta_tags(html_text)
+            dom = _extract_xhs_dom_fields(html_text)
+            title = re.sub(r"\s*[-·|]\s*小红书\s*$", "", metas.get("og:title") or dom.get("title") or "").strip()
+            desc = dom.get("desc") or metas.get("og:description") or metas.get("description") or ""
+            if title or desc or dom.get("video_srcs"):
+                parsed_note = {
+                    "title": title,
+                    "desc": desc,
+                    "author": dom.get("author") or "",
+                    "tags": [],
+                    "image_count": 0,
+                    "video_urls": list(dom.get("video_srcs") or []),
+                    "cover_url": str(metas.get("og:image") or "").strip(),
+                    "publish_date": "",
+                    "final_url": target_url,
+                }
+
+    if parsed_note is None:
+        if not (page_text or page_title or media_urls):
+            return None
+        parsed_note = {
+            "title": page_title,
+            "desc": page_text,
+            "author": "",
+            "tags": [],
+            "image_count": 0,
+            "video_urls": list(media_urls),
+            "cover_url": "",
+            "publish_date": "",
+            "final_url": target_url,
+        }
+    else:
+        if not parsed_note.get("video_urls") and media_urls:
+            parsed_note["video_urls"] = media_urls
+        if not parsed_note.get("desc") and page_text:
+            parsed_note["desc"] = page_text
+        if not parsed_note.get("title") and page_title:
+            parsed_note["title"] = page_title
+
+    valid_videos: list[str] = []
+    for raw_u in parsed_note.get("video_urls") or []:
+        try:
+            validate_clip_url(str(raw_u), resolve_dns=False)
+            valid_videos.append(str(raw_u))
+        except ClipError:
+            continue
+    parsed_note["video_urls"] = valid_videos
+    return parsed_note
+
+
 def _extract_xiaohongshu(
     target_url: str,
     *,
@@ -1812,8 +1754,9 @@ def _extract_xiaohongshu(
     cfg: EchoBeanConfig,
     caption_title: str,
     caption_author: str,
+    task_id: str = "",
 ) -> dict[str, Any]:
-    """Level 3B: Xiaohongshu HTTP + Playwright fallback supporting both video ASR and image-text notes."""
+    """Level 3B: Xiaohongshu HTTP SSR first; native WebView bridge for login walls, supporting video ASR and image-text notes."""
     parsed_note: dict[str, Any] | None = None
     last_error: ClipError | None = None
     final_page_url = target_url
@@ -1825,7 +1768,7 @@ def _extract_xiaohongshu(
         parsed_note = parse_xiaohongshu_html(body_text, final_url=final_page_url)
     except ClipError as exc:
         last_error = exc
-        # Propagate SSRF rejections or explicit /404 / error_code=300031 without launching Chrome
+        # Propagate SSRF rejections or explicit /404 / error_code=300031 without invoking the native window
         if (
             "出于安全限制" in str(exc)
             or "300031" in final_page_url
@@ -1835,32 +1778,13 @@ def _extract_xiaohongshu(
     except Exception:
         pass
 
-    # Step 2: Playwright headless Chrome fallback when HTTP missed JS-rendered content
+    # Step 2: Native WebView bridge fallback when HTTP SSR is blocked by a login wall
     if parsed_note is None:
-        try:
-            from playwright.sync_api import sync_playwright  # type: ignore
-
-            with sync_playwright() as p:
-                browser, context, page = _launch_chrome_page(p)
-                try:
-                    page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
-                    page.wait_for_timeout(3000)
-                    final_page_url = page.url or target_url
-                    html_text = page.content()
-                finally:
-                    context.close()
-                    browser.close()
-            parsed_note = parse_xiaohongshu_html(html_text, final_url=final_page_url)
-        except ClipError as exc:
-            raise exc
-        except ImportError:
+        parsed_note = _extract_xiaohongshu_via_webview(target_url, task_id=task_id)
+        if parsed_note is None:
             if last_error is not None:
                 raise last_error
-            raise ClipError("未能获取小红书笔记内容，且未安装 Playwright。")
-        except Exception as exc:
-            if last_error is not None:
-                raise last_error
-            raise ClipError(f"小红书页面解析失败: {exc}") from exc
+            raise ClipError("暂时无法提取这条内容，请稍后点击「重试」。")
 
     final_title = (parsed_note.get("title") or caption_title or "小红书笔记").strip()
     final_author = (parsed_note.get("author") or caption_author or "").strip()
@@ -2337,6 +2261,7 @@ def clip_url(
     caption_title: str = "",
     caption_author: str = "",
     progress_cb: ProgressCallback | None = None,
+    task_id: str = "",
 ) -> dict[str, Any]:
     """Run multi-level clip extraction pipeline on a URL or raw share copy."""
     payload = extract_share_payload(url)
@@ -2439,6 +2364,22 @@ def clip_url(
         if pod_res is not None:
             return pod_res
 
+    # Level 2A: Douyin zero-config SSR share engine (skip yt-dlp entirely; never requires login cookies)
+    if platform == "douyin":
+        from backend.clip_extractors import douyin as _douyin_extractor
+
+        _emit_progress(progress_cb, "fetching_metadata", "正在解析抖音作品…", 20)
+        return _douyin_extractor.extract_douyin_url(
+            expanded_url,
+            cleaned_url=cleaned_url,
+            note=note,
+            cfg=cfg,
+            caption_title=eff_caption_title,
+            caption_author=eff_caption_author,
+            progress_cb=progress_cb,
+            task_id=task_id,
+        )
+
     # Level 2: yt-dlp (CLI binary OR in-process Python module fallback) subtitles + audio -> ASR
     yt_dlp_bin = asr.find_binary("yt-dlp", ("/opt/homebrew/bin/yt-dlp",))
     ytdlp_err = ""
@@ -2484,18 +2425,7 @@ def clip_url(
     elif platform in ("youtube", "bilibili"):
         raise ClipError("yt-dlp 未安装（CLI 与内置 Python 模块均不可用），请执行 `brew install yt-dlp` 或 `pip install yt-dlp`。")
 
-    # Level 3: Dedicated Douyin & Xiaohongshu extractors
-    if platform == "douyin":
-        _emit_progress(progress_cb, "extracting_audio", "正在使用抖音专用解析器提取内容…", 45)
-        return _extract_douyin_via_playwright(
-            expanded_url,
-            note=note,
-            cfg=cfg,
-            caption_title=eff_caption_title,
-            caption_author=eff_caption_author,
-            ytdlp_err=ytdlp_err,
-        )
-
+    # Level 3: Dedicated Xiaohongshu extractor (HTTP SSR first, WebView bridge for login walls)
     if platform == "xiaohongshu":
         _emit_progress(progress_cb, "fetching_metadata", "正在解析小红书笔记内容…", 40)
         return _extract_xiaohongshu(
@@ -2505,6 +2435,7 @@ def clip_url(
             cfg=cfg,
             caption_title=eff_caption_title,
             caption_author=eff_caption_author,
+            task_id=task_id,
         )
 
     # Level 4: Generic Web Article Fallback (also check og:audio for generic podcast blogs)
