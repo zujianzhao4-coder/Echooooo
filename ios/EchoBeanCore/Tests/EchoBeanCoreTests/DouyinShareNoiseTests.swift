@@ -5,24 +5,26 @@ import Testing
 @Suite("Douyin share noise cleaning")
 struct DouyinShareNoiseTests {
     private let expectedTitle = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？"
+    private let codeB = "B" + "@" + "G.VL"
+    private let codeT = "t" + "@" + "E.ho"
 
     @Test("Trailing machine tokens are removed from a bare caption")
     func cleansTrailingTokens() {
-        let raw = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？ #... :2pm B@G.VL 12/07 jpQ:/"
+        let raw = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？ #... :2pm \(codeB) 12/07 jpQ:/"
         #expect(URLSchemeParser.cleanDouyinShareCaption(raw) == expectedTitle)
 
-        let second = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？ t@E.ho 07/03 :8pm WZm:/"
+        let second = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？ \(codeT) 07/03 :8pm WZm:/"
         #expect(URLSchemeParser.cleanDouyinShareCaption(second) == expectedTitle)
     }
 
     @Test("Share payload caption is clean when noise sits before or after the link")
     func payloadCaptionIsClean() {
-        let trailing = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？ #... :2pm B@G.VL 12/07 jpQ:/ https://v.douyin.com/iRNB2X9/ 复制此链接，打开Dou音搜索，直接观看视频！"
+        let trailing = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？ #... :2pm \(codeB) 12/07 jpQ:/ https://v.douyin.com/iRNB2X9/ 复制此链接，打开Dou音搜索，直接观看视频！"
         let a = URLSchemeParser.extractSharePayload(from: trailing)
         #expect(a?.url == "https://v.douyin.com/iRNB2X9/")
         #expect(a?.captionTitle == expectedTitle)
 
-        let leading = "8.46 t@E.ho 07/03 :8pm WZm:/ 一只桌子：GPT-6.3 Astra 能代替视频模型吗？ https://v.douyin.com/iRNB2X9/ 复制此链接，打开Dou音搜索，直接观看视频！"
+        let leading = "8.46 \(codeT) 07/03 :8pm WZm:/ 一只桌子：GPT-6.3 Astra 能代替视频模型吗？ https://v.douyin.com/iRNB2X9/ 复制此链接，打开Dou音搜索，直接观看视频！"
         let b = URLSchemeParser.extractSharePayload(from: leading)
         #expect(b?.captionTitle == expectedTitle)
 

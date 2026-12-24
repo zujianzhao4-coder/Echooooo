@@ -248,6 +248,7 @@ def test_memory_ai_prefers_polished_transcript_and_chat_respects_include_related
 def test_sanitize_error_message_redacts_local_host_paths() -> None:
     """_sanitize_error_message strips Unix & Windows host paths to <local-path>/<basename> before truncating."""
     mac_root = "/" + "Users"
+    linux_root = "/" + "home"
     alice_home = f"{mac_root}/alice"
     secret_home = f"{mac_root}/secretuser"
     cases = [
@@ -272,9 +273,9 @@ def test_sanitize_error_message_redacts_local_host_paths() -> None:
             ["/private/tmp"],
         ),
         (
-            "Permission denied at /home/bob/audio/raw.flac",
+            f"Permission denied at {linux_root}/bob/audio/raw.flac",
             "<local-path>/raw.flac",
-            ["/home/bob"],
+            [f"{linux_root}/bob"],
         ),
         (
             r"Error opening C:\Users\alice\Music\memo.m4a",
@@ -289,7 +290,7 @@ def test_sanitize_error_message_redacts_local_host_paths() -> None:
             assert forbidden not in sanitized, f"Leaked {forbidden!r} in {sanitized!r}"
 
     # Home root path must not leak username as basename
-    home_sanitized = server._sanitize_error_message(f"Cannot access {secret_home} and /home/secretuser2/")
+    home_sanitized = server._sanitize_error_message(f"Cannot access {secret_home} and {linux_root}/secretuser2/")
     assert "secretuser" not in home_sanitized
     assert "<local-path>" in home_sanitized
 

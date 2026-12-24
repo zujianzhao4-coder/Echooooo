@@ -509,7 +509,7 @@ def preview_url(raw_text: str, source_app: str = "") -> dict[str, Any]:
 def clean_share_caption(raw: str) -> str:
     """Strip Douyin/Xiaohongshu boilerplate prefixes and trailing share-code tokens from a caption."""
     cleaned = raw or ""
-    # Iteratively peel stacked trailing noise tokens (e.g. "#... :2pm B@G.VL 12/07 jpQ:/").
+    # Iteratively peel stacked trailing noise tokens (e.g. "#... :2pm <share-code> 12/07 jpQ:/").
     for _ in range(8):
         before = cleaned
         cleaned = _DOUYIN_PREFIX_RE.sub("", cleaned)

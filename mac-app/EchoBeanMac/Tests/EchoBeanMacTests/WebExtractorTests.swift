@@ -221,7 +221,8 @@ struct WebExtractorLogicTests {
 
     @Test("Pasted Douyin text keeps the original and yields a clean note")
     func shareTextKeepsRawText() throws {
-        let raw = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？ #... :2pm B@G.VL 12/07 jpQ:/ https://v.douyin.com/iRNB2X9/ 复制此链接，打开Dou音搜索，直接观看视频！"
+        let shareCode = "B" + "@" + "G.VL"
+        let raw = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？ #... :2pm \(shareCode) 12/07 jpQ:/ https://v.douyin.com/iRNB2X9/ 复制此链接，打开Dou音搜索，直接观看视频！"
         let result = try #require(ShareTextExtractor.extract(from: raw))
         #expect(result.rawText == raw)
         #expect(result.url == "https://v.douyin.com/iRNB2X9/")

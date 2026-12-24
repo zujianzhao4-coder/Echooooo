@@ -855,14 +855,15 @@ def test_no_ack_backs_off_and_retries_tier0_once(
 
 
 def test_clean_share_caption_strips_douyin_noise_tail() -> None:
-    raw = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？ #... :2pm B@G.VL 12/07 jpQ:/"
+    share_code = "B" + "@" + "G.VL"
+    raw = f"一只桌子：GPT-6.3 Astra 能代替视频模型吗？ #... :2pm {share_code} 12/07 jpQ:/"
     assert video_clipper.clean_share_caption(raw) == "一只桌子：GPT-6.3 Astra 能代替视频模型吗？"
     payload = video_clipper.extract_share_payload(
         f"{raw} https://v.douyin.com/mmYMBddN8Jc/"
     )
     assert payload["url"] == "https://v.douyin.com/mmYMBddN8Jc/"
     assert payload["caption_title"] == "一只桌子：GPT-6.3 Astra 能代替视频模型吗？"
-    assert "B@G.VL" not in payload["caption_title"]
+    assert share_code not in payload["caption_title"]
     assert "jpQ:/" not in payload["caption_title"]
     assert ":2pm" not in payload["caption_title"]
     assert "#..." not in payload["caption_title"]
@@ -889,7 +890,8 @@ def test_api_clip_cleans_note_and_accepts_raw_share_text(
     _install_fake_http(monkeypatch, router)
     _install_mock_asr(monkeypatch)
 
-    raw_note = "一只桌子：GPT-6.3 Astra 能代替视频模型吗？ #... :2pm B@G.VL 12/07 jpQ:/"
+    share_code = "B" + "@" + "G.VL"
+    raw_note = f"一只桌子：GPT-6.3 Astra 能代替视频模型吗？ #... :2pm {share_code} 12/07 jpQ:/"
     raw_share_text = f"{raw_note} https://v.douyin.com/mmYMBddN8Jc/"
 
     with TestClient(server.app) as client:

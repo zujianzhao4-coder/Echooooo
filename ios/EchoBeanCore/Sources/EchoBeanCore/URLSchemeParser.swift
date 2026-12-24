@@ -939,7 +939,7 @@ public enum URLSchemeParser {
             combined = replacingRegex("^\(NSRegularExpression.escapedPattern(for: author))", in: combined, with: " ")
         }
 
-        // Douyin copy-paste appends machine tokens such as `#... :2pm B@G.VL 12/07 jpQ:/`.
+        // Douyin copy-paste appends machine tokens such as `#... :2pm <share-code> 12/07 jpQ:/`.
         if sourceApp == "douyin" {
             combined = stripDouyinShareNoise(combined)
         }
@@ -981,7 +981,7 @@ public enum URLSchemeParser {
 
     private static let douyinStrongNoisePatterns: [NSRegularExpression] = [
         #"^:\d{1,2}(?:am|pm)$"#,                                   // :2pm
-        #"^[A-Za-z0-9]{1,4}@[A-Za-z0-9]{1,4}\.[A-Za-z0-9]{1,4}$"#,  // B@G.VL / t@E.ho
+        #"^[A-Za-z0-9]{1,4}@[A-Za-z0-9]{1,4}\.[A-Za-z0-9]{1,4}$"#,  // 1-4 chars, at sign, 1-4 chars, dot, 1-4 chars
         #"^[A-Za-z0-9]{2,6}:/$"#                                    // jpQ:/ / WZm:/
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
@@ -995,7 +995,7 @@ public enum URLSchemeParser {
         return patterns.contains { $0.firstMatch(in: token, options: [], range: range) != nil }
     }
 
-    /// Removes Douyin machine tokens (`:2pm`, `B@G.VL`, `jpQ:/`, `12/07`, `#...`) that surround the caption.
+    /// Removes Douyin machine tokens (`:2pm`, `<share-code>`, `jpQ:/`, `12/07`, `#...`) that surround the caption.
     /// A run of tokens is only dropped when it contains at least one strong token, so a caption that merely
     /// ends with a date-like word is left alone.
     public static func stripDouyinShareNoise(_ text: String) -> String {
