@@ -177,6 +177,22 @@ def _is_douyin_short_host(host: str) -> bool:
     return clean == _SHORT_HOST_SUFFIX or clean.endswith("." + _SHORT_HOST_SUFFIX)
 
 
+def _safe_url_for_log(url: str) -> str:
+    """Remove credentials, query and fragment before a URL enters diagnostic detail."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        host = parsed.hostname or ""
+        if parsed.port:
+            host = f"{host}:{parsed.port}"
+        path = parsed.path or ""
+        return f"{parsed.scheme}://{host}{path}"[:180]
+    except Exception:
+        return raw.split("?", 1)[0].split("#", 1)[0][:180]
+
+
 def resolve_douyin_short_url(url: str, *, timeout: float = 10.0) -> str:
     """Follow a ``v.douyin.com`` short link hop-by-hop with SSRF validation.
 
@@ -224,12 +240,12 @@ def resolve_douyin_short_url(url: str, *, timeout: float = 10.0) -> str:
     except httpx.HTTPError as exc:
         raise StructuredClipError(
             ClipErrorCode.NETWORK,
-            detail=f"douyin short link network error: {exc}",
+            detail=f"douyin short link network error: {type(exc).__name__} {_safe_url_for_log(current)}",
         ) from exc
 
     raise StructuredClipError(
         ClipErrorCode.EXTRACT_FAILED,
-        detail=f"douyin short link exceeded redirect limit without aweme id: {url}",
+        detail=f"douyin short link exceeded redirect limit without aweme id: {_safe_url_for_log(url)}",
     )
 
 
@@ -243,7 +259,7 @@ def _resolve_target(url: str) -> tuple[str | None, str]:
         return kind, aweme_id
     raise StructuredClipError(
         ClipErrorCode.EXTRACT_FAILED,
-        detail=f"cannot resolve douyin aweme id from url: {url}",
+        detail=f"cannot resolve douyin aweme id from url: {_safe_url_for_log(url)}",
     )
 
 
@@ -470,6 +486,7 @@ def parse_douyin_router_data(router_data: Any, expected_aweme_id: str = "") -> d
         )
 
     not_found_reasons: list[str] = []
+    has_filtered_items = False
     video_info_res_list: list[dict[str, Any]] = []
 
     loader_data = router_data.get("loaderData")
@@ -499,6 +516,12 @@ def parse_douyin_router_data(router_data: Any, expected_aweme_id: str = "") -> d
                         chosen = item
                         break
             return _parse_aweme_item(chosen, expected_aweme_id)
+        filter_list = vir.get("filter_list")
+        if isinstance(filter_list, list) and filter_list:
+            # 与 Swift WebExtractor 一致：filter_list 非空且 item_list 为空即判定内容不存在。
+            has_filtered_items = True
+            not_found_reasons.append(_filter_reason_text(vir) or "filter_list non-empty")
+            continue
         reason = _filter_reason_text(vir)
         if reason and _is_not_found_reason(reason):
             not_found_reasons.append(reason)
@@ -514,10 +537,10 @@ def parse_douyin_router_data(router_data: Any, expected_aweme_id: str = "") -> d
         if ordered_list:
             return _parse_aweme_item(ordered_list[0], expected_aweme_id)
 
-    if not_found_reasons:
+    if has_filtered_items or not_found_reasons:
         raise StructuredClipError(
             ClipErrorCode.NOT_FOUND,
-            detail=f"douyin filter_list: {'; '.join(not_found_reasons)[:300]}",
+            detail=f"douyin filter_list: {'; '.join(not_found_reasons)[:300]}" if not_found_reasons else "douyin filter_list non-empty",
         )
     raise StructuredClipError(
         ClipErrorCode.THROTTLED,
@@ -563,7 +586,12 @@ def _fetch_share_page(kind: str, aweme_id: str) -> str:
 
     page_url = SHARE_BASE_TEMPLATE.format(kind=kind, aweme_id=aweme_id)
     _vc.validate_clip_url(page_url, resolve_dns=True)
-    _RATE_LIMITER.acquire()
+    if not _RATE_LIMITER.acquire():
+        _trigger_cooldown()
+        raise StructuredClipError(
+            ClipErrorCode.THROTTLED,
+            detail="douyin rate limiter wait exhausted",
+        )
     try:
         _final_url, _ctype, text, _status = _vc._safe_http_get(
             page_url,
@@ -574,7 +602,7 @@ def _fetch_share_page(kind: str, aweme_id: str) -> str:
     except _vc.ClipError as exc:
         raise StructuredClipError(
             ClipErrorCode.EXTRACT_FAILED,
-            detail=f"share page blocked by SSRF guard: {exc}",
+            detail=f"share page blocked by SSRF guard: {type(exc).__name__} {_safe_url_for_log(page_url)}",
         ) from exc
     except httpx.HTTPStatusError as exc:
         status_code = getattr(getattr(exc, "response", None), "status_code", 0) or 0
@@ -593,12 +621,12 @@ def _fetch_share_page(kind: str, aweme_id: str) -> str:
     except httpx.HTTPError as exc:
         raise StructuredClipError(
             ClipErrorCode.NETWORK,
-            detail=f"share page network error: {exc}",
+            detail=f"share page network error: {type(exc).__name__} {_safe_url_for_log(page_url)}",
         ) from exc
     except Exception as exc:
         raise StructuredClipError(
             ClipErrorCode.NETWORK,
-            detail=f"share page fetch error: {exc}",
+            detail=f"share page fetch error: {type(exc).__name__} {_safe_url_for_log(page_url)}",
         ) from exc
 
 
@@ -640,7 +668,13 @@ def _tier0_attempt(
             if exc.code == ClipErrorCode.THROTTLED.value:
                 throttled_any = True
                 _trigger_cooldown()
-                continue
+                # 视频被挑战时最多再用 note 探测一次，不再无意义地打 slides；
+                # note 同样命中 Argus 挑战时立即停止并进入冷却。
+                if kind == "note":
+                    break
+                if kind == "video" and any(k == "note" for k in ordered[idx + 1 :]):
+                    continue
+                break
             # NETWORK / EXTRACT_FAILED: try other kinds too (e.g. /note may differ).
             continue
     return None, throttled_any, last_error
@@ -734,6 +768,11 @@ def _tier1_via_webview(
         code = error_code if error_code in valid_codes else ClipErrorCode.EXTRACT_FAILED.value
         raise StructuredClipError(code, detail=f"webview failed: {error_code or 'unknown'}")
     if outcome == "timed_out":
+        if str(res.get("phase") or "") == "awaiting_user":
+            raise StructuredClipError(
+                ClipErrorCode.NEEDS_HUMAN_TIMEOUT,
+                detail="webview needs_human confirmation timed out",
+            )
         raise StructuredClipError(
             ClipErrorCode.THROTTLED,
             detail="webview did not return a result before timeout",
@@ -1028,6 +1067,15 @@ def extract_douyin_url(
     if parsed is None:  # pragma: no cover - defensive
         raise StructuredClipError(ClipErrorCode.EXTRACT_FAILED, detail="douyin parsed payload is None")
 
+    preview_title = _derive_title(parsed, caption_title)
+    preview_cover = str(parsed.get("cover_url") or "")
+    _emit_progress(
+        progress_cb,
+        "fetching_metadata",
+        f"已识别：{preview_title[:40]}",
+        45,
+        {"title": preview_title, "cover_url": preview_cover},
+    )
     result = _build_clip_result(
         parsed,
         aweme_id=aweme_id,
@@ -1036,12 +1084,5 @@ def extract_douyin_url(
         caption_title=caption_title,
         caption_author=caption_author,
         progress_cb=progress_cb,
-    )
-    _emit_progress(
-        progress_cb,
-        "fetching_metadata",
-        f"已识别：{result.title[:40]}",
-        45,
-        {"title": result.title, "cover_url": result.cover_url},
     )
     return result.to_dict()

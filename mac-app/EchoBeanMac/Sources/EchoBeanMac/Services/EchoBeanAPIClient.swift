@@ -327,9 +327,15 @@ final class EchoBeanAPIClient: @unchecked Sendable {
     }
 
     /// Tells the backend this Mac is online and has accepted the page extraction request.
-    func ackWebViewRequest(taskId: String, requestId: String, token: String = "") async throws {
+    /// `phase` is `queued` immediately after SSE delivery and `running` right before the hidden page loads.
+    func ackWebViewRequest(
+        taskId: String,
+        requestId: String,
+        phase: String? = nil,
+        token: String = ""
+    ) async throws {
         let url = try clipTaskURL(taskId: taskId, action: "webview_ack")
-        let bodyData = try JSONEncoder().encode(WebViewAckPayload(requestId: requestId))
+        let bodyData = try JSONEncoder().encode(WebViewAckPayload(requestId: requestId, phase: phase))
         let _: WebViewAckResponse = try await perform(url: url, method: "POST", token: token, bodyData: bodyData, timeout: 10)
     }
 

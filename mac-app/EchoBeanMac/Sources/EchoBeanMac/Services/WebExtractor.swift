@@ -256,6 +256,8 @@ enum WebExtractOutcome: Equatable, Sendable {
     case ok(WebExtractPayload)
     case needsHuman
     case failed(errorCode: String)
+    /// 后端已结束或超时（404），静默丢弃，不启动页面抽取、不向用户报错。
+    case discarded
 
     static func ok(routerData: JSONValue) -> WebExtractOutcome {
         .ok(WebExtractPayload(routerData: routerData))
@@ -330,7 +332,7 @@ final class WebPageProbe: NSObject, WKNavigationDelegate {
 
     // MARK: WKNavigationDelegate
 
-    nonisolated func webView(
+    func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
@@ -340,24 +342,24 @@ final class WebPageProbe: NSObject, WKNavigationDelegate {
         decisionHandler(["http", "https", "about", "blob", "data"].contains(scheme) ? .allow : .cancel)
     }
 
-    nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        Task { @MainActor in self.lastFailureAt = nil }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        lastFailureAt = nil
     }
 
-    nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        Task { @MainActor in self.recordFailure(error) }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        recordFailure(error)
     }
 
-    nonisolated func webView(
+    func webView(
         _ webView: WKWebView,
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
-        Task { @MainActor in self.recordFailure(error) }
+        recordFailure(error)
     }
 
-    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        Task { @MainActor in self.processTerminated = true }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        processTerminated = true
     }
 
     private func recordFailure(_ error: Error) {
@@ -399,11 +401,19 @@ final class WebExtractor: NSObject {
     }
 
     /// Runs requests one at a time so hidden pages never compete for the same session.
-    func extractSilently(request: WebViewExtractRequest) async -> WebExtractOutcome {
+    /// `onStart` runs only after earlier jobs finish and right before the hidden WebView loads;
+    /// returning false discards the request without starting extraction (e.g. stale 404 replay).
+    func extractSilently(
+        request: WebViewExtractRequest,
+        onStart: (@MainActor () async -> Bool)? = nil
+    ) async -> WebExtractOutcome {
         let previous = queueTail
         let job = Task { @MainActor [weak self] () -> WebExtractOutcome in
             _ = await previous?.value
             guard let self else { return .failed(errorCode: "cancelled") }
+            if let onStart, !(await onStart()) {
+                return .discarded
+            }
             return await self.runSilentExtraction(request)
         }
         queueTail = Task { _ = await job.value }

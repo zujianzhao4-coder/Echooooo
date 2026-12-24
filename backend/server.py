@@ -76,6 +76,9 @@ _BACKEND_LOGGER_LOCK = threading.RLock()
 _BACKEND_LOG_MAX_BYTES = 5 * 1024 * 1024
 _BACKEND_LOG_BACKUP_COUNT = 2
 _SENSITIVE_QUERY_HINTS = ("token", "sign", "sig", "key", "secret", "auth", "session", "ticket")
+_WEBVIEW_CALLBACK_MAX_BODY_BYTES = 8 * 1024 * 1024
+_WEBVIEW_CALLBACK_PATH_RE = re.compile(r"^/api/clip/[^/]+/webview_(?:ack|result)/?$")
+_WEBVIEW_LOCAL_HOSTS = ("127.0.0.1", "::1", "localhost", "testclient", "")
 
 
 def _resolve_backend_log_path() -> Path:
@@ -877,6 +880,24 @@ def require_token(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Invalid or missing EchoBean pairing token")
 
 
+async def require_webview_callback_guard(request: Request) -> None:
+    """Limit WebView callback body size and block remote callers when no token is configured."""
+    content_length = (request.headers.get("content-length") or "").strip()
+    if content_length.isdigit() and int(content_length) > _WEBVIEW_CALLBACK_MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Request body too large")
+    body = await request.body()
+    if len(body) > _WEBVIEW_CALLBACK_MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Request body too large")
+    cfg = load_config()
+    if not (cfg.pairing_token or "").strip():
+        host = ((request.client.host if request.client else "") or "").strip().lower()
+        if host not in _WEBVIEW_LOCAL_HOSTS:
+            raise HTTPException(
+                status_code=403,
+                detail="WebView callbacks require a local connection when pairing token is unset",
+            )
+
+
 def _refresh_daily_obsidian(date_str: str) -> None:
     clean_date = storage.parse_date_str(date_str or None)
     with _get_daily_export_lock(clean_date):
@@ -1126,7 +1147,7 @@ def _process_clip_task(
                     _emit_task_stage(task_id, "clip", stage, stage_label, progress_pct, extra=extra)
 
                 res = video_clip.clip_url(
-                    meta.get("raw_share_text") or task["source_url"] or "",
+                    task.get("source_url") or meta.get("raw_share_text") or "",
                     source_app=task.get("source_app") or "",
                     note=task.get("highlight_note") or "",
                     cfg=cfg,
@@ -1222,8 +1243,7 @@ def _process_clip_task(
             except StructuredClipError as exc:
                 current_task = storage.get_task(task_id)
                 task_url = (
-                    ((current_task or {}).get("metadata") or {}).get("raw_share_text")
-                    or (current_task or {}).get("source_url")
+                    (current_task or {}).get("source_url")
                     or task.get("source_url")
                     or ""
                 )
@@ -1265,8 +1285,7 @@ def _process_clip_task(
             except Exception as exc:
                 current_task = storage.get_task(task_id)
                 task_url = (
-                    ((current_task or {}).get("metadata") or {}).get("raw_share_text")
-                    or (current_task or {}).get("source_url")
+                    (current_task or {}).get("source_url")
                     or task.get("source_url")
                     or ""
                 )
@@ -1446,6 +1465,7 @@ class ClipPreviewRequest(BaseModel):
 
 class WebViewAckRequest(BaseModel):
     request_id: str
+    phase: str = "running"
 
 
 class WebViewResultRequest(BaseModel):
@@ -1891,6 +1911,7 @@ async def lifespan(_app: FastAPI):
             _stop_watch_folder_service,
             _stop_voice_memos_service,
             _stop_auto_summarize_timers,
+            webview_bridge.shutdown,
             _shutdown_executor,
             event_bus.event_bus.shutdown,
         ):
@@ -1901,6 +1922,16 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="EchoBean Backend", version=__version__, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _limit_webview_callback_body(request: Request, call_next):
+    # 在 JSON 解析前拦截超大回调请求体，避免 8MB 以上负载进入业务解析。
+    if _WEBVIEW_CALLBACK_PATH_RE.match(request.url.path):
+        content_length = (request.headers.get("content-length") or "").strip()
+        if content_length.isdigit() and int(content_length) > _WEBVIEW_CALLBACK_MAX_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"detail": "Request body too large"})
+    return await call_next(request)
 
 
 @app.exception_handler(Exception)
@@ -3065,11 +3096,24 @@ def api_clip(body: ClipRequest) -> dict[str, Any]:
     raw_share_text = (body.raw_share_text or "").strip()
     if not raw_url and not raw_share_text:
         raise HTTPException(status_code=400, detail="url is required")
-    raw_input = raw_share_text or raw_url
-    share_payload = video_clip.extract_share_payload(raw_input)
-    if not share_payload["url"] and raw_url:
+    if raw_url:
+        # 显式传入的 url 优先；raw_share_text 仅补充脱敏配文与作者信息。
         share_payload = video_clip.extract_share_payload(raw_url)
-    cleaned_url = share_payload["url"] or raw_url
+        cleaned_url = share_payload["url"] or raw_url
+        if raw_share_text:
+            caption_payload = video_clip.extract_share_payload(raw_share_text)
+            caption_title = caption_payload["caption_title"]
+            caption_author = caption_payload["caption_author"]
+        else:
+            caption_title = share_payload["caption_title"]
+            caption_author = share_payload["caption_author"]
+        stored_raw_share_text = raw_share_text or raw_url
+    else:
+        share_payload = video_clip.extract_share_payload(raw_share_text)
+        cleaned_url = share_payload["url"]
+        caption_title = share_payload["caption_title"]
+        caption_author = share_payload["caption_author"]
+        stored_raw_share_text = raw_share_text
     cleaned_note = video_clip.clean_share_caption(body.note or "")
     detected_platform = video_clip.detect_platform(cleaned_url, source_app=body.source_app)
     task = storage.create_clip_task(
@@ -3077,13 +3121,13 @@ def api_clip(body: ClipRequest) -> dict[str, Any]:
         source_app=body.source_app,
         note=cleaned_note,
         clipped_at=body.clipped_at or None,
-        title=share_payload["caption_title"],
-        author=share_payload["caption_author"],
+        title=caption_title,
+        author=caption_author,
         platform=detected_platform,
         metadata_extra={
-            "raw_share_text": raw_input,
-            "caption_title": share_payload["caption_title"],
-            "caption_author": share_payload["caption_author"],
+            "raw_share_text": stored_raw_share_text,
+            "caption_title": caption_title,
+            "caption_author": caption_author,
             "stage": "queued",
             "stage_label": "已加入剪藏队列…",
             "progress_pct": 5,
@@ -3156,20 +3200,29 @@ def api_clip_retry(task_id: str) -> dict[str, Any]:
     }
 
 
-@app.post("/api/clip/{task_id}/webview_ack", dependencies=[Depends(require_token)])
+@app.post(
+    "/api/clip/{task_id}/webview_ack",
+    dependencies=[Depends(require_token), Depends(require_webview_callback_guard)],
+)
 def api_clip_webview_ack(task_id: str, body: WebViewAckRequest) -> dict[str, Any]:
     task = storage.get_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Clip task not found")
     if task.get("kind") != "clip":
         raise HTTPException(status_code=400, detail="Only clip tasks accept WebView callbacks")
-    result = webview_bridge.ack_webview_request(task_id=task_id, request_id=body.request_id)
+    phase = (body.phase or "running").strip().lower()
+    if phase not in ("queued", "running"):
+        raise HTTPException(status_code=400, detail="Invalid webview_ack phase")
+    result = webview_bridge.ack_webview_request(task_id=task_id, request_id=body.request_id, phase=phase)
     if not result.get("ok"):
         raise HTTPException(status_code=404, detail=str(result.get("error") or "WebView request not found"))
     return result
 
 
-@app.post("/api/clip/{task_id}/webview_result", dependencies=[Depends(require_token)])
+@app.post(
+    "/api/clip/{task_id}/webview_result",
+    dependencies=[Depends(require_token), Depends(require_webview_callback_guard)],
+)
 def api_clip_webview_result(task_id: str, body: WebViewResultRequest) -> dict[str, Any]:
     task = storage.get_task(task_id)
     if task is None:

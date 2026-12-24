@@ -710,9 +710,8 @@ def _diagnose_ytdlp_error(stderr: str, url: str) -> str:
     if any(k in low for k in ("timed out", "connection", "name resolution", "network")):
         return "网络连接超时或无法访问目标站点，检查网络后点击「重试」。"
 
-    tail = cleaned_lines[-1] if cleaned_lines else "未知解析错误"
-    tail = re.sub(r"^ERROR:\s*(?:\[[^\]]+\]\s*)?", "", tail, flags=re.IGNORECASE).strip()
-    return f"视频解析失败，请稍后点击「重试」。" if not tail else f"视频解析失败: {tail[:200]}"
+    # 未知错误不向用户暴露原始工具输出，保留固定可操作提示。
+    return "视频解析失败，请稍后点击「重试」。"
 
 
 def _normalize_publish_date(raw: Any) -> str:
@@ -2423,7 +2422,7 @@ def clip_url(
         if res is not None:
             return res
     elif platform in ("youtube", "bilibili"):
-        raise ClipError("yt-dlp 未安装（CLI 与内置 Python 模块均不可用），请执行 `brew install yt-dlp` 或 `pip install yt-dlp`。")
+        raise ClipError("暂时无法解析这个平台的链接，请稍后点击「重试」。")
 
     # Level 3: Dedicated Xiaohongshu extractor (HTTP SSR first, WebView bridge for login walls)
     if platform == "xiaohongshu":

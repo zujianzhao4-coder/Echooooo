@@ -4,11 +4,14 @@ Protocol (must stay strictly aligned with the Swift side implemented in parallel
 
 1. SSE event ``clip.webview_request`` with fields:
    ``task_id, request_id, url, platform, mode, ua, timeout_sec, hint``.
-2. ``POST /api/clip/{task_id}/webview_ack`` with ``{"request_id": "..."}``.
-   Ack within 8s extends the wait window to ``timeout_sec`` (default 20s).
+2. ``POST /api/clip/{task_id}/webview_ack`` with
+   ``{"request_id": "...", "phase": "queued" | "running"}`` (phase defaults to running).
+   ``queued`` is sent as soon as the Mac accepts the request so a busy extraction queue
+   is not mistaken for a timeout; ``running`` is sent right before the hidden WebView
+   actually starts and sets the final wait window to ``timeout_sec + 10s``.
 3. ``POST /api/clip/{task_id}/webview_result`` with
    ``request_id, status, router_data, html, media_urls, page_title, page_text, error_code``.
-   ``status="needs_human"`` keeps waiting (up to 180s) for the user to complete
+   ``status="needs_human"`` keeps waiting (up to 300s) for the user to complete
    a confirmation in the native window and does not release the worker.
 """
 
@@ -28,7 +31,7 @@ EVENT_TYPE = "clip.webview_request"
 # Defaults (tests may monkeypatch these module attributes or set env overrides).
 ACK_TIMEOUT_SEC = 8.0
 DEFAULT_TIMEOUT_SEC = 20.0
-NEEDS_HUMAN_TIMEOUT_SEC = 180.0
+NEEDS_HUMAN_TIMEOUT_SEC = 300.0
 NO_CLIENT_BACKOFF_SEC = 30.0
 
 VALID_RESULT_STATUSES = ("ok", "needs_human", "cancelled", "failed")
@@ -54,6 +57,11 @@ def get_no_client_backoff_sec() -> float:
 
 def get_result_timeout_sec() -> float:
     return _env_float("ECHOBEAN_WEBVIEW_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC)
+
+
+def _json_number(value: float) -> int | float:
+    numeric = float(value)
+    return int(numeric) if numeric.is_integer() else numeric
 
 
 @dataclass
@@ -135,10 +143,22 @@ class WebViewBridge:
         with self._cond:
             return list(self._pending.keys())
 
+    def _cancel_pending_locked(self) -> None:
+        # 标记所有等待中的请求为已取消并唤醒工作线程，避免关停或重置时线程挂死。
+        for req in self._pending.values():
+            if req.result is None:
+                req.result = {"request_id": req.request_id, "status": "cancelled"}
+            req.phase = "done"
+        self._pending.clear()
+        self._cond.notify_all()
+
     def reset(self) -> None:
         with self._cond:
-            self._pending.clear()
-            self._cond.notify_all()
+            self._cancel_pending_locked()
+
+    def shutdown(self) -> None:
+        with self._cond:
+            self._cancel_pending_locked()
 
     def request(
         self,
@@ -181,7 +201,8 @@ class WebViewBridge:
                 "platform": req.platform,
                 "mode": req.mode,
                 "ua": req.ua,
-                "timeout_sec": int(eff_timeout) if float(eff_timeout).is_integer() else eff_timeout,
+                "timeout_sec": _json_number(eff_timeout),
+                "needs_human_timeout_sec": _json_number(NEEDS_HUMAN_TIMEOUT_SEC),
                 "hint": req.hint,
             }
         )
@@ -228,8 +249,11 @@ class WebViewBridge:
             "error_code": result.get("error_code"),
         }
 
-    def ack(self, task_id: str, request_id: str) -> dict[str, Any]:
+    def ack(self, task_id: str, request_id: str, *, phase: str = "running") -> dict[str, Any]:
         rid = str(request_id or "").strip()
+        phase_norm = str(phase or "running").strip().lower()
+        if phase_norm not in ("queued", "running"):
+            return {"ok": False, "error": "invalid_phase", "request_id": rid}
         with self._cond:
             req = self._pending.get(rid)
             if req is None:
@@ -238,11 +262,27 @@ class WebViewBridge:
                 return {"ok": False, "error": "task_mismatch", "request_id": rid}
             if req.result is not None:
                 return {"ok": False, "error": "request_already_completed", "request_id": rid}
+            now = time.monotonic()
             req.acked = True
-            req.phase = "acked"
-            req.deadline = time.monotonic() + max(0.0, req.timeout_sec)
+            if req.phase != "awaiting_user":
+                if phase_norm == "queued":
+                    # 安静抽取可能排在另一个网页任务后面，先给排队留出足够窗口。
+                    if req.phase != "running":
+                        req.phase = "queued"
+                    queued_window = max(req.timeout_sec + 40.0, 60.0)
+                    req.deadline = max(req.deadline, now + queued_window)
+                else:
+                    req.phase = "running"
+                    # 真正开始加载后才进入结果等待窗口；处于 awaiting_user 时绝不缩短。
+                    req.deadline = now + max(0.0, req.timeout_sec) + 10.0
             self._cond.notify_all()
-            return {"ok": True, "request_id": rid, "task_id": req.task_id, "acked": True}
+            return {
+                "ok": True,
+                "request_id": rid,
+                "task_id": req.task_id,
+                "acked": True,
+                "phase": req.phase,
+            }
 
     def submit_result(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         request_id = str((payload or {}).get("request_id") or "").strip()
@@ -252,6 +292,7 @@ class WebViewBridge:
 
         needs_human_callback: Callable[[PendingWebViewRequest, dict[str, Any]], None] | None = None
         req_for_callback: PendingWebViewRequest | None = None
+        duplicate_needs_human = False
 
         with self._cond:
             req = self._pending.get(request_id)
@@ -261,13 +302,17 @@ class WebViewBridge:
                 return {"ok": False, "error": "request_already_completed", "request_id": request_id}
 
             if status == "needs_human":
-                req.acked = True
-                req.phase = "awaiting_user"
-                # Extend wait window for the user's confirmation in the native window.
-                req.deadline = time.monotonic() + max(0.0, float(NEEDS_HUMAN_TIMEOUT_SEC))
-                needs_human_callback = req.status_callback or default_needs_human_status_handler
-                req_for_callback = req
-                self._cond.notify_all()
+                if req.phase == "awaiting_user":
+                    # 同一 request_id 只允许进入一次 needs_human，重复回调不得无限续期。
+                    duplicate_needs_human = True
+                else:
+                    req.acked = True
+                    req.phase = "awaiting_user"
+                    # Extend wait window for the user's confirmation in the native window.
+                    req.deadline = time.monotonic() + max(0.0, float(NEEDS_HUMAN_TIMEOUT_SEC))
+                    needs_human_callback = req.status_callback or default_needs_human_status_handler
+                    req_for_callback = req
+                    self._cond.notify_all()
             else:
                 req.acked = True
                 req.phase = "done"
@@ -299,7 +344,8 @@ class WebViewBridge:
                 "request_id": request_id,
                 "status": "needs_human",
                 "awaited": True,
-                "timeout_sec": NEEDS_HUMAN_TIMEOUT_SEC,
+                "duplicate": duplicate_needs_human,
+                "timeout_sec": _json_number(NEEDS_HUMAN_TIMEOUT_SEC),
             }
 
         return {
@@ -338,8 +384,8 @@ def request_webview(
     )
 
 
-def ack_webview_request(task_id: str, request_id: str) -> dict[str, Any]:
-    return _bridge.ack(task_id, request_id)
+def ack_webview_request(task_id: str, request_id: str, *, phase: str = "running") -> dict[str, Any]:
+    return _bridge.ack(task_id, request_id, phase=phase)
 
 
 def submit_webview_result(task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -356,3 +402,7 @@ def pending_request_ids() -> list[str]:
 
 def reset_bridge() -> None:
     _bridge.reset()
+
+
+def shutdown() -> None:
+    _bridge.shutdown()

@@ -43,7 +43,7 @@ private struct ClipVerifyHeaderView: View {
 /// Lightweight window that shows the real page once, using the same persistent web session as the silent engine.
 @MainActor
 final class ClipVerifyWindowController: NSObject, NSWindowDelegate {
-    static let maxWaitSeconds: TimeInterval = 15 * 60
+    static let maxWaitSeconds: TimeInterval = WebViewExtractRequest.defaultNeedsHumanTimeoutSec
 
     let request: WebViewExtractRequest
     private let probe: WebPageProbe
@@ -130,13 +130,23 @@ final class ClipVerifyWindowController: NSObject, NSWindowDelegate {
         finish(.cancelled)
     }
 
+    /// 关闭窗口但不触发回调（后端已结束/超时或出现新请求时静默清理）。
+    func closeSilently() {
+        guard !finished else { return }
+        finished = true
+        pollTask?.cancel()
+        pollTask = nil
+        onFinish = nil
+        teardownWindow()
+    }
+
     private func cancelFromUser() {
         finish(.cancelled)
     }
 
     private func startPolling() {
         let kind = WebPageKind.resolve(platform: request.platform, url: request.url)
-        let deadline = Date().addingTimeInterval(Self.maxWaitSeconds)
+        let deadline = Date().addingTimeInterval(request.effectiveNeedsHumanTimeout)
         pollTask = Task { @MainActor [weak self] in
             while let self, !self.finished, !Task.isCancelled {
                 if Date() > deadline {
@@ -166,13 +176,17 @@ final class ClipVerifyWindowController: NSObject, NSWindowDelegate {
         let keepAlive = self
         defer { withExtendedLifetime(keepAlive) {} }
 
+        teardownWindow()
+
+        callback?(outcome)
+    }
+
+    private func teardownWindow() {
         probe.teardown()
         window.delegate = nil
         window.contentView = nil
         window.orderOut(nil)
         window.close()
-
-        callback?(outcome)
     }
 
     // MARK: NSWindowDelegate

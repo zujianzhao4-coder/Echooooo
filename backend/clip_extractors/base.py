@@ -19,6 +19,7 @@ class ClipErrorCode(str, Enum):
     NOT_FOUND = "not_found"
     THROTTLED = "throttled"
     NEEDS_HUMAN = "needs_human"
+    NEEDS_HUMAN_TIMEOUT = "needs_human_timeout"
     NETWORK = "network"
     NO_MEDIA = "no_media"
     EXTRACT_FAILED = "extract_failed"
@@ -31,6 +32,7 @@ _CLIP_ERROR_MESSAGES: dict[str, str] = {
     ClipErrorCode.NOT_FOUND.value: "这条抖音已被删除，或作者设成了私密。",
     ClipErrorCode.THROTTLED.value: "抖音暂时限制了访问，请半分钟后点击「重试」。",
     ClipErrorCode.NEEDS_HUMAN.value: "这条内容需要你在窗口中完成一次确认，通过后会自动继续。",
+    ClipErrorCode.NEEDS_HUMAN_TIMEOUT.value: "确认已超时，请点击「重试」再试一次。",
     ClipErrorCode.NETWORK.value: "暂时连不上目标站点，检查网络后点击「重试」。",
     ClipErrorCode.NO_MEDIA.value: "这条内容没有可提取的声音或文字。",
     ClipErrorCode.EXTRACT_FAILED.value: "暂时无法提取这条内容，请稍后点击「重试」。",
@@ -120,21 +122,20 @@ class TokenBucket:
                 return True
             return False
 
-    def acquire(self, tokens: float = 1.0, *, max_wait_sec: float = 60.0) -> float:
-        """Block until ``tokens`` are available; returns waited seconds."""
+    def acquire(self, tokens: float = 1.0, *, max_wait_sec: float = 60.0) -> bool:
+        """Block until ``tokens`` are available; returns False when the wait expires."""
         need = float(tokens)
-        started = time.monotonic()
-        deadline = started + max_wait_sec
+        deadline = time.monotonic() + max_wait_sec
         while True:
             with self._lock:
                 self._refill_locked()
                 if self._tokens >= need:
                     self._tokens -= need
-                    return time.monotonic() - started
+                    return True
                 wait_for = (need - self._tokens) / self.rate
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return time.monotonic() - started
+                return False
             time.sleep(max(0.001, min(wait_for, remaining, 1.0)))
 
     def reset(self) -> None:
@@ -152,8 +153,15 @@ class TokenBucket:
 class TTLCache:
     """Small thread-safe in-memory TTL cache for parsed video payloads."""
 
-    def __init__(self, default_ttl_sec: float = 600.0, *, clock: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        default_ttl_sec: float = 600.0,
+        *,
+        clock: Callable[[], float] | None = None,
+        max_entries: int = 512,
+    ) -> None:
         self.default_ttl_sec = float(default_ttl_sec)
+        self.max_entries = max(1, int(max_entries))
         self._clock = clock or time.monotonic
         self._items: dict[str, tuple[float, Any]] = {}
         self._lock = threading.Lock()
@@ -172,8 +180,16 @@ class TTLCache:
 
     def set(self, key: str, value: Any, ttl_sec: float | None = None) -> None:
         ttl = self.default_ttl_sec if ttl_sec is None else float(ttl_sec)
+        now = self._clock()
         with self._lock:
-            self._items[key] = (self._clock() + max(0.0, ttl), copy.deepcopy(value))
+            # 清理过期条目，并在写入新 key 前按最早过期时间淘汰，避免内存无限增长。
+            expired = [k for k, (expires_at, _v) in self._items.items() if expires_at <= now]
+            for old_key in expired:
+                self._items.pop(old_key, None)
+            if key not in self._items and len(self._items) >= self.max_entries:
+                oldest_key = min(self._items, key=lambda k: self._items[k][0])
+                self._items.pop(oldest_key, None)
+            self._items[key] = (now + max(0.0, ttl), copy.deepcopy(value))
 
     def delete(self, key: str) -> None:
         with self._lock:

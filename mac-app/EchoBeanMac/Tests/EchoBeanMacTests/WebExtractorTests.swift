@@ -157,13 +157,16 @@ struct WebExtractorLogicTests {
     func requestDecodingAndAck() throws {
         let json = #"""
         {"task_id":"clip_abc","request_id":"7f4a","url":"https://www.iesdouyin.com/share/video/1/",
-         "platform":"douyin","mode":"silent","ua":"mobile","timeout_sec":20,"hint":"throttled"}
+         "platform":"douyin","mode":"silent","ua":"mobile","timeout_sec":20,
+         "needs_human_timeout_sec":300,"hint":"throttled"}
         """#
         let request = try JSONDecoder().decode(WebViewExtractRequest.self, from: Data(json.utf8))
         #expect(request.taskId == "clip_abc")
         #expect(request.requestId == "7f4a")
         #expect(request.isSilent)
         #expect(request.effectiveTimeout == 20)
+        #expect(request.needsHumanTimeoutSec == 300)
+        #expect(request.effectiveNeedsHumanTimeout == 300)
         #expect(request.hint == "throttled")
 
         let sse = try JSONDecoder().decode(SSETaskPayload.self, from: Data(json.utf8))
@@ -171,6 +174,11 @@ struct WebExtractorLogicTests {
 
         let ack = try JSONEncoder().encode(WebViewAckPayload(requestId: "7f4a"))
         #expect(String(data: ack, encoding: .utf8) == #"{"request_id":"7f4a"}"#)
+
+        let ackQueued = try JSONEncoder().encode(WebViewAckPayload(requestId: "7f4a", phase: "queued"))
+        let queuedObject = try #require(JSONSerialization.jsonObject(with: ackQueued) as? [String: Any])
+        #expect(queuedObject["request_id"] as? String == "7f4a")
+        #expect(queuedObject["phase"] as? String == "queued")
     }
 
     // MARK: Task metadata
@@ -233,6 +241,105 @@ struct WebExtractorLogicTests {
         let without = ClipSubmitRequest(url: "https://a.b", sourceApp: "web", note: "", clippedAt: "x", sync: false)
         let plain = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(without)) as? [String: Any])
         #expect(plain["raw_share_text"] == nil)
+    }
+
+    // MARK: Verification lifecycle and timeout contract
+
+    private func makeRequest(
+        taskId: String = "task-1",
+        requestId: String,
+        needsHumanTimeoutSec: Double = WebViewExtractRequest.defaultNeedsHumanTimeoutSec
+    ) -> WebViewExtractRequest {
+        WebViewExtractRequest(
+            taskId: taskId,
+            requestId: requestId,
+            url: "https://www.iesdouyin.com/share/video/7721395984437218575/",
+            platform: "douyin",
+            mode: "silent",
+            ua: "mobile",
+            timeoutSec: 20,
+            hint: "throttled",
+            needsHumanTimeoutSec: needsHumanTimeoutSec
+        )
+    }
+
+    @Test("Verification registry keys active requests by request id and clears on task terminal events")
+    func verificationRegistryLifecycle() {
+        var registry = ClipVerificationRegistry()
+        let created = Date(timeIntervalSince1970: 1_000)
+        let first = makeRequest(requestId: "req-1")
+        let second = makeRequest(requestId: "req-2")
+
+        #expect(registry.begin(for: first, now: created) == nil)
+        #expect(registry.activeRequestId(for: "task-1") == "req-1")
+        #expect(registry.pending(for: "task-1")?.request.requestId == "req-1")
+        #expect(registry.hasOpenableVerification(for: "task-1", now: created.addingTimeInterval(299)))
+        #expect(!registry.hasOpenableVerification(for: "task-1", now: created.addingTimeInterval(301)))
+
+        // A new request id for the same task returns the previous id so its window can be closed.
+        #expect(registry.begin(for: second, now: created) == "req-1")
+        #expect(registry.activeRequestId(for: "task-1") == "req-2")
+        #expect(registry.pending(for: "task-1")?.request.requestId == "req-2")
+
+        // A stale callback from the superseded request cannot clear the new pending request.
+        #expect(registry.clear(taskId: "task-1", requestId: "req-1") == nil)
+        #expect(registry.activeRequestId(for: "task-1") == "req-2")
+
+        // task.done / task.error / retry / delete all call clearTask.
+        #expect(registry.clearTask("task-1") == "req-2")
+        #expect(registry.activeRequestId(for: "task-1") == nil)
+        #expect(registry.pending(for: "task-1") == nil)
+
+        #expect(registry.begin(for: first, now: created) == nil)
+        #expect(registry.clearAll() == ["req-1"])
+        #expect(registry.pendingByTask.isEmpty)
+    }
+
+    @Test("Confirmation window timeout matches backend 300s server value")
+    @MainActor
+    func confirmationTimeoutWindow() {
+        #expect(WebViewExtractRequest.defaultNeedsHumanTimeoutSec == 300)
+        #expect(ClipVerifyWindowController.maxWaitSeconds == 300)
+        let defaultRequest = makeRequest(requestId: "req-default")
+        #expect(defaultRequest.effectiveNeedsHumanTimeout == 300)
+        let serverRequest = makeRequest(requestId: "req-custom", needsHumanTimeoutSec: 420)
+        #expect(serverRequest.effectiveNeedsHumanTimeout == 420)
+
+        let created = Date(timeIntervalSince1970: 1_000)
+        let pending = PendingVerifyRequest(request: defaultRequest, createdAt: created)
+        #expect(!pending.isExpired(at: created.addingTimeInterval(299)))
+        #expect(!pending.isExpired(at: created.addingTimeInterval(300)))
+        #expect(pending.isExpired(at: created.addingTimeInterval(301)))
+    }
+
+    @Test("ClipVerifyWindow closeSilently tears down without invoking its callback")
+    @MainActor
+    func verifyWindowSilentClose() {
+        var callbackCount = 0
+        let request = makeRequest(taskId: "task-w", requestId: "req-w")
+        let controller = ClipVerifyWindowController(request: request) { _ in
+            callbackCount += 1
+        }
+        controller.closeSilently()
+        #expect(!controller.isVisible)
+        #expect(callbackCount == 0)
+    }
+
+    @Test("404 stale ack is discarded before silent WebView extraction starts")
+    @MainActor
+    func staleAckDiscardsSilentExtraction() async {
+        #expect(!WebViewAckPolicy.shouldContinue(after: APIError.httpError(statusCode: 404, message: "gone")))
+        #expect(WebViewAckPolicy.shouldContinue(after: APIError.httpError(statusCode: 500, message: "busy")))
+        #expect(WebViewAckPolicy.shouldContinue(after: nil))
+
+        var gateCalled = false
+        let request = makeRequest(taskId: "task-stale", requestId: "req-stale")
+        let outcome = await WebExtractor.shared.extractSilently(request: request) {
+            gateCalled = true
+            return false
+        }
+        #expect(gateCalled)
+        #expect(outcome == .discarded)
     }
 
     // MARK: Copy hygiene

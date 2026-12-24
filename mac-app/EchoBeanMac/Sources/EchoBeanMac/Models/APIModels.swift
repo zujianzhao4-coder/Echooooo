@@ -3399,6 +3399,7 @@ struct SSETaskPayload: Codable, Equatable, Sendable {
     let mode: String?
     let ua: String?
     let timeoutSec: Double?
+    let needsHumanTimeoutSec: Double?
     let hint: String?
 
     enum CodingKeys: String, CodingKey {
@@ -3406,6 +3407,7 @@ struct SSETaskPayload: Codable, Equatable, Sendable {
         case url, platform, mode, ua, hint
         case requestId = "request_id"
         case timeoutSec = "timeout_sec"
+        case needsHumanTimeoutSec = "needs_human_timeout_sec"
         case taskId = "task_id"
         case stageLabel = "stage_label"
         case progressPct = "progress_pct"
@@ -3440,6 +3442,7 @@ struct SSETaskPayload: Codable, Equatable, Sendable {
         mode = try? c.decodeIfPresent(String.self, forKey: .mode)
         ua = try? c.decodeIfPresent(String.self, forKey: .ua)
         timeoutSec = try? c.decodeIfPresent(Double.self, forKey: .timeoutSec)
+        needsHumanTimeoutSec = try? c.decodeIfPresent(Double.self, forKey: .needsHumanTimeoutSec)
         hint = try? c.decodeIfPresent(String.self, forKey: .hint)
     }
 
@@ -3456,7 +3459,8 @@ struct SSETaskPayload: Codable, Equatable, Sendable {
             mode: mode ?? "silent",
             ua: ua ?? "mobile",
             timeoutSec: timeoutSec ?? 20,
-            hint: hint
+            hint: hint,
+            needsHumanTimeoutSec: needsHumanTimeoutSec ?? WebViewExtractRequest.defaultNeedsHumanTimeoutSec
         )
     }
 }
@@ -3577,6 +3581,8 @@ enum JSONValue: Codable, Equatable, Sendable {
 // MARK: - Backend <-> App web page extraction contract (`clip.webview_request`)
 
 struct WebViewExtractRequest: Codable, Equatable, Sendable {
+    static let defaultNeedsHumanTimeoutSec: TimeInterval = 300
+
     let taskId: String
     let requestId: String
     let url: String
@@ -3585,12 +3591,14 @@ struct WebViewExtractRequest: Codable, Equatable, Sendable {
     let ua: String
     let timeoutSec: Double
     let hint: String?
+    let needsHumanTimeoutSec: Double
 
     enum CodingKeys: String, CodingKey {
         case url, platform, mode, ua, hint
         case taskId = "task_id"
         case requestId = "request_id"
         case timeoutSec = "timeout_sec"
+        case needsHumanTimeoutSec = "needs_human_timeout_sec"
     }
 
     init(
@@ -3601,7 +3609,8 @@ struct WebViewExtractRequest: Codable, Equatable, Sendable {
         mode: String = "silent",
         ua: String = "mobile",
         timeoutSec: Double = 20,
-        hint: String? = nil
+        hint: String? = nil,
+        needsHumanTimeoutSec: Double = WebViewExtractRequest.defaultNeedsHumanTimeoutSec
     ) {
         self.taskId = taskId
         self.requestId = requestId
@@ -3611,6 +3620,7 @@ struct WebViewExtractRequest: Codable, Equatable, Sendable {
         self.ua = ua
         self.timeoutSec = timeoutSec
         self.hint = hint
+        self.needsHumanTimeoutSec = needsHumanTimeoutSec
     }
 
     init(from decoder: Decoder) throws {
@@ -3627,6 +3637,11 @@ struct WebViewExtractRequest: Codable, Equatable, Sendable {
             timeoutSec = 20
         }
         hint = try c.decodeIfPresent(String.self, forKey: .hint)
+        if let nh = try? c.decodeIfPresent(Double.self, forKey: .needsHumanTimeoutSec) {
+            needsHumanTimeoutSec = nh
+        } else {
+            needsHumanTimeoutSec = Self.defaultNeedsHumanTimeoutSec
+        }
     }
 
     /// Silent mode never needs a visible window; any other mode asks the user directly.
@@ -3635,25 +3650,44 @@ struct WebViewExtractRequest: Codable, Equatable, Sendable {
     var effectiveTimeout: TimeInterval {
         timeoutSec.isFinite && timeoutSec > 0 ? min(timeoutSec, 120) : 20
     }
+
+    /// Confirmation-window wait window shared with the backend (`needs_human_timeout_sec`).
+    var effectiveNeedsHumanTimeout: TimeInterval {
+        needsHumanTimeoutSec.isFinite && needsHumanTimeoutSec > 0
+            ? needsHumanTimeoutSec
+            : Self.defaultNeedsHumanTimeoutSec
+    }
 }
 
 struct WebViewAckPayload: Codable, Equatable, Sendable {
     let requestId: String
+    let phase: String?
 
     enum CodingKeys: String, CodingKey {
         case requestId = "request_id"
+        case phase
+    }
+
+    init(requestId: String, phase: String? = nil) {
+        self.requestId = requestId
+        self.phase = phase
     }
 }
 
 struct WebViewAckResponse: Decodable, Sendable {
     let ok: Bool?
+    let timeoutSec: Double?
 
     init(from decoder: Decoder) throws {
         let c = try? decoder.container(keyedBy: CodingKeys.self)
         ok = (try? c?.decodeIfPresent(Bool.self, forKey: .ok)) ?? nil
+        timeoutSec = (try? c?.decodeIfPresent(Double.self, forKey: .timeoutSec)) ?? nil
     }
 
-    enum CodingKeys: String, CodingKey { case ok }
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case timeoutSec = "timeout_sec"
+    }
 }
 
 struct WebViewExtractResultPayload: Codable, Equatable, Sendable {

@@ -264,7 +264,9 @@ final class AppState: ObservableObject {
     @Published var deletingIds: Set<String> = []
 
     /// Page confirmations the backend is waiting for, keyed by task id.
-    @Published private(set) var pendingVerifyRequests: [String: PendingVerifyRequest] = [:]
+    var pendingVerifyRequests: [String: PendingVerifyRequest] { verificationRegistry.pendingByTask }
+    private var verificationRegistry = ClipVerificationRegistry()
+    /// Confirmation windows are keyed by request id so a new request for the same task never collides.
     private var verifyWindowControllers: [String: ClipVerifyWindowController] = [:]
     private var handledWebViewRequestIds: [String] = []
     private let webExtractor = WebExtractor.shared
@@ -1763,6 +1765,9 @@ final class AppState: ObservableObject {
 
         switch evType {
         case "task.done":
+            if let tid = p.taskId, !tid.isEmpty {
+                closeVerification(for: tid)
+            }
             let statusLower = (p.status ?? "done").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let isActuallyDone = statusLower == "done" || statusLower == "completed"
             if let tid = p.taskId, !tid.isEmpty, var activeClip = islandClipActivity, activeClip.taskId == tid {
@@ -1795,6 +1800,9 @@ final class AppState: ObservableObject {
                 }
             }
         case "task.error":
+            if let tid = p.taskId, !tid.isEmpty {
+                closeVerification(for: tid)
+            }
             if let tid = p.taskId, !tid.isEmpty, var activeClip = islandClipActivity, activeClip.taskId == tid {
                 let err = ErrorMessageCleaner.clean(p.error) ?? "收录异常"
                 activeClip.phase = .failed(message: err)
@@ -1812,6 +1820,7 @@ final class AppState: ObservableObject {
             scheduleSSERefresh(delayMs: 250)
         case "task.deleted":
             if let tid = p.taskId, !tid.isEmpty {
+                closeVerification(for: tid)
                 tasks.removeAll { $0.id == tid }
                 daily?.tasks.removeAll { $0.id == tid }
                 if selectedTaskId == tid {
@@ -2453,17 +2462,39 @@ final class AppState: ObservableObject {
 
     // MARK: - Built-in web page extraction (`clip.webview_request`)
 
-    struct PendingVerifyRequest: Equatable {
-        let request: WebViewExtractRequest
-        let createdAt: Date
-
-        /// The backend stops waiting after a while; older confirmations restart the clip instead.
-        var isExpired: Bool { Date().timeIntervalSince(createdAt) > 20 * 60 }
+    func hasOpenableVerification(for taskId: String) -> Bool {
+        verificationRegistry.hasOpenableVerification(for: taskId)
     }
 
-    func hasOpenableVerification(for taskId: String) -> Bool {
-        guard let pending = pendingVerifyRequests[taskId] else { return false }
-        return !pending.isExpired
+    /// Closes any pending confirmation for a task and clears its window (task ended/retried/deleted).
+    private func closeVerification(for taskId: String) {
+        guard let requestId = verificationRegistry.clearTask(taskId) else { return }
+        if let controller = verifyWindowControllers.removeValue(forKey: requestId) {
+            controller.closeSilently()
+        }
+    }
+
+    /// Same as above but only when the callback still belongs to the active request id.
+    private func closeVerification(taskId: String, requestId: String) {
+        guard verificationRegistry.clear(taskId: taskId, requestId: requestId) != nil else { return }
+        if let controller = verifyWindowControllers.removeValue(forKey: requestId) {
+            controller.closeSilently()
+        }
+    }
+
+    /// Sends one ack phase; returns false only when the backend no longer knows the request (404).
+    private func sendWebViewAck(_ request: WebViewExtractRequest, phase: String) async -> Bool {
+        do {
+            try await apiClient.ackWebViewRequest(
+                taskId: request.taskId,
+                requestId: request.requestId,
+                phase: phase,
+                token: localPairingToken
+            )
+            return true
+        } catch {
+            return WebViewAckPolicy.shouldContinue(after: error)
+        }
     }
 
     func handleWebViewRequest(_ request: WebViewExtractRequest) {
@@ -2474,23 +2505,26 @@ final class AppState: ObservableObject {
             handledWebViewRequestIds.removeFirst(handledWebViewRequestIds.count - 64)
         }
 
-        let token = localPairingToken
-        Task { [weak self] in
-            guard let self else { return }
-            try? await self.apiClient.ackWebViewRequest(
-                taskId: request.taskId,
-                requestId: request.requestId,
-                token: token
-            )
+        // A new request id for the same task supersedes any pending confirmation/window.
+        if verificationRegistry.activeRequestId(for: request.taskId) != request.requestId
+            || verificationRegistry.pending(for: request.taskId)?.request.requestId != request.requestId {
+            closeVerification(for: request.taskId)
         }
 
         Task { [weak self] in
             guard let self else { return }
+            // P1-2: ack queued first; a 404 stale replay is silently discarded before extraction starts.
+            let queuedOK = await self.sendWebViewAck(request, phase: "queued")
+            if !queuedOK { return }
             if !request.isSilent {
                 await self.requestHumanConfirmation(for: request, reportToBackend: true)
                 return
             }
-            let outcome = await self.webExtractor.extractSilently(request: request)
+            let outcome = await self.webExtractor.extractSilently(request: request) { [weak self] in
+                guard let self else { return false }
+                // Send running right before the hidden page starts; 404 also discards silently.
+                return await self.sendWebViewAck(request, phase: "running")
+            }
             switch outcome {
             case .ok(let payload):
                 await self.sendWebViewResult(
@@ -2508,12 +2542,19 @@ final class AppState: ObservableObject {
                         errorCode: code
                     )
                 )
+            case .discarded:
+                return
             }
         }
     }
 
     private func requestHumanConfirmation(for request: WebViewExtractRequest, reportToBackend: Bool) async {
-        pendingVerifyRequests[request.taskId] = PendingVerifyRequest(request: request, createdAt: Date())
+        let previousRequestId = verificationRegistry.begin(for: request, now: Date())
+        if let previousRequestId, previousRequestId != request.requestId {
+            if let controller = verifyWindowControllers.removeValue(forKey: previousRequestId) {
+                controller.closeSilently()
+            }
+        }
         if reportToBackend {
             await sendWebViewResult(
                 taskId: request.taskId,
@@ -2531,6 +2572,11 @@ final class AppState: ObservableObject {
         do {
             try await apiClient.submitWebViewResult(taskId: taskId, payload: payload, token: localPairingToken)
         } catch {
+            if case APIError.httpError(let statusCode, _) = error, statusCode == 404 {
+                // 任务已结束或确认超时：静默关闭对应窗口，不弹出红色错误横幅。
+                closeVerification(taskId: taskId, requestId: payload.requestId)
+                return
+            }
             if payload.status != .needsHuman {
                 showBanner("网页内容暂时未能送达，可稍后重试", isError: true)
             }
@@ -2542,7 +2588,7 @@ final class AppState: ObservableObject {
         if hasOpenableVerification(for: taskId) {
             presentVerifyWindow(for: taskId, activate: true)
         } else {
-            pendingVerifyRequests[taskId] = nil
+            closeVerification(for: taskId)
             Task { [weak self] in
                 await self?.retranscribeSegment(taskId)
             }
@@ -2550,34 +2596,36 @@ final class AppState: ObservableObject {
     }
 
     private func presentVerifyWindow(for taskId: String, activate: Bool) {
-        if let existing = verifyWindowControllers[taskId] {
+        guard let pending = verificationRegistry.pending(for: taskId), !pending.isExpired else { return }
+        let request = pending.request
+        let requestId = request.requestId
+        if let existing = verifyWindowControllers[requestId] {
             existing.show(activate: activate)
             return
         }
-        guard let pending = pendingVerifyRequests[taskId], !pending.isExpired else { return }
-        let request = pending.request
         let controller = ClipVerifyWindowController(request: request) { [weak self] outcome in
             guard let self else { return }
-            self.verifyWindowControllers[taskId] = nil
-            self.pendingVerifyRequests[taskId] = nil
+            self.verifyWindowControllers.removeValue(forKey: requestId)
+            let wasActive = self.verificationRegistry.clear(taskId: taskId, requestId: requestId) != nil
+            guard wasActive else { return }
             Task { [weak self] in
                 guard let self else { return }
                 switch outcome {
                 case .verified(let payload):
                     await self.sendWebViewResult(
                         taskId: taskId,
-                        payload: payload.resultPayload(requestId: request.requestId)
+                        payload: payload.resultPayload(requestId: requestId)
                     )
                 case .cancelled:
                     await self.sendWebViewResult(
                         taskId: taskId,
-                        payload: WebViewExtractResultPayload(requestId: request.requestId, status: .cancelled)
+                        payload: WebViewExtractResultPayload(requestId: requestId, status: .cancelled)
                     )
                 }
                 self.scheduleSSERefresh(delayMs: 250)
             }
         }
-        verifyWindowControllers[taskId] = controller
+        verifyWindowControllers[requestId] = controller
         controller.show(activate: activate)
     }
 
@@ -2587,12 +2635,13 @@ final class AppState: ObservableObject {
             controller.closeProgrammatically()
         }
         verifyWindowControllers.removeAll()
-        pendingVerifyRequests.removeAll()
+        verificationRegistry.clearAll()
         await webExtractor.resetSession()
     }
 
     func retranscribeSegment(_ segmentId: String, engine: String? = nil) async {
         guard !retranscribingIds.contains(segmentId) else { return }
+        closeVerification(for: segmentId)
         retranscribingIds.insert(segmentId)
         defer { retranscribingIds.remove(segmentId) }
 
@@ -2638,6 +2687,7 @@ final class AppState: ObservableObject {
         var stillFailed = 0
         for item in failedTasks {
             guard !retranscribingIds.contains(item.id) else { continue }
+            closeVerification(for: item.id)
             retranscribingIds.insert(item.id)
             defer { retranscribingIds.remove(item.id) }
             do {
@@ -2669,6 +2719,7 @@ final class AppState: ObservableObject {
 
     func deleteSegment(_ segmentId: String) async {
         guard !deletingIds.contains(segmentId) else { return }
+        closeVerification(for: segmentId)
         deletingIds.insert(segmentId)
         defer { deletingIds.remove(segmentId) }
 
