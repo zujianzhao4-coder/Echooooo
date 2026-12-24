@@ -402,7 +402,10 @@ Language: zh-Hans
         assert r3.status_code == 200
         d3 = r3.json()
         assert d3["status"] == "error"
-        assert "Cookies" in (d3["error"] or "")
+        assert "暂时无法提取" in (d3["error"] or "")
+        assert "Cookies" not in (d3["error"] or "")
+        assert "Playwright" not in (d3["error"] or "")
+        assert d3["clip_error_code"] == "extract_failed"
 
         # Summarize and verify Clip notes + [[Clips/...]] wikilinks in Daily note
         sum_r = client.post("/api/summarize", json={"date": test_date})
@@ -1423,7 +1426,9 @@ def test_share_payload_parser_and_4level_clip_fallbacks(
         de = r_err.json()
         assert de["status"] == "error"
         assert de["title"] == "保留分享标题"
-        assert "xsec_token" in (de["error"] or "")
+        assert "完整分享链接" in (de["error"] or "")
+        assert "xsec_token" not in (de["error"] or "")
+        assert "Cookies" not in (de["error"] or "")
         assert "github.com/yt-dlp" not in (de["error"] or "")
         assert "Traceback" not in (de["error"] or "")
 
