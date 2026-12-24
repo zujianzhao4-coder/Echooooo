@@ -248,6 +248,8 @@ struct SetupSettingsView: View {
     @State private var showAdvancedSettings = false
     @State private var showIOSGuide = false
     @State private var showServiceDiagnostics = false
+    @State private var isResettingWebSession = false
+    @State private var didResetWebSession = false
 
     private let cloudASRPresets = ASREngineCatalog.cloudPresets
 
@@ -814,6 +816,51 @@ struct SetupSettingsView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+
+            EchoCard {
+                HStack(alignment: .center, spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(EchoTheme.indigoAccent.opacity(0.12))
+                            .frame(width: 38, height: 38)
+                        Image(systemName: "globe")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(EchoTheme.indigoAccent)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("内置网页会话")
+                            .font(.subheadline.weight(.medium))
+                        Text("收藏视频时用于打开分享页面，只保存在这台 Mac 上。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if didResetWebSession {
+                        Text("已重置")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Button(isResettingWebSession ? "正在重置…" : "重置会话") {
+                        isResettingWebSession = true
+                        didResetWebSession = false
+                        Task {
+                            await appState.resetClipWebSession()
+                            isResettingWebSession = false
+                            didResetWebSession = true
+                            try? await Task.sleep(nanoseconds: 3_000_000_000)
+                            didResetWebSession = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isResettingWebSession)
                     .fixedSize(horizontal: true, vertical: false)
                 }
             }

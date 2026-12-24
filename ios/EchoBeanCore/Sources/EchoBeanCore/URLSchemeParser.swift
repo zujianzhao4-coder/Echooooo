@@ -939,11 +939,18 @@ public enum URLSchemeParser {
             combined = replacingRegex("^\(NSRegularExpression.escapedPattern(for: author))", in: combined, with: " ")
         }
 
+        // Douyin copy-paste appends machine tokens such as `#... :2pm B@G.VL 12/07 jpQ:/`.
+        if sourceApp == "douyin" {
+            combined = stripDouyinShareNoise(combined)
+        }
+
         // Strip common platform share boilerplate
         let cleanupPatterns = [
             #"^\s*\d+(?:\.\d+)?\s*(?:[A-Za-z0-9@._/:+-]{3,24}\s+\d{2}/\d{2}\s+[A-Za-z:/]{2,10}\s+)?"#,
             #"复制打开抖音[，,\s]*(?:看看)?\s*"#,
             #"复制此链接[，,\s]*打开(?:Dou|抖)音.*$"#,
+            #"长按复制此条消息.*$"#,
+            #"打开(?:Dou|抖)音[，,\s]*(?:搜索)?[，,\s]*直接观看视频[！!]*"#,
             #"^\s*(?:\d+\s*)?小红书App[，,\s]*"#,
             #"复制本条信息[，,\s]*打开【?小红书】?.*$"#,
             #"打开【?小红书】?App查看精彩内容[！!]*"#,
@@ -968,6 +975,75 @@ public enum URLSchemeParser {
             cleaned = String(cleaned.prefix(200)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return (cleaned, author)
+    }
+
+    // MARK: - Douyin share noise
+
+    private static let douyinStrongNoisePatterns: [NSRegularExpression] = [
+        #"^:\d{1,2}(?:am|pm)$"#,                                   // :2pm
+        #"^[A-Za-z0-9]{1,4}@[A-Za-z0-9]{1,4}\.[A-Za-z0-9]{1,4}$"#,  // B@G.VL / t@E.ho
+        #"^[A-Za-z0-9]{2,6}:/$"#                                    // jpQ:/ / WZm:/
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let douyinWeakNoisePatterns: [NSRegularExpression] = [
+        #"^\d{1,2}/\d{1,2}$"#,        // 12/07
+        #"^#(?:\.{2,3}|…)$"#           // truncated hashtag marker
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: []) }
+
+    private static func matchesAny(_ token: String, _ patterns: [NSRegularExpression]) -> Bool {
+        let range = NSRange(token.startIndex..<token.endIndex, in: token)
+        return patterns.contains { $0.firstMatch(in: token, options: [], range: range) != nil }
+    }
+
+    /// Removes Douyin machine tokens (`:2pm`, `B@G.VL`, `jpQ:/`, `12/07`, `#...`) that surround the caption.
+    /// A run of tokens is only dropped when it contains at least one strong token, so a caption that merely
+    /// ends with a date-like word is left alone.
+    public static func stripDouyinShareNoise(_ text: String) -> String {
+        let tokens = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty else { return "" }
+
+        func isStrong(_ t: String) -> Bool { matchesAny(t, douyinStrongNoisePatterns) }
+        func isNoise(_ t: String) -> Bool { isStrong(t) || matchesAny(t, douyinWeakNoisePatterns) }
+
+        var drop = [Bool](repeating: false, count: tokens.count)
+        var i = 0
+        while i < tokens.count {
+            guard isNoise(tokens[i]) else { i += 1; continue }
+            var j = i
+            var hasStrong = false
+            while j < tokens.count, isNoise(tokens[j]) {
+                hasStrong = hasStrong || isStrong(tokens[j])
+                j += 1
+            }
+            if hasStrong {
+                for k in i..<j { drop[k] = true }
+            }
+            i = j
+        }
+        var kept = tokens.enumerated().filter { !drop[$0.offset] }.map(\.element)
+        if let last = kept.last, matchesAny(last, douyinWeakNoisePatterns), last.hasPrefix("#") {
+            kept.removeLast()
+        }
+        return kept.joined(separator: " ")
+    }
+
+    /// Cleans a pasted Douyin share message into a readable caption (no URL expected).
+    public static func cleanDouyinShareCaption(_ text: String) -> String {
+        var combined = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        combined = stripDouyinShareNoise(combined)
+        let patterns = [
+            #"复制打开抖音[，,\s]*(?:看看)?\s*"#,
+            #"复制此链接[，,\s]*打开(?:Dou|抖)音.*$"#,
+            #"长按复制此条消息.*$"#,
+            #"^\s*\d+(?:\.\d+)?\s+"#
+        ]
+        for pattern in patterns {
+            combined = replacingRegex(pattern, in: combined, with: " ")
+        }
+        return replacingRegex(#"\s+"#, in: combined, with: " ")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，;；。.!！")))
     }
 
     private static func firstCapture(pattern: String, in text: String) -> String? {

@@ -263,6 +263,12 @@ final class AppState: ObservableObject {
     @Published var retranscribingIds: Set<String> = []
     @Published var deletingIds: Set<String> = []
 
+    /// Page confirmations the backend is waiting for, keyed by task id.
+    @Published private(set) var pendingVerifyRequests: [String: PendingVerifyRequest] = [:]
+    private var verifyWindowControllers: [String: ClipVerifyWindowController] = [:]
+    private var handledWebViewRequestIds: [String] = []
+    private let webExtractor = WebExtractor.shared
+
     @Published var banner: BannerNotice?
     @Published var micAlertMessage: String?
     @Published var micAlertNeedsSystemSettings: Bool = false
@@ -1828,6 +1834,10 @@ final class AppState: ObservableObject {
             if let tid = p.taskId, !tasks.contains(where: { $0.id == tid }) && !(daily?.tasks.contains(where: { $0.id == tid }) ?? false) {
                 scheduleSSERefresh(delayMs: 400)
             }
+        case "clip.webview_request":
+            if let request = p.webViewRequest {
+                handleWebViewRequest(request)
+            }
         case "environment.deploy.progress", "environment.deploy.done", "environment.deploy.error":
             if let target = p.target, !target.isEmpty {
                 environmentPreflight.handleSSEEnvironmentEvent(
@@ -2319,6 +2329,7 @@ final class AppState: ObservableObject {
                 url: extracted.url,
                 note: finalNote,
                 sourceApp: resolvedSourceApp,
+                rawShareText: extracted.hadSurroundingCopy ? extracted.rawText : nil,
                 token: localPairingToken
             )
             if res.ok {
@@ -2438,6 +2449,146 @@ final class AppState: ObservableObject {
         } else {
             showBanner("口令校验仍未通过，请确认与服务端配置一致", isError: true)
         }
+    }
+
+    // MARK: - Built-in web page extraction (`clip.webview_request`)
+
+    struct PendingVerifyRequest: Equatable {
+        let request: WebViewExtractRequest
+        let createdAt: Date
+
+        /// The backend stops waiting after a while; older confirmations restart the clip instead.
+        var isExpired: Bool { Date().timeIntervalSince(createdAt) > 20 * 60 }
+    }
+
+    func hasOpenableVerification(for taskId: String) -> Bool {
+        guard let pending = pendingVerifyRequests[taskId] else { return false }
+        return !pending.isExpired
+    }
+
+    func handleWebViewRequest(_ request: WebViewExtractRequest) {
+        // SSE replays after reconnects; handle each request once.
+        guard !handledWebViewRequestIds.contains(request.requestId) else { return }
+        handledWebViewRequestIds.append(request.requestId)
+        if handledWebViewRequestIds.count > 64 {
+            handledWebViewRequestIds.removeFirst(handledWebViewRequestIds.count - 64)
+        }
+
+        let token = localPairingToken
+        Task { [weak self] in
+            guard let self else { return }
+            try? await self.apiClient.ackWebViewRequest(
+                taskId: request.taskId,
+                requestId: request.requestId,
+                token: token
+            )
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            if !request.isSilent {
+                await self.requestHumanConfirmation(for: request, reportToBackend: true)
+                return
+            }
+            let outcome = await self.webExtractor.extractSilently(request: request)
+            switch outcome {
+            case .ok(let payload):
+                await self.sendWebViewResult(
+                    taskId: request.taskId,
+                    payload: payload.resultPayload(requestId: request.requestId)
+                )
+            case .needsHuman:
+                await self.requestHumanConfirmation(for: request, reportToBackend: true)
+            case .failed(let code):
+                await self.sendWebViewResult(
+                    taskId: request.taskId,
+                    payload: WebViewExtractResultPayload(
+                        requestId: request.requestId,
+                        status: .failed,
+                        errorCode: code
+                    )
+                )
+            }
+        }
+    }
+
+    private func requestHumanConfirmation(for request: WebViewExtractRequest, reportToBackend: Bool) async {
+        pendingVerifyRequests[request.taskId] = PendingVerifyRequest(request: request, createdAt: Date())
+        if reportToBackend {
+            await sendWebViewResult(
+                taskId: request.taskId,
+                payload: WebViewExtractResultPayload(requestId: request.requestId, status: .needsHuman)
+            )
+        }
+        scheduleSSERefresh(delayMs: 200)
+        // Only open on its own while the user is already in Echooooo; otherwise the card shows a button.
+        if NSApplication.shared.isActive {
+            presentVerifyWindow(for: request.taskId, activate: false)
+        }
+    }
+
+    private func sendWebViewResult(taskId: String, payload: WebViewExtractResultPayload) async {
+        do {
+            try await apiClient.submitWebViewResult(taskId: taskId, payload: payload, token: localPairingToken)
+        } catch {
+            if payload.status != .needsHuman {
+                showBanner("网页内容暂时未能送达，可稍后重试", isError: true)
+            }
+        }
+    }
+
+    /// Opens the confirmation window, or restarts the clip when the earlier request is gone.
+    func openClipVerifyWindow(for taskId: String) {
+        if hasOpenableVerification(for: taskId) {
+            presentVerifyWindow(for: taskId, activate: true)
+        } else {
+            pendingVerifyRequests[taskId] = nil
+            Task { [weak self] in
+                await self?.retranscribeSegment(taskId)
+            }
+        }
+    }
+
+    private func presentVerifyWindow(for taskId: String, activate: Bool) {
+        if let existing = verifyWindowControllers[taskId] {
+            existing.show(activate: activate)
+            return
+        }
+        guard let pending = pendingVerifyRequests[taskId], !pending.isExpired else { return }
+        let request = pending.request
+        let controller = ClipVerifyWindowController(request: request) { [weak self] outcome in
+            guard let self else { return }
+            self.verifyWindowControllers[taskId] = nil
+            self.pendingVerifyRequests[taskId] = nil
+            Task { [weak self] in
+                guard let self else { return }
+                switch outcome {
+                case .verified(let payload):
+                    await self.sendWebViewResult(
+                        taskId: taskId,
+                        payload: payload.resultPayload(requestId: request.requestId)
+                    )
+                case .cancelled:
+                    await self.sendWebViewResult(
+                        taskId: taskId,
+                        payload: WebViewExtractResultPayload(requestId: request.requestId, status: .cancelled)
+                    )
+                }
+                self.scheduleSSERefresh(delayMs: 250)
+            }
+        }
+        verifyWindowControllers[taskId] = controller
+        controller.show(activate: activate)
+    }
+
+    /// Clears everything the built-in web session remembered (settings "重置会话").
+    func resetClipWebSession() async {
+        for controller in Array(verifyWindowControllers.values) {
+            controller.closeProgrammatically()
+        }
+        verifyWindowControllers.removeAll()
+        pendingVerifyRequests.removeAll()
+        await webExtractor.resetSession()
     }
 
     func retranscribeSegment(_ segmentId: String, engine: String? = nil) async {

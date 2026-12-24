@@ -297,15 +297,47 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         return localISOFormatter.string(from: Date())
     }
 
-    func submitClip(url clipURL: String, note: String, sourceApp: String = "mac_app", token: String = "") async throws -> ClipSubmitResponse {
+    func submitClip(
+        url clipURL: String,
+        note: String,
+        sourceApp: String = "mac_app",
+        rawShareText: String? = nil,
+        token: String = ""
+    ) async throws -> ClipSubmitResponse {
+        let trimmedRaw = rawShareText?.trimmingCharacters(in: .whitespacesAndNewlines)
         let payload = ClipSubmitRequest(
             url: clipURL,
             sourceApp: sourceApp,
             note: note,
             clippedAt: Self.currentLocalISO8601String(),
-            sync: false
+            sync: false,
+            rawShareText: (trimmedRaw?.isEmpty ?? true) ? nil : trimmedRaw
         )
         return try await request(path: "/api/clip", method: "POST", token: token, body: payload)
+    }
+
+    private func clipTaskURL(taskId: String, action: String) throws -> URL {
+        let clean = taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw APIError.invalidURL }
+        return baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("clip")
+            .appendingPathComponent(clean)
+            .appendingPathComponent(action)
+    }
+
+    /// Tells the backend this Mac is online and has accepted the page extraction request.
+    func ackWebViewRequest(taskId: String, requestId: String, token: String = "") async throws {
+        let url = try clipTaskURL(taskId: taskId, action: "webview_ack")
+        let bodyData = try JSONEncoder().encode(WebViewAckPayload(requestId: requestId))
+        let _: WebViewAckResponse = try await perform(url: url, method: "POST", token: token, bodyData: bodyData, timeout: 10)
+    }
+
+    /// Sends the page extraction outcome (`ok`, `needs_human`, `cancelled`, `failed`).
+    func submitWebViewResult(taskId: String, payload: WebViewExtractResultPayload, token: String = "") async throws {
+        let url = try clipTaskURL(taskId: taskId, action: "webview_result")
+        let bodyData = try JSONEncoder().encode(payload)
+        let _: WebViewAckResponse = try await perform(url: url, method: "POST", token: token, bodyData: bodyData, timeout: 30)
     }
 
     func submitHighlight(note: String, token: String = "") async throws -> HighlightSubmitResponse {

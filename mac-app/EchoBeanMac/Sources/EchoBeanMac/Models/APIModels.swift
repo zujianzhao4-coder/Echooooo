@@ -235,10 +235,12 @@ struct TaskItem: Codable, Identifiable, Equatable {
     var coverUrl: String?
     var highlighted: Bool?
     var insights: SegmentInsights?
+    var clipMeta: ClipTaskMetadata?
 
     enum CodingKeys: String, CodingKey {
         case id, kind, status, title, author, platform, transcript, error
         case stage, highlighted, insights, seq
+        case clipMeta = "clip_meta"
         case polishedTranscript = "polished_transcript"
         case polishModel = "polish_model"
         case polishedAt = "polished_at"
@@ -293,12 +295,14 @@ struct TaskItem: Codable, Identifiable, Equatable {
         progressPct: Int? = nil,
         coverUrl: String? = nil,
         highlighted: Bool? = nil,
-        insights: SegmentInsights? = nil
+        insights: SegmentInsights? = nil,
+        clipMeta: ClipTaskMetadata? = nil
     ) {
         self.id = id
         self.kind = kind
         self.status = status
         self.title = title
+        self.clipMeta = clipMeta
         self.localHhmm = localHhmm
         self.sourceURL = sourceURL
         self.author = author
@@ -363,6 +367,42 @@ struct TaskItem: Codable, Identifiable, Equatable {
         coverUrl = try c.decodeIfPresent(String.self, forKey: .coverUrl)
         highlighted = try c.decodeIfPresent(Bool.self, forKey: .highlighted)
         insights = try c.decodeIfPresent(SegmentInsights.self, forKey: .insights)
+        if let stored = try? c.decodeIfPresent(ClipTaskMetadata.self, forKey: .clipMeta) {
+            clipMeta = stored
+        } else if let flat = try? ClipTaskMetadata(from: decoder), !flat.isEmpty {
+            clipMeta = flat
+        } else {
+            clipMeta = nil
+        }
+    }
+
+    // MARK: Clip metadata (top-level keys or nested `metadata`)
+
+    var clipErrorCode: String? { clipMeta?.clipErrorCode }
+    var textQuality: String? { clipMeta?.textQuality }
+    var webviewRequestId: String? { clipMeta?.webviewRequestId }
+    var webviewUrl: String? { clipMeta?.webviewUrl }
+    var clipTrack: String? { clipMeta?.track }
+
+    /// Task is paused until the user finishes a one-time confirmation in the in-app web page.
+    var isAwaitingUserVerification: Bool {
+        if (stage ?? "").lowercased() == "awaiting_user" { return true }
+        return (clipErrorCode ?? "").lowercased() == "needs_human"
+    }
+
+    /// Small label shown next to the title when the body is a caption rather than a spoken transcript.
+    var textSourceBadgeLabel: String? {
+        guard kind == "clip" else { return nil }
+        let hasBody = !(transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(polishedTranscript ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasBody else { return nil }
+        let track = (clipTrack ?? "").lowercased()
+        if track == "douyin-note-text" { return "图文文案" }
+        let quality = (textQuality ?? "").lowercased()
+        if quality == "caption_only" || quality == "meta_only" || track == "meta-only" {
+            return "作者配文"
+        }
+        return nil
     }
 
     var isProcessingActive: Bool {
@@ -381,6 +421,7 @@ struct TaskItem: Codable, Identifiable, Equatable {
         }
         switch (stage ?? "").lowercased() {
         case "queued": return "排队处理中..."
+        case "awaiting_user": return "需要完成一次确认"
         case "resolving_url": return "解析链接中..."
         case "fetching_metadata": return "获取封面与标题..."
         case "extracting_audio": return "提取音轨中..."
@@ -532,6 +573,8 @@ enum ShareTextExtractor {
         let suggestedNote: String
         let hadSurroundingCopy: Bool
         let isRecognizedMediaSource: Bool
+        /// Original pasted text, forwarded to the backend as `raw_share_text`.
+        let rawText: String
     }
 
     static func extract(from rawInput: String) -> Result? {
@@ -545,7 +588,8 @@ enum ShareTextExtractor {
             sourceApp: payload.sourceApp,
             suggestedNote: payload.formattedNote,
             hadSurroundingCopy: trimmed != payload.url,
-            isRecognizedMediaSource: payload.isRecognizedMediaSource
+            isRecognizedMediaSource: payload.isRecognizedMediaSource,
+            rawText: trimmed
         )
     }
 
@@ -799,11 +843,13 @@ struct ClipSubmitRequest: Codable {
     let note: String
     let clippedAt: String
     let sync: Bool
+    var rawShareText: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case url, note, sync
         case sourceApp = "source_app"
         case clippedAt = "clipped_at"
+        case rawShareText = "raw_share_text"
     }
 }
 
@@ -3346,9 +3392,20 @@ struct SSETaskPayload: Codable, Equatable, Sendable {
     let method: String?
     let message: String?
     let deviceId: String?
+    // `clip.webview_request` fields
+    let requestId: String?
+    let url: String?
+    let platform: String?
+    let mode: String?
+    let ua: String?
+    let timeoutSec: Double?
+    let hint: String?
 
     enum CodingKeys: String, CodingKey {
         case status, stage, title, error, date, target, method, message
+        case url, platform, mode, ua, hint
+        case requestId = "request_id"
+        case timeoutSec = "timeout_sec"
         case taskId = "task_id"
         case stageLabel = "stage_label"
         case progressPct = "progress_pct"
@@ -3377,10 +3434,366 @@ struct SSETaskPayload: Codable, Equatable, Sendable {
         method = try c.decodeIfPresent(String.self, forKey: .method)
         message = try c.decodeIfPresent(String.self, forKey: .message)
         deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId)
+        requestId = try? c.decodeIfPresent(String.self, forKey: .requestId)
+        url = try? c.decodeIfPresent(String.self, forKey: .url)
+        platform = try? c.decodeIfPresent(String.self, forKey: .platform)
+        mode = try? c.decodeIfPresent(String.self, forKey: .mode)
+        ua = try? c.decodeIfPresent(String.self, forKey: .ua)
+        timeoutSec = try? c.decodeIfPresent(Double.self, forKey: .timeoutSec)
+        hint = try? c.decodeIfPresent(String.self, forKey: .hint)
+    }
+
+    /// Non-nil only for a complete `clip.webview_request` payload.
+    var webViewRequest: WebViewExtractRequest? {
+        guard let taskId, !taskId.isEmpty,
+              let requestId, !requestId.isEmpty,
+              let url, !url.isEmpty else { return nil }
+        return WebViewExtractRequest(
+            taskId: taskId,
+            requestId: requestId,
+            url: url,
+            platform: platform ?? "web",
+            mode: mode ?? "silent",
+            ua: ua ?? "mobile",
+            timeoutSec: timeoutSec ?? 20,
+            hint: hint
+        )
     }
 }
 
 struct SSEEventMessage: Equatable, Sendable {
     let eventName: String
     let payload: SSETaskPayload
+}
+
+// MARK: - Lossless JSON value (web page extraction payloads)
+
+/// Minimal JSON tree used to forward page data to the backend without reshaping it.
+enum JSONValue: Codable, Equatable, Sendable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            self = .null
+        } else if let v = try? c.decode(Bool.self) {
+            self = .bool(v)
+        } else if let v = try? c.decode(Int64.self) {
+            self = .int(v)
+        } else if let v = try? c.decode(Double.self) {
+            self = .double(v)
+        } else if let v = try? c.decode(String.self) {
+            self = .string(v)
+        } else if let v = try? c.decode([JSONValue].self) {
+            self = .array(v)
+        } else if let v = try? c.decode([String: JSONValue].self) {
+            self = .object(v)
+        } else {
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "Unsupported JSON value")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let v): try c.encode(v)
+        case .int(let v): try c.encode(v)
+        case .double(let v): try c.encode(v)
+        case .string(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .object(let v): try c.encode(v)
+        }
+    }
+
+    /// Parses a JSON document (object, array or scalar) from text.
+    init?(jsonString: String) {
+        guard let data = jsonString.data(using: .utf8),
+              let any = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return nil
+        }
+        self = JSONValue(any: any)
+    }
+
+    /// Converts `JSONSerialization` output into a `JSONValue`.
+    init(any: Any) {
+        switch any {
+        case is NSNull:
+            self = .null
+        case let n as NSNumber:
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                self = .bool(n.boolValue)
+            } else if CFNumberIsFloatType(n) {
+                self = .double(n.doubleValue)
+            } else {
+                self = .int(n.int64Value)
+            }
+        case let s as String:
+            self = .string(s)
+        case let a as [Any]:
+            self = .array(a.map { JSONValue(any: $0) })
+        case let d as [String: Any]:
+            self = .object(d.mapValues { JSONValue(any: $0) })
+        default:
+            self = .null
+        }
+    }
+
+    var stringValue: String? {
+        if case .string(let v) = self { return v }
+        return nil
+    }
+
+    var objectValue: [String: JSONValue]? {
+        if case .object(let v) = self { return v }
+        return nil
+    }
+
+    var arrayValue: [JSONValue]? {
+        if case .array(let v) = self { return v }
+        return nil
+    }
+
+    var isEmptyContainer: Bool {
+        switch self {
+        case .array(let v): return v.isEmpty
+        case .object(let v): return v.isEmpty
+        case .null: return true
+        default: return false
+        }
+    }
+
+    subscript(key: String) -> JSONValue? {
+        objectValue?[key]
+    }
+}
+
+// MARK: - Backend <-> App web page extraction contract (`clip.webview_request`)
+
+struct WebViewExtractRequest: Codable, Equatable, Sendable {
+    let taskId: String
+    let requestId: String
+    let url: String
+    let platform: String
+    let mode: String
+    let ua: String
+    let timeoutSec: Double
+    let hint: String?
+
+    enum CodingKeys: String, CodingKey {
+        case url, platform, mode, ua, hint
+        case taskId = "task_id"
+        case requestId = "request_id"
+        case timeoutSec = "timeout_sec"
+    }
+
+    init(
+        taskId: String,
+        requestId: String,
+        url: String,
+        platform: String = "web",
+        mode: String = "silent",
+        ua: String = "mobile",
+        timeoutSec: Double = 20,
+        hint: String? = nil
+    ) {
+        self.taskId = taskId
+        self.requestId = requestId
+        self.url = url
+        self.platform = platform
+        self.mode = mode
+        self.ua = ua
+        self.timeoutSec = timeoutSec
+        self.hint = hint
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        taskId = try c.decode(String.self, forKey: .taskId)
+        requestId = try c.decode(String.self, forKey: .requestId)
+        url = try c.decode(String.self, forKey: .url)
+        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? "web"
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "silent"
+        ua = try c.decodeIfPresent(String.self, forKey: .ua) ?? "mobile"
+        if let d = try? c.decodeIfPresent(Double.self, forKey: .timeoutSec) {
+            timeoutSec = d
+        } else {
+            timeoutSec = 20
+        }
+        hint = try c.decodeIfPresent(String.self, forKey: .hint)
+    }
+
+    /// Silent mode never needs a visible window; any other mode asks the user directly.
+    var isSilent: Bool { mode.lowercased() == "silent" }
+
+    var effectiveTimeout: TimeInterval {
+        timeoutSec.isFinite && timeoutSec > 0 ? min(timeoutSec, 120) : 20
+    }
+}
+
+struct WebViewAckPayload: Codable, Equatable, Sendable {
+    let requestId: String
+
+    enum CodingKeys: String, CodingKey {
+        case requestId = "request_id"
+    }
+}
+
+struct WebViewAckResponse: Decodable, Sendable {
+    let ok: Bool?
+
+    init(from decoder: Decoder) throws {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c?.decodeIfPresent(Bool.self, forKey: .ok)) ?? nil
+    }
+
+    enum CodingKeys: String, CodingKey { case ok }
+}
+
+struct WebViewExtractResultPayload: Codable, Equatable, Sendable {
+    enum Status: String, Codable, Sendable {
+        case ok
+        case needsHuman = "needs_human"
+        case cancelled
+        case failed
+    }
+
+    let requestId: String
+    let status: Status
+    var routerData: JSONValue?
+    var html: String?
+    var mediaUrls: [String]
+    var pageTitle: String?
+    var pageText: String?
+    var errorCode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status, html
+        case requestId = "request_id"
+        case routerData = "router_data"
+        case mediaUrls = "media_urls"
+        case pageTitle = "page_title"
+        case pageText = "page_text"
+        case errorCode = "error_code"
+    }
+
+    init(
+        requestId: String,
+        status: Status,
+        routerData: JSONValue? = nil,
+        html: String? = nil,
+        mediaUrls: [String] = [],
+        pageTitle: String? = nil,
+        pageText: String? = nil,
+        errorCode: String? = nil
+    ) {
+        self.requestId = requestId
+        self.status = status
+        self.routerData = routerData
+        self.html = html
+        self.mediaUrls = mediaUrls
+        self.pageTitle = pageTitle
+        self.pageText = pageText
+        self.errorCode = errorCode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        requestId = try c.decode(String.self, forKey: .requestId)
+        status = try c.decode(Status.self, forKey: .status)
+        routerData = try c.decodeIfPresent(JSONValue.self, forKey: .routerData)
+        html = try c.decodeIfPresent(String.self, forKey: .html)
+        mediaUrls = try c.decodeIfPresent([String].self, forKey: .mediaUrls) ?? []
+        pageTitle = try c.decodeIfPresent(String.self, forKey: .pageTitle)
+        pageText = try c.decodeIfPresent(String.self, forKey: .pageText)
+        errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
+    }
+
+    /// Always writes every contract key, using explicit `null` for absent values.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encode(status, forKey: .status)
+        if let routerData { try c.encode(routerData, forKey: .routerData) } else { try c.encodeNil(forKey: .routerData) }
+        if let html { try c.encode(html, forKey: .html) } else { try c.encodeNil(forKey: .html) }
+        try c.encode(mediaUrls, forKey: .mediaUrls)
+        if let pageTitle { try c.encode(pageTitle, forKey: .pageTitle) } else { try c.encodeNil(forKey: .pageTitle) }
+        if let pageText { try c.encode(pageText, forKey: .pageText) } else { try c.encodeNil(forKey: .pageText) }
+        if let errorCode { try c.encode(errorCode, forKey: .errorCode) } else { try c.encodeNil(forKey: .errorCode) }
+    }
+}
+
+// MARK: - Clip task metadata exposed by the backend
+
+struct ClipTaskMetadata: Codable, Equatable, Sendable {
+    var clipErrorCode: String?
+    var textQuality: String?
+    var webviewRequestId: String?
+    var webviewUrl: String?
+    var track: String?
+
+    init(
+        clipErrorCode: String? = nil,
+        textQuality: String? = nil,
+        webviewRequestId: String? = nil,
+        webviewUrl: String? = nil,
+        track: String? = nil
+    ) {
+        self.clipErrorCode = clipErrorCode
+        self.textQuality = textQuality
+        self.webviewRequestId = webviewRequestId
+        self.webviewUrl = webviewUrl
+        self.track = track
+    }
+
+    var isEmpty: Bool {
+        clipErrorCode == nil && textQuality == nil && webviewRequestId == nil && webviewUrl == nil && track == nil
+    }
+
+    private enum FlatKeys: String, CodingKey {
+        case clipErrorCode = "clip_error_code"
+        case textQuality = "text_quality"
+        case webviewRequestId = "webview_request_id"
+        case webviewUrl = "webview_url"
+        case track
+        case metadata
+    }
+
+    /// Reads the standard keys from the top level and falls back to a nested `metadata` object.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: FlatKeys.self)
+        func clean(_ v: String?) -> String? {
+            guard let t = v?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+            return t
+        }
+        var nested: KeyedDecodingContainer<FlatKeys>?
+        if c.contains(.metadata) {
+            nested = try? c.nestedContainer(keyedBy: FlatKeys.self, forKey: .metadata)
+        }
+        func read(_ key: FlatKeys) -> String? {
+            if let v = clean((try? c.decodeIfPresent(String.self, forKey: key)) ?? nil) { return v }
+            if let n = nested { return clean((try? n.decodeIfPresent(String.self, forKey: key)) ?? nil) }
+            return nil
+        }
+        clipErrorCode = read(.clipErrorCode)
+        textQuality = read(.textQuality)
+        webviewRequestId = read(.webviewRequestId)
+        webviewUrl = read(.webviewUrl)
+        track = read(.track)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: FlatKeys.self)
+        try c.encodeIfPresent(clipErrorCode, forKey: .clipErrorCode)
+        try c.encodeIfPresent(textQuality, forKey: .textQuality)
+        try c.encodeIfPresent(webviewRequestId, forKey: .webviewRequestId)
+        try c.encodeIfPresent(webviewUrl, forKey: .webviewUrl)
+        try c.encodeIfPresent(track, forKey: .track)
+    }
 }
