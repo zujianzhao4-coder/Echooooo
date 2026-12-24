@@ -21,13 +21,14 @@ LOCAL_USER_PATH_RE = re.compile(r"/Users/[A-Za-z0-9._-]+")
 
 
 def compute_build_number(version: str) -> str:
-    match = SEMVER_RE.match(version)
+    """Compute a strictly monotonic integer build number: MAJOR*10000 + MINOR*100 + PATCH."""
+    match = SEMVER_RE.match(version.strip())
     if not match:
         raise ValueError(f"Invalid semantic version: {version!r}")
     major, minor, patch = (int(g) for g in match.groups())
-    if minor < 10 and patch < 10:
-        return str(major * 100 + minor * 10 + patch)
-    return f"{major}{minor:02d}{patch:02d}"
+    if minor >= 100 or patch >= 100:
+        raise ValueError(f"Minor/patch version must be < 100 for monotonic build encoding: {version!r}")
+    return str(major * 10000 + minor * 100 + patch)
 
 
 def inspect_png(path: Path) -> tuple[int, int, int, bool]:

@@ -20,7 +20,7 @@
       "versions": [
         {
           "version": "1.6.1",
-          "buildVersion": "161",
+          "buildVersion": "10601",
           "date": "2026-12-18",
           "localizedDescription": "v1.6.1: Recording session rollup, optional LLM transcript polish & personal glossary, Feishu & Apple Voice Memos integration, Dynamic Island / Lock Screen Live Activity fixes, strict pairing-token health check, and multi-format audio playback.",
           "downloadURL": "https://github.com/zujianzhao4-coder/Echooooo/releases/download/v1.6.1/Echooooo-iOS-SideStore-unsigned.ipa",

@@ -34,7 +34,7 @@ public final class EchoUpdateEngine: @unchecked Sendable {
                 ?? "1.6.1"
             let resolvedBuild = currentBuild
                 ?? Int((info["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-                ?? 161
+                ?? 10601
             let resolvedBundleID = bundleIdentifier
                 ?? Bundle.main.bundleIdentifier
                 ?? UpdateTrustAnchor.expectedBundleIdentifier
