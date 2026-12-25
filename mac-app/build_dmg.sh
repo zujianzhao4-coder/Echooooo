@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-}"
+ADHOC_FLAG=0
 NOTARY_PROFILE="${MACOS_NOTARY_PROFILE:-}"
 POSITIONAL_DMG=""
 
@@ -18,6 +19,11 @@ while [[ $# -gt 0 ]]; do
       SIGN_IDENTITY="$2"
       shift 2
       ;;
+    --adhoc)
+      ADHOC_FLAG=1
+      SIGN_IDENTITY=""
+      shift
+      ;;
     --notary-profile)
       if [[ $# -lt 2 ]]; then
         echo "Error: --notary-profile requires a keychain profile name" >&2
@@ -28,7 +34,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<USAGE
-Usage: bash mac-app/build_dmg.sh [--sign-identity "<Developer ID Application: ...>"] [--notary-profile "<keychain-profile>"] [output_dmg_path]
+Usage: bash mac-app/build_dmg.sh [--sign-identity "<identity>" | --adhoc] [--notary-profile "<keychain-profile>"] [output_dmg_path]
 USAGE
       exit 0
       ;;
@@ -56,7 +62,9 @@ bash "$SCRIPT_DIR/build_runtime.sh" "$RUNTIME_DIR"
 
 echo "==> [2/3] Building standalone Echooooo.app..."
 BUILD_APP_ARGS=(--standalone --runtime-dir "$RUNTIME_DIR")
-if [[ -n "$SIGN_IDENTITY" ]]; then
+if [[ "$ADHOC_FLAG" -eq 1 ]]; then
+  BUILD_APP_ARGS+=(--adhoc)
+elif [[ -n "$SIGN_IDENTITY" ]]; then
   BUILD_APP_ARGS+=(--sign-identity "$SIGN_IDENTITY")
 fi
 bash "$SCRIPT_DIR/build_app.sh" "${BUILD_APP_ARGS[@]}" "$APP_BUNDLE"

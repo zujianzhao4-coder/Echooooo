@@ -345,8 +345,9 @@ if [ ! -f "$STAGED_APP/Contents/Info.plist" ]; then
   exit 11
 fi
 
-# 3. Strip quarantine on cryptographically verified staged app
+# 3. Strip quarantine and stray top-level FinderInfo on cryptographically verified staged app
 /usr/bin/xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true
+/usr/bin/xattr -d com.apple.FinderInfo "$STAGED_APP" 2>/dev/null || true
 
 # Ensure target parent exists when possible
 if [ ! -d "$TARGET_PARENT" ]; then
@@ -402,6 +403,8 @@ if [ -w "$TARGET_PARENT" ]; then
     exit 15
   fi
 
+  /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+  /usr/bin/xattr -d com.apple.FinderInfo "$TARGET_APP" 2>/dev/null || true
   log "Atomic swap succeeded: $TARGET_APP"
   relaunch_app
 
@@ -450,6 +453,7 @@ if [ ! -f "$TARGET/Contents/Info.plist" ]; then
   exit 24
 fi
 /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+/usr/bin/xattr -d com.apple.FinderInfo "$TARGET" 2>/dev/null || true
 if [ "$HAD_ORIG" = "1" ] && [ -e "$BACKUP" ]; then
   /bin/rm -rf -- "$BACKUP" 2>/dev/null || true
 fi

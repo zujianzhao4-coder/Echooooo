@@ -1223,4 +1223,163 @@ struct EchoUpdaterTests {
             #expect(engine.installer.peekPendingReceipt() == receipt)
         }
     }
+
+    @Test("Swapper strips stray top-level com.apple.FinderInfo and preserves strict codesign")
+    func swapperStripsFinderInfoOnSwap() throws {
+        let v160 = try SignedTestFixture.create(version: "1.6.0", build: 160)
+        let v161 = try SignedTestFixture.create(version: "1.6.1", build: 161)
+        defer {
+            v160.cleanup()
+            v161.cleanup()
+        }
+
+        let fm = FileManager.default
+        let targetApp = v160.tempRoot.appendingPathComponent("Target.app", isDirectory: true)
+        try fm.copyItem(at: v160.appURL, to: targetApp)
+
+        let updatesRoot = v160.tempRoot.appendingPathComponent("updates-finderinfo", isDirectory: true)
+        let stageDir = updatesRoot.appendingPathComponent("stage-fi", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let stagedApp = stageDir.appendingPathComponent("Echooooo.app", isDirectory: true)
+        try fm.copyItem(at: v161.appURL, to: stagedApp)
+
+        // Attach a synthetic 32-byte FinderInfo xattr on the staged app root
+        let setAttr = UpdateSecurityVerifier.runProcessSync(
+            executable: "/usr/bin/xattr",
+            arguments: ["-wx", "com.apple.FinderInfo", String(repeating: "00", count: 32), stagedApp.path]
+        )
+        #expect(setAttr.exitCode == 0, "Failed to attach test FinderInfo: \(setAttr.combinedOutput)")
+
+        let installer = EchoUpdateInstaller(
+            updatesRootURL: updatesRoot,
+            logFileURL: v160.tempRoot.appendingPathComponent("fi-updater.log")
+        )
+        let exitCode = try installer.launchDetachedSwapper(
+            stagedAppURL: stagedApp,
+            targetAppURL: targetApp,
+            cleanupRootURL: stageDir,
+            waitPID: 0,
+            relaunch: false,
+            waitForCompletion: true
+        )
+        #expect(exitCode == 0)
+
+        let checkAttr = UpdateSecurityVerifier.runProcessSync(
+            executable: "/usr/bin/xattr",
+            arguments: ["-p", "com.apple.FinderInfo", targetApp.path]
+        )
+        #expect(checkAttr.exitCode != 0, "Expected com.apple.FinderInfo to be stripped after swap")
+
+        let csVerify = UpdateSecurityVerifier.runProcessSync(
+            executable: "/usr/bin/codesign",
+            arguments: ["--verify", "--deep", "--strict", targetApp.path]
+        )
+        #expect(csVerify.exitCode == 0)
+    }
+
+    @Test("TeamIdentifier upgrade verifier allows adhoc -> TeamID and TeamID -> TeamID, rejects mismatches")
+    func teamIdentifierUpgradePaths() throws {
+        // Dynamically discover local Apple Development identity if present (never hardcode personal certs)
+        let identRes = UpdateSecurityVerifier.runProcessSync(
+            executable: "/usr/bin/security",
+            arguments: ["find-identity", "-v", "-p", "codesigning"]
+        )
+        let pattern = try NSRegularExpression(pattern: #""(Apple Development:[^"]+)""#)
+        let range = NSRange(identRes.stdout.startIndex..<identRes.stdout.endIndex, in: identRes.stdout)
+        guard let match = pattern.firstMatch(in: identRes.stdout, range: range),
+              let idRange = Range(match.range(at: 1), in: identRes.stdout) else {
+            return
+        }
+        let identity = String(identRes.stdout[idRange])
+
+        let fixture = try SignedTestFixture.create(version: "1.6.1", build: 161, signBundle: false)
+        defer { fixture.cleanup() }
+
+        let cs = UpdateSecurityVerifier.runProcessSync(
+            executable: "/usr/bin/codesign",
+            arguments: ["--force", "--options", "runtime", "--sign", identity, fixture.appURL.path]
+        )
+        #expect(cs.exitCode == 0, "Failed to sign fixture with local Apple Development identity: \(cs.combinedOutput)")
+
+        guard let signedTeamID = UpdateSecurityVerifier.queryTeamIdentifier(for: fixture.appURL) else {
+            Issue.record("Expected non-nil TeamIdentifier on Apple Development signed bundle")
+            return
+        }
+
+        let fm = FileManager.default
+        let signedZip = fixture.tempRoot.appendingPathComponent("signed-dev.zip")
+        let ditto = UpdateSecurityVerifier.runProcessSync(
+            executable: "/usr/bin/ditto",
+            arguments: ["-c", "-k", "--sequesterRsrc", "--keepParent", fixture.appURL.path, signedZip.path]
+        )
+        #expect(ditto.exitCode == 0)
+
+        let shaBytes = try UpdateSecurityVerifier.computeStreamingSHA256(fileURL: signedZip)
+        let shaHex = shaBytes.map { String(format: "%02x", $0) }.joined()
+        let sig = try fixture.privateKey.signature(for: shaBytes).base64EncodedString()
+        let size = ((try fm.attributesOfItem(atPath: signedZip.path))[.size] as? NSNumber)?.int64Value ?? 0
+        let manifest = UpdateManifest(
+            version: "1.6.1",
+            build: 161,
+            publishedAt: "2026-12-25T00:00:00Z",
+            releaseTitle: "TeamID Test",
+            highlights: [],
+            asset: UpdateAsset(
+                filename: "signed-dev.zip",
+                sizeBytes: size,
+                sha256: shaHex,
+                ed25519Sig: sig,
+                urls: ["https://example.com/signed-dev.zip"]
+            )
+        )
+
+        // 1. adhoc (currentTeamIdentifier: nil) -> TeamID MUST pass
+        let adhocUpgrade = try UpdateSecurityVerifier.extractAndVerifyAppBundle(
+            archiveURL: signedZip,
+            manifest: manifest,
+            stagingRootURL: fixture.tempRoot.appendingPathComponent("stage-adhoc-to-team", isDirectory: true),
+            currentTeamIdentifier: nil,
+            verifyCodeSignature: true
+        )
+        #expect(adhocUpgrade.teamIdentifier == signedTeamID)
+
+        // 2. TeamID -> same TeamID MUST pass
+        let sameTeamUpgrade = try UpdateSecurityVerifier.extractAndVerifyAppBundle(
+            archiveURL: signedZip,
+            manifest: manifest,
+            stagingRootURL: fixture.tempRoot.appendingPathComponent("stage-team-to-team", isDirectory: true),
+            currentTeamIdentifier: signedTeamID,
+            verifyCodeSignature: true
+        )
+        #expect(sameTeamUpgrade.teamIdentifier == signedTeamID)
+
+        // 3. TeamID -> different TeamID MUST fail
+        #expect(throws: UpdateError.teamIdentifierMismatch(expected: "OTHER00000", actual: signedTeamID)) {
+            _ = try UpdateSecurityVerifier.extractAndVerifyAppBundle(
+                archiveURL: signedZip,
+                manifest: manifest,
+                stagingRootURL: fixture.tempRoot.appendingPathComponent("stage-team-mismatch", isDirectory: true),
+                currentTeamIdentifier: "OTHER00000",
+                verifyCodeSignature: true
+            )
+        }
+
+        // 4. TeamID -> adhoc MUST fail
+        let adhocFixture = try SignedTestFixture.create(version: "1.6.1", build: 161, signBundle: true)
+        defer { adhocFixture.cleanup() }
+        let (adhocManifest, _, _) = try adhocFixture.makeSignedManifest(
+            version: "1.6.1",
+            build: 161,
+            assetURLs: ["https://example.com/adhoc.zip"]
+        )
+        #expect(throws: UpdateError.teamIdentifierMismatch(expected: signedTeamID, actual: "未签名")) {
+            _ = try UpdateSecurityVerifier.extractAndVerifyAppBundle(
+                archiveURL: adhocFixture.zipURL,
+                manifest: adhocManifest,
+                stagingRootURL: fixture.tempRoot.appendingPathComponent("stage-team-to-adhoc", isDirectory: true),
+                currentTeamIdentifier: signedTeamID,
+                verifyCodeSignature: true
+            )
+        }
+    }
 }

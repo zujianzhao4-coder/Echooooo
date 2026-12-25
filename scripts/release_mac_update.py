@@ -538,6 +538,73 @@ def cmd_init_keys(key_path: Path, force: bool, anchor_path: Path = TRUST_ANCHOR_
     return 0
 
 
+def normalize_team_identifier(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "not set":
+        return None
+    return cleaned
+
+
+def parse_codesign_details(output: str) -> dict[str, str | None]:
+    authority: str | None = None
+    team_id: str | None = None
+    is_adhoc = False
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Authority=") and authority is None:
+            authority = line[len("Authority="):].strip()
+        elif line.startswith("TeamIdentifier="):
+            team_id = normalize_team_identifier(line[len("TeamIdentifier="):])
+        elif line == "Signature=adhoc":
+            is_adhoc = True
+
+    if is_adhoc and authority is None:
+        mode = "adhoc"
+    elif authority and authority.startswith("Developer ID Application:"):
+        mode = "developer-id"
+    elif authority and authority.startswith("Apple Development:"):
+        mode = "apple-development"
+    elif authority:
+        mode = "custom"
+    else:
+        mode = "unsigned"
+
+    return {
+        "mode": mode,
+        "team_identifier": team_id,
+        "authority": authority,
+    }
+
+
+def inspect_app_codesign(app_bundle: Path) -> dict[str, str | None]:
+    if platform.system() != "Darwin" or not Path("/usr/bin/codesign").is_file():
+        return {"mode": "skipped", "team_identifier": None, "authority": None}
+    proc = subprocess.run(
+        ["/usr/bin/codesign", "-dvvv", str(app_bundle)],
+        capture_output=True,
+        text=True,
+    )
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    if proc.returncode != 0 and "Signature=" not in combined and "Authority=" not in combined:
+        return {"mode": "unsigned", "team_identifier": None, "authority": None}
+    return parse_codesign_details(combined)
+
+
+def validate_team_id_transition(current_team_id: str | None, next_team_id: str | None) -> None:
+    """Match UpdateSecurityVerifier.extractAndVerifyAppBundle TeamIdentifier rules."""
+    expected = normalize_team_identifier(current_team_id)
+    if expected is None:
+        # Legacy ad-hoc install (TeamIdentifier=not set) may upgrade to any verified TeamID-signed build
+        return
+    actual = normalize_team_identifier(next_team_id)
+    if actual != expected:
+        raise ValueError(
+            f"TeamIdentifier mismatch: expected {expected!r}, got {actual or 'not set'!r}"
+        )
+
+
 def package_app_zip(app_bundle: Path, zip_path: Path) -> None:
     if not app_bundle.is_dir():
         raise FileNotFoundError(f"App bundle not found: {app_bundle}")
@@ -583,6 +650,7 @@ def build_release_artifacts(
     skip_app_build: bool = False,
     skip_dmg: bool = False,
     sign_identity: str | None = None,
+    adhoc: bool = False,
     notary_profile: str | None = None,
     key_path: Path | None = None,
     repo_slug: str | None = None,
@@ -599,7 +667,9 @@ def build_release_artifacts(
     if not skip_app_build:
         if not skip_dmg:
             cmd = ["bash", str(REPO_ROOT / "mac-app" / "build_dmg.sh")]
-            if sign_identity:
+            if adhoc:
+                cmd.append("--adhoc")
+            elif sign_identity:
                 cmd += ["--sign-identity", sign_identity]
             if notary_profile:
                 cmd += ["--notary-profile", notary_profile]
@@ -608,13 +678,21 @@ def build_release_artifacts(
             resolved_app = REPO_ROOT / "dist" / "Echooooo.app"
         else:
             cmd = ["bash", str(REPO_ROOT / "mac-app" / "build_app.sh"), "--standalone"]
-            if sign_identity:
+            if adhoc:
+                cmd.append("--adhoc")
+            elif sign_identity:
                 cmd += ["--sign-identity", sign_identity]
             cmd.append(str(resolved_app))
             subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
     if not resolved_app.is_dir():
         raise FileNotFoundError(f"Expected macOS app bundle at {resolved_app}")
+
+    sign_info = inspect_app_codesign(resolved_app)
+    print(
+        f"[SIGNING] mode={sign_info['mode']} "
+        f"TeamIdentifier={sign_info['team_identifier'] or 'not set'}"
+    )
 
     # Verify Info.plist version aligns with target version before signing
     plist_path = resolved_app / "Contents" / "Info.plist"
@@ -719,6 +797,7 @@ def build_release_artifacts(
     sums_path.write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
 
     print(f"[OK] Built & signed Echooooo macOS OTA release v{version} (build {build_num})")
+    print(f"     Signing:  {sign_info['mode']} (TeamIdentifier={sign_info['team_identifier'] or 'not set'})")
     print(f"     ZIP:      {zip_path} ({zip_size:,} bytes)")
     print(f"     Manifest: {manifest_path}")
     print(f"     Sig:      {manifest_sig_path}")
@@ -732,6 +811,7 @@ def verify_release_artifacts(
     out_dir: Path,
     public_key_base64: str | None = None,
     skip_codesign: bool = False,
+    current_team_identifier: str | None = None,
 ) -> dict[str, Any]:
     out_dir = out_dir.resolve()
     updates_dir = out_dir / "updates"
@@ -841,6 +921,8 @@ def verify_release_artifacts(
             )
         if platform.system() == "Darwin" and not skip_codesign:
             subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_url)], check=True)
+            bundle_sign_info = inspect_app_codesign(app_url)
+            validate_team_id_transition(current_team_identifier, bundle_sign_info["team_identifier"])
 
     # 4. Validate appcast.xml & SHA256SUMS.txt
     xml_root = ET.fromstring(appcast_path.read_text(encoding="utf-8"))
@@ -1019,7 +1101,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--highlight", action="append", default=None, help="Repeatable concise Chinese highlight.")
     parser.add_argument("--mirror-base-url", action="append", default=None, help="Optional extra mirror base URL(s) for asset failover.")
     parser.add_argument("--asset-url", action="append", default=None, help="Explicit archive URL(s) override (for E2E/custom hosting).")
-    parser.add_argument("--sign-identity", default=os.environ.get("MACOS_SIGN_IDENTITY", ""), help="Optional Developer ID signing identity.")
+    parser.add_argument("--sign-identity", default=os.environ.get("MACOS_SIGN_IDENTITY", ""), help="Optional signing identity (default: auto-discover keychain cert).")
+    parser.add_argument("--adhoc", action="store_true", help="Force ad-hoc signing ($0 local/CI build, overrides MACOS_SIGN_IDENTITY).")
     parser.add_argument("--notary-profile", default=os.environ.get("MACOS_NOTARY_PROFILE", ""), help="Optional notarytool keychain profile.")
     parser.add_argument("--public-key-base64", default=None, help="Optional Ed25519 public key Base64 override for --verify.")
 
@@ -1062,7 +1145,8 @@ def main(argv: list[str] | None = None) -> int:
             asset_urls_override=args.asset_url,
             skip_app_build=args.skip_app_build,
             skip_dmg=args.skip_dmg,
-            sign_identity=args.sign_identity or None,
+            sign_identity=None if args.adhoc else (args.sign_identity or None),
+            adhoc=args.adhoc,
             notary_profile=args.notary_profile or None,
             key_path=args.key_path,
         )

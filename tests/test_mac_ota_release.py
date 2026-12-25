@@ -325,3 +325,185 @@ def test_verify_allows_internal_symlinks_and_rejects_escaping_or_absolute_symlin
     )
     with pytest.raises(ValueError, match="Absolute symlink"):
         ota.verify_release_artifacts(out_dir=abs_out, public_key_base64=pub_b64, skip_codesign=True)
+
+
+def test_parse_codesign_details_and_team_id_transitions() -> None:
+    adhoc = ota.parse_codesign_details(
+        "Executable=/tmp/Echooooo.app/Contents/MacOS/EchoBeanMac\n"
+        "Signature=adhoc\n"
+        "TeamIdentifier=not set\n"
+    )
+    assert adhoc == {"mode": "adhoc", "team_identifier": None, "authority": None}
+
+    apple_dev = ota.parse_codesign_details(
+        "Executable=/tmp/Echooooo.app/Contents/MacOS/EchoBeanMac\n"
+        "Authority=Apple Development: Example Dev (ABCDE12345)\n"
+        "Authority=Apple Worldwide Developer Relations Certification Authority\n"
+        "TeamIdentifier=TEAM123456\n"
+    )
+    assert apple_dev == {
+        "mode": "apple-development",
+        "team_identifier": "TEAM123456",
+        "authority": "Apple Development: Example Dev (ABCDE12345)",
+    }
+
+    dev_id = ota.parse_codesign_details(
+        "Authority=Developer ID Application: Example Corp (TEAM999999)\n"
+        "TeamIdentifier=TEAM999999\n"
+    )
+    assert dev_id["mode"] == "developer-id"
+    assert dev_id["team_identifier"] == "TEAM999999"
+
+    # adhoc -> TeamID succeeds
+    ota.validate_team_id_transition(None, "TEAM123456")
+    ota.validate_team_id_transition("not set", "TEAM123456")
+    # TeamID -> same TeamID succeeds
+    ota.validate_team_id_transition("TEAM123456", "TEAM123456")
+    # TeamID -> different TeamID fails
+    with pytest.raises(ValueError, match="TeamIdentifier mismatch"):
+        ota.validate_team_id_transition("TEAM123456", "OTHER99999")
+    # TeamID -> adhoc fails
+    with pytest.raises(ValueError, match="TeamIdentifier mismatch"):
+        ota.validate_team_id_transition("TEAM123456", None)
+
+
+def test_build_release_forwards_signing_mode_and_logs_team_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    key_path = tmp_path / "release_ed25519.key"
+    priv_pem, _ = ota.generate_ed25519_keypair()
+    key_path.write_bytes(priv_pem)
+    os.chmod(key_path, 0o600)
+
+    recorded_cmds: list[list[str]] = []
+    real_run = ota.subprocess.run
+
+    def fake_run(cmd: list[str], cwd: Path | None = None, check: bool = False, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "bash":
+            recorded_cmds.append(list(cmd))
+            target_app = Path(cmd[-1])
+            if target_app.suffix == ".app":
+                _make_stub_app(target_app.parent, version="1.6.1", build=161)
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, cwd=cwd, check=check, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ota.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        ota,
+        "inspect_app_codesign",
+        lambda _p: {"mode": "apple-development", "team_identifier": "TEAM123456", "authority": "Apple Development: Test"},
+    )
+
+    out_dir = tmp_path / "dist_auto"
+    ota.build_release_artifacts(
+        out_dir=out_dir,
+        version_override="1.6.1",
+        build_override=161,
+        skip_app_build=False,
+        skip_dmg=True,
+        key_path=key_path,
+    )
+    assert "--adhoc" not in recorded_cmds[-1]
+    assert "--sign-identity" not in recorded_cmds[-1]
+    stdout = capsys.readouterr().out
+    assert "mode=apple-development" in stdout
+    assert "TeamIdentifier=TEAM123456" in stdout
+
+    # Explicit --adhoc via CLI overrides MACOS_SIGN_IDENTITY env var
+    monkeypatch.setenv("MACOS_SIGN_IDENTITY", "Developer ID Application: Should Be Ignored")
+    out_dir_adhoc = tmp_path / "dist_adhoc"
+    rc = ota.main([
+        "--build",
+        "--adhoc",
+        "--skip-dmg",
+        "--out-dir", str(out_dir_adhoc),
+        "--version", "1.6.1",
+        "--build-number", "161",
+        "--key-path", str(key_path),
+    ])
+    assert rc == 0
+    assert "--adhoc" in recorded_cmds[-1]
+    assert "--sign-identity" not in recorded_cmds[-1]
+
+    # Explicit --sign-identity passthrough
+    out_dir_id = tmp_path / "dist_id"
+    ota.build_release_artifacts(
+        out_dir=out_dir_id,
+        version_override="1.6.1",
+        build_override=161,
+        skip_app_build=False,
+        skip_dmg=True,
+        sign_identity="Developer ID Application: Example Corp",
+        key_path=key_path,
+    )
+    assert "--sign-identity" in recorded_cmds[-1]
+    assert "Developer ID Application: Example Corp" in recorded_cmds[-1]
+    assert "--adhoc" not in recorded_cmds[-1]
+
+
+def test_real_codesign_adhoc_to_team_id_and_same_team_id(tmp_path: Path) -> None:
+    if sys.platform != "darwin":
+        pytest.skip("macOS-only codesign integration test")
+    ident_proc = subprocess.run(
+        ["security", "find-identity", "-v", "-p", "codesigning"],
+        capture_output=True,
+        text=True,
+    )
+    if ident_proc.returncode != 0:
+        pytest.skip("security find-identity unavailable")
+    import re
+    m = re.search(r'"(Apple Development:[^"]+)"', ident_proc.stdout)
+    if not m:
+        pytest.skip("No Apple Development certificate in local keychain")
+    identity = m.group(1)
+
+    app_bundle = _make_stub_app(tmp_path / "src", version="1.6.1", build=161)
+    subprocess.run(
+        ["/usr/bin/codesign", "--force", "--options", "runtime", "--sign", identity, str(app_bundle)],
+        check=True,
+    )
+    info = ota.inspect_app_codesign(app_bundle)
+    assert info["mode"] == "apple-development"
+    assert info["team_identifier"] and len(info["team_identifier"]) == 10
+
+    key_path = tmp_path / "release_ed25519.key"
+    priv_pem, pub_raw = ota.generate_ed25519_keypair()
+    key_path.write_bytes(priv_pem)
+    os.chmod(key_path, 0o600)
+    pub_b64 = base64.b64encode(pub_raw).decode("ascii")
+
+    out_dir = tmp_path / "dist_real"
+    ota.build_release_artifacts(
+        out_dir=out_dir,
+        app_bundle=app_bundle,
+        version_override="1.6.1",
+        build_override=161,
+        skip_app_build=True,
+        skip_dmg=True,
+        key_path=key_path,
+    )
+
+    # 1. adhoc (current_team_identifier=None) -> signed TeamID PASS
+    ota.verify_release_artifacts(
+        out_dir=out_dir,
+        public_key_base64=pub_b64,
+        skip_codesign=False,
+        current_team_identifier=None,
+    )
+    # 2. Same TeamID -> same TeamID PASS
+    ota.verify_release_artifacts(
+        out_dir=out_dir,
+        public_key_base64=pub_b64,
+        skip_codesign=False,
+        current_team_identifier=info["team_identifier"],
+    )
+    # 3. Different TeamID -> FAIL
+    with pytest.raises(ValueError, match="TeamIdentifier mismatch"):
+        ota.verify_release_artifacts(
+            out_dir=out_dir,
+            public_key_base64=pub_b64,
+            skip_codesign=False,
+            current_team_identifier="OTHER00000",
+        )
