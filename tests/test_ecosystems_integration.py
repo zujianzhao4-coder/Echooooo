@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import shutil
+import socket
 import sqlite3
 import struct
 import sys
@@ -444,6 +445,11 @@ def test_feishu_webhook_signing_minutes_export_and_secret_masking(
     iso_env: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        feishu_integration.socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 443))],
+    )
     posted_requests: list[dict[str, Any]] = []
 
     def mock_feishu_transport(request: httpx.Request) -> httpx.Response:
