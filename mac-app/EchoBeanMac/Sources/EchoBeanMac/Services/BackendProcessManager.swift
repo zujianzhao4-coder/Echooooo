@@ -183,11 +183,16 @@ final class BackendProcessManager: ObservableObject {
         _ path: String,
         homeDirectory: String = NSHomeDirectory()
     ) -> Bool {
-        let normalizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
-        let normalizedHome = URL(fileURLWithPath: homeDirectory).standardizedFileURL.path
+        let normalizedPath = URL(fileURLWithPath: path)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        let normalizedHome = URL(fileURLWithPath: homeDirectory)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
         for folderName in ["Desktop", "Documents", "Downloads"] {
             let protectedRoot = URL(fileURLWithPath: normalizedHome)
                 .appendingPathComponent(folderName, isDirectory: true)
+                .resolvingSymlinksInPath()
                 .standardizedFileURL.path
             if normalizedPath == protectedRoot || normalizedPath.hasPrefix(protectedRoot + "/") {
                 return true

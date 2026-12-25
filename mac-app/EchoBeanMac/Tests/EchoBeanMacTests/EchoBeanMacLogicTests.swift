@@ -205,4 +205,32 @@ struct EchoBeanMacLogicTests {
         var isDir: ObjCBool = false
         #expect(fm.fileExists(atPath: resolved.path, isDirectory: &isDir) && isDir.boolValue)
     }
+
+    @Test("BackendProcessManager resolves symlinks pointing into TCC-protected folders")
+    func protectedUserFolderSymlinkDetection() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("echobean-symlink-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let desktopSub = fakeHome.appendingPathComponent("Desktop/project", isDirectory: true)
+        let safeTarget = root.appendingPathComponent("safe-workspace", isDirectory: true)
+        try fm.createDirectory(at: desktopSub, withIntermediateDirectories: true)
+        try fm.createDirectory(at: safeTarget, withIntermediateDirectories: true)
+
+        let linkToDesktop = root.appendingPathComponent("link-to-desktop")
+        let linkToDesktopSub = root.appendingPathComponent("link-to-desktop-sub")
+        let linkToSafe = root.appendingPathComponent("link-to-safe")
+        try fm.createSymbolicLink(at: linkToDesktop, withDestinationURL: fakeHome.appendingPathComponent("Desktop", isDirectory: true))
+        try fm.createSymbolicLink(at: linkToDesktopSub, withDestinationURL: desktopSub)
+        try fm.createSymbolicLink(at: linkToSafe, withDestinationURL: safeTarget)
+
+        #expect(BackendProcessManager.isProtectedUserFolder(linkToDesktop.path, homeDirectory: fakeHome.path) == true)
+        #expect(BackendProcessManager.isProtectedUserFolder(linkToDesktopSub.path, homeDirectory: fakeHome.path) == true)
+        #expect(BackendProcessManager.isProtectedUserFolder(linkToSafe.path, homeDirectory: fakeHome.path) == false)
+
+        let redirected = BackendProcessManager.safeWorkingDirectory(preferred: linkToDesktopSub, homeDirectory: fakeHome.path, fileManager: fm)
+        let expected = fakeHome.appendingPathComponent("Library/Application Support/Echooooo", isDirectory: true)
+        #expect(redirected.standardizedFileURL.path == expected.standardizedFileURL.path)
+    }
 }
