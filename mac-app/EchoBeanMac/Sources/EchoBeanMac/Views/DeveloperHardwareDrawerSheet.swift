@@ -3,7 +3,7 @@ import SwiftUI
 
 private enum DeveloperDrawerTab: String, CaseIterable, Identifiable {
     case discovery = "自动发现与配置"
-    case diagnostics = "全链路调试"
+    case diagnostics = "端到端调试"
     case integrations = "文档与凭据"
 
     var id: String { rawValue }
@@ -271,7 +271,7 @@ struct DeveloperHardwareDrawerSheet: View {
             EchoCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Label("一键硬件全链路自检", systemImage: "waveform.badge.magnifyingglass")
+                        Label("硬件连接测试", systemImage: "waveform.badge.magnifyingglass")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         StatusPill(
@@ -280,7 +280,7 @@ struct DeveloperHardwareDrawerSheet: View {
                         )
                     }
 
-                    Text("无需物理设备或敲终端命令：直接向本地服务发送 1 条模拟随身录音器记录，立即验证「设备上线 → 记录入库 → 自动总结 → Obsidian 同步」全链路。")
+                    Text("无需物理设备或敲终端命令：直接向本地服务发送 1 条模拟随身录音器记录，立即验证「设备上线 → 记录入库 → 自动总结 → Obsidian 同步」完整流程。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 

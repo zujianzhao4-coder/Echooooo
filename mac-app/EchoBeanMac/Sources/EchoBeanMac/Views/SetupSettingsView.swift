@@ -926,7 +926,7 @@ struct SetupSettingsView: View {
                                 Image(systemName: "wrench.and.screwdriver.fill")
                                     .font(.caption2)
                             }
-                            Text(appState.isRunningDiagnosticsRepair ? "修复中..." : "一键体检修复")
+                            Text(appState.isRunningDiagnosticsRepair ? "修复中..." : "诊断修复")
                                 .font(.caption.weight(.semibold))
                         }
                     }

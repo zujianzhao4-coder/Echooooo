@@ -1394,7 +1394,7 @@ final class AppState: ObservableObject {
             }
             let msg = res.message.trimmingCharacters(in: .whitespacesAndNewlines)
             if res.ok {
-                showBanner(msg.isEmpty ? "已完成一键体检修复（恢复 \(res.recoveredTasks) 条任务）" : msg, isError: false)
+                showBanner(msg.isEmpty ? "已完成诊断修复（恢复 \(res.recoveredTasks) 条任务）" : msg, isError: false)
             } else {
                 showBanner(msg.isEmpty ? "部分项目暂未能自动修复" : msg, isError: true)
             }

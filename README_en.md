@@ -28,7 +28,7 @@ All recordings, transcripts, and Markdown notes stay on your own devices by defa
 ## Preview
 
 <div align="center">
-  <img src="docs/assets/preview_records.png" width="96%" alt="Echooooo v1.5.0 Records & Daily Summary Studio" />
+  <img src="docs/assets/preview_records.png" width="96%" alt="Echooooo v1.6.1 Records & Daily Summary Studio" />
 </div>
 
 | Devices & Hardware Hub | Knowledge Base Sync | Offline ASR & Privacy Settings |
@@ -146,7 +146,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/API_CONTRACT.md`](doc
 ### 10-Second Backend Quickstart
 
 ```bash
-git clone https://github.com/zujianzhao4-coder/Echooooo.git echo-bean && cd echo-bean
+git clone https://github.com/zujianzhao4-coder/Echooooo.git && cd Echooooo
 python3 -m venv .venv && ./.venv/bin/pip install -r backend/requirements.txt
 make doctor                                 # Check Python deps, ffmpeg, temp dir, and port
 ./.venv/bin/python -m backend               # Listens on 0.0.0.0:8765 (use ECHOBEAN_HOST=127.0.0.1 for local-only)

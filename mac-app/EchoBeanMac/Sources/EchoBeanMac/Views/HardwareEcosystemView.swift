@@ -199,7 +199,7 @@ struct HardwareEcosystemView: View {
             .controlSize(.regular)
             .frame(minHeight: 32)
             .fixedSize(horizontal: true, vertical: false)
-            .help("Bonjour 自动发现、固件配置导出、全链路自检与实时日志")
+            .help("Bonjour 自动发现、固件配置导出、硬件连接测试与实时日志")
 
             Button {
                 if let firstSerial = discovery.detectedSerialDevices.first {

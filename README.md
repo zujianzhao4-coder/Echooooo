@@ -34,7 +34,7 @@
 ## 界面预览
 
 <div align="center">
-  <img src="docs/assets/preview_records.png" width="96%" alt="Echooooo v1.5.0 Records & Daily Summary Studio" />
+  <img src="docs/assets/preview_records.png" width="96%" alt="Echooooo v1.6.1 Records & Daily Summary Studio" />
 </div>
 
 | 设备接入与状态（Devices） | 知识库自动同步（Sync） | 模型与隐私设置（Settings） |
@@ -154,7 +154,7 @@ flowchart LR
 ### 10 秒快速启动本地后端
 
 ```bash
-git clone https://github.com/zujianzhao4-coder/Echooooo.git echo-bean && cd echo-bean
+git clone https://github.com/zujianzhao4-coder/Echooooo.git && cd Echooooo
 python3 -m venv .venv && ./.venv/bin/pip install -r backend/requirements.txt
 make doctor                                 # 自检 Python 依赖、ffmpeg、临时目录与端口
 ./.venv/bin/python -m backend               # 默认监听 0.0.0.0:8765（仅本机可用 ECHOBEAN_HOST=127.0.0.1）
@@ -211,7 +211,7 @@ cc -std=c11 -Wall -Wextra -Werror -Ifirmware/folotoy-ai-passport/main \
   firmware/folotoy-ai-passport/main/passport_ui.c \
   -lm -o /tmp/test_host_logic && /tmp/test_host_logic
 
-# 无实体开发板时的全链路硬件仿真
+# 无实体开发板时的端到端硬件仿真
 python3 scripts/simulate_hardware.py --mode all
 python3 scripts/simulate_hardware.py --mode folotoy
 ```
