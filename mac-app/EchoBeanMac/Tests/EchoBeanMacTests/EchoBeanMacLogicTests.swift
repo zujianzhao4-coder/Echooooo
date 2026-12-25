@@ -174,4 +174,35 @@ struct EchoBeanMacLogicTests {
         #expect(appBuild(1, 9, 99) < appBuild(1, 10, 0))
         #expect(appBuild(1, 10, 0) < appBuild(2, 0, 0))
     }
+
+    // MARK: - TCC Protected Folder & Backend Working Directory Guards
+
+    @Test("BackendProcessManager identifies TCC-protected user folders accurately")
+    func protectedUserFolderDetection() {
+        let home = "/tmp/echobean-test-home"
+        #expect(BackendProcessManager.isProtectedUserFolder("\(home)/Desktop", homeDirectory: home) == true)
+        #expect(BackendProcessManager.isProtectedUserFolder("\(home)/Desktop/sub/dir", homeDirectory: home) == true)
+        #expect(BackendProcessManager.isProtectedUserFolder("\(home)/Documents", homeDirectory: home) == true)
+        #expect(BackendProcessManager.isProtectedUserFolder("\(home)/Downloads/file", homeDirectory: home) == true)
+        #expect(BackendProcessManager.isProtectedUserFolder("\(home)/DesktopArchive", homeDirectory: home) == false)
+        #expect(BackendProcessManager.isProtectedUserFolder("\(home)/Library/Application Support/Echooooo", homeDirectory: home) == false)
+        #expect(BackendProcessManager.isProtectedUserFolder("/Applications/Echooooo.app/Contents/Resources/backend-runtime", homeDirectory: home) == false)
+    }
+
+    @Test("BackendProcessManager redirects protected working directories to Application Support")
+    func safeWorkingDirectoryFallback() throws {
+        let fm = FileManager.default
+        let fakeHome = fm.temporaryDirectory.appendingPathComponent("echobean-cwd-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: fakeHome) }
+
+        let safeBundleDir = URL(fileURLWithPath: "/Applications/Echooooo.app/Contents/Resources/backend-runtime", isDirectory: true)
+        #expect(BackendProcessManager.safeWorkingDirectory(preferred: safeBundleDir, homeDirectory: fakeHome.path, fileManager: fm) == safeBundleDir)
+
+        let desktopDir = fakeHome.appendingPathComponent("Desktop/echo-checkout", isDirectory: true)
+        let resolved = BackendProcessManager.safeWorkingDirectory(preferred: desktopDir, homeDirectory: fakeHome.path, fileManager: fm)
+        let expected = fakeHome.appendingPathComponent("Library/Application Support/Echooooo", isDirectory: true)
+        #expect(resolved.standardizedFileURL.path == expected.standardizedFileURL.path)
+        var isDir: ObjCBool = false
+        #expect(fm.fileExists(atPath: resolved.path, isDirectory: &isDir) && isDir.boolValue)
+    }
 }

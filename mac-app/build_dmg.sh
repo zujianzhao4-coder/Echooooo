@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-}"
+SIGN_IDENTITY="${ECHOBEAN_CODESIGN_IDENTITY:-${MACOS_SIGN_IDENTITY:-}}"
 ADHOC_FLAG=0
 NOTARY_PROFILE="${MACOS_NOTARY_PROFILE:-}"
 POSITIONAL_DMG=""
@@ -94,7 +94,7 @@ fi
 
 if [[ -n "$NOTARY_PROFILE" ]]; then
   if [[ -z "$SIGN_IDENTITY" ]]; then
-    echo "Error: --notary-profile requires --sign-identity (or MACOS_SIGN_IDENTITY) to be set." >&2
+    echo "Error: --notary-profile requires --sign-identity (or ECHOBEAN_CODESIGN_IDENTITY / MACOS_SIGN_IDENTITY) to be set." >&2
     exit 1
   fi
   echo "==> Submitting DMG to Apple notarization service (profile: $NOTARY_PROFILE)..."

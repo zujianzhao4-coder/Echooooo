@@ -165,8 +165,11 @@ final class BackendProcessManager: ObservableObject {
             url = parent
         }
 
-        // Current working directory (helpful when running from source checkout)
-        candidates.append(FileManager.default.currentDirectoryPath)
+        // Current working directory (only when not inside TCC-protected Desktop/Documents/Downloads)
+        let cwd = FileManager.default.currentDirectoryPath
+        if !Self.isProtectedUserFolder(cwd) {
+            candidates.append(cwd)
+        }
 
         for dir in candidates {
             if isValidBackendRepo(dir) {
@@ -174,6 +177,37 @@ final class BackendProcessManager: ObservableObject {
             }
         }
         return nil
+    }
+
+    nonisolated static func isProtectedUserFolder(
+        _ path: String,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> Bool {
+        let normalizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        let normalizedHome = URL(fileURLWithPath: homeDirectory).standardizedFileURL.path
+        for folderName in ["Desktop", "Documents", "Downloads"] {
+            let protectedRoot = URL(fileURLWithPath: normalizedHome)
+                .appendingPathComponent(folderName, isDirectory: true)
+                .standardizedFileURL.path
+            if normalizedPath == protectedRoot || normalizedPath.hasPrefix(protectedRoot + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated static func safeWorkingDirectory(
+        preferred: URL,
+        homeDirectory: String = NSHomeDirectory(),
+        fileManager: FileManager = .default
+    ) -> URL {
+        if !isProtectedUserFolder(preferred.path, homeDirectory: homeDirectory) {
+            return preferred
+        }
+        let appSupport = URL(fileURLWithPath: homeDirectory)
+            .appendingPathComponent("Library/Application Support/Echooooo", isDirectory: true)
+        try? fileManager.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        return appSupport
     }
 
     private func isValidBackendRepo(_ dir: String) -> Bool {
@@ -459,7 +493,7 @@ final class BackendProcessManager: ObservableObject {
             let bundledBinDir = bundledRuntimeDir.appendingPathComponent("bin", isDirectory: true)
             process.executableURL = bundledExec
             process.arguments = []
-            process.currentDirectoryURL = bundledRuntimeDir
+            process.currentDirectoryURL = Self.safeWorkingDirectory(preferred: bundledRuntimeDir)
 
             env["ECHOBEAN_RUNTIME_MODE"] = "bundled"
             env["ECHOBEAN_BUNDLED_BIN_DIR"] = bundledBinDir.path
@@ -485,7 +519,7 @@ final class BackendProcessManager: ObservableObject {
 
             process.executableURL = URL(fileURLWithPath: pythonPath)
             process.arguments = ["-m", "backend"]
-            process.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
+            process.currentDirectoryURL = Self.safeWorkingDirectory(preferred: URL(fileURLWithPath: repoRoot))
 
             let existingPythonPath = env["PYTHONPATH"] ?? ""
             env["PYTHONPATH"] = existingPythonPath.isEmpty ? repoRoot : "\(repoRoot):\(existingPythonPath)"

@@ -1101,8 +1101,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--highlight", action="append", default=None, help="Repeatable concise Chinese highlight.")
     parser.add_argument("--mirror-base-url", action="append", default=None, help="Optional extra mirror base URL(s) for asset failover.")
     parser.add_argument("--asset-url", action="append", default=None, help="Explicit archive URL(s) override (for E2E/custom hosting).")
-    parser.add_argument("--sign-identity", default=os.environ.get("MACOS_SIGN_IDENTITY", ""), help="Optional signing identity (default: auto-discover keychain cert).")
-    parser.add_argument("--adhoc", action="store_true", help="Force ad-hoc signing ($0 local/CI build, overrides MACOS_SIGN_IDENTITY).")
+    parser.add_argument(
+        "--sign-identity",
+        default=os.environ.get("ECHOBEAN_CODESIGN_IDENTITY") or os.environ.get("MACOS_SIGN_IDENTITY", ""),
+        help="Optional signing identity (env: ECHOBEAN_CODESIGN_IDENTITY / MACOS_SIGN_IDENTITY; default: auto-discover keychain cert).",
+    )
+    parser.add_argument("--adhoc", action="store_true", help="Force ad-hoc signing ($0 local/CI build, overrides signing env vars).")
     parser.add_argument("--notary-profile", default=os.environ.get("MACOS_NOTARY_PROFILE", ""), help="Optional notarytool keychain profile.")
     parser.add_argument("--public-key-base64", default=None, help="Optional Ed25519 public key Base64 override for --verify.")
 

@@ -9,7 +9,7 @@ STANDALONE_FLAG=""
 ADHOC_FLAG=0
 CLEAN_FLAG=0
 RUNTIME_DIR="${ECHOBEAN_RUNTIME_DIR:-$REPO_ROOT/dist/backend-runtime}"
-SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-}"
+SIGN_IDENTITY="${ECHOBEAN_CODESIGN_IDENTITY:-${MACOS_SIGN_IDENTITY:-}}"
 SIGN_IDENTITY_HASH=""
 POSITIONAL_OUTPUT=""
 
@@ -57,7 +57,7 @@ Options:
   --adhoc               Force \$0 ad-hoc signing (skip keychain auto-discovery)
   --clean               Remove and recreate output bundle instead of in-place update
   --runtime-dir <dir>   Override backend-runtime directory (default: dist/backend-runtime)
-  --sign-identity <id>  Explicit codesign identity (default: auto-discover Developer ID / Apple Development, else ad-hoc)
+  --sign-identity <id>  Explicit codesign identity or SHA-1 (env: ECHOBEAN_CODESIGN_IDENTITY / MACOS_SIGN_IDENTITY; default: auto-discover Developer ID / Apple Development, else ad-hoc)
 USAGE
       exit 0
       ;;
@@ -394,6 +394,20 @@ TEAM_ID=""
 DESIGNATED_REQ=""
 SIGN_TARGET="-"
 
+resolve_identity_from_hash() {
+  local target_hash="$1"
+  if ! command -v security >/dev/null 2>&1; then
+    return 0
+  fi
+  local upper_hash chosen_line
+  upper_hash="$(printf '%s' "$target_hash" | tr '[:lower:]' '[:upper:]')"
+  chosen_line="$(security find-identity -v -p codesigning 2>/dev/null | awk -v target="$upper_hash" 'toupper($2) == target { print; exit }' || true)"
+  if [[ -n "$chosen_line" ]]; then
+    SIGN_IDENTITY_HASH="$(printf '%s\n' "$chosen_line" | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]]*".*/\1/p' | head -n 1)"
+    SIGN_IDENTITY="$(printf '%s\n' "$chosen_line" | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*[0-9A-Fa-f]\{40\}[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  fi
+}
+
 if [[ "$ADHOC_FLAG" -eq 1 || "$SIGN_IDENTITY" == "-" ]]; then
   SIGN_MODE="adhoc"
   SIGN_IDENTITY="-"
@@ -402,6 +416,9 @@ if [[ "$ADHOC_FLAG" -eq 1 || "$SIGN_IDENTITY" == "-" ]]; then
 else
   if [[ -z "$SIGN_IDENTITY" ]]; then
     discover_signing_identity
+  elif [[ "$SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+    SIGN_IDENTITY_HASH="$SIGN_IDENTITY"
+    resolve_identity_from_hash "$SIGN_IDENTITY"
   fi
   if [[ -z "$SIGN_IDENTITY" ]]; then
     echo "    No valid Developer ID / Apple Development certificate found in keychain; falling back to ad-hoc."
@@ -493,6 +510,7 @@ if [[ "$SIGN_MODE" != "adhoc" ]]; then
     --sign "$SIGN_TARGET" \
     "$OUTPUT_APP"
   codesign --verify --deep --strict --verbose=2 "$OUTPUT_APP"
+  echo "    Signing DR: $(codesign -dr - "$OUTPUT_APP" 2>&1 | grep '^designated' || echo 'unavailable')"
 else
   echo "==> [4/4] Inside-out ad-hoc codesigning $OUTPUT_APP (\$0 local build)..."
   if [[ "$EMBED_RUNTIME" -eq 1 ]]; then
@@ -503,6 +521,7 @@ else
   codesign --force --sign - "$OUTPUT_APP/Contents/MacOS/EchoBeanMac" >/dev/null
   codesign --force --sign - "$OUTPUT_APP"
   codesign --verify --deep --strict "$OUTPUT_APP"
+  echo "    Signing DR: $(codesign -dr - "$OUTPUT_APP" 2>&1 | grep '^designated' || echo 'ad-hoc')"
 fi
 
 if [[ "$OUTPUT_DIR" == "$REPO_ROOT/dist" ]]; then

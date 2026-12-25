@@ -135,19 +135,22 @@ pkill -KILL -f 'python.* -m backend([[:space:]]|$)' 2>/dev/null || true
 pkill -KILL -f 'backend-runtime/echobean-backend' 2>/dev/null || true
 
 echo "==> [5/6] Installing to $CANONICAL_APP and removing duplicate copies..."
-BACKUP_APP=""
-if [[ -e "$CANONICAL_APP" ]]; then
-  BACKUP_APP="$STAGE_DIR/Echooooo-prev.app"
-  mv "$CANONICAL_APP" "$BACKUP_APP"
-fi
-if ! mv "$STAGE_APP" "$CANONICAL_APP"; then
-  if [[ -n "$BACKUP_APP" && -e "$BACKUP_APP" ]]; then
-    mv "$BACKUP_APP" "$CANONICAL_APP" || true
+if [[ -d "$CANONICAL_APP" ]]; then
+  echo "    Syncing in place to preserve bundle inode & TCC continuity: $CANONICAL_APP"
+  rm -rf "$CANONICAL_APP/Contents/_CodeSignature"
+  mkdir -p "$CANONICAL_APP/Contents"
+  rsync -a --delete "$STAGE_APP/Contents/" "$CANONICAL_APP/Contents/"
+else
+  if ! mv "$STAGE_APP" "$CANONICAL_APP"; then
+    echo "Error: failed to install into $CANONICAL_APP" >&2
+    exit 1
   fi
-  echo "Error: failed to install into $CANONICAL_APP" >&2
-  exit 1
 fi
-rm -rf "${BACKUP_APP:-}"
+xattr -d com.apple.FinderInfo "$CANONICAL_APP" 2>/dev/null || true
+xattr -dr com.apple.quarantine "$CANONICAL_APP" 2>/dev/null || true
+codesign --verify --deep --strict "$CANONICAL_APP"
+echo "    Signature diagnostics:"
+codesign -dv -r- "$CANONICAL_APP" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Signature|designated)' | sed 's/^/      /' || true
 
 # Exclude dist/ and Xcode DerivedData/ from Spotlight so build artifacts never pollute search
 if [[ -d "$REPO_ROOT/dist" ]]; then

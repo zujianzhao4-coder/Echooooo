@@ -3724,7 +3724,10 @@ final class AppState: ObservableObject {
             candidates.append(resURL.appendingPathComponent("Echooooo_VoiceMemo_Inbox.shortcut"))
         }
         candidates.append(Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"))
-        candidates.append(URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"))
+        let cwd = FileManager.default.currentDirectoryPath
+        if !BackendProcessManager.isProtectedUserFolder(cwd) {
+            candidates.append(URL(fileURLWithPath: cwd).appendingPathComponent("shortcuts/Echooooo_VoiceMemo_Inbox.shortcut"))
+        }
         if let found = candidates.first(where: { fm.fileExists(atPath: $0.path) }) {
             NSWorkspace.shared.open(found)
         } else if let homeInbox = URL(string: "shortcuts://create-shortcut") {

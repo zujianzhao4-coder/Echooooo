@@ -442,6 +442,12 @@ def test_build_release_forwards_signing_mode_and_logs_team_id(
     assert "Developer ID Application: Example Corp" in recorded_cmds[-1]
     assert "--adhoc" not in recorded_cmds[-1]
 
+    # ECHOBEAN_CODESIGN_IDENTITY takes precedence over MACOS_SIGN_IDENTITY in CLI parser
+    monkeypatch.setenv("ECHOBEAN_CODESIGN_IDENTITY", "Apple Development: Primary Env")
+    monkeypatch.setenv("MACOS_SIGN_IDENTITY", "Apple Development: Fallback Env")
+    args = ota.build_arg_parser().parse_args([])
+    assert args.sign_identity == "Apple Development: Primary Env"
+
 
 def test_real_codesign_adhoc_to_team_id_and_same_team_id(tmp_path: Path) -> None:
     if sys.platform != "darwin":

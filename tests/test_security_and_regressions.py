@@ -514,3 +514,35 @@ def test_websocket_sync_string_false_and_corrupt_flush_returns_error_json(
             assert pong["ok"] is True
             assert pong["event"] == "pong"
 
+
+def test_resolve_whisper_model_never_probes_desktop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Implicit ggml discovery must never touch ~/Desktop/whisper/models (macOS TCC Desktop prompt)."""
+    fake_home = tmp_path / "home"
+    desktop_models = fake_home / "Desktop" / "whisper" / "models"
+    desktop_models.mkdir(parents=True)
+    desktop_ggml = desktop_models / "ggml-small.bin"
+    desktop_ggml.write_bytes(b"fake-ggml")
+
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.delenv("ECHOBEAN_MODELS_DIR", raising=False)
+
+    # Implicit scan must ignore ~/Desktop/whisper/models completely
+    assert transcriber.resolve_whisper_model() is None
+    assert transcriber.resolve_whisper_model("ggml-small.bin") is None
+
+    # Cache directory works cleanly
+    cache_models = fake_home / ".cache" / "echooooo" / "models"
+    cache_models.mkdir(parents=True)
+    cached_ggml = cache_models / "ggml-small.bin"
+    cached_ggml.write_bytes(b"cached-ggml")
+    assert transcriber.resolve_whisper_model() == cached_ggml
+
+    # Explicit user-selected file path still resolves directly
+    explicit_ggml = tmp_path / "picked" / "ggml-medium.bin"
+    explicit_ggml.parent.mkdir(parents=True)
+    explicit_ggml.write_bytes(b"explicit-ggml")
+    assert transcriber.resolve_whisper_model(str(explicit_ggml)) == explicit_ggml
+

@@ -222,18 +222,16 @@ def resolve_mlx_whisper_model(configured_model: str = "") -> str:
 
 
 def resolve_whisper_model(configured_model: str = "") -> Path | None:
-    """Resolve ggml model path, preferring large-v3-turbo over ggml-small.bin."""
-    desktop_models = Path.home() / "Desktop" / "whisper" / "models"
+    """Resolve ggml model path without probing TCC-protected user folders like ~/Desktop."""
     cache_models = _cache_models_dir()
 
     if configured_model and (configured_model.endswith(".bin") or "ggml" in configured_model.lower()):
         candidate = resolve_path(configured_model)
         if candidate.is_file():
             return candidate
-        for folder in (cache_models, desktop_models):
-            joined = folder / configured_model
-            if joined.is_file():
-                return joined
+        joined = cache_models / configured_model
+        if joined.is_file():
+            return joined
 
     preferred_names = (
         "ggml-large-v3-turbo.bin",
@@ -244,13 +242,11 @@ def resolve_whisper_model(configured_model: str = "") -> Path | None:
         "ggml-small.bin",
         "ggml-base.bin",
     )
-    # Prefer ~/.cache/echooooo/models over ~/Desktop/whisper/models to avoid macOS TCC Desktop prompts
     search_folders = [cache_models]
     if not os.environ.get("ECHOBEAN_MODELS_DIR", "").strip():
         legacy_models = Path.home() / ".cache" / "echobean" / "models"
         if legacy_models not in search_folders:
             search_folders.append(legacy_models)
-    search_folders.append(desktop_models)
     for folder in search_folders:
         if not folder.is_dir():
             continue
@@ -507,7 +503,7 @@ class WhisperCppLocalProvider(ASRProvider):
         model_path = resolve_whisper_model(cfg.asr_model if explicit else "")
         if not model_path:
             raise RuntimeError(
-                "Whisper ggml model not found (checked ~/.cache/echooooo/models/ and ~/Desktop/whisper/models/)"
+                "Whisper ggml model not found (checked ~/.cache/echooooo/models/ and ECHOBEAN_MODELS_DIR)"
             )
 
         lang = _resolve_asr_language(cfg)
