@@ -1628,9 +1628,12 @@ final class AppState: ObservableObject {
         didStartUp = true
         didShutdown = false
 
-        bonjourMonitor.start()
+        // Avoid cold-start Local Network & Bluetooth TCC popups for users who only record on Mac or read notes.
+        if !localPairingToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            bonjourMonitor.startIfNeeded()
+        }
         hardwareDiscovery.start()
-        passportBLE.start()
+        passportBLE.startIfAuthorizedOrPaired()
         clipboardMonitor.start()
 
         applyGlobalHotkeyConfiguration()
@@ -3115,6 +3118,8 @@ final class AppState: ObservableObject {
     func refreshHardwareEcosystem() async {
         isRefreshingHardware = true
         defer { isRefreshingHardware = false }
+        bonjourMonitor.startIfNeeded()
+        passportBLE.startIfAuthorizedOrPaired()
 
         async let healthCall = try? apiClient.fetchHealth(token: localPairingToken)
         async let devicesCall = apiClient.fetchDevices(token: localPairingToken)

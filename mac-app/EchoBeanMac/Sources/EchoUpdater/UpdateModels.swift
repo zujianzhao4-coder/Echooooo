@@ -357,6 +357,7 @@ public enum UpdateError: LocalizedError, Equatable, Sendable {
     case invalidTrustAnchor
     case noFeedURLsConfigured
     case insecureOrBlockedURL(String)
+    case feedNotPublished(statusCode: Int)
     case networkUnavailable(String)
     case signatureMissing
     case invalidManifestSignature
@@ -385,6 +386,8 @@ public enum UpdateError: LocalizedError, Equatable, Sendable {
             return "尚未配置可用的更新源地址。"
         case .insecureOrBlockedURL:
             return "更新源地址不符合安全校验规则（仅支持受信任的 HTTPS 地址）。"
+        case .feedNotPublished:
+            return "云端暂未发布可用更新包，请稍后再试。"
         case .networkUnavailable(let detail):
             return detail.isEmpty ? "暂时无法连接到更新服务器，请检查网络后重试。" : detail
         case .signatureMissing:

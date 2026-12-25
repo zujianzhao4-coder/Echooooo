@@ -440,6 +440,8 @@ public final class UpdateNetworkClient: @unchecked Sendable {
         }
 
         var lastError: Error = UpdateError.networkUnavailable("所有更新镜像均不可达")
+        var sawNotPublished = false
+        var sawOtherError = false
 
         for (index, feedURL) in feedURLs.enumerated() {
             if Task.isCancelled {
@@ -447,7 +449,11 @@ public final class UpdateNetworkClient: @unchecked Sendable {
             }
             do {
                 try UpdateSecurityVerifier.validateURL(feedURL, allowLocalhost: allowLocalhost)
-                let (manifestData, httpResp) = try await fetchBytes(from: feedURL, maxBytes: Self.maxManifestBytes)
+                let (manifestData, httpResp) = try await fetchBytes(
+                    from: feedURL,
+                    maxBytes: Self.maxManifestBytes,
+                    treatNotFoundAsUnpublished: true
+                )
                 let headerSig = httpResp.value(forHTTPHeaderField: "X-Echo-Signature")
 
                 let signatureBase64: String
@@ -476,14 +482,26 @@ public final class UpdateNetworkClient: @unchecked Sendable {
                 if updateErr == .cancelled {
                     throw updateErr
                 }
-                lastError = updateErr
+                if case .feedNotPublished = updateErr {
+                    sawNotPublished = true
+                    if !sawOtherError {
+                        lastError = updateErr
+                    }
+                } else {
+                    sawOtherError = true
+                    lastError = updateErr
+                }
                 // Continue failover to next mirror
             } catch {
+                sawOtherError = true
                 let msg = friendlyNetworkErrorMessage(for: error, fallback: "无法连接更新源，请检查网络后重试。")
                 lastError = UpdateError.networkUnavailable(msg)
             }
         }
 
+        if sawNotPublished && !sawOtherError {
+            throw lastError
+        }
         throw lastError
     }
 
@@ -561,7 +579,11 @@ public final class UpdateNetworkClient: @unchecked Sendable {
         current?.cancel()
     }
 
-    private func fetchBytes(from url: URL, maxBytes: Int) async throws -> (Data, HTTPURLResponse) {
+    private func fetchBytes(
+        from url: URL,
+        maxBytes: Int,
+        treatNotFoundAsUnpublished: Bool = false
+    ) async throws -> (Data, HTTPURLResponse) {
         try UpdateSecurityVerifier.validateURL(url, allowLocalhost: allowLocalhost)
 
         let config = URLSessionConfiguration.ephemeral
@@ -613,6 +635,9 @@ public final class UpdateNetworkClient: @unchecked Sendable {
             try UpdateSecurityVerifier.validateURL(finalURL, allowLocalhost: allowLocalhost)
         }
         guard (200...299).contains(http.statusCode) else {
+            if treatNotFoundAsUnpublished && http.statusCode == 404 {
+                throw UpdateError.feedNotPublished(statusCode: 404)
+            }
             throw UpdateError.networkUnavailable("更新服务器返回状态异常（HTTP \(http.statusCode)）")
         }
         guard data.count <= maxBytes else {

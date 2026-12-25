@@ -78,10 +78,16 @@ public final class EchoUpdateEngine: @unchecked Sendable {
 
     public func checkForUpdates(ignoreSkipped: Bool) async throws -> UpdateCheckOutcome {
         let pubKey = try UpdateTrustAnchor.publicKey(overrideBase64: configuration.publicKeyOverrideBase64)
-        let fetched = try await networkClient.fetchVerifiedManifest(
-            feedURLs: resolvedFeedURLs(),
-            publicKey: pubKey
-        )
+        let fetched: FetchedSignedManifest
+        do {
+            fetched = try await networkClient.fetchVerifiedManifest(
+                feedURLs: resolvedFeedURLs(),
+                publicKey: pubKey
+            )
+        } catch UpdateError.feedNotPublished {
+            preferences.lastCheckedAt = Date()
+            return .upToDate(latestKnownVersion: nil)
+        }
         preferences.lastCheckedAt = Date()
 
         let manifest = fetched.manifest

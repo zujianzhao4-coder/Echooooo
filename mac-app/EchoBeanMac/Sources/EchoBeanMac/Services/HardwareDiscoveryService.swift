@@ -187,7 +187,6 @@ final class HardwareDiscoveryService: ObservableObject {
         }
 
         refreshCurrentWiFiSSID()
-        scanSuggestedExportFolders()
         Task { await scanMountedUSBVolumes() }
         scanSerialPorts()
 

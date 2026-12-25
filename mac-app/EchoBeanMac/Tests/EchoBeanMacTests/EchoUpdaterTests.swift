@@ -1480,4 +1480,86 @@ struct EchoUpdaterTests {
             )
         }
     }
+
+    @Test("HTTP 404 feed returns friendly upToDate(nil), fails over to healthy mirror, and never masks signature errors")
+    func feedNotPublished404Handling() async throws {
+        let fixture = try SignedTestFixture.create(version: "1.6.2", build: 162)
+        defer { fixture.cleanup() }
+
+        let (_, manifestBytes, manifestSig) = try fixture.makeSignedManifest(
+            version: "1.6.2",
+            build: 162,
+            assetURLs: ["https://github.com/zujianzhao4-coder/Echooooo/releases/download/v1.6.2/Echooooo-macOS-arm64.zip"]
+        )
+        var tamperedBytes = manifestBytes
+        tamperedBytes[tamperedBytes.count / 2] ^= 0x01
+
+        let server = try LocalMockHTTPServer(routes: [
+            "/healthy/latest-mac.json": .init(status: 200, body: manifestBytes, headers: [:]),
+            "/healthy/latest-mac.json.sig": .init(status: 200, body: Data(manifestSig.utf8), headers: [:]),
+            "/tampered/latest-mac.json": .init(status: 200, body: tamperedBytes, headers: [:]),
+            "/tampered/latest-mac.json.sig": .init(status: 200, body: Data(manifestSig.utf8), headers: [:])
+        ])
+        defer { server.stop() }
+
+        let suiteName = "echobean.updater.404.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = UpdatePreferences(defaults: defaults)
+
+        let missingURL = URL(string: "\(server.baseURL.absoluteString)/missing/latest-mac.json")!
+        let healthyURL = URL(string: "\(server.baseURL.absoluteString)/healthy/latest-mac.json")!
+        let tamperedURL = URL(string: "\(server.baseURL.absoluteString)/tampered/latest-mac.json")!
+
+        // 1. All feeds return 404 -> friendly .upToDate(latestKnownVersion: nil), NO thrown error
+        let engine404 = EchoUpdateEngine(
+            configuration: .init(
+                currentVersion: "1.6.1",
+                currentBuild: 10601,
+                publicKeyOverrideBase64: fixture.publicKeyBase64,
+                feedURLsOverride: [missingURL],
+                allowLocalhost: true
+            ),
+            preferences: prefs
+        )
+        let outcome404 = try await engine404.checkForUpdates(ignoreSkipped: true)
+        #expect(outcome404 == .upToDate(latestKnownVersion: nil))
+        #expect(prefs.lastCheckedAt != nil)
+
+        // 2. Mirror 1 is 404, Mirror 2 is healthy -> failover succeeds and discovers update
+        let engineFailover = EchoUpdateEngine(
+            configuration: .init(
+                currentVersion: "1.6.1",
+                currentBuild: 10601,
+                publicKeyOverrideBase64: fixture.publicKeyBase64,
+                feedURLsOverride: [missingURL, healthyURL],
+                allowLocalhost: true
+            ),
+            preferences: prefs
+        )
+        let outcomeFailover = try await engineFailover.checkForUpdates(ignoreSkipped: true)
+        guard case .updateAvailable(let found) = outcomeFailover else {
+            Issue.record("Expected failover from 404 mirror to healthy mirror, got \(outcomeFailover)")
+            return
+        }
+        #expect(found.version == "1.6.2")
+
+        // 3. Mirror 1 is 404, Mirror 2 has tampered signature -> MUST throw invalidManifestSignature
+        let engineTampered = EchoUpdateEngine(
+            configuration: .init(
+                currentVersion: "1.6.1",
+                currentBuild: 10601,
+                publicKeyOverrideBase64: fixture.publicKeyBase64,
+                feedURLsOverride: [missingURL, tamperedURL],
+                allowLocalhost: true
+            ),
+            preferences: prefs
+        )
+        do {
+            _ = try await engineTampered.checkForUpdates(ignoreSkipped: true)
+            Issue.record("Expected invalidManifestSignature when mirror 2 is tampered")
+        } catch let err as UpdateError {
+            #expect(err == .invalidManifestSignature)
+        }
+    }
 }

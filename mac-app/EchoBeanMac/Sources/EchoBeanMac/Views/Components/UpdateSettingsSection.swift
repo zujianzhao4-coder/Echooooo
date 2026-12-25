@@ -28,7 +28,10 @@ struct UpdateSettingsSection: View {
             return "新版本 v\(m.version) 已就绪，将在录音/同步结束后安装"
         case .incompatibleOS(let req, let ver):
             return "发现 v\(ver)，需 macOS \(req) 或更高版本"
-        case .upToDate(let date):
+        case .upToDate(let date, let feedNotPublished):
+            if feedNotPublished {
+                return "当前已是最新版本 v\(updateManager.currentShortVersion)，云端暂未发布更新包 · 上次检查 \(Self.relativeTimeString(from: date))"
+            }
             return "已是最新版本 · 上次检查 \(Self.relativeTimeString(from: date))"
         case .error(let msg, _):
             return msg

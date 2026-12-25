@@ -325,13 +325,15 @@ struct UpdateSheetView: View {
             }
             .padding(.vertical, 18)
 
-        case .upToDate(let checkedAt):
+        case .upToDate(let checkedAt, let feedNotPublished):
             HStack(spacing: 12) {
                 Image(systemName: "checkmark.seal.fill")
                     .font(.system(size: 26))
                     .foregroundStyle(DesignTokens.Colors.accent)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Echooooo \(updateManager.currentVersionDisplay) 已是最新")
+                    Text(feedNotPublished
+                         ? "当前已是最新版本 v\(updateManager.currentShortVersion)，云端暂未发布更新包"
+                         : "Echooooo \(updateManager.currentVersionDisplay) 已是最新")
                         .font(.subheadline.weight(.semibold))
                     Text("上次检查：\(checkedAt.formatted(date: .abbreviated, time: .shortened))")
                         .font(.caption)

@@ -8,7 +8,7 @@ final class UpdateManager: ObservableObject {
     enum State: Equatable {
         case idle
         case checking
-        case upToDate(checkedAt: Date)
+        case upToDate(checkedAt: Date, feedNotPublished: Bool = false)
         case incompatibleOS(required: String, version: String)
         case available(UpdateManifest)
         case downloading(UpdateManifest, UpdateProgress)
@@ -291,10 +291,15 @@ final class UpdateManager: ObservableObject {
             lastCheckedAt = preferences.lastCheckedAt ?? Date()
 
             switch outcome {
-            case .upToDate:
-                state = .upToDate(checkedAt: lastCheckedAt ?? Date())
+            case .upToDate(let latestKnownVersion):
+                let feedNotPublished = (latestKnownVersion == nil)
+                state = .upToDate(checkedAt: lastCheckedAt ?? Date(), feedNotPublished: feedNotPublished)
                 if userInitiated {
-                    showToast?("Echooooo \(currentVersionDisplay) 已是最新版本", false)
+                    if feedNotPublished {
+                        showToast?("当前已是最新版本 v\(currentShortVersion)，云端暂未发布更新包", false)
+                    } else {
+                        showToast?("Echooooo \(currentVersionDisplay) 已是最新版本", false)
+                    }
                 }
 
             case .incompatibleOS(let required, let version):

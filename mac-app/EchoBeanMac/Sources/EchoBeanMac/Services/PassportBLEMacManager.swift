@@ -95,6 +95,33 @@ final class PassportBLEMacManager: ObservableObject {
         session.start()
     }
 
+    /// Cold-start safe BLE activation: checks `CBManager.authorization` without instantiating
+    /// `CBCentralManager` (which triggers a macOS Bluetooth TCC popup on `.notDetermined`).
+    /// Starts automatically only when Bluetooth is already authorized or a Passport was previously paired.
+    func startIfAuthorizedOrPaired() {
+        let auth = CBManager.authorization
+        let hasPairedPassport = !(UserDefaults.standard.string(forKey: PassportBLEMacSession.savedPeripheralKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty
+        switch auth {
+        case .allowedAlways:
+            start()
+        case .denied, .restricted:
+            bluetoothState = .unauthorized
+            connectionState = .unauthorized
+            statusMessage = "请在“系统设置 -> 隐私与安全性 -> 蓝牙”允许 Echooooo"
+        case .notDetermined:
+            if hasPairedPassport {
+                start()
+            } else {
+                connectionState = .idle
+                statusMessage = "按需启用蓝牙：连接或扫描 AI 工牌时自动开启"
+            }
+        @unknown default:
+            break
+        }
+    }
+
     func stop() {
         session.stop()
     }
@@ -358,7 +385,7 @@ private final class PassportBLEMacSession: NSObject, CBCentralManagerDelegate, C
         case completedWAV(Data, TimeInterval, Bool, String, PassportSessionMetadata?)
     }
 
-    private static let savedPeripheralKey = "echobean.mac.ble.lastPeripheralUUID.v1"
+    static let savedPeripheralKey = "echobean.mac.ble.lastPeripheralUUID.v1"
     private static let serviceUUID = CBUUID(string: PassportBLEConstants.serviceUUIDString)
     private static let plaudServiceUUID1 = CBUUID(string: "504C")
     private static let plaudServiceUUID2 = CBUUID(string: "1910")
@@ -430,7 +457,18 @@ private final class PassportBLEMacSession: NSObject, CBCentralManagerDelegate, C
 
     func rescanNow() {
         bleQueue.async { [weak self] in
-            guard let self, let central = self.centralManager, central.state == .poweredOn else { return }
+            guard let self else { return }
+            if self.centralManager == nil {
+                self.activeStarted = true
+                self.centralManager = CBCentralManager(
+                    delegate: self,
+                    queue: self.bleQueue,
+                    options: [CBCentralManagerOptionShowPowerAlertKey: false]
+                )
+                self.startTimersLocked()
+                return
+            }
+            guard let central = self.centralManager, central.state == .poweredOn else { return }
             central.stopScan()
             self.scanForPassportsLocked(central)
         }

@@ -63,6 +63,7 @@ struct ConnectPairView: View {
             }
         }
         .onAppear {
+            appState.bonjourMonitor.startIfNeeded()
             pairingTokenDraft = appState.localPairingToken
         }
         .onChange(of: appState.localPairingToken) { _, newToken in

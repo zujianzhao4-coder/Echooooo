@@ -127,6 +127,7 @@ struct DeveloperHardwareDrawerSheet: View {
         .padding(20)
         .frame(width: 640, height: 580)
         .onAppear {
+            appState.bonjourMonitor.startIfNeeded()
             if !didSyncPlaudDraft {
                 plaudClientId = appState.config.plaudClientId ?? ""
                 plaudApiBase = appState.config.plaudApiBase ?? ""

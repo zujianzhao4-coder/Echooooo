@@ -7,9 +7,16 @@ final class BonjourMonitor: ObservableObject {
     @Published var discoveredServiceName: String?
 
     private var browser: NWBrowser?
+    private(set) var isStarted: Bool = false
+
+    func startIfNeeded() {
+        guard !isStarted else { return }
+        start()
+    }
 
     func start() {
         stop()
+        isStarted = true
         let descriptor = NWBrowser.Descriptor.bonjour(type: "_echobean._tcp", domain: "local.")
         let params = NWParameters()
         params.includePeerToPeer = true
@@ -40,6 +47,7 @@ final class BonjourMonitor: ObservableObject {
     }
 
     func stop() {
+        isStarted = false
         browser?.cancel()
         browser = nil
         isBroadcasting = false

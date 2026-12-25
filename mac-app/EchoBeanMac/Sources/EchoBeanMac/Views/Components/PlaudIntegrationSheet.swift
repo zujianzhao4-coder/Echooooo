@@ -66,6 +66,7 @@ struct PlaudIntegrationSheet: View {
                 }
             }
             Task {
+                discovery.scanSuggestedExportFolders()
                 await appState.refreshPlaudOAuthStatus()
                 if appState.plaudOAuthStatus?.connected == true && appState.plaudRecordings.isEmpty {
                     await appState.loadPlaudRecordings()
