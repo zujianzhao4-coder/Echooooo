@@ -359,7 +359,18 @@ if [ -w "$TARGET_PARENT" ]; then
   /bin/rm -rf -- "$BACKUP_APP" 2>/dev/null || true
 
   HAD_ORIGINAL=0
-  if [ -e "$TARGET_APP" ]; then
+  IN_PLACE=0
+  if [ -d "$TARGET_APP" ]; then
+    HAD_ORIGINAL=1
+    IN_PLACE=1
+    if ! /usr/bin/ditto --norsrc "$TARGET_APP" "$BACKUP_APP"; then
+      log "Failed to back up existing app in place: $BACKUP_APP"
+      /bin/rm -rf -- "$BACKUP_APP" 2>/dev/null || true
+      /bin/rm -f -- "$RECEIPT_PATH" 2>/dev/null || true
+      relaunch_app
+      exit 12
+    fi
+  elif [ -e "$TARGET_APP" ]; then
     HAD_ORIGINAL=1
     if ! /bin/mv -- "$TARGET_APP" "$BACKUP_APP"; then
       log "Failed to move existing app to backup: $BACKUP_APP"
@@ -369,43 +380,72 @@ if [ -w "$TARGET_PARENT" ]; then
     fi
   fi
 
+  rollback_target() {
+    if [ "$IN_PLACE" = "1" ]; then
+      if [ -d "$BACKUP_APP/Contents" ]; then
+        /bin/mkdir -p -- "$TARGET_APP/Contents" 2>/dev/null || true
+        /usr/bin/rsync -ac --delete "$BACKUP_APP/Contents/" "$TARGET_APP/Contents/" || log "CRITICAL: in-place rollback rsync failed"
+        /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+        /usr/bin/xattr -d com.apple.FinderInfo "$TARGET_APP" 2>/dev/null || true
+      fi
+    else
+      /bin/rm -rf -- "$TARGET_APP" 2>/dev/null || true
+      if [ "$HAD_ORIGINAL" = "1" ] && [ -e "$BACKUP_APP" ]; then
+        /bin/mv -- "$BACKUP_APP" "$TARGET_APP" || log "CRITICAL: rollback move failed"
+      fi
+    fi
+    if [ -e "$BACKUP_APP" ]; then
+      /bin/rm -rf -- "$BACKUP_APP" 2>/dev/null || true
+    fi
+  }
+
   # Optional deterministic rollback test hook (never set in production)
   if [ "${ECHO_UPDATER_TEST_FAIL_AFTER_BACKUP:-0}" = "1" ]; then
     log "Simulated swap failure triggered; rolling back to original app."
-    /bin/rm -rf -- "$TARGET_APP" 2>/dev/null || true
-    if [ "$HAD_ORIGINAL" = "1" ] && [ -e "$BACKUP_APP" ]; then
-      /bin/mv -- "$BACKUP_APP" "$TARGET_APP"
+    if [ "$IN_PLACE" = "1" ]; then
+      /bin/rm -rf -- "$BACKUP_APP" 2>/dev/null || true
+    else
+      rollback_target
     fi
     /bin/rm -f -- "$RECEIPT_PATH" 2>/dev/null || true
     relaunch_app
     exit 13
   fi
 
-  if ! /bin/mv -- "$STAGED_APP" "$TARGET_APP"; then
-    log "Failed to move staged app into place; rolling back original app!"
-    /bin/rm -rf -- "$TARGET_APP" 2>/dev/null || true
-    if [ "$HAD_ORIGINAL" = "1" ] && [ -e "$BACKUP_APP" ]; then
-      /bin/mv -- "$BACKUP_APP" "$TARGET_APP" || log "CRITICAL: rollback move failed"
+  if [ "$IN_PLACE" = "1" ]; then
+    log "Syncing Contents/ in place to preserve bundle root inode: $TARGET_APP"
+    /bin/rm -rf -- "$TARGET_APP/Contents/_CodeSignature"
+    if ! /bin/mkdir -p -- "$TARGET_APP/Contents" \
+      || ! /usr/bin/rsync -ac --delete "$STAGED_APP/Contents/" "$TARGET_APP/Contents/"; then
+      log "Failed to sync staged Contents/ in place; rolling back original app!"
+      rollback_target
+      /bin/rm -f -- "$RECEIPT_PATH" 2>/dev/null || true
+      relaunch_app
+      exit 14
     fi
-    /bin/rm -f -- "$RECEIPT_PATH" 2>/dev/null || true
-    relaunch_app
-    exit 14
+  else
+    if ! /bin/mv -- "$STAGED_APP" "$TARGET_APP"; then
+      log "Failed to move staged app into place; rolling back original app!"
+      rollback_target
+      /bin/rm -f -- "$RECEIPT_PATH" 2>/dev/null || true
+      relaunch_app
+      exit 14
+    fi
   fi
 
-  if [ ! -f "$TARGET_APP/Contents/Info.plist" ]; then
-    log "Post-swap verification failed; rolling back original app!"
-    /bin/rm -rf -- "$TARGET_APP" 2>/dev/null || true
-    if [ "$HAD_ORIGINAL" = "1" ] && [ -e "$BACKUP_APP" ]; then
-      /bin/mv -- "$BACKUP_APP" "$TARGET_APP" || log "CRITICAL: rollback move failed"
-    fi
+  /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+  /usr/bin/xattr -d com.apple.FinderInfo "$TARGET_APP" 2>/dev/null || true
+
+  if [ ! -f "$TARGET_APP/Contents/Info.plist" ] \
+    || ! /usr/bin/codesign --verify --deep --strict "$TARGET_APP" >/dev/null 2>&1; then
+    log "Post-swap verification (Info.plist / codesign --verify --deep --strict) failed; rolling back original app!"
+    rollback_target
     /bin/rm -f -- "$RECEIPT_PATH" 2>/dev/null || true
     relaunch_app
     exit 15
   fi
 
-  /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-  /usr/bin/xattr -d com.apple.FinderInfo "$TARGET_APP" 2>/dev/null || true
-  log "Atomic swap succeeded: $TARGET_APP"
+  log "In-place swap succeeded: $TARGET_APP"
   relaunch_app
 
   # Clean backup & staging root strictly AFTER successful swap
@@ -430,30 +470,65 @@ TARGET="$2"
 TARGET_DIR="$(/usr/bin/dirname "$TARGET")"
 BACKUP="${TARGET}.bak.$$"
 HAD_ORIG=0
+IN_PLACE=0
 if [ ! -d "$TARGET_DIR" ]; then
   /bin/mkdir -p -- "$TARGET_DIR" || exit 23
 fi
 /bin/rm -rf -- "$BACKUP" 2>/dev/null || true
-if [ -e "$TARGET" ]; then
+if [ -d "$TARGET" ]; then
+  HAD_ORIG=1
+  IN_PLACE=1
+  if ! /usr/bin/ditto --norsrc "$TARGET" "$BACKUP"; then
+    /bin/rm -rf -- "$BACKUP" 2>/dev/null || true
+    exit 21
+  fi
+elif [ -e "$TARGET" ]; then
   HAD_ORIG=1
   /bin/mv -- "$TARGET" "$BACKUP" || exit 21
 fi
-if ! /bin/mv -- "$STAGED" "$TARGET"; then
-  /bin/rm -rf -- "$TARGET" 2>/dev/null || true
-  if [ "$HAD_ORIG" = "1" ] && [ -e "$BACKUP" ]; then
-    /bin/mv -- "$BACKUP" "$TARGET"
+
+rollback_elevated() {
+  if [ "$IN_PLACE" = "1" ]; then
+    if [ -d "$BACKUP/Contents" ]; then
+      /bin/mkdir -p -- "$TARGET/Contents" 2>/dev/null || true
+      /usr/bin/rsync -ac --delete "$BACKUP/Contents/" "$TARGET/Contents/" || true
+      /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+      /usr/bin/xattr -d com.apple.FinderInfo "$TARGET" 2>/dev/null || true
+    fi
+  else
+    /bin/rm -rf -- "$TARGET" 2>/dev/null || true
+    if [ "$HAD_ORIG" = "1" ] && [ -e "$BACKUP" ]; then
+      /bin/mv -- "$BACKUP" "$TARGET"
+    fi
   fi
-  exit 22
-fi
-if [ ! -f "$TARGET/Contents/Info.plist" ]; then
-  /bin/rm -rf -- "$TARGET" 2>/dev/null || true
-  if [ "$HAD_ORIG" = "1" ] && [ -e "$BACKUP" ]; then
-    /bin/mv -- "$BACKUP" "$TARGET"
+  if [ -e "$BACKUP" ]; then
+    /bin/rm -rf -- "$BACKUP" 2>/dev/null || true
   fi
-  exit 24
+}
+
+if [ "$IN_PLACE" = "1" ]; then
+  /bin/rm -rf -- "$TARGET/Contents/_CodeSignature"
+  if ! /bin/mkdir -p -- "$TARGET/Contents" \
+    || ! /usr/bin/rsync -ac --delete "$STAGED/Contents/" "$TARGET/Contents/"; then
+    rollback_elevated
+    exit 22
+  fi
+else
+  if ! /bin/mv -- "$STAGED" "$TARGET"; then
+    rollback_elevated
+    exit 22
+  fi
 fi
+
 /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
 /usr/bin/xattr -d com.apple.FinderInfo "$TARGET" 2>/dev/null || true
+
+if [ ! -f "$TARGET/Contents/Info.plist" ] \
+  || ! /usr/bin/codesign --verify --deep --strict "$TARGET" >/dev/null 2>&1; then
+  rollback_elevated
+  exit 24
+fi
+
 if [ "$HAD_ORIG" = "1" ] && [ -e "$BACKUP" ]; then
   /bin/rm -rf -- "$BACKUP" 2>/dev/null || true
 fi

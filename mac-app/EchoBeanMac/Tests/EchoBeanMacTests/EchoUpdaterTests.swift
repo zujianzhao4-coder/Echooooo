@@ -1277,6 +1277,104 @@ struct EchoUpdaterTests {
         #expect(csVerify.exitCode == 0)
     }
 
+    @Test("Swapper updates existing bundle in place preserving root inode and rolls back on codesign failure")
+    func swapperPreservesRootInodeAndRollsBackOnInvalidSignature() throws {
+        let v160 = try SignedTestFixture.create(version: "1.6.0", build: 160)
+        let v161 = try SignedTestFixture.create(version: "1.6.1", build: 161)
+        defer {
+            v160.cleanup()
+            v161.cleanup()
+        }
+
+        let fm = FileManager.default
+        let targetApp = v160.tempRoot.appendingPathComponent("InPlaceTarget.app", isDirectory: true)
+        try fm.copyItem(at: v160.appURL, to: targetApp)
+        let originalInode = (try fm.attributesOfItem(atPath: targetApp.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        #expect(originalInode != nil)
+
+        let updatesRoot = v160.tempRoot.appendingPathComponent("updates-inplace", isDirectory: true)
+        let installer = EchoUpdateInstaller(
+            updatesRootURL: updatesRoot,
+            logFileURL: v160.tempRoot.appendingPathComponent("inplace-updater.log")
+        )
+
+        // 1. Privileged + writable swapper source must both use in-place ditto backup, rsync -ac Contents/, and codesign rollback
+        let script = EchoUpdateInstaller.swapperScriptSource
+        #expect(script.contains("/usr/bin/ditto --norsrc \"$TARGET_APP\" \"$BACKUP_APP\""))
+        #expect(script.contains("/usr/bin/rsync -ac --delete \"$STAGED_APP/Contents/\" \"$TARGET_APP/Contents/\""))
+        #expect(script.contains("/usr/bin/codesign --verify --deep --strict \"$TARGET_APP\""))
+        #expect(script.contains("/usr/bin/rsync -ac --delete \"$BACKUP_APP/Contents/\" \"$TARGET_APP/Contents/\""))
+        #expect(script.contains("/usr/bin/ditto --norsrc \"$TARGET\" \"$BACKUP\""))
+        #expect(script.contains("/usr/bin/rsync -ac --delete \"$STAGED/Contents/\" \"$TARGET/Contents/\""))
+        #expect(script.contains("/usr/bin/codesign --verify --deep --strict \"$TARGET\""))
+        #expect(script.contains("/usr/bin/rsync -ac --delete \"$BACKUP/Contents/\" \"$TARGET/Contents/\""))
+
+        // 2. Tampered staged bundle fails codesign verification and rolls back in place (inode + v1.6.0 preserved)
+        let badStage = updatesRoot.appendingPathComponent("stage-bad", isDirectory: true)
+        try fm.createDirectory(at: badStage, withIntermediateDirectories: true)
+        let badStagedApp = badStage.appendingPathComponent("Echooooo.app", isDirectory: true)
+        try fm.copyItem(at: v161.appURL, to: badStagedApp)
+        let execURL = badStagedApp.appendingPathComponent("Contents/MacOS/EchoBeanMac")
+        var tampered = try Data(contentsOf: execURL)
+        tampered.append(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        try tampered.write(to: execURL)
+        try installer.writePendingReceipt(UpdateReceipt(
+            fromVersion: "1.6.0", fromBuild: 160, toVersion: "1.6.1", toBuild: 161,
+            releaseTitle: "Tampered Test", highlights: []
+        ))
+
+        let badExit = try installer.launchDetachedSwapper(
+            stagedAppURL: badStagedApp,
+            targetAppURL: targetApp,
+            cleanupRootURL: badStage,
+            waitPID: 0,
+            relaunch: false,
+            waitForCompletion: true
+        )
+        #expect(badExit == 15)
+        let inodeAfterRollback = (try fm.attributesOfItem(atPath: targetApp.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        #expect(inodeAfterRollback == originalInode)
+        let plistAfterRollback = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: targetApp.appendingPathComponent("Contents/Info.plist")),
+            format: nil
+        ) as! [String: Any]
+        #expect((plistAfterRollback["CFBundleShortVersionString"] as? String) == "1.6.0")
+        #expect(installer.peekPendingReceipt() == nil)
+        let csAfterRollback = UpdateSecurityVerifier.runProcessSync(
+            executable: "/usr/bin/codesign",
+            arguments: ["--verify", "--deep", "--strict", targetApp.path]
+        )
+        #expect(csAfterRollback.exitCode == 0)
+
+        // 3. Valid upgrade replaces Contents/ in place and keeps the exact same root inode
+        let goodStage = updatesRoot.appendingPathComponent("stage-good", isDirectory: true)
+        try fm.createDirectory(at: goodStage, withIntermediateDirectories: true)
+        let goodStagedApp = goodStage.appendingPathComponent("Echooooo.app", isDirectory: true)
+        try fm.copyItem(at: v161.appURL, to: goodStagedApp)
+
+        let goodExit = try installer.launchDetachedSwapper(
+            stagedAppURL: goodStagedApp,
+            targetAppURL: targetApp,
+            cleanupRootURL: goodStage,
+            waitPID: 0,
+            relaunch: false,
+            waitForCompletion: true
+        )
+        #expect(goodExit == 0)
+        let inodeAfterUpgrade = (try fm.attributesOfItem(atPath: targetApp.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        #expect(inodeAfterUpgrade == originalInode)
+        let plistAfterUpgrade = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: targetApp.appendingPathComponent("Contents/Info.plist")),
+            format: nil
+        ) as! [String: Any]
+        #expect((plistAfterUpgrade["CFBundleShortVersionString"] as? String) == "1.6.1")
+        let csAfterUpgrade = UpdateSecurityVerifier.runProcessSync(
+            executable: "/usr/bin/codesign",
+            arguments: ["--verify", "--deep", "--strict", targetApp.path]
+        )
+        #expect(csAfterUpgrade.exitCode == 0)
+    }
+
     @Test("TeamIdentifier upgrade verifier allows adhoc -> TeamID and TeamID -> TeamID, rejects mismatches")
     func teamIdentifierUpgradePaths() throws {
         // Dynamically discover local Apple Development identity if present (never hardcode personal certs)
