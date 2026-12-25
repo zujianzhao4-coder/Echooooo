@@ -257,11 +257,11 @@ def api_plaud_sync(body: PlaudSyncRequest | None = Body(default=None)) -> dict[s
 
 
 @router.get("/api/integrations/voice-memos/status")
-def api_voice_memos_status() -> dict[str, Any]:
+def api_voice_memos_status(probe: bool = False) -> dict[str, Any]:
     from backend import server as _srv
 
     svc = _srv.get_voice_memos_service()
-    return {"ok": True, **svc.get_status()}
+    return {"ok": True, **svc.get_status(probe=probe)}
 
 
 @router.get("/api/integrations/voice-memos/list")

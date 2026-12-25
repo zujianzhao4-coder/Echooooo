@@ -191,6 +191,22 @@ def test_voice_memos_tsrp_qta_and_incremental_sync(
 
     with TestClient(server.app) as client:
         _configure_base(client, iso_env)
+        # Cold-start TCC guard: when voice_memos is disabled and no custom dir is set,
+        # default status check must NOT touch the Apple VoiceMemos Group Container.
+        scandir_calls: list[Any] = []
+        orig_probe = server.voice_memos.probe_voice_memos_access
+
+        def spy_probe(cfg_arg: Any = None) -> dict[str, Any]:
+            scandir_calls.append(cfg_arg)
+            return orig_probe(cfg_arg)
+
+        monkeypatch.setattr(server.voice_memos, "probe_voice_memos_access", spy_probe)
+        cold_st = client.get("/api/integrations/voice-memos/status")
+        assert cold_st.status_code == 200
+        assert cold_st.json()["probed"] is False
+        assert scandir_calls == []
+        monkeypatch.setattr(server.voice_memos, "probe_voice_memos_access", orig_probe)
+
         cfg_r = client.post(
             "/api/config",
             json={

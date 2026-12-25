@@ -725,19 +725,41 @@ class VoiceMemosSyncService:
         if enabled:
             self.start()
 
-    def get_status(self) -> dict[str, Any]:
+    def get_status(self, *, probe: bool = False) -> dict[str, Any]:
         cfg = load_config()
-        probe = probe_voice_memos_access(cfg)
+        has_explicit_dir = bool(
+            (cfg.voice_memos_dir or "").strip()
+            or os.environ.get("ECHOBEAN_VOICE_MEMOS_DIR", "").strip()
+        )
+        should_probe = bool(probe or self._enabled or cfg.voice_memos_enabled or has_explicit_dir)
+        if should_probe:
+            probe_data = probe_voice_memos_access(cfg)
+            probe_data["probed"] = True
+        else:
+            default_folder = default_voice_memos_dirs()[0]
+            probe_data = {
+                "ok": False,
+                "available": False,
+                "exists": False,
+                "readable": False,
+                "permission_denied": False,
+                "folder": str(default_folder),
+                "db_present": False,
+                "audio_count": 0,
+                "error": "",
+                "hint": "语音备忘录同步未开启；启用或点击探测目录时再按需检查系统权限。",
+                "probed": False,
+            }
         with self._lock:
             return {
-                **probe,
+                **probe_data,
                 "enabled": self._enabled,
                 "running": bool(self._thread is not None and self._thread.is_alive()),
                 "poll_sec": self._poll_sec,
                 "since_epoch": self._since_epoch,
                 "last_scan_at": self._last_scan_at,
                 "synced_count": self._synced_count,
-                "last_error": self._last_error or probe.get("error") or "",
+                "last_error": self._last_error or probe_data.get("error") or "",
             }
 
     def _run_loop(self) -> None:
