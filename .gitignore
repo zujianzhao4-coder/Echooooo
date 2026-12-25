@@ -82,6 +82,7 @@ mac-app/.build-runtime/
 config.local.json
 config.json
 
-# Local career/story log
+# Local career/story log & internal audit drafts
 PROJECT_STORY.md
 WORKFLOW.md
+docs/PRODUCT_ARCHITECTURE_AUDIT_202612.md
