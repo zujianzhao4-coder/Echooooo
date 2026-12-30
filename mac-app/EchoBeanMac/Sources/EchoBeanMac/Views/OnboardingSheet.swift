@@ -622,26 +622,20 @@ struct OnboardingSheet: View {
                 isTestingUpload = false
                 didStartTestRecording = false
             }
-            var tempURL: URL?
+            var recordingFinished = false
             do {
                 let fileURL = try await audioRecorder.stopRecording()
-                tempURL = fileURL
-                let res = try await appState.apiClient.ingestAudioFile(
-                    fileURL: fileURL,
-                    vendor: "mac_mic",
-                    deviceId: "mac-mic",
-                    deviceName: "本机麦克风",
-                    captureMode: "ambient",
-                    sync: true,
-                    token: appState.localPairingToken
-                )
-                try? FileManager.default.removeItem(at: fileURL)
+                recordingFinished = true
+                let res = try await appState.sendPendingRecording(fileURL, sync: true)
                 await appState.refreshAll()
                 testErrorMessage = nil
                 testNeedsMicSettings = false
                 let cleanedText = SummaryMarkdownParser.stripInlineMarkdown(res.transcript ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if res.ok {
+                if res.safeToDelete != true {
+                    testTranscript = nil
+                    testErrorMessage = "后端尚未确认保存，试录已保留在本机待传队列"
+                } else if res.ok {
                     testTranscript = cleanedText
                     if cleanedText.isEmpty {
                         testResultMessage = ErrorMessageCleaner.clean(res.error)
@@ -654,14 +648,13 @@ struct OnboardingSheet: View {
                     testErrorMessage = ErrorMessageCleaner.clean(res.error) ?? "录音识别未能完成，请重试"
                 }
             } catch MacRecorderError.emptyRecording {
-                if let u = tempURL { try? FileManager.default.removeItem(at: u) }
                 testTranscript = nil
                 testErrorMessage = "录音时间太短，请多说一两个字再点击停止"
                 testNeedsMicSettings = false
             } catch {
-                if let u = tempURL { try? FileManager.default.removeItem(at: u) }
                 testTranscript = nil
-                testErrorMessage = ErrorMessageCleaner.clean(error.localizedDescription) ?? error.localizedDescription
+                let detail = ErrorMessageCleaner.clean(error.localizedDescription) ?? error.localizedDescription
+                testErrorMessage = recordingFinished ? "试录已保留在本机待传队列：\(detail)" : detail
                 testNeedsMicSettings = false
             }
             return

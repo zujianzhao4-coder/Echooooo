@@ -49,6 +49,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     return client
 
 
+# Day-scoped cases below use local wall time: the backend archives by the Mac's local date.
 def _make_audio_task(
     chunk_id: str,
     transcript: str,
@@ -78,13 +79,13 @@ def _make_audio_task(
 
 
 def test_session_grouping_and_virtual_clustering(env: TestClient) -> None:
-    _make_audio_task("c1", "第一段关于 giub 开源", "2026-12-18T14:14:00+08:00", session_id="sess_a", seq=1)
-    _make_audio_task("c2", "第二段关于触觉数据", "2026-12-18T14:15:30+08:00", session_id="sess_a", seq=2)
+    _make_audio_task("c1", "第一段关于 giub 开源", "2026-12-18T14:14:00", session_id="sess_a", seq=1)
+    _make_audio_task("c2", "第二段关于触觉数据", "2026-12-18T14:15:30", session_id="sess_a", seq=2)
     # Sessionless within 15 min -> merged into one virtual session
-    _make_audio_task("c3", "老数据片段一", "2026-12-18T16:00:00+08:00", session_id="", duration_sec=60)
-    _make_audio_task("c4", "老数据片段二", "2026-12-18T16:05:00+08:00", session_id="", duration_sec=60)
+    _make_audio_task("c3", "老数据片段一", "2026-12-18T16:00:00", session_id="", duration_sec=60)
+    _make_audio_task("c4", "老数据片段二", "2026-12-18T16:05:00", session_id="", duration_sec=60)
     # Standalone far away -> single
-    _make_audio_task("c5", "晚上随手记", "2026-12-18T20:00:00+08:00", session_id="", duration_sec=20)
+    _make_audio_task("c5", "晚上随手记", "2026-12-18T20:00:00", session_id="", duration_sec=20)
 
     tasks = storage.list_tasks(date_str="2026-12-18", limit=100)
     groups = session_service.group_tasks_into_sessions(tasks, gap_minutes=15)
@@ -119,7 +120,7 @@ def test_glossary_crud_asr_prompt_and_offline_polish(env: TestClient) -> None:
     t1 = _make_audio_task(
         "c_pol",
         "资源全都在 giub 上面，这个这个这个对",
-        "2026-12-18T14:14:00+08:00",
+        "2026-12-18T14:14:00",
         session_id="sess_pol",
         seq=1,
     )
@@ -158,8 +159,8 @@ def test_llm_polish_learns_pending_terms_and_session_summarize(
 
     monkeypatch.setattr(memory_ai, "_call_chat_llm", fake_llm)
 
-    t1 = _make_audio_task("ls1", "资源都在 giub 上支持语数", "2026-12-18T14:14:00+08:00", session_id="sess_llm", seq=1)
-    t2 = _make_audio_task("ls2", "包含 you rdf 文件", "2026-12-18T14:15:30+08:00", session_id="sess_llm", seq=2)
+    t1 = _make_audio_task("ls1", "资源都在 giub 上支持语数", "2026-12-18T14:14:00", session_id="sess_llm", seq=1)
+    t2 = _make_audio_task("ls2", "包含 you rdf 文件", "2026-12-18T14:15:30", session_id="sess_llm", seq=2)
 
     pr = env.post(f"/api/sessions/sess_llm/polish", json={"force": True})
     assert pr.status_code == 200
@@ -190,8 +191,8 @@ def test_llm_polish_learns_pending_terms_and_session_summarize(
 
 def test_grouped_search_boundary_and_glossary_alias(env: TestClient) -> None:
     env.post("/api/glossary", json={"canonical": "GitHub", "aliases": ["giub"], "approved": True})
-    _make_audio_task("sb1", "我们把资料放 giub 上，然后讨论真机", "2026-12-18T14:14:00+08:00", session_id="sess_s", seq=1)
-    _make_audio_task("sb2", "校准的参数怎么对齐", "2026-12-18T14:15:30+08:00", session_id="sess_s", seq=2)
+    _make_audio_task("sb1", "我们把资料放 giub 上，然后讨论真机", "2026-12-18T14:14:00", session_id="sess_s", seq=1)
+    _make_audio_task("sb2", "校准的参数怎么对齐", "2026-12-18T14:15:30", session_id="sess_s", seq=2)
 
     # Search canonical -> matches alias in raw transcript
     r1 = env.get("/api/search", params={"q": "GitHub", "scope": "day", "date": "2026-12-18"})
@@ -210,9 +211,9 @@ def test_grouped_search_boundary_and_glossary_alias(env: TestClient) -> None:
 
 
 def test_split_and_merge_sessions(env: TestClient) -> None:
-    _make_audio_task("sm1", "片1", "2026-12-18T14:14:00+08:00", session_id="sess_m", seq=1)
-    t2 = _make_audio_task("sm2", "片2", "2026-12-18T14:15:30+08:00", session_id="sess_m", seq=2)
-    _make_audio_task("sm3", "片3", "2026-12-18T14:17:00+08:00", session_id="sess_m", seq=3)
+    _make_audio_task("sm1", "片1", "2026-12-18T14:14:00", session_id="sess_m", seq=1)
+    t2 = _make_audio_task("sm2", "片2", "2026-12-18T14:15:30", session_id="sess_m", seq=2)
+    _make_audio_task("sm3", "片3", "2026-12-18T14:17:00", session_id="sess_m", seq=3)
 
     sp = env.post("/api/sessions/sess_m/split", json={"split_task_id": t2["id"]})
     assert sp.status_code == 200
@@ -229,8 +230,8 @@ def test_split_and_merge_sessions(env: TestClient) -> None:
 
 def test_virtual_session_rename_persists_date_and_resolves_historical(env: TestClient) -> None:
     # Historical sessionless recordings (>90 days ago) must resolve by date encoded in auto_YYYY-MM-DD_*
-    _make_audio_task("old1", "历史片段一", "2025-01-15T10:00:00+08:00", session_id="", duration_sec=45)
-    _make_audio_task("old2", "历史片段二", "2025-01-15T10:03:00+08:00", session_id="", duration_sec=45)
+    _make_audio_task("old1", "历史片段一", "2025-01-15T10:00:00", session_id="", duration_sec=45)
+    _make_audio_task("old2", "历史片段二", "2025-01-15T10:03:00", session_id="", duration_sec=45)
 
     tasks_old = storage.list_tasks(date_str="2025-01-15", limit=50)
     groups = session_service.group_tasks_into_sessions(tasks_old, gap_minutes=15)

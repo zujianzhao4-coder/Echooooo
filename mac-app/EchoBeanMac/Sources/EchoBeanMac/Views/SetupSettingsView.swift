@@ -990,6 +990,20 @@ struct SetupSettingsView: View {
                         .disabled(appState.isRetryingPendingUploads)
                     }
                 }
+
+                if appState.quarantinedLocalUploadsCount > 0 {
+                    Divider()
+                    HStack {
+                        Label("有 \(appState.quarantinedLocalUploadsCount) 段录音需要手动处理", systemImage: "tray.and.arrow.down")
+                            .font(.caption)
+                        Spacer()
+                        Button("在访达中查看") {
+                            NSWorkspace.shared.open(MacAudioRecorder.quarantinedUploadsDirectory)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
             }
             .padding(16)
             .background(

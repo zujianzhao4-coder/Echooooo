@@ -448,6 +448,8 @@ Response (`200`):
 }
 ```
 
+For local recorder cleanup, only `safe_to_delete: true` acknowledges durable storage. A missing or false acknowledgement, even on an otherwise successful or duplicate response, must not delete the source. On the legacy `/api/ingest/audio` fallback, the equivalent field is `audio_saved`. ASR completion is independent of storage acknowledgement.
+
 ### `POST /api/ingest/webhook` (`application/json`)
 Generic webhook ingestion for external automation, audio URLs, video links, or text notes:
 Request (fields optional depending on source payload):

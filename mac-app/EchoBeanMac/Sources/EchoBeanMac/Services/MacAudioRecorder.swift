@@ -40,6 +40,16 @@ enum MacRecorderError: LocalizedError {
 final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegate, AVCaptureFileOutputRecordingDelegate {
     static let systemDefaultID = "system_default"
 
+    /// The recorder writes its start time into the filename before opening the microphone.
+    /// Reading it back also works after termination or an overnight offline retry.
+    nonisolated static func recordingStartDate(from url: URL) -> Date? {
+        let parts = url.deletingPathExtension().lastPathComponent.split(separator: "_")
+        guard parts.count == 4, parts[0] == "echobean", parts[1] == "mic",
+              let epoch = Int64(parts[2]), epoch > 0, epoch <= 253_402_300_799,
+              parts[3].count == 8, parts[3].allSatisfy({ $0.isHexDigit }) else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(epoch))
+    }
+
     /// Persistent local folder for Mac mic recordings awaiting upload (`~/Library/Application Support/Echooooo/PendingUploads`).
     static var pendingUploadsDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -55,17 +65,22 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
     static var quarantinedUploadsDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        let dir = base
-            .appendingPathComponent("Echooooo", isDirectory: true)
-            .appendingPathComponent("QuarantinedUploads", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        return base.appendingPathComponent("Echooooo/QuarantinedUploads", isDirectory: true)
     }
 
-    static func quarantinePendingUploadFile(_ url: URL) {
+    static func quarantinedRecordingCount(in directory: URL? = nil) -> Int {
+        let items = try? FileManager.default.contentsOfDirectory(
+            at: directory ?? quarantinedUploadsDirectory, includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )
+        return items?.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }.count ?? 0
+    }
+
+    @discardableResult
+    static func quarantinePendingUploadFile(_ url: URL, in directory: URL? = nil) -> Bool {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return }
-        let destDir = quarantinedUploadsDirectory
+        guard fm.fileExists(atPath: url.path) else { return false }
+        let destDir = directory ?? quarantinedUploadsDirectory
         let baseName = url.lastPathComponent.isEmpty ? "corrupted_\(UUID().uuidString.prefix(8)).m4a" : url.lastPathComponent
         var destURL = destDir.appendingPathComponent(baseName)
         if fm.fileExists(atPath: destURL.path) {
@@ -75,9 +90,12 @@ final class MacAudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegat
             destURL = destDir.appendingPathComponent("\(stem)_\(suffix).\(ext)")
         }
         do {
+            try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
             try fm.moveItem(at: url, to: destURL)
+            return true
         } catch {
-            try? fm.removeItem(at: url)
+            // The pending file may be the only remaining copy. Leave it for recovery.
+            return false
         }
     }
 

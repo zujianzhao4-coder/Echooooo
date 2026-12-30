@@ -1675,6 +1675,46 @@ def test_device_registry_heartbeat_and_online_status(isolated_env: dict[str, Pat
         assert client.get("/api/devices", headers=headers).json()["online_count"] == 2
 
 
+def test_pending_mac_recording_retry_reuses_durable_file_and_recording_day(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost native upload reply followed by a retry/fallback must not create a new recording."""
+    import io
+    import wave
+
+    sample = io.BytesIO()
+    with wave.open(sample, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(b"\x00\x00" * 800)
+    audio = sample.getvalue()
+    queued: list[str] = []
+    monkeypatch.setattr(server, "_submit_task", lambda task_id, *a, **kw: queued.append(task_id))
+    storage.reset_init_cache()
+    client = TestClient(server.app)  # exercise the real routes/storage without starting optional services
+    hardware_id = "mac_mic_example_1700000000_1644"
+    recorded = datetime(2026, 1, 15, 23, 58).astimezone().isoformat()
+    fields = {"device_id": "mac-mic", "recorded_at": recorded}
+
+    def upload(path: str, data: dict[str, str]) -> dict[str, Any]:
+        response = client.post(path, data={**fields, **data}, files={"file": ("memo.wav", audio, "audio/wav")})
+        assert response.status_code == 200
+        return response.json()
+
+    primary = {"vendor": "mac_mic", "hardware_file_id": hardware_id}
+    first = upload("/api/ingest/file", primary)
+    again = upload("/api/ingest/file", primary)
+    legacy = upload("/api/ingest/audio", {
+        "device_type": "mac_mic", "codec": "wav", "chunk_id": f"hw_mac_mic_mac-mic_{hardware_id}"
+    })
+    assert first["safe_to_delete"] and not first["duplicate"]
+    assert again["safe_to_delete"] and again["duplicate"]
+    assert legacy["audio_saved"] and legacy["duplicate"]
+    assert first["task_id"] == again["task_id"] == legacy["task_id"]
+    assert queued == [first["task_id"]]
+    tasks = storage.list_tasks(date_str="2026-01-15")
+    assert len(tasks) == 1 and Path(tasks[0]["audio_path"]).read_bytes() == audio
+
+
 def test_plaud_ingest_file_adpcm_codec_and_ws_stream(isolated_env: dict[str, Path]) -> None:
     """Verify POST /api/ingest/file idempotency/safe_to_delete, ADPCM codec, plaud_bridge, and WS /ws/ingest/stream."""
     import wave
