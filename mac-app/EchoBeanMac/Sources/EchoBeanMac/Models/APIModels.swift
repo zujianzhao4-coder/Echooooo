@@ -2548,7 +2548,7 @@ struct BasicOKResponse: Codable, Equatable {
     let ok: Bool
 }
 
-struct IngestFileResponse: Codable, Equatable {
+struct IngestFileResponse: Decodable, Equatable {
     let ok: Bool
     let segmentId: String?
     let taskId: String?
@@ -2567,6 +2567,7 @@ struct IngestFileResponse: Codable, Equatable {
         case hardwareFileId = "hardware_file_id"
         case captureMode = "capture_mode"
         case safeToDelete = "safe_to_delete"
+        case audioSaved = "audio_saved"
     }
 
     init(from decoder: Decoder) throws {
@@ -2579,6 +2580,7 @@ struct IngestFileResponse: Codable, Equatable {
         status = try c.decodeIfPresent(String.self, forKey: .status)
         captureMode = try c.decodeIfPresent(String.self, forKey: .captureMode)
         safeToDelete = try c.decodeIfPresent(Bool.self, forKey: .safeToDelete)
+            ?? c.decodeIfPresent(Bool.self, forKey: .audioSaved)
         transcript = try c.decodeIfPresent(String.self, forKey: .transcript)
         error = try c.decodeIfPresent(String.self, forKey: .error)
     }

@@ -184,6 +184,7 @@ final class AppState: ObservableObject {
     @Published var groupedSearchResponse: GroupedSearchResponse?
     @Published var isSearchingGrouped: Bool = false
     @Published private(set) var pendingLocalUploadsCount: Int = 0
+    @Published private(set) var quarantinedLocalUploadsCount = 0
     @Published private(set) var isRetryingPendingUploads: Bool = false
     @Published var isRunningDiagnosticsRepair: Bool = false
 
@@ -431,6 +432,7 @@ final class AppState: ObservableObject {
             self.localHighlightOverrides = [:]
         }
         self.pendingLocalUploadsCount = MacAudioRecorder.listPendingUploadFiles().count
+        self.quarantinedLocalUploadsCount = MacAudioRecorder.quarantinedRecordingCount()
 
         // Forward ONLY coarse state changes to AppState so high-frequency ticks
         // (process stdout logs, updater download byte ticks, 11Hz mic level, 20Hz audio progress, BLE level)
@@ -1438,38 +1440,20 @@ final class AppState: ObservableObject {
             isUploadingRecording = true
             let hadRecordingHighlight = recordingSessionHighlightCount > 0
             let highlightCountSnapshot = recordingSessionHighlightCount
-            var trackedUploadURL: URL?
             defer {
-                if let trackedUploadURL {
-                    inFlightUploadURLs.remove(trackedUploadURL)
-                }
                 isUploadingRecording = false
                 recordingSessionHighlightCount = 0
-                refreshPendingLocalUploadsCount()
             }
-            var savedFileURL: URL?
             do {
                 let fileURL = try await audioRecorder.stopRecording()
-                savedFileURL = fileURL
                 let canonical = fileURL.standardizedFileURL
-                inFlightUploadURLs.insert(canonical)
-                trackedUploadURL = canonical
-                refreshPendingLocalUploadsCount()
-                let res = try await apiClient.ingestAudioFile(
-                    fileURL: fileURL,
-                    vendor: "mac_mic",
-                    deviceId: "mac-mic",
-                    deviceName: "本机麦克风",
-                    captureMode: "ambient",
-                    isHighlight: hadRecordingHighlight,
-                    highlightNote: hadRecordingHighlight ? "录音中标记了 \(highlightCountSnapshot) 处重点" : "",
-                    sync: false,
-                    token: localPairingToken
+                let res = try await sendPendingRecording(
+                    fileURL, isHighlight: hadRecordingHighlight,
+                    highlightNote: hadRecordingHighlight ? "录音中标记了 \(highlightCountSnapshot) 处重点" : ""
                 )
-                if res.ok || res.duplicate || res.safeToDelete == true {
-                    try? FileManager.default.removeItem(at: fileURL)
+                if res.safeToDelete == true {
                     pendingUploadFailCounts.removeValue(forKey: canonical)
-                    selectedDate = EchoTheme.todayString()
+                    selectedDate = EchoTheme.formatYYYYMMDD(MacAudioRecorder.recordingStartDate(from: fileURL) ?? Date())
                     selectedTab = .records
                     if let tid = res.taskId, !tid.isEmpty {
                         selectedTaskId = tid
@@ -1484,10 +1468,6 @@ final class AppState: ObservableObject {
                     showBanner(msg, isError: true)
                 }
             } catch MacRecorderError.emptyRecording {
-                if let u = savedFileURL {
-                    try? FileManager.default.removeItem(at: u)
-                    pendingUploadFailCounts.removeValue(forKey: u.standardizedFileURL)
-                }
                 showBanner("录音时间过短，请多说几秒再停止", isError: true)
             } catch MacRecorderError.notRecording {
                 // Duplicate stop attempt safely ignored
@@ -1530,9 +1510,27 @@ final class AppState: ObservableObject {
     }
 
     func refreshPendingLocalUploadsCount() {
+        quarantinedLocalUploadsCount = MacAudioRecorder.quarantinedRecordingCount()
         pendingLocalUploadsCount = MacAudioRecorder.listPendingUploadFiles(
             excluding: audioRecorder.currentActiveRecordingURL
         ).count
+    }
+
+    /// Share ownership between onboarding, ordinary capture, and background recovery.
+    func sendPendingRecording(
+        _ fileURL: URL, deviceName: String = "本机麦克风",
+        isHighlight: Bool = false, highlightNote: String = "", sync: Bool = false
+    ) async throws -> IngestFileResponse {
+        let canonical = fileURL.standardizedFileURL
+        guard inFlightUploadURLs.insert(canonical).inserted else { throw CancellationError() }
+        defer {
+            inFlightUploadURLs.remove(canonical)
+            refreshPendingLocalUploadsCount()
+        }
+        return try await apiClient.ingestPendingMicRecording(
+            fileURL, deviceName: deviceName, isHighlight: isHighlight,
+            highlightNote: highlightNote, sync: sync, token: localPairingToken
+        )
     }
 
     func retryPendingLocalUploadsIfNeeded() async {
@@ -1553,58 +1551,32 @@ final class AppState: ObservableObject {
         for fileURL in pending {
             let canonical = fileURL.standardizedFileURL
             guard !inFlightUploadURLs.contains(canonical) else { continue }
-            inFlightUploadURLs.insert(canonical)
-            defer { inFlightUploadURLs.remove(canonical) }
-
             do {
-                let res = try await apiClient.ingestAudioFile(
-                    fileURL: fileURL,
-                    vendor: "mac_mic",
-                    deviceId: "mac-mic",
-                    deviceName: "本机麦克风（自动补传）",
-                    captureMode: "ambient",
-                    sync: false,
-                    token: localPairingToken
-                )
-                if res.ok || res.duplicate || res.safeToDelete == true {
-                    try? FileManager.default.removeItem(at: fileURL)
+                let receipt = try await sendPendingRecording(fileURL, deviceName: "本机麦克风（自动补传）")
+                if receipt.safeToDelete == true {
                     pendingUploadFailCounts.removeValue(forKey: canonical)
                     uploadedCount += 1
-                } else {
-                    let fails = (pendingUploadFailCounts[canonical] ?? 0) + 1
-                    pendingUploadFailCounts[canonical] = fails
-                    if fails >= Self.maxPendingUploadRetries {
-                        MacAudioRecorder.quarantinePendingUploadFile(fileURL)
-                        pendingUploadFailCounts.removeValue(forKey: canonical)
-                        quarantinedCount += 1
-                    }
                 }
-            } catch let apiErr as APIError {
-                if case .networkError = apiErr {
-                    // Stop retrying remaining files until next healthy tick
-                    break
-                }
-                let fails = (pendingUploadFailCounts[canonical] ?? 0) + 1
-                pendingUploadFailCounts[canonical] = fails
-                if fails >= Self.maxPendingUploadRetries {
-                    MacAudioRecorder.quarantinePendingUploadFile(fileURL)
+            } catch let error as APIError where error.rejectsAudioFile {
+                let failures = min((pendingUploadFailCounts[canonical] ?? 0) + 1, Self.maxPendingUploadRetries)
+                pendingUploadFailCounts[canonical] = failures
+                if failures >= Self.maxPendingUploadRetries,
+                   MacAudioRecorder.quarantinePendingUploadFile(fileURL) {
                     pendingUploadFailCounts.removeValue(forKey: canonical)
                     quarantinedCount += 1
                 }
+            } catch is CocoaError {
+                // An individual file could not be read/removed. Preserve it and try the rest.
+                continue
             } catch {
-                let fails = (pendingUploadFailCounts[canonical] ?? 0) + 1
-                pendingUploadFailCounts[canonical] = fails
-                if fails >= Self.maxPendingUploadRetries {
-                    MacAudioRecorder.quarantinePendingUploadFile(fileURL)
-                    pendingUploadFailCounts.removeValue(forKey: canonical)
-                    quarantinedCount += 1
-                }
+                // Auth, rate limiting, server outages, and malformed replies are not bad audio.
+                break
             }
         }
-        if uploadedCount > 0 {
+        if quarantinedCount > 0 {
+            showBanner("有 \(quarantinedCount) 段录音多次未被接收，可在「设置」查看原文件", isError: true)
+        } else if uploadedCount > 0 {
             showBanner("已自动补传 \(uploadedCount) 段本地待传录音", isError: false)
-        } else if quarantinedCount > 0 {
-            showBanner("已将 \(quarantinedCount) 个连续补传失败的异常录音移入隔离目录", isError: true)
         }
     }
 

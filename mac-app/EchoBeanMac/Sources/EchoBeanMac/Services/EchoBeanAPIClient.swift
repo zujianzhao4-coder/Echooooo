@@ -6,6 +6,12 @@ enum APIError: LocalizedError {
     case decodingError(Error)
     case networkError(Error)
 
+    /// Only file-specific HTTP rejections count toward the per-recording quarantine budget.
+    var rejectsAudioFile: Bool {
+        guard case .httpError(let status, _) = self else { return false }
+        return [400, 413, 415, 422].contains(status)
+    }
+
     var errorDescription: String? {
         switch self {
         case .invalidURL:
@@ -54,8 +60,8 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         return components.url ?? URL(fileURLWithPath: "/")
     }
 
-    init(port: Int = 8765) {
-        let config = URLSessionConfiguration.default
+    init(port: Int = 8765, configuration: URLSessionConfiguration = .default) {
+        let config = configuration
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 240
         self.session = URLSession(configuration: config)
@@ -290,11 +296,11 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         return iso
     }()
 
-    private static func currentLocalISO8601String() -> String {
+    private static func localISO8601String(_ date: Date = Date()) -> String {
         isoFormatterLock.lock()
         defer { isoFormatterLock.unlock() }
         localISOFormatter.timeZone = .current
-        return localISOFormatter.string(from: Date())
+        return localISOFormatter.string(from: date)
     }
 
     func submitClip(
@@ -309,7 +315,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
             url: clipURL,
             sourceApp: sourceApp,
             note: note,
-            clippedAt: Self.currentLocalISO8601String(),
+            clippedAt: Self.localISO8601String(),
             sync: false,
             rawShareText: (trimmedRaw?.isEmpty ?? true) ? nil : trimmedRaw
         )
@@ -348,7 +354,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
 
     func submitHighlight(note: String, token: String = "") async throws -> HighlightSubmitResponse {
         let payload = HighlightSubmitRequest(
-            timestamp: Self.currentLocalISO8601String(),
+            timestamp: Self.localISO8601String(),
             note: note
         )
         return try await request(path: "/api/highlight", method: "POST", token: token, body: payload)
@@ -515,7 +521,8 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         let ext = fileURL.pathExtension.lowercased()
         let mimeType = Self.audioMimeType(for: ext)
 
-        let recordedAt = Self.currentLocalISO8601String()
+        let startDate = vendor == "mac_mic" ? MacAudioRecorder.recordingStartDate(from: fileURL) : nil
+        let recordedAt = Self.localISO8601String(startDate ?? Date())
 
         let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
         let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? Int64(fileData.count)
@@ -565,6 +572,8 @@ final class EchoBeanAPIClient: @unchecked Sendable {
             legacyComponents?.queryItems = [URLQueryItem(name: "sync", value: sync ? "1" : "0")]
             guard let legacyURL = legacyComponents?.url else { throw APIError.invalidURL }
             let legacyFields: [(String, String)] = [
+                // Use the same chunk key as /api/ingest/file even if a reply was lost.
+                ("chunk_id", "hw_\(vendor)_\(deviceId.isEmpty ? "node" : deviceId)_\(hardwareFileId)"),
                 ("device_type", vendor),
                 ("device_id", deviceId),
                 ("device_name", resolvedDeviceName),
@@ -584,6 +593,26 @@ final class EchoBeanAPIClient: @unchecked Sendable {
                 timeout: sync ? 240 : 120
             )
         }
+    }
+
+    /// The microphone recorder owns files in PendingUploads. Dropped/imported files never use this cleanup path.
+    func ingestPendingMicRecording(
+        _ fileURL: URL,
+        deviceName: String = "本机麦克风",
+        isHighlight: Bool = false,
+        highlightNote: String = "",
+        sync: Bool = false,
+        token: String = ""
+    ) async throws -> IngestFileResponse {
+        let receipt = try await ingestAudioFile(
+            fileURL: fileURL, vendor: "mac_mic", deviceId: "mac-mic",
+            deviceName: deviceName, isHighlight: isHighlight, highlightNote: highlightNote,
+            sync: sync, token: token
+        )
+        if receipt.safeToDelete == true {
+            try FileManager.default.removeItem(at: fileURL)
+        }
+        return receipt
     }
 
     func ingestOfflineADPCMSlot(
@@ -709,7 +738,7 @@ final class EchoBeanAPIClient: @unchecked Sendable {
         components?.queryItems = [URLQueryItem(name: "sync", value: sync ? "1" : "0")]
         guard let url = components?.url else { throw APIError.invalidURL }
 
-        let recordedAt = Self.currentLocalISO8601String()
+        let recordedAt = Self.localISO8601String()
 
         let cleanDev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "folotoy-passport-01"
